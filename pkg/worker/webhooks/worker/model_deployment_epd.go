@@ -154,9 +154,15 @@ func validateModelDeploymentEPDShape(md *workercore.ModelDeployment) field.Error
 				"operator does not render an unpaired shape"))
 	}
 
+	// A TOKENIZE ROLE IS THE ONE EXCEPTION, because take-over is the documented way to run it
+	// under an engine with no managed render command: it is not one of the roles the operator
+	// pairs through the router, and its command replaces nothing the pairing owns. Encode,
+	// Prefill and Decode keep the refusal unchanged.
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
-		if len(role.Command) > 0 {
+		if len(role.Command) > 0 &&
+			workerctrl.ModelDeploymentEffectiveRoleKind(role) !=
+				workercore.ModelDeploymentRoleKindTokenize {
 			errs = append(errs, field.Forbidden(rolesPath.Index(i).Child("command"), fmt.Sprintf(
 				"role %q is one of three roles the operator pairs through a router, and a command "+
 					"replaces the managed arguments and the routing sidecar: the roles would keep "+
@@ -243,8 +249,16 @@ func (r *ModelDeploymentWebhook) modelDeploymentEPDPlatform(
 	platform := ""
 	mixed := make([]string, 0, 2)
 	var missingPaths []*field.Path
+	judged := 0
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
+		// A TOKENIZE ROLE IS INVISIBLE HERE, on the platform and on the count alike: it is CPU-only
+		// and never names an acceleratorType, so counting it would report the ordinary shape as the
+		// error below and comparing it would read no platform at all.
+		if workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+			continue
+		}
+		judged++
 		if role.AcceleratorType == "" {
 			missingPaths = append(missingPaths, rolesPath.Index(i).Child("acceleratorType"))
 
@@ -297,7 +311,7 @@ func (r *ModelDeploymentWebhook) modelDeploymentEPDPlatform(
 		))), nil
 	}
 
-	if len(missingPaths) == len(md.Spec.Roles) {
+	if len(missingPaths) == judged {
 		return "", append(errs, field.Required(rolesPath,
 			"no role names an accelerator type, so the accelerator platform the encoder admission needs cannot be read")), nil
 	}

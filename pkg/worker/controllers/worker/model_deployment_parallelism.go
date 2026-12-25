@@ -246,25 +246,28 @@ func modelDeploymentVLLMMultiPodDP(role *workercore.ModelDeploymentRole) bool {
 
 // modelDeploymentLLMDRouterDisablesKVEvents reports whether llm-d-router fronts a vLLM deployment
 // where precise KV-event routing must fall back to approx-prefix-cache-producer:
-//   - EPD deployments (an Encode role is present), because llm-d-router@v1.0.0 requires a bare
+//   - EPD deployments without a Tokenize role, because llm-d-router@v1.0.0 requires a bare
 //     built-in token-producer for MultiModalFeatures and rejects pairing it with
-//     precise-prefix-cache-producer;
-//   - Any managed non-Decode/non-Encode multi-Pod data-parallel role, where llm-d-router's single
-//     RankIndex=0 ZMQ subscriber cannot address member k >= 1 publisher sockets.
+//     precise-prefix-cache-producer; declaring a Tokenize role behind llm-d-router >= v1.1.0
+//     (bundled in default gpustack/llm-router >= v0.6.4) supplies an external render endpoint
+//     whose MultiModalFeatures work with precise-prefix-cache-producer;
+//   - Any managed non-Decode/non-Encode/non-Tokenize multi-Pod data-parallel role, where
+//     llm-d-router's single RankIndex=0 ZMQ subscriber cannot address member k >= 1 publisher sockets.
 func modelDeploymentLLMDRouterDisablesKVEvents(md *workercore.ModelDeployment) bool {
 	if md == nil || md.Spec.Router == nil ||
 		md.Spec.Router.Name != workercore.ModelDeploymentRouterLLMD ||
 		md.Spec.Engine.Name != workercore.ModelDeploymentEngineVLLM {
 		return false
 	}
-	if modelDeploymentDeclaresEncoder(md) {
+	if modelDeploymentDeclaresEncoder(md) && !ModelDeploymentDeclaresTokenizer(md) {
 		return true
 	}
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
 		kind := ModelDeploymentEffectiveRoleKind(role)
 		if kind == workercore.ModelDeploymentRoleKindDecode ||
-			kind == workercore.ModelDeploymentRoleKindEncode {
+			kind == workercore.ModelDeploymentRoleKindEncode ||
+			kind == workercore.ModelDeploymentRoleKindTokenize {
 			continue
 		}
 		if modelDeploymentVLLMMultiPodDP(role) {

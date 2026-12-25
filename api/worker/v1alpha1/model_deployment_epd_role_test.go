@@ -13,6 +13,14 @@ func TestModelDeploymentRoleKindEncodeSpelling(t *testing.T) {
 	assert.Equal(t, "Encode", string(ModelDeploymentRoleKindEncode))
 }
 
+// TestModelDeploymentRoleKindTokenizeSpelling pins the public spelling and schema enum membership
+// of the Tokenize role kind constant.
+func TestModelDeploymentRoleKindTokenizeSpelling(t *testing.T) {
+	assert.Equal(t, "Tokenize", string(ModelDeploymentRoleKindTokenize))
+	assert.Contains(t, enumValues(t, roleSchema(t, "spec"), "kind"), `"Tokenize"`)
+	assert.Contains(t, enumValues(t, roleSchema(t, "status"), "kind"), `"Tokenize"`)
+}
+
 // TestModelDeploymentAdditionalVolumePersistentVolumeClaimDeepCopyDoesNotAlias pins the new
 // volume source: a DeepCopy of the entry does not share the backing claim name with the source.
 func TestModelDeploymentAdditionalVolumePersistentVolumeClaimDeepCopyDoesNotAlias(t *testing.T) {

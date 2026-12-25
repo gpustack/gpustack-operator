@@ -147,6 +147,91 @@ func validateModelDeploymentEngineVersions(md *workercore.ModelDeployment) field
 	return errs
 }
 
+// validateModelDeploymentTokenizeVersionLine enforces that a managed Tokenize role shares the
+// same (major, minor, patch) release line as every managed serving and encoding role of the
+// deployment.
+//
+// THE LINE, NOT THE BUILD, IS WHAT MUST AGREE, and the reason is what the router does with the
+// role's output: the token IDs a Tokenize role renders are forwarded as prompt_token_ids and
+// executed by the serving roles, so a different release line may tokenize a prompt into IDs the
+// serving line reads differently. CompareEngineVersion holds exactly this comparison -- two
+// versions on one release line compare equal, pre-release suffixes and all (0.30.0 beside
+// 0.30.0rc1), and versions on two lines never do.
+//
+// A TAKE-OVER ROLE ON EITHER SIDE IS SKIPPED, for the reason every take-over skip in this package
+// states: the operator renders none of its command line, so which engine build it runs is the
+// author's own contract rather than one admission can read.
+//
+// AN UNRESOLVED OR UNPARSEABLE VERSION IS NOT THIS RULE'S TO REFUSE. The resolved-version rule
+// beside it owns the missing version and the syntax, with messages naming the field to set; a rule
+// about release lines has no line to compare until one resolves, and a second refusal beside the
+// first would only repeat it.
+//
+// AN OBJECT BEING DELETED IS NOT JUDGED, for the reason the other version rules state: the
+// mutating half declines deletion objects, so a version this rule would compare may never have
+// been backfilled, and refusing the update that clears the finalizer would strand the object.
+func validateModelDeploymentTokenizeVersionLine(md *workercore.ModelDeployment) field.ErrorList {
+	if md.DeletionTimestamp != nil || !workerctrl.ModelDeploymentDeclaresTokenizer(md) {
+		return nil
+	}
+
+	tokenizeIdx := -1
+	for i := range md.Spec.Roles {
+		if workerctrl.ModelDeploymentEffectiveRoleKind(&md.Spec.Roles[i]) ==
+			workercore.ModelDeploymentRoleKindTokenize {
+			tokenizeIdx = i
+			break
+		}
+	}
+	if tokenizeIdx < 0 {
+		return nil
+	}
+
+	tokenize := &md.Spec.Roles[tokenizeIdx]
+	if len(tokenize.Command) > 0 {
+		return nil
+	}
+	tokenizeVer := workerctrl.ModelDeploymentEffectiveEngineVersion(md, tokenize)
+	if tokenizeVer == "" {
+		return nil
+	}
+
+	rolesPath := field.NewPath("spec", "roles")
+	var errs field.ErrorList
+	for i := range md.Spec.Roles {
+		if i == tokenizeIdx {
+			continue
+		}
+		role := &md.Spec.Roles[i]
+		if len(role.Command) > 0 {
+			continue
+		}
+		otherVer := workerctrl.ModelDeploymentEffectiveEngineVersion(md, role)
+		if otherVer == "" {
+			continue
+		}
+		line, err := inject.CompareEngineVersion(tokenizeVer, otherVer)
+		if err != nil || line == 0 {
+			continue
+		}
+
+		// THE REFUSAL LANDS ON THE TOKENIZE ROLE'S OWN engineVersion, because that is the field the
+		// parity contract is written on: the role's build follows the serving roles' line, not the
+		// other way around. The message names both roles and both versions, because which of the
+		// two is the wrong one is not knowable here -- only that they disagree.
+		errs = append(errs, field.Invalid(
+			rolesPath.Index(tokenizeIdx).Child("engineVersion"), tokenizeVer, fmt.Sprintf(
+				"role %q runs engine version %q while role %q runs %q: a managed Tokenize role "+
+					"must share every managed serving role's (major, minor, patch) release line, because "+
+					"the router forwards the token IDs this role renders and the serving roles execute "+
+					"them; pre-release suffixes on one line, such as 0.30.0 beside 0.30.0rc1, are accepted",
+				tokenize.Name, tokenizeVer, role.Name, otherVer,
+			)))
+	}
+
+	return errs
+}
+
 // validateModelDeploymentVLLMRouterKVAware enforces the vLLM >= 0.31.0 version floor and
 // conditional operator ownership of --prefix-caching-hash-algo and
 // VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES for roles where vllm-router kv_aware routing is active.

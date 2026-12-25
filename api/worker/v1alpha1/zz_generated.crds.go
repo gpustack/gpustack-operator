@@ -5973,6 +5973,9 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeployment() *v1.CustomResourceDefini
 																{
 																	Raw: []byte(`"Encode"`),
 																},
+																{
+																	Raw: []byte(`"Tokenize"`),
+																},
 															},
 														},
 														"name": {
@@ -6992,6 +6995,9 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeployment() *v1.CustomResourceDefini
 																},
 																{
 																	Raw: []byte(`"Encode"`),
+																},
+																{
+																	Raw: []byte(`"Tokenize"`),
 																},
 															},
 														},

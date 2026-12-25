@@ -69,9 +69,15 @@ type Input struct {
 	Metrics           Metrics
 	ModelName         string
 	TokenizerEndpoint string
-	Namespace         string
-	EndpointSelector  string
-	KVEvents          KVEvents
+
+	// HasTokenizer reports whether the deployment declares a Tokenize role, which makes
+	// TokenizerEndpoint name that role's Service rather than a serving role's. A router that
+	// takes it calls the render API the tokenizer serves and forwards the token IDs it returns;
+	// the argv routers read the field never, because no upstream tokenizer flag exists for them.
+	HasTokenizer     bool
+	Namespace        string
+	EndpointSelector string
+	KVEvents         KVEvents
 
 	// KVConnector names the vllm-router --kv-connector flag; empty defaults to "mooncake".
 	//
@@ -172,6 +178,11 @@ const roleKindEncode = "encode"
 
 // roleKindServer is the undivided server's kind as this package receives it.
 const roleKindServer = "server"
+
+// roleKindTokenize is the tokenizer's kind as this package receives it. It joins roleKindDecode
+// for the reason stated on that one, and it names a role no renderer schedules: the tokenizer
+// renders prompts on the router's behalf and answers no request of its own.
+const roleKindTokenize = "tokenize"
 
 // llmdMultimodalDecider is the plugin that makes the encoder stage conditional. It activates on a
 // request carrying image, audio or video content and declines a text-only one, which is the whole of
@@ -310,6 +321,14 @@ func renderLLMD(input Input) (Output, error) {
 	selectors := make(map[string]map[string]string, len(input.Roles))
 	externalDP := make(map[string]bool, len(input.Roles))
 	for _, role := range input.Roles {
+		// A TOKENIZER IS NOT A STAGE THE PICKER SCHEDULES. It renders a prompt on the router's
+		// behalf and answers no request of its own, so a filter or profile naming its Pods would
+		// be one no decider selects and no request serves. The caller drops the role before
+		// rendering; this keeps the document honest if one arrives anyway, whichever position it
+		// is declared in.
+		if role.Kind == roleKindTokenize {
+			continue
+		}
 		kinds[role.Kind] = role.RoleLabelKey
 		selectors[role.Kind] = role.Selector
 		externalDP[role.Kind] = externalDP[role.Kind] || role.ExternalDP
@@ -336,6 +355,11 @@ func renderLLMD(input Input) (Output, error) {
 	// keyed on it, and a shadowing redeclaration inside either of them would leave the two reading
 	// the same name while only one of them could see the value they share.
 	_, encode := kinds[roleKindEncode]
+
+	// A declared Tokenize role is wired for vLLM alone: its Service speaks vLLM's render API, and
+	// the forwarding plugin below writes a field only a vLLM worker reads. SGLang ships no render
+	// server, so a Tokenize role declared beside it wires nothing and stays idle.
+	tokenizerWired := input.HasTokenizer && !sglang
 
 	plugins := make([]any, 0, len(orderedKinds)+8)
 	profiles := make([]any, 0, len(orderedKinds))
@@ -425,8 +449,25 @@ func renderLLMD(input Input) (Output, error) {
 	if input.Metrics.Port > 0 {
 		metricsSource["parameters"] = map[string]any{"port": input.Metrics.Port}
 	}
+	// The token producer names the render endpoint the router calls instead of estimating. The
+	// caller points it at the tokenizer's Service when one is declared and at a serving role
+	// otherwise, so it is built once here and appended by whichever producer branch runs: a
+	// tokenizer names the same endpoint whichever producer scores by it.
+	tokenProducer := map[string]any{
+		"type": "token-producer",
+		"parameters": map[string]any{
+			"modelName": input.ModelName,
+			"vllm":      map[string]any{"url": input.TokenizerEndpoint},
+		},
+	}
 	prefixProducer := "approx-prefix-cache-producer"
-	if input.KVEvents.Port > 0 && !encode {
+	// A PRECISE PRODUCER BESIDE AN ENCODER NEEDS A RENDER ENDPOINT THAT NAMES THE MULTIMODAL
+	// features the encoder stage is decided on, and a declared tokenizer is the one endpoint that
+	// does: vllm launch render serves /render unconditionally, and llm-d-router v1.1.0 parses its
+	// token_ids and features into the shape the precise producer scores by. Without one the encoder
+	// keeps the built-in estimator, which approximates those features, and the producer stays
+	// approximate.
+	if input.KVEvents.Port > 0 && (!encode || tokenizerWired) {
 		prefixProducer = "precise-prefix-cache-producer"
 		// Excludes every role that keeps no KV cache from the set of Pods the producer
 		// subscribes to. The exclusion is keyed on each kind's own label, so a term exists only
@@ -457,13 +498,6 @@ func renderLLMD(input Input) (Output, error) {
 				publisherSelector += "," + exclusion
 			}
 		}
-		tokenProducer := map[string]any{
-			"type": "token-producer",
-			"parameters": map[string]any{
-				"modelName": input.ModelName,
-				"vllm":      map[string]any{"url": input.TokenizerEndpoint},
-			},
-		}
 		plugins = append(plugins,
 			tokenProducer,
 			map[string]any{"type": "endpoint-notification-source"},
@@ -485,16 +519,33 @@ func renderLLMD(input Input) (Output, error) {
 				},
 			})
 	} else {
-		// AN ENCODER STAGE GETS THE BUILT-IN ESTIMATOR + APPROXIMATE PREFIX PRODUCER.
-		// Naming the vLLM URL on token-producer calls /v1/chat/completions/render (which requires
-		// --enable-scale-out and cannot populate MultiModalFeatures for the multimodal decider),
-		// while llm-d-router@v1.0.0 rejects pairing a bare token-producer with
+		// AN ENCODER STAGE WITHOUT A TOKENIZER GETS THE BUILT-IN ESTIMATOR. Naming the vLLM URL
+		// on token-producer calls /v1/chat/completions/render (which requires --enable-scale-out
+		// and cannot populate MultiModalFeatures for the multimodal decider), while
+		// llm-d-router@v1.0.0 rejects pairing a bare token-producer with
 		// precise-prefix-cache-producer. Emit bare token-producer alongside
-		// approx-prefix-cache-producer for EPD instead.
-		if encode {
+		// approx-prefix-cache-producer for EPD instead. A declared tokenizer replaces the
+		// estimator: its Service answers /render, and the producer parses what it returns.
+		switch {
+		case tokenizerWired:
+			plugins = append(plugins, tokenProducer)
+		case encode:
 			plugins = append(plugins, map[string]any{"type": "token-producer"})
 		}
 		plugins = append(plugins, map[string]any{"type": prefixProducer})
+	}
+	if tokenizerWired {
+		// THE TOKEN IDS THE PRODUCER RENDERS ARE FORWARDED RATHER THAN DISCARDED, on every shape
+		// the tokenizer is wired on: the plugin writes them into kv_transfer_params.prompt_token_ids,
+		// which the decode sidecar picks up on a split shape and a server reads in place on an
+		// undivided one, so no worker tokenizes a text prompt a second time. Multimodal requests
+		// keep their original body -- the plugin skips them, because IDs alone cannot carry the
+		// features the encoder consumes. trustCallerTokenIDs is false because IDs a caller supplied
+		// are the caller's claim until the tokenizer re-renders them.
+		plugins = append(plugins, map[string]any{
+			"type":       "forward-prompt-token-ids",
+			"parameters": map[string]any{"trustCallerTokenIDs": false},
+		})
 	}
 	prefixScorer := map[string]any{"type": "prefix-cache-scorer"}
 	if prefixProducer == "precise-prefix-cache-producer" {

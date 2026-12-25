@@ -675,6 +675,61 @@ func TestTokenThroughputAndPredictiveNonFiniteDemandHoldsCurrentReplicas(t *test
 	}
 }
 
+// TestTokenThroughputAndPredictiveIgnoreTokenizeKinds holds the algorithms to the exclusion
+// rule: a role whose kind the algorithms do not know is never scaled on a serving target, and
+// a Tokenize role arrives as one. The kind-targeted algorithms hold it at its current count
+// instead, and the demand history never records a sample for it.
+func TestTokenThroughputAndPredictiveIgnoreTokenizeKinds(t *testing.T) {
+	base := time.Unix(500, 0)
+	tt := TokenThroughput{
+		ServerTargetTokensPerSecond:  100,
+		PrefillTargetTokensPerSecond: 100,
+		DecodeTargetTokensPerSecond:  100,
+		StableWindowSeconds:          180,
+		PanicWindowSeconds:           60,
+		PanicThreshold:               2,
+		TTFTTargetMilliseconds:       100,
+		ITLTargetMilliseconds:        20,
+	}
+	pred := Predictive{
+		TokenThroughput:               tt,
+		ServerTokenCapacityPerReplica: 100,
+		HorizonSeconds:                60,
+		MinPoints:                     2,
+	}
+
+	for _, kind := range []RoleKind{"Tokenize", RoleKindUnknown} {
+		t.Run(string(kind), func(t *testing.T) {
+			obs := freshObservation(base)
+			obs.Role = "tokenize"
+			obs.Kind = kind
+			obs.CurrentReplicas = 2
+			obs.ReadyReplicas = 2
+			obs.RunningRequests = 64
+			obs.PromptTokensPerSecond = 5000
+			obs.GenerationTokensPerSecond = 5000
+			obs.TTFTMilliseconds = 5
+			obs.ITLMilliseconds = 5
+
+			recTT, stateTT := tt.Recommend(obs, nil)
+			if recTT.DesiredReplicas != 2 || !recTT.HoldScaleDown || recTT.Reason != ReasonWaitingForMetrics {
+				t.Fatalf("TokenThroughput on kind %q = %#v, want 2 held replicas waiting for metrics", kind, recTT)
+			}
+			if stateTT == nil || stateTT.History == nil || stateTT.History.Len() != 0 {
+				t.Fatalf("TokenThroughput on kind %q recorded demand history for a role it does not know", kind)
+			}
+
+			recPred, statePred := pred.Recommend(obs, nil)
+			if recPred.DesiredReplicas != 2 || !recPred.HoldScaleDown || recPred.Reason != ReasonWaitingForMetrics {
+				t.Fatalf("Predictive on kind %q = %#v, want 2 held replicas waiting for metrics", kind, recPred)
+			}
+			if statePred.SampleCount != 0 {
+				t.Fatalf("Predictive on kind %q updated its filter for a role it does not know", kind)
+			}
+		})
+	}
+}
+
 func TestAlgorithmOverflowAndUnknownRoleBoundaries(t *testing.T) {
 	base := time.Unix(500, 0)
 	tt := TokenThroughput{

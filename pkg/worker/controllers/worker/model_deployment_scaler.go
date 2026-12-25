@@ -440,6 +440,20 @@ func maxInt64(a, b int64) int64 {
 	return b
 }
 
+// modelDeploymentRoleIsTokenize reports whether a role is the CPU-only preprocessing kind.
+//
+// IT IS THE ONE THE SCALER AND THE FORGER EXCLUDE, because a Tokenize role scales by hand or
+// by an outside system: it holds no accelerator, serves no generation traffic, and reports
+// none of the inference gauges the algorithms read. A planner that counted it would demand
+// bounds for a role it must not touch and stall on metrics the role never has, and a forger
+// that targeted it would probe a role with no kernels to forge.
+func modelDeploymentRoleIsTokenize(role *workercore.ModelDeploymentRole) bool {
+	if role == nil {
+		return false
+	}
+	return ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize
+}
+
 func cloneReplicaVector(source map[string]int32) map[string]int32 {
 	if source == nil {
 		return nil

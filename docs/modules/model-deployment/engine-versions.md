@@ -14,8 +14,8 @@ older engine release.
 
 ## Minimum versions
 
-The matrix covers aggregated serving, *prefill/decode (PD)* and *encode/prefill/decode (EPD)*
-configurations.
+The matrix covers aggregated serving, *prefill/decode (PD)*, *encode/prefill/decode (EPD)* and
+disaggregated-tokenization (*Tokenize*) configurations.
 
 | Engine | Configuration | Minimum | Mooncake client | Store members |
 |---|---|---|---|---|
@@ -31,13 +31,21 @@ configurations.
 | vLLM | *encode/prefill/decode*, direct transfer over NIXL (`ECCPUConnector`) | `0.30.0`, behind `llm-d-router` or `vllm-router`: NVIDIA CUDA or AMD ROCm | compiles its own | — |
 | vLLM-Ascend | *encode/prefill/decode*, direct transfer (`ECExampleConnector`) | `0.30.0rc1`, behind `llm-d-router` | `0.3.11.post1`, the NPU build | — |
 | SGLang | *encode/prefill/decode*, transfer by address (`encoder-urls`) | `0.5.10`, behind `sgl-router`, `llm-d-router`, or deprecated `sglang-gateway` | `0.3.12.post1` | — |
+| vLLM | *Tokenize* render server, managed (`vllm launch render`), CPU-only | `0.19.0`, the upstream release that ships it | — | — |
+| vLLM | workers executing *Tokenize*-forwarded `prompt_token_ids` | `0.27.0`, the upstream release that accepts them | — | — |
+| SGLang | *Tokenize* | take-over only (`roles[].command`); no managed render server upstream | — | — |
 
 ### Engine image requirements
 
-- **Render flag**: Non-*Encode* vLLM deployments behind `llm-d-router` need `--enable-scale-out`
-  starting at vLLM `0.30.0` or vLLM-Ascend `0.30.0rc1`
+- **Render flag**: Non-*Encode* vLLM deployments without a *Tokenize* role need `--enable-scale-out`
+  behind `llm-d-router` starting at vLLM `0.30.0` or vLLM-Ascend `0.30.0rc1`
   ([Router token counting](prefill-decode.md#router-token-counting)). Earlier `0.29.0`/`0.23.0`
-  floors predate that dependency.
+  floors predate that dependency. A *Tokenize* role serves `/render` itself, so its GPU roles need
+  no `--enable-scale-out` ([Tokenizer routing](routing.md#tokenizer-routing)).
+- **Tokenize floor**: Pick a vLLM image carrying `vllm launch render` (`>= 0.19.0`) and, when the
+  router forwards rendered IDs, workers that accept `prompt_token_ids` (`>= 0.27.0`); admission
+  does not enforce these upstream floors. `SGLang` renders no managed *Tokenize* role; set
+  *`roles[].command`*.
 - **Mooncake client and store**: Each runner image embeds its Mooncake client (ROCm images compile
   their own). Match `KVCacheBackend` members to the client's minor line: the default store image
   (`gpustack/mirrored-mooncake:0.3.14-cpu`) pairs with `vLLM >= 0.34.0` and `SGLang >= 1.0.0`, while
@@ -62,6 +70,8 @@ image floors:
 |---|---|---|
 | Managed routers (`llm-d-router`, `vllm-router`, `sgl-router`) | `gpustack/llm-router >= v0.6.1` | Required for `llm-d-router` [Fault resilience](routing.md#fault-resilience); earlier `v0.6.0` images crash-loop on `epp.yaml`. |
 | `llm-d-router` *Decode* sidecar | `gpustack/mirrored-llm-d-router-disagg-sidecar >= v1.0.0` | Standing `v0.11.0` *Decode* `Pod`s stay compatible on basic *PD*/*EPD* and adopt `v1.1.0` on next trigger. |
+| `llm-d-router` serving a *Tokenize* role | `gpustack/llm-router` rebuilt with the observer patch (`> v0.6.4`) | Requires an `llm-d-router` `v1.1.0` image carrying `"forward-prompt-token-ids"` in `observer.SupportedPlugins`; the current default `v0.6.4` predates that patch and rejects `/observer/endpoints` on *Tokenize* profiles, so set *`spec.router.image`* until a patched release becomes the default. |
+| `llm-d-router` *Decode* sidecar forwarding token IDs | `gpustack/mirrored-llm-d-router-disagg-sidecar >= v1.1.0` | Adds `--forward-prompt-token-ids`; the bundled `v1.1.0` sidecar already carries it. |
 
 ## Engine version resolution
 
@@ -77,6 +87,9 @@ standard `gpustack/runner` image tags on both creation and update.
   version, admission refuses the update. Update or clear the version field alongside the image.
 - **Milestone comparison**: Gates compare `(major, minor, patch)` tuples, so pre-release tags such
   as `0.30.0rc1` or `0.34.0rc0` satisfy their release line (`0.30.0` or `0.34.0`).
+- **Tokenize parity**: A managed *Tokenize* role must share every managed serving and encoding
+  role's release line. Pre-release suffixes on one line compare equal (`0.30.0` beside
+  `0.30.0rc1`); admission refuses mixed lines and skips take-over roles.
 - **Empty stored version baseline**: In controller rendering, an empty stored version falls back to
   the `< 0.30.0` baseline without re-parsing container image tags.
 

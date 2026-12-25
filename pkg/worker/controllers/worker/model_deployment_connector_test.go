@@ -1923,6 +1923,66 @@ func TestModelDeploymentEngineCommand(t *testing.T) {
 	}
 }
 
+func TestModelDeploymentEngineCommandForRole(t *testing.T) {
+	testCases := []struct {
+		name    string
+		engine  string
+		model   string
+		kind    workercore.ModelDeploymentRoleKind
+		want    []string
+		wantErr bool
+	}{
+		{
+			name:   "vllm_tokenize_uses_launch_render",
+			engine: workercore.ModelDeploymentEngineVLLM,
+			model:  "Qwen/Qwen3-VL-8B-Instruct",
+			kind:   workercore.ModelDeploymentRoleKindTokenize,
+			want:   []string{"vllm", "launch", "render", "Qwen/Qwen3-VL-8B-Instruct"},
+		},
+		{
+			name:    "sglang_tokenize_has_no_managed_command",
+			engine:  workercore.ModelDeploymentEngineSGLang,
+			model:   "Qwen/Qwen3-VL-8B-Instruct",
+			kind:    workercore.ModelDeploymentRoleKindTokenize,
+			wantErr: true,
+		},
+		{
+			name:    "tokenize_empty_model",
+			engine:  workercore.ModelDeploymentEngineVLLM,
+			model:   "",
+			kind:    workercore.ModelDeploymentRoleKindTokenize,
+			wantErr: true,
+		},
+		{
+			name:   "vllm_server_delegates_to_serve",
+			engine: workercore.ModelDeploymentEngineVLLM,
+			model:  "Qwen/Qwen3-VL-8B-Instruct",
+			kind:   workercore.ModelDeploymentRoleKindServer,
+			want:   []string{"vllm", "serve", "Qwen/Qwen3-VL-8B-Instruct"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ModelDeploymentEngineCommandForRole(tc.engine, tc.model, tc.kind)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	assert.Equal(t, workercore.ModelDeploymentRoleKindTokenize, modelDeploymentRoleKindFromUpstream("tokenize"))
+	assert.Empty(t, ModelDeploymentStandaloneInterfaceProtocol(
+		&workercore.ModelDeployment{},
+		&workercore.ModelDeploymentRole{Name: "tok", Kind: workercore.ModelDeploymentRoleKindTokenize},
+		"",
+		false,
+	))
+}
+
 // modelDeploymentRoleKindEnum reads one section's role kind enum out of the generated CRD.
 //
 // Read rather than written down, because the point of the case below is that two enums and one

@@ -8,6 +8,7 @@ which replicas receive traffic.
 
 - [Router capabilities matrix](#router-capabilities-matrix)
 - [Traffic targets](#traffic-targets)
+- [Tokenizer routing](#tokenizer-routing)
 - [Default routing policies](#default-routing-policies)
 - [Policy overrides](#policy-overrides)
 - [Endpoint status](#endpoint-status)
@@ -24,8 +25,8 @@ resilience controls, and disaggregation features:
 | Discovery | `Pod` watcher | `Pod` watcher | `EndpointSlice` watcher | `Pod` watcher |
 | Default policy | Fixed scorer profile (`queue` `2`, `kv` `2`, `prefix` `3`, `max-score-picker`) | `cache_aware` | `power_of_two` (`--chat-routing=reorg`) | `cache_aware` |
 | Policy overrides | None (`--config-file` owned) | `--policy`, `--prefill-policy` | `--policy`, `--decode-policy`, `--dp-rank-policy`, `--decode-dp-rank-policy` | `--policy`, `--prefill-policy` |
-| Real-time KV events | `vLLM`, `vLLM-Ascend` *Server*/*Prefill* (non-*EPD*, single-`Pod` DP) | `kv_aware` (`>= 0.31.0`, hybrid models, *Server*/*Prefill*) | Native `kv-events` (*Server*/*Prefill*) | None |
-| *PD* and *EPD* | *PD*/*EPD* with the decode sidecar (concurrent *PD* cancel, per-rank EC, `/metrics`) | Native *PD*, post-prefill *Decode* pick, cancellation-safe load, *EPD* consumer `DP > 1` | Native *PD* via selectors; *Prefill* dials `--encoder-urls` | Native `--pd-disaggregation`; *Prefill* dials `--encoder-urls` |
+| Real-time KV events | `vLLM`, `vLLM-Ascend` *Server*/*Prefill* (single-`Pod` DP; *EPD* only with a *Tokenize* role) | `kv_aware` (`>= 0.31.0`, hybrid models, *Server*/*Prefill*) | Native `kv-events` (*Server*/*Prefill*) | None |
+| *PD* and *EPD* | *PD*/*EPD* with the decode sidecar (concurrent *PD* cancel, per-rank EC, `/metrics`); `token-producer` targets *Tokenize* | Native *PD*, post-prefill *Decode* pick, cancellation-safe load, *EPD* consumer `DP > 1` | Native *PD* via selectors; *Prefill* dials `--encoder-urls` | Native `--pd-disaggregation`; *Prefill* dials `--encoder-urls` |
 | *External DP* | Balanced (`prefix-cache-scorer` omitted on *Server*, round-robin tie-break) | Per-rank endpoints (`--policy round_robin`) | `--dp-aware` (*Server* and *PD*; `--dp-rank-policy least_tokens`) | `--dp-aware` (undivided *Server* only) |
 | Fault resilience | `endpoint-health-filter` (`502`/`503` eject on `server`/`prefill`/`decode`, never `encode`) | Built-in circuit breaker | Built-in circuit breaker | Built-in circuit breaker |
 | API highlights | `/v1/responses` via the decode sidecar | OpenAI-compatible HTTP | Stateless `/v1/responses`, `--cache-media-affinity-ttl-ms` | OpenAI-compatible HTTP |
@@ -57,6 +58,7 @@ those candidates.
 | *Prefill* or *Decode* group | Member 0 of each replica, even when `size > 1` |
 | *Elastic EP* collective | Master endpoint only |
 | *Encode* group | Excluded from answering candidates and deployment `Service` |
+| *Tokenize* group | Excluded from answering candidates; only the `llm-d-router` token producer calls it |
 
 Admission enforces strict engine-router pairing: `vllm-router` accepts `vLLM` (including Ascend)
 only, `sgl-router` and deprecated `sglang-gateway` accept `SGLang` only, and `llm-d-router` accepts
@@ -131,6 +133,55 @@ Send all client requests to *`status.endpoint`*. *Encode* `Pod`s stay excluded f
 Under `llm-d-router` + vLLM, the `encode` profile omits queue, KV-cache and prefix scorers, sends
 media requests through *Encode* first, and routes text-only requests straight to *Prefill* and
 *Decode*. See [Supported serving configurations](encode-prefill-decode.md#supported-serving-configurations) for the accepted combinations.
+
+## Tokenizer routing
+
+A declared *Tokenize* role gives `llm-d-router` a render endpoint for disaggregated tokenization:
+*TEPD* (*Tokenize* beside *Encode*), *TPD* (a *PD* pair), and *TS* (a *Server* role).
+
+The operator wires the router's `token-producer` (`vllm.url`) to the *Tokenize* `Service`
+(`<deployment>-<role>`) instead of a *Prefill* or *Server* endpoint. GPU workers stop serving
+`/render`, so *PD*, *EPD* and *Server* shapes behind `llm-d-router` need no `--enable-scale-out`
+on vLLM `0.30.0`+.
+
+The `epp.yaml` config carries `forward-prompt-token-ids` with `trustCallerTokenIDs: false`, and on
+split *PD*/*TEPD* shapes the decode sidecar runs `--forward-prompt-token-ids`. Text prompts
+forward the rendered `prompt_token_ids`; multimodal prompts skip injection, because upstream vLLM
+requires processed features beside forwarded IDs.
+
+### llm-d-router integration
+
+- `endpointSelectorTerms` appends `modeldeployment.gpustack.ai/role-kind!=tokenize` when *Tokenize*
+  is declared, and `epp.yaml` renders no *Tokenize* filter or scheduling profile.
+- On single-`Pod` DP shapes, KV events publish and `precise-prefix-cache-producer` replaces
+  `approx-prefix-cache-producer`; multi-`Pod` DP keeps the approximate producer with the token
+  producer wired.
+- *Tokenize* stays out of *`status.router.roles[]`*, the router-candidate label, and the
+  `<deployment>` front `Service`; *`status.endpoint`* never targets it.
+- *Tokenize* behind `llm-d-router` requires an `llm-d-router` `v1.1.0` image carrying the
+  `"forward-prompt-token-ids"` observer allowlist patch (`gpustack/llm-router > v0.6.4`) and the
+  decode sidecar `>= v1.1.0`; because the current default `v0.6.4` predates that patch, pin a
+  patched build via *`spec.router.image`* until the next default release
+  ([Router image floors](engine-versions.md#router-image-floors)).
+
+### Idle under other routers
+
+Admission admits *Tokenize* under `vllm-router`, `sgl-router` and `sglang-gateway`, and `SGLang`
+behind `llm-d-router` wires no token producer either: no router in those pairs consumes an external
+tokenizer today.
+
+The selectors still exclude *Tokenize* from every answering set (`vllm-router`
+and `sglang-gateway` stamp `role-kind=server` on undivided shapes; `sgl-router` skips the
+`tokenize` kind), so *Tokenize* `Pod`s stay idle until a router gains a token producer. An
+unhealthy *Tokenize* replica still holds `RoleKindsReady` down.
+
+### Ports and status
+
+A *Tokenize* role may declare its own TCP port; it is exempt from the shared serving-port equality
+check the other routed roles follow. Managed routers still require plaintext HTTP on every routed
+role, *Tokenize* included. Its per-role `Service` is `<deployment>-<role>`, and its readiness,
+KV-event discovery and bounded retirement windows behave as on *Encode*
+([Tokenize role](encode-prefill-decode.md#tokenize-role)).
 
 ## Default routing policies
 

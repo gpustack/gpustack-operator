@@ -460,6 +460,11 @@ func (r *ModelDeploymentForgerReconciler) reconcileTargetRoles(
 	block := &forgerBlockState{}
 	_ = r.forgerBudgetExhaustedHold(ctx, mdf, block)
 	for i := range mdf.Spec.Roles {
+		// A TOKENIZE ROLE IS NOT A TARGET, so it is never read for a runtime hold either: a
+		// hold it carries is noise about a role the forger does not forge.
+		if mdRole := findModelDeploymentSpecRole(md, mdf.Spec.Roles[i].Name); mdRole != nil && modelDeploymentRoleIsTokenize(mdRole) {
+			continue
+		}
 		if reason, msg, held := evaluateRoleRuntimeHold(md, mdf.Spec.Roles[i].Name); held {
 			block.record(reason, msg)
 		}
@@ -477,6 +482,13 @@ func (r *ModelDeploymentForgerReconciler) reconcileTargetRoles(
 		}
 		mdRole := findModelDeploymentSpecRole(md, roleSpec.Name)
 		if mdRole == nil {
+			continue
+		}
+		// A TOKENIZE ROLE IS NEVER SELECTED AS A TARGET, because it holds no accelerator and
+		// runs no kernels worth forging: probing it would benchmark a CPU preprocessing
+		// server and promoting onto it would pin kernel artifacts to a role that never runs
+		// them.
+		if modelDeploymentRoleIsTokenize(mdRole) {
 			continue
 		}
 

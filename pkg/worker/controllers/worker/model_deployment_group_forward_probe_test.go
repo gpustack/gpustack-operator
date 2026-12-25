@@ -487,6 +487,63 @@ func TestGroupForwardProbeDoesNotProbeAnEncoder(t *testing.T) {
 	}
 }
 
+// TestModelDeploymentGroupForwardProbeDoesNotProbeATokenizer pins the role the leg has no question
+// about.
+//
+// A TOKENIZER RENDERS PROMPTS RATHER THAN SERVING TOKENS, so neither engine's completion route is
+// an observation of its forward path: there is no request to send that a bound answer could
+// prove. Probing one would spend a request against a render server that cannot answer it, and the
+// only answer obtainable would be Unknown, which the health predicate reads as a hold on a healthy
+// group. NotApplicable is therefore the whole answer, and it is given BEFORE the engine and the
+// transport, so no network call can reach a tokenizer at any engine.
+//
+// THE CASES SHARE ONE LOOP because the role is the only fact varied, and each engine is a separate
+// assertion that the refusal does not depend on which engine happens to be deployed.
+func TestModelDeploymentGroupForwardProbeDoesNotProbeATokenizer(t *testing.T) {
+	testCases := []struct {
+		name   string
+		engine string
+	}{
+		{
+			name:   "a vLLM tokenizer is not applicable",
+			engine: workercore.ModelDeploymentEngineVLLM,
+		},
+		{
+			name:   "an SGLang tokenizer is not applicable",
+			engine: workercore.ModelDeploymentEngineSGLang,
+		},
+		{
+			// An engine with no verified observation at all: a tokenizer is refused before that
+			// question is asked, so the answer cannot become Unsupported by the engine the
+			// deployment happens to name.
+			name:   "a tokenizer on an engine with no verified observation is not applicable",
+			engine: "TensorRT",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			md, role := probeDeployment(tc.engine, workercore.ModelDeploymentRoleKindTokenize)
+			fetch := &probeFetch{}
+			view := modelDeploymentReplicaView{
+				Role: "server", Ordinal: 0, Seated: true,
+				Members: []*core.Pod{
+					probeMember(0, 0, "uid-a"),
+					probeMember(0, 1, "uid-b"),
+				},
+			}
+
+			got := observeModelDeploymentGroupForward(context.Background(), md, role, view, fetch.fetch)
+
+			assert.Equal(t, modelDeploymentGroupForwardNotApplicable, got.State)
+			assert.Contains(t, got.Reason, "Tokenize")
+			assert.Contains(t, got.Reason, "renders prompts")
+			assert.Empty(t, fetch.asked,
+				"nothing is asked of a tokenizer, which serves no tokens to bind")
+		})
+	}
+}
+
 // TestGroupForwardProbeLeavesTheSingleMemberPathUntouched is the byte-identical guarantee the
 // coordinator asked for. A single-member replica is answered before the engine and the transport
 // are even looked at, so nothing this operator added can reach it: the fetch is never called, and

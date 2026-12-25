@@ -251,6 +251,12 @@ func (s *modelDeploymentScalerSampler) observe(
 	roles := make(map[string]modelDeploymentScalerRoleSample, len(md.Spec.Roles))
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
+		// A TOKENIZE ROLE IS NOT SAMPLED, because it exposes none of the inference gauges the
+		// algorithms read: a pass that asked it would report the role as missing signals and
+		// hold the plan on metrics a healthy render server never has.
+		if modelDeploymentRoleIsTokenize(role) {
+			continue
+		}
 		roleCtx, cancel := context.WithTimeout(ctx, samplerPassTimeout)
 		observation, read, sample := s.observeRole(
 			roleCtx, role, engine, ready[role.Name], previous, now, freshness, quantile, quantileErr,
@@ -937,6 +943,11 @@ func modelDeploymentScalerRoleKind(kind workercore.ModelDeploymentRoleKind) algo
 		return algorithm.EncodeRole
 	case workercore.ModelDeploymentRoleKindServer:
 		return algorithm.ServerRole
+	case workercore.ModelDeploymentRoleKindTokenize:
+		// A TOKENIZE ROLE IS UNKNOWN TO THE ALGORITHMS, and it is said so in as many words,
+		// because a role the vocabulary does not carry must never fall into a serving kind's
+		// target by accident of a later edit.
+		return algorithm.RoleKindUnknown
 	default:
 		return algorithm.RoleKindUnknown
 	}

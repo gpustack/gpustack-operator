@@ -1427,7 +1427,12 @@ func (r *ModelDeploymentReconciler) convergeModelDeployment(
 				if weights != nil {
 					injectModelArtifactAffinity(pod, weights.Affinity)
 				}
-				injectModelPlacementPreference(pod, preference)
+				// A TOKENIZE REPLICA FOLLOWS NO WEIGHTS PLACEMENT: the preference names the nodes that
+				// hold the digest or serve its source, which are GPU nodes, and the tokenizer's own
+				// preference is the router's leg, already in its rendered spec.
+				if ModelDeploymentEffectiveRoleKind(role) != workercore.ModelDeploymentRoleKindTokenize {
+					injectModelPlacementPreference(pod, preference)
+				}
 				if err = r.Client.Create(ctx, pod); err != nil {
 					logger.Error(err, "create replica member",
 						"role", role.Name, "ordinal", ordinal,
@@ -1458,7 +1463,11 @@ func (r *ModelDeploymentReconciler) convergeModelDeployment(
 			if weights != nil {
 				injectModelArtifactAffinity(pod, weights.Affinity)
 			}
-			injectModelPlacementPreference(pod, preference)
+			// The same exemption as a whole replica's member above: a tokenizer follows the
+			// router, never the nodes holding the weights.
+			if ModelDeploymentEffectiveRoleKind(role) != workercore.ModelDeploymentRoleKindTokenize {
+				injectModelPlacementPreference(pod, preference)
+			}
 			if err = r.Client.Create(ctx, pod); err != nil {
 				logger.Error(err, "create the missing member of a partial replica",
 					"role", role.Name,
@@ -1744,10 +1753,15 @@ func (r *ModelDeploymentReconciler) convergeModelDeploymentEndpointEligibility(
 		// members judged, and the marker follows that judgement in the same write. A role it can
 		// never ask about has no judgement to follow, and its members keep the discovery membership
 		// they always had.
-		candidate := modelDeploymentRouterCandidateOf(md,
-			modelDeploymentRoleJudged(md, &effective), eligible,
-			modelDeploymentShapeOfMember(pod, view, md.Spec.Engine.Name),
-			pod.Labels[modelDeploymentRouterCandidateLabel] == modelDeploymentEndpointEligibleValue)
+		candidate := false
+		if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+			answering = false
+		} else {
+			candidate = modelDeploymentRouterCandidateOf(md,
+				modelDeploymentRoleJudged(md, &effective), eligible,
+				modelDeploymentShapeOfMember(pod, view, md.Spec.Engine.Name),
+				pod.Labels[modelDeploymentRouterCandidateLabel] == modelDeploymentEndpointEligibleValue)
+		}
 		patched := pod.DeepCopy()
 		changed := modelDeploymentApplyLabel(
 			patched, modelDeploymentLabelKeyEndpointEligible, eligible,
@@ -2558,12 +2572,31 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 			roleArtifact := *weights.Render
 			in.Artifact = &roleArtifact
 		}
+		// A TOKENIZE ROLE TAKES THE METADATA-ONLY VIEW OF THE WEIGHTS, and the answer is made HERE,
+		// before the per-role transfer resolution below: the role reads config and tokenizer files
+		// alone, so a Node or Remote delivery materializes a complete tree no process on the Pod
+		// reads, and the transfer resolution would either hold the whole deployment under Require --
+		// a CPU-only role names no transfer backend to qualify -- or fall it back under Prefer onto
+		// a full delivery. Engine, claim and image deliveries stay as they resolved: the entrypoint
+		// downloads what it reads, and a claim or an image is already the mounted path it takes.
+		roleKind := ModelDeploymentEffectiveRoleKind(role)
+		if in.Artifact != nil && roleKind == workercore.ModelDeploymentRoleKindTokenize {
+			switch in.Artifact.Delivery {
+			case workercore.ModelDeploymentModelDeliveryNode,
+				workercore.ModelDeploymentModelDeliveryRemote:
+				in.Artifact = in.Artifact.metadataOnlyForTokenize()
+			}
+		}
 		// A remote delivery resolves per role: a qualified managed role keeps
 		// the remote render, an unqualified one takes Prefer's declared
 		// fallback, and a role that cannot take one at all falls back under
 		// Prefer too. A refusal holds creation across the deployment, and the status
 		// carries the reason, instead of a render error that would say nothing.
-		if weights != nil && weights.Render != nil &&
+		// A TOKENIZE ROLE HAS ALREADY ANSWERED above, so it is no term here: its render is the
+		// metadata view, its source readiness is nothing the remote view tracks, and a CPU-only
+		// pool is no tuple the gate could qualify or refuse.
+		if roleKind != workercore.ModelDeploymentRoleKindTokenize &&
+			weights != nil && weights.Render != nil &&
 			weights.Render.Delivery == workercore.ModelDeploymentModelDeliveryRemote {
 			roleSourceReady := weights.Render.SourceReady &&
 				(weights.Render.ModelTransferSourceManufacturers.Len() == 0 ||
@@ -2598,7 +2631,6 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 		publishKVEvents, kvEventsTopic, kvEventsUseCBORHash := modelDeploymentKVEventsConfig(md, role)
 		engineVersion := ModelDeploymentEffectiveEngineVersion(md, role)
 		routingSidecar := modelDeploymentFrontsDecodeWithSidecar(md, role)
-		roleKind := ModelDeploymentEffectiveRoleKind(role)
 		// The encoder stage is the row's answer for this combination, taken once per role because
 		// the render is per role: the leg differs by half and the sidecar flag is the same on both
 		// ends of the data plane. Both are empty for a deployment with no encoder stage, so the
@@ -2607,14 +2639,16 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 		encoderURLs := modelDeploymentEPDEncoderURLs(md)
 		var protocols []string
 		if len(role.Command) == 0 &&
-			roleKind != workercore.ModelDeploymentRoleKindEncode {
+			roleKind != workercore.ModelDeploymentRoleKindEncode &&
+			roleKind != workercore.ModelDeploymentRoleKindTokenize {
 			protocols = interfaceProtocols
 		}
 		efaActive := awsEFAEnabled || slices.Contains(protocols, "efa")
-		if in.Artifact != nil && manufacturer != nodefeature.ManufacturerAscend {
+		if in.Artifact != nil && !in.Artifact.MetadataOnly && manufacturer != nodefeature.ManufacturerAscend {
 			in.Artifact.ModelTransferEFA = efaActive
 		}
 		remoteDelivery := in.Artifact != nil &&
+			!in.Artifact.MetadataOnly &&
 			in.Artifact.Delivery == workercore.ModelDeploymentModelDeliveryRemote
 		kvDirectProtocol := modelDeploymentAscendKVDirectProtocol(md, role, manufacturer, family)
 		rdmaStoreCovered := len(protocols) > 0 &&
@@ -2692,6 +2726,7 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 		}
 
 		if roleKind != workercore.ModelDeploymentRoleKindEncode &&
+			roleKind != workercore.ModelDeploymentRoleKindTokenize &&
 			ModelDeploymentMaySynthesizeConnector(md) &&
 			(connection != nil || kvTransfer || publishKVEvents || routingSidecar) {
 			roleConnection := ModelDeploymentConnectorInput{}
@@ -2792,8 +2827,10 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 			return nil, err
 		}
 		// The delivery the replicas of this role actually render under is
-		// stamped where the status and the fallback sweep read it.
-		if in.Artifact != nil {
+		// stamped where the status and the fallback sweep read it. A METADATA-ONLY render carries
+		// no delivery the sweep could move or the status could observe: stamping one would put a
+		// CPU-only tokenizer into the remote view and its failed loads onto the fallback's books.
+		if in.Artifact != nil && !in.Artifact.MetadataOnly {
 			if template.Annotations == nil {
 				template.Annotations = make(map[string]string, 1)
 			}

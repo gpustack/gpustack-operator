@@ -483,7 +483,13 @@ func (r *ModelDeploymentWebhook) validateModelDeploymentPoolTransport(
 	seen := make(map[string]struct{}, len(md.Spec.Roles))
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
-		if workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
+		kind := workerctrl.ModelDeploymentEffectiveRoleKind(role)
+		// AN ENCODER AND A TOKENIZER RENDER NO STORE CLIENT, so the pool's transports answer nothing
+		// about either: judging them would hold a deployment to a transport no role of theirs ever
+		// carries, and a CPU-only Tokenize role would resolve the plain engine against transports
+		// only its accelerated siblings accept.
+		if kind == workercore.ModelDeploymentRoleKindEncode ||
+			kind == workercore.ModelDeploymentRoleKindTokenize {
 			continue
 		}
 		if !judgeAll {
@@ -924,6 +930,7 @@ func (r *ModelDeploymentWebhook) ValidateCreate(
 	errs = append(errs, validateModelDeploymentServedModelNames(nil, md)...)
 	errs = append(errs, validateModelDeploymentKVCacheDtype(md, workerctrl.ModelDeploymentOwnsKVCacheDtype(ctx))...)
 	errs = append(errs, validateModelDeploymentEngineVersions(md)...)
+	errs = append(errs, validateModelDeploymentTokenizeVersionLine(md)...)
 
 	typeErrs, err := r.validateRoleResourcesAgainstAcceleratorTypes(ctx, nil, md)
 	if err != nil {
@@ -995,6 +1002,7 @@ func (r *ModelDeploymentWebhook) ValidateUpdate(
 	errs = append(errs, validateModelDeploymentServedModelNames(old, md)...)
 	errs = append(errs, validateModelDeploymentKVCacheDtype(md, workerctrl.ModelDeploymentOwnsKVCacheDtype(ctx))...)
 	errs = append(errs, validateModelDeploymentEngineVersions(md)...)
+	errs = append(errs, validateModelDeploymentTokenizeVersionLine(md)...)
 	errs = append(errs, validateModelDeploymentIdentity(md, old)...)
 	errs = append(errs, validateModelDeploymentRouterName(md, old)...)
 
@@ -1362,6 +1370,7 @@ func validateModelDeployment(
 	errs = append(errs, validateModelDeploymentServiceNamesAreDistinct(md)...)
 	errs = append(errs, validateModelDeploymentRoleMemberNames(md)...)
 	errs = append(errs, validateModelDeploymentRoleKinds(md)...)
+	errs = append(errs, validateModelDeploymentTokenize(md)...)
 	errs = append(errs, validateModelDeploymentRoleTopology(md)...)
 	errs = append(errs, validateModelDeploymentRouter(md)...)
 	errs = append(errs, validateModelDeploymentLLMDRouterKVEventsModelName(md)...)
@@ -1558,12 +1567,14 @@ func validateModelDeploymentRouter(md *workercore.ModelDeployment) field.ErrorLi
 				fmt.Sprintf("managed router supports plaintext engine endpoints only; role %q uses HTTPS",
 					role.Name)))
 		}
-		ports = append(ports, workerctrl.ModelDeploymentRoleServingPort(md, role))
+		if workerctrl.ModelDeploymentEffectiveRoleKind(role) != workercore.ModelDeploymentRoleKindTokenize {
+			ports = append(ports, workerctrl.ModelDeploymentRoleServingPort(md, role))
+		}
 		errs = append(errs, validateModelDeploymentRouterPorts(md, role)...)
 	}
 	slices.Sort(ports)
 	ports = slices.Compact(ports)
-	if len(ports) != 1 {
+	if len(ports) > 1 {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "router"), md.Spec.Router,
 			fmt.Sprintf("every routed role must use the same serving port; got %v", ports)))
 	}
@@ -2090,9 +2101,15 @@ func validateModelDeploymentRoleKinds(md *workercore.ModelDeployment) field.Erro
 
 	hasServer, hasOther := false, false
 	for i := range md.Spec.Roles {
-		if workerctrl.ModelDeploymentEffectiveRoleKind(&md.Spec.Roles[i]) == workercore.ModelDeploymentRoleKindServer {
+		kind := workerctrl.ModelDeploymentEffectiveRoleKind(&md.Spec.Roles[i])
+		if kind == workercore.ModelDeploymentRoleKindServer {
 			hasServer = true
-		} else {
+		} else if kind != workercore.ModelDeploymentRoleKindTokenize {
+			// A TOKENIZE ROLE IS NOT THE "OTHER" THIS RULE REFUSES. It serves nothing by itself and
+			// pairs with whatever answers, so "one plain server plus a tokenizer" is the TS shape
+			// rather than an arrangement no consumer expresses -- while every mix this rule refused
+			// before still holds a Server beside a Prefill, Decode or Encode role and is read as
+			// "other" by those kinds alone.
 			hasOther = true
 		}
 	}
@@ -2147,7 +2164,23 @@ func validateModelDeploymentRoleKinds(md *workercore.ModelDeployment) field.Erro
 		// asked whether it has a term for the role, and the answer this rule would read is the
 		// renderer's answer about a KV consumer. An Encode role is admitted by the encoder matrix
 		// instead, which asks a different question and names what is missing.
-		if kind != workercore.ModelDeploymentRoleKindEncode &&
+		//
+		// TOKENIZE IS THE SECOND EXCEPTION, and for a different reason: its support table is the
+		// MANAGED render command rather than a KV term, so the refusal must name the take-over tier
+		// as the way out rather than leaving the user with a kind no engine renders. A role that
+		// replaced its command line is skipped entirely -- the author owns every argument of it,
+		// which is what that tier is for, and the engine table answers only about commands this
+		// operator renders.
+		if kind == workercore.ModelDeploymentRoleKindTokenize {
+			if len(role.Command) == 0 &&
+				!workerctrl.ModelDeploymentSupportsRoleKind(md.Spec.Engine.Name, kind) {
+				errs = append(errs, field.Invalid(kindPath, kind, fmt.Sprintf(
+					"engine %q has no managed render command for kind %q and requires %s: "+
+						"a Tokenize role under this engine is admitted only in take-over form",
+					md.Spec.Engine.Name, kind, rolesPath.Index(i).Child("command"),
+				)))
+			}
+		} else if kind != workercore.ModelDeploymentRoleKindEncode &&
 			!workerctrl.ModelDeploymentSupportsRoleKind(md.Spec.Engine.Name, kind) {
 			errs = append(errs, field.Invalid(kindPath, kind, fmt.Sprintf(
 				"engine %q has no rendering term for kind %q; accepting it would leave the container "+
@@ -2398,11 +2431,11 @@ func validateModelDeploymentRoleArtifactKeys(
 // flag, a role argument naming --kv-cache-dtype: the operator renders the Binding's dtype there, and
 // a later value would silently replace it while status echoes the Binding's.
 //
-// A role that replaced its command line or carries no KV cache (Encode) gets no cache render, so
-// it is not judged. Neither is a deployment being deleted: this rule is newer than objects already
-// stored with the flag, and the update that clears their finalizer must not be refused. Such an
-// object keeps its own value, which wins because it comes later on the command line, until an
-// update of it is refused here.
+// A role that replaced its command line or carries no KV cache (Encode, Tokenize) gets no cache
+// render, so it is not judged. Neither is a deployment being deleted: this rule is newer than
+// objects already stored with the flag, and the update that clears their finalizer must not be
+// refused. Such an object keeps its own value, which wins because it comes later on the command
+// line, until an update of it is refused here.
 func validateModelDeploymentKVCacheDtype(md *workercore.ModelDeployment, owned bool) field.ErrorList {
 	if !owned || md.Spec.KVCache == nil || md.DeletionTimestamp != nil {
 		return nil
@@ -2413,8 +2446,14 @@ func validateModelDeploymentKVCacheDtype(md *workercore.ModelDeployment, owned b
 	var errs field.ErrorList
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
-		if len(role.Command) > 0 ||
-			workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
+		// A role that replaced its command line, an Encode and a Tokenize role get no cache render,
+		// so each is not judged: the flag reaches no engine the operator configures, and refusing
+		// it would report a collision nothing renders.
+		if len(role.Command) > 0 {
+			continue
+		}
+		switch workerctrl.ModelDeploymentEffectiveRoleKind(role) {
+		case workercore.ModelDeploymentRoleKindEncode, workercore.ModelDeploymentRoleKindTokenize:
 			continue
 		}
 		rolePath := rolesPath.Index(i)
@@ -2609,12 +2648,19 @@ func validateModelDeploymentRoleExtraArgs(
 		)))
 	}
 
-	if _, err := workerctrl.ParseModelDeploymentDeclaredParallelism(
-		engine, workerctrl.ModelDeploymentRoleArgs(role), role.Env,
-	); err != nil {
-		errs = append(errs, field.Invalid(rolePath, role.Name, fmt.Sprintf(
-			"declares parallelism the KV transfer document must follow but cannot read: %s", err,
-		)))
+	// A TOKENIZE ROLE RENDERS NO KV TRANSFER DOCUMENT, so its declarations bind no document and
+	// this refusal has no subject on it: the managed command it runs is the render entrypoint, and
+	// a flag that entrypoint cannot read is the engine's own refusal at start, not a document this
+	// operator cannot write. Every other managed role keeps the check.
+	if workerctrl.ModelDeploymentEffectiveRoleKind(role) !=
+		workercore.ModelDeploymentRoleKindTokenize {
+		if _, err := workerctrl.ParseModelDeploymentDeclaredParallelism(
+			engine, workerctrl.ModelDeploymentRoleArgs(role), role.Env,
+		); err != nil {
+			errs = append(errs, field.Invalid(rolePath, role.Name, fmt.Sprintf(
+				"declares parallelism the KV transfer document must follow but cannot read: %s", err,
+			)))
+		}
 	}
 
 	return errs
@@ -3769,10 +3815,15 @@ func modelDeploymentScalerRoleSetChanged(old, md *workercore.ModelDeployment) bo
 	return false
 }
 
-// modelDeploymentScalerReplicaCountsChanged reports whether the replica count of any role moved.
+// modelDeploymentScalerReplicaCountsChanged reports whether the replica count of any role the
+// scaler plans moved. A Tokenize role is not one of them: the scaler autoscales the accelerated
+// roles and a CPU-only tokenizer's replicas stay the user's to move, so its count is invisible to
+// the fence -- on the user side, where a manual edit must pass, and on the operator side, where a
+// count the scaler does not own needs no decision to explain it.
 //
 // THE ROLES ARE MATCHED BY NAME, because that is how a deployment names them, and a count that
-// moved under another name is a different role rather than a changed count.
+// moved under another name is a different role rather than a changed count. A kind is frozen on a
+// stored role, so a role skipped here on one object is skipped on the other too.
 func modelDeploymentScalerReplicaCountsChanged(old, md *workercore.ModelDeployment) bool {
 	if old == nil {
 		return false
@@ -3783,10 +3834,18 @@ func modelDeploymentScalerReplicaCountsChanged(old, md *workercore.ModelDeployme
 
 	counts := make(map[string]int32, len(old.Spec.Roles))
 	for i := range old.Spec.Roles {
+		if workerctrl.ModelDeploymentEffectiveRoleKind(&old.Spec.Roles[i]) ==
+			workercore.ModelDeploymentRoleKindTokenize {
+			continue
+		}
 		counts[old.Spec.Roles[i].Name] = old.Spec.Roles[i].Replicas
 	}
 
 	for i := range md.Spec.Roles {
+		if workerctrl.ModelDeploymentEffectiveRoleKind(&md.Spec.Roles[i]) ==
+			workercore.ModelDeploymentRoleKindTokenize {
+			continue
+		}
 		was, ok := counts[md.Spec.Roles[i].Name]
 		if !ok || was != md.Spec.Roles[i].Replicas {
 			return true
@@ -3870,8 +3929,10 @@ func validateModelDeploymentRoleRuntimeControlScopeAtPath(
 	if len(role.Command) > 0 {
 		errs = append(errs, field.Forbidden(fldPath, "not supported on unmanaged roles that specify spec.roles[].command"))
 	}
-	if workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
-		errs = append(errs, field.Forbidden(fldPath, "not supported on Encode roles"))
+	kind := workerctrl.ModelDeploymentEffectiveRoleKind(role)
+	if kind == workercore.ModelDeploymentRoleKindEncode ||
+		kind == workercore.ModelDeploymentRoleKindTokenize {
+		errs = append(errs, field.Forbidden(fldPath, fmt.Sprintf("not supported on %s roles", kind)))
 	}
 	if role.AcceleratorType == "" {
 		errs = append(errs, field.Forbidden(fldPath, "requires spec.roles[].acceleratorType; CPU-only roles are not supported"))

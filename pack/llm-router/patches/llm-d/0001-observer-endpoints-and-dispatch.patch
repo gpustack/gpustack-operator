@@ -1228,7 +1228,7 @@ index 0000000000000000000000000000000000000000..70cfdbe6c4ecdf883dd9d529dfdcb6ef
 +			"max-score-picker", "prefix-cache-scorer", "metrics-data-source",
 +			"core-metrics-extractor", "datalayer-poll-status",
 +			"approx-prefix-cache-producer", "precise-prefix-cache-producer",
-+			"token-producer", "endpoint-notification-source",
++			"token-producer", "forward-prompt-token-ids", "endpoint-notification-source",
 +			"prefix-based-pd-decider", "disagg-profile-handler", "single-profile-handler",
 +			"always-disagg-pd-decider", "always-disagg-multimodal-decider",
 +			"openai-parser", "anthropic-parser", "vllmhttp-parser", "systemone-parser", "passthrough-parser",

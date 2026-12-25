@@ -21,6 +21,7 @@ import (
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/systemmeta"
 	"gpustack.ai/gpustack/pkg/utils/json"
+	"gpustack.ai/gpustack/pkg/utils/slicex"
 	"gpustack.ai/gpustack/pkg/utils/strconvx"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 	"gpustack.ai/gpustack/pkg/worker/kvcache"
@@ -321,7 +322,8 @@ func renderModelDeploymentRouterObjectsWithProxy(
 		if !ok {
 			return ModelDeploymentRouterObjects{}, fmt.Errorf("unsupported role kind %q", role.Kind)
 		}
-		if len(role.Command) > 0 && roleKind != workercore.ModelDeploymentRoleKindEncode {
+		if len(role.Command) > 0 && roleKind != workercore.ModelDeploymentRoleKindEncode &&
+			roleKind != workercore.ModelDeploymentRoleKindTokenize {
 			hasUnmanagedRoles = true
 		}
 		roles = append(roles, router.Role{
@@ -329,9 +331,25 @@ func renderModelDeploymentRouterObjectsWithProxy(
 			RoleLabelKey: modelDeploymentLabelKeyRoleKind,
 			ExternalDP:   len(role.Command) == 0 && modelDeploymentRoleExternalDP(md, role),
 		})
-		ports = append(ports, ModelDeploymentRoleServingPort(md, role))
+		// A TOKENIZE ROLE IS NOT AN ANSWERING ENDPOINT, and the port equality below is the
+		// answering set's own invariant: the router discovers answering Pods on one shared port,
+		// while the tokenizer is reached by its Service URL, which carries whatever port the role
+		// declared. Reading the tokenizer's port here would refuse the one role allowed its own.
+		if roleKind != workercore.ModelDeploymentRoleKindTokenize {
+			ports = append(ports, ModelDeploymentRoleServingPort(md, role))
+		}
 		if roleKind == workercore.ModelDeploymentRoleKindEncode {
 			encoderURLs = append(encoderURLs, modelDeploymentRoleEndpoint(md, role))
+		}
+	}
+	// The one shape the exclusion above leaves without a port is a deployment whose every role is
+	// a tokenizer -- a shape admission refuses, which the role-kind guard drives anyway -- and it
+	// keeps the port its role declared rather than an error about a set nothing answers from. A
+	// deployment with no roles at all reaches the same empty set and keeps the refusal it always
+	// had.
+	if len(ports) == 0 {
+		for i := range md.Spec.Roles {
+			ports = append(ports, ModelDeploymentRoleServingPort(md, &md.Spec.Roles[i]))
 		}
 	}
 	slices.Sort(ports)
@@ -371,6 +389,13 @@ func renderModelDeploymentRouterObjectsWithProxy(
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
 		kind := ModelDeploymentEffectiveRoleKind(role)
+		// THE TOKENIZER IS NOT AN ANSWERING ROLE, and this loop publishes the answering set:
+		// a Tokenize role answers no request, publishes no events, and is reached by the URL the
+		// token producer names rather than by a selector. Omitting it here is what keeps
+		// status.router.roles[] a set of endpoints a request can reach.
+		if kind == workercore.ModelDeploymentRoleKindTokenize {
+			continue
+		}
 		// Keep legacy leader-only routing until the eligibility gate is active.
 		// Once qualified, External-DP members all serve HTTP and must remain selectable.
 		selector := modelDeploymentSelectorLabels(md, role)
@@ -419,7 +444,15 @@ func renderModelDeploymentRouterObjectsWithProxy(
 	// "required of this role and not of that one", and the candidate marker is what names them.
 	controllable, unjudgeable := 0, 0
 	for i := range md.Spec.Roles {
-		if modelDeploymentRoleJudged(md, &md.Spec.Roles[i]) {
+		role := &md.Spec.Roles[i]
+		// A TOKENIZE ROLE IS JUDGED BY NO PASS, in either direction: it carries no eligibility
+		// requirement, so counting it controllable would narrow the answering set with a label
+		// nothing writes, and counting it unjudgeable -- a take-over tokenizer above all -- would
+		// turn the union marker-backed and pull the GPU roles out of eligibility discovery.
+		if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+			continue
+		}
+		if modelDeploymentRoleJudged(md, role) {
 			controllable++
 		} else {
 			unjudgeable++
@@ -439,7 +472,15 @@ func renderModelDeploymentRouterObjectsWithProxy(
 	// selectors already are.
 	endpointActivatable, everyActivatable := false, true
 	for i := range md.Spec.Roles {
-		if modelDeploymentGroupForwardActivatable(md, &md.Spec.Roles[i]) {
+		role := &md.Spec.Roles[i]
+		// The same exclusion as the judgment above, on the capability half it reads: the
+		// tokenizer's activatability is a fact about no answering role, so a take-over one must
+		// not answer "not every role can" for the GPU roles, and a managed one must not answer
+		// "some role can" on a deployment whose answering roles cannot.
+		if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+			continue
+		}
+		if modelDeploymentGroupForwardActivatable(md, role) {
 			endpointActivatable = true
 
 			continue
@@ -557,6 +598,17 @@ func renderModelDeploymentRouterObjectsWithProxy(
 				modelDeploymentLabelKeyRoleKind+"!="+encodeKind)
 		}
 	}
+	// A DECLARED TOKENIZER IS KEPT OUT OF THE SAME POOL, by the same shape of term and for the
+	// same reason: it renders prompts on the router's behalf and answers no request, so a Pod of
+	// its kind in the candidate set is an endpoint no stage filter would select anyway. The
+	// exclusion is rendered ONLY where a tokenizer is declared, because the selector is a hash
+	// the router Pod carries and a deployment without one must keep the bytes it always had.
+	if md.Spec.Router.Name == workercore.ModelDeploymentRouterLLMD && ModelDeploymentDeclaresTokenizer(md) {
+		if tokenizeKind, ok := ModelDeploymentRoleUpstreamKind(workercore.ModelDeploymentRoleKindTokenize); ok {
+			endpointSelectorTerms = append(endpointSelectorTerms,
+				modelDeploymentLabelKeyRoleKind+"!="+tokenizeKind)
+		}
+	}
 	endpointSelector := strings.Join(endpointSelectorTerms, ",")
 	listenHost := ""
 	listenPort := modelDeploymentRouterHTTPPort
@@ -574,20 +626,50 @@ func renderModelDeploymentRouterObjectsWithProxy(
 			modelDeploymentLabelKeyInstance: md.Name,
 		}
 		// Only undivided deployments use routerEndpointLabels; split PD shapes select prefill
-		// and decode via separate --prefill-selector / --decode-selector flags.
+		// and decode via separate --prefill-selector / --decode-selector flags. The kind the
+		// term names is the first ANSWERING one, so a tokenizer listed first must not win it:
+		// the term is the whole answering set, and a Tokenize Pod in it would receive the
+		// generation traffic no stage selects it for.
 		if !ModelDeploymentDeclaresBothHalves(md) {
 			encodeKind, _ := ModelDeploymentRoleUpstreamKind(workercore.ModelDeploymentRoleKindEncode)
+			tokenizeKind, _ := ModelDeploymentRoleUpstreamKind(workercore.ModelDeploymentRoleKindTokenize)
 			for i := range roles {
-				if roles[i].Kind != encodeKind {
-					routerEndpointLabels[modelDeploymentLabelKeyRoleKind] = roles[i].Kind
-					break
+				if roles[i].Kind == encodeKind || roles[i].Kind == tokenizeKind {
+					continue
 				}
+				routerEndpointLabels[modelDeploymentLabelKeyRoleKind] = roles[i].Kind
+				break
 			}
 		}
+	} else if !ModelDeploymentDeclaresBothHalves(md) && ModelDeploymentDeclaresTokenizer(md) &&
+		(md.Spec.Router.Name == workercore.ModelDeploymentRouterVLLM ||
+			md.Spec.Router.Name == workercore.ModelDeploymentRouterSGLangGateway) {
+		// THE UNDIVIDED SELECTOR OF vllm-router AND sglang-gateway IS THE ANSWERING SET TOO, and
+		// it names no role kind today: every Pod of the deployment answers. A declared tokenizer
+		// breaks that reading -- its Pods carry the labels but answer no request -- so the term
+		// is added ONLY where one is declared, which leaves every deployment without one
+		// byte-identical. The answering kind of an undivided shape is the server; a shape with a
+		// prefill/decode pair never reaches this term, because its halves are selected by their
+		// own flags.
+		serverKind, _ := ModelDeploymentRoleUpstreamKind(workercore.ModelDeploymentRoleKindServer)
+		routerEndpointLabels = maps.Clone(endpointLabels)
+		routerEndpointLabels[modelDeploymentLabelKeyRoleKind] = serverKind
+	}
+	// THE TOKENIZER IS DROPPED ONLY AFTER EVERY LOOP THAT INDEXES ROLES BY SPEC POSITION, which
+	// is all of them above: the renderer's roles are the answering stages, and a Tokenize role is
+	// none -- no filter, no profile, no selector, no decider. Dropping it at the end is what keeps
+	// each loop above readable by spec position, and gating on the declaration is what keeps a
+	// deployment without a tokenizer on the slice it always built.
+	if ModelDeploymentDeclaresTokenizer(md) {
+		tokenizeKind, _ := ModelDeploymentRoleUpstreamKind(workercore.ModelDeploymentRoleKindTokenize)
+		roles = slicex.Filter(roles, func(role router.Role) bool {
+			return role.Kind != tokenizeKind
+		})
 	}
 	routerInput := router.Input{
 		Roles: roles, Metrics: metrics, ModelName: md.Spec.Model.Name,
 		TokenizerEndpoint: modelDeploymentRoleEndpoint(md, modelDeploymentTokenizerRole(md)),
+		HasTokenizer:      ModelDeploymentDeclaresTokenizer(md),
 		Namespace:         md.Namespace, EndpointSelector: endpointSelector,
 		EndpointLabels:          routerEndpointLabels,
 		EncoderURLs:             encoderURLs,
@@ -623,7 +705,8 @@ func renderModelDeploymentRouterObjectsWithProxy(
 					kind != workercore.ModelDeploymentRoleKindDecode {
 					continue
 				}
-				if !isPD && kind == workercore.ModelDeploymentRoleKindEncode {
+				if !isPD && (kind == workercore.ModelDeploymentRoleKindEncode ||
+					kind == workercore.ModelDeploymentRoleKindTokenize) {
 					continue
 				}
 				reading, err := scanModelDeploymentParallelism(
@@ -720,6 +803,7 @@ func renderModelDeploymentRouterObjectsWithProxy(
 				Spec: core.PodSpec{
 					ServiceAccountName: name,
 					ImagePullSecrets:   md.Spec.Router.ImagePullSecrets,
+					Affinity:           modelDeploymentRouterTokenizeAffinity(md),
 					Containers:         workload.Containers,
 					Volumes:            workload.Volumes,
 				},
@@ -1044,6 +1128,15 @@ func modelDeploymentTokenizerRole(md *workercore.ModelDeployment) *workercore.Mo
 	slices.SortFunc(roles, func(a, b workercore.ModelDeploymentRole) int {
 		return strings.Compare(a.Name, b.Name)
 	})
+	// A DECLARED TOKENIZE ROLE IS THE TOKENIZER: its Service fronts the render API the router
+	// calls, and pointing the producer at a serving role instead would put the render leg back on
+	// the GPU workers the role exists to spare. Admission allows at most one, so the position in
+	// the list does not matter; the sort above still governs the fallbacks below.
+	for i := range roles {
+		if ModelDeploymentEffectiveRoleKind(&roles[i]) == workercore.ModelDeploymentRoleKindTokenize {
+			return &roles[i]
+		}
+	}
 	for i := range roles {
 		if ModelDeploymentEffectiveRoleKind(&roles[i]) == workercore.ModelDeploymentRoleKindPrefill {
 			return &roles[i]
@@ -1061,6 +1154,37 @@ func modelDeploymentTokenizerRole(md *workercore.ModelDeployment) *workercore.Mo
 	}
 
 	return &roles[0]
+}
+
+// modelDeploymentRouterTokenizeAffinity renders the reciprocal soft preference a managed router
+// Pod carries toward the deployment's Tokenize Pods, or nil on a deployment declaring none, which
+// must render exactly as it did before the role kind existed.
+//
+// THE PREFERENCE MIRRORS THE TOKENIZE POD'S OWN, and both are soft: the router's every request
+// carries a prompt, and the tokenizer's every call comes from the router, so the render leg they
+// share is one hop when the two land on one node -- but neither Pod may require it, or a cluster
+// without room beside the tokenizer would schedule no router at all. The weight is the pair's own
+// and the term selects the way the Services do: one deployment instance, one role kind, scored on
+// the node hostname, the level the render leg actually measures.
+func modelDeploymentRouterTokenizeAffinity(md *workercore.ModelDeployment) *core.Affinity {
+	if !ModelDeploymentDeclaresTokenizer(md) {
+		return nil
+	}
+
+	tokenizeKind, _ := ModelDeploymentRoleUpstreamKind(workercore.ModelDeploymentRoleKindTokenize)
+	return &core.Affinity{PodAffinity: &core.PodAffinity{
+		PreferredDuringSchedulingIgnoredDuringExecution: []core.WeightedPodAffinityTerm{{
+			Weight: modelDeploymentTokenizeRouterAffinityWeight,
+			PodAffinityTerm: core.PodAffinityTerm{
+				LabelSelector: &meta.LabelSelector{MatchLabels: map[string]string{
+					modelDeploymentLabelKeyName:     modelDeploymentLabelValueName,
+					modelDeploymentLabelKeyInstance: md.Name,
+					modelDeploymentLabelKeyRoleKind: tokenizeKind,
+				}},
+				TopologyKey: core.LabelHostname,
+			},
+		}},
+	}}
 }
 
 func modelDeploymentRouterEndpoint(service *core.Service) string {
@@ -1271,6 +1395,10 @@ func alignModelDeploymentRouterDeployment(actual, expected *app.Deployment) (cha
 	}
 	if !kubemeta.DeepEqual(actualPod.Spec.Volumes, expectedPod.Spec.Volumes) {
 		actualPod.Spec.Volumes = expectedPod.Spec.Volumes
+		changed = true
+	}
+	if expectedPod.Spec.Affinity != nil && !kubemeta.DeepEqual(actualPod.Spec.Affinity, expectedPod.Spec.Affinity) {
+		actualPod.Spec.Affinity = expectedPod.Spec.Affinity
 		changed = true
 	}
 	if len(actualPod.Spec.Containers) != len(expectedPod.Spec.Containers) {

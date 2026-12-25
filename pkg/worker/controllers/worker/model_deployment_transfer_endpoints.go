@@ -99,7 +99,10 @@ func (r *ModelDeploymentReconciler) reconcileModelTransferClientConfig(ctx conte
 ) error {
 	remote := weights != nil && weights.Render != nil &&
 		weights.Render.Delivery == workercore.ModelDeploymentModelDeliveryRemote
-	if !remote {
+	tokenizeNode := weights != nil && weights.Render != nil &&
+		weights.Render.Delivery == workercore.ModelDeploymentModelDeliveryNode &&
+		ModelDeploymentDeclaresTokenizer(md)
+	if !remote && !tokenizeNode {
 		modelExpress := modelDeploymentUsesModelExpress(md) &&
 			weights != nil && weights.Render != nil &&
 			weights.Render.Hub == modelDeploymentHubHuggingFace

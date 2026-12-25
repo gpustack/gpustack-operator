@@ -108,6 +108,28 @@ func TestModelDeploymentRoleSummary(t *testing.T) {
 			want: "1R2E3P4D",
 		},
 		{
+			name:        "tokenize_encode_prefill_decode_orders_T_first",
+			router:      &workercore.ModelDeploymentRouter{},
+			routerReady: 1,
+			roles: []workercore.ModelDeploymentRoleStatus{
+				{Kind: workercore.ModelDeploymentRoleKindDecode, Desired: 4, Ready: 4},
+				{Kind: workercore.ModelDeploymentRoleKindEncode, Desired: 1, Ready: 1},
+				{Kind: workercore.ModelDeploymentRoleKindTokenize, Desired: 2, Ready: 2},
+				{Kind: workercore.ModelDeploymentRoleKindPrefill, Desired: 3, Ready: 3},
+			},
+			want: "1R2T1E3P4D",
+		},
+		{
+			name:        "tokenize_and_server_orders_T_before_S",
+			router:      &workercore.ModelDeploymentRouter{},
+			routerReady: 1,
+			roles: []workercore.ModelDeploymentRoleStatus{
+				{Kind: workercore.ModelDeploymentRoleKindServer, Desired: 2, Ready: 2},
+				{Kind: workercore.ModelDeploymentRoleKindTokenize, Desired: 1, Ready: 1},
+			},
+			want: "1R1T2S",
+		},
+		{
 			// An unready encoder stays visible as a zero rather than disappearing from the summary,
 			// which is the whole point of counting ready replicas by kind.
 			name:   "an_unready_encoder_remains_visible_as_zero",

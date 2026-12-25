@@ -1263,6 +1263,11 @@ func buildForgeSLOFromScaler(
 	}
 	hasAny := false
 	roleKind := ModelDeploymentEffectiveRoleKind(mdRole)
+	// A TOKENIZE ROLE IS NO SERVING ROLE, so a scaler bound to the target lends it no target:
+	// the server target it would inherit describes generation work the role never does.
+	if roleKind == workercore.ModelDeploymentRoleKindTokenize {
+		return nil
+	}
 	switch roleKind {
 	case workercore.ModelDeploymentRoleKindPrefill:
 		if tt.PrefillTargetTokensPerSecond != nil {
