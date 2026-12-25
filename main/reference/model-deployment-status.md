@@ -25,9 +25,9 @@ all role replicas are ready but a declared router has no ready replica.
 `quarantined`) per role.
 
 `kubectl get modeldeployments` shows *`status.roleSummary`* in its `ROLES` column. It counts current
-Ready instances by kind: `R` is managed router `Pod`s, `S` is ordinary servers, `E` is encoders,
-`P` is prefillers, and `D` is decoders. For example, `1R2S` means one Ready router and two Ready
-servers; `1R1E1P1D` means one Ready router, one Ready encoder, one Ready prefiller and one Ready decoder.
+Ready instances by kind in fixed pipeline order: `R` is managed router `Pod`s, `T` is tokenizers
+(ordered first before `S`, `E`, `P`, and `D`), `S` is ordinary servers, `E` is encoders, `P` is
+prefillers, and `D` is decoders. Examples: `1R2S`, `1R1E1P1D`, `1R1T1E1P1D`, `1R1T1P1D`, and `1R1T1S`.
 
 **During a replacement, status combines desired and observed fields.** See
 [Rollout behavior](../docs/modules/model-deployment/configuration/index.md#rollout-behavior). `desired` and *`parallelism`* describe the current
@@ -40,15 +40,19 @@ roles of the same kind are summed. A serving instance made of several `Pod`s sti
 
 ### Serving endpoints
 
-Without a router, *`status.endpoint`* is the address the deployment-wide `Service` serves on, in the form
-`<scheme>://<name>.<namespace>.svc:<port>`. The scheme and port come from the first role that is not
-*Encode*, and the scheme is `https` only when that role passes `--ssl-certfile` or `--ssl-keyfile`.
-With a router, it is absent until the router is ready, then uses the router `Service`'s `http` transport.
-Each role, including *Encode*, also gets its own `<deployment>-<role>` `Service`.
+Without a router, *`status.endpoint`* is the deployment-wide `Service` address
+(`<scheme>://<name>.<namespace>.svc:<port>`). The scheme and port come from the first role that is
+neither *Encode* nor *Tokenize*; `https` applies only when that role passes `--ssl-certfile` or
+`--ssl-keyfile`.
+
+With a router, *`status.endpoint`* stays absent until the router is ready, then uses the router
+`Service`'s `http` transport. Each role, including *Encode* and *Tokenize*, also gets its own
+`<deployment>-<role>` `Service`.
 
 *`status.router`* publishes the contract used to render the router: its implementation and address,
-the cache pool's client endpoint, the metrics names and port, and one entry per role with effective
-kind, selector, direct endpoint, and dialable Service-level KV-event endpoints.
+the cache pool's client endpoint, the metrics names and port, and one entry per answering role in
+*`status.router.roles[]`* with effective kind, selector, direct endpoint, and dialable Service-level
+KV-event endpoints. *Tokenize* is excluded from *`status.router.roles[]`* and *`status.endpoint`*.
 
 The event entries are absent when rendered `Pod`s do not publish KV events, and under `sgl-router`,
 where per-role `Service`s expose only the HTTP serving port while `sgl-router` discovers per-`Pod`
@@ -222,6 +226,10 @@ carry a request), `NoPlannedRetirement` (no retirement operation holds the repli
 A replica that was qualifying and stops is restored only when all criteria pass again **and** the group
 still holds the same members. A replica replaced in the meantime is a different group, and the
 answer that held for the old one does not carry over to it.
+
+For *Tokenize* (as for *Encode*), the `GroupForward` probe returns `NotApplicable` because the role
+renders prompts rather than serving tokens, keeping healthy *Tokenize* replicas out of probe holds.
+*Tokenize* is also excluded from router-side eligibility judgment loops and `router-candidate` stamping.
 
 The `EndpointEligibility` condition says the same thing at the deployment level: while no
 qualification observation exists it is `Unknown` with reason `NotObserved` — not `False`,
@@ -453,7 +461,9 @@ degradation is real and *`phase`* reports it as `Degraded`; this condition answe
 and is silent on that configuration by design.
 
 On an *encode*, *prefill* and *decode* deployment, `RoleKindsReady` is `True` only when *Encode*,
-*Prefill* and *Decode* each have at least one ready replica.
+*Prefill* and *Decode* each have at least one ready replica. When *Tokenize* is declared (*TS*,
+*TPD*, or *TEPD*), `RoleKindsReady` includes *Tokenize* and requires at least one ready *Tokenize*
+replica alongside every other declared kind.
 
 A role that took over its command line counts toward its kind like any other. Such a role gets no
 readiness probe, so its `Ready` says its containers started rather than that anything answered on the
@@ -468,12 +478,13 @@ the engine and `Service` connectivity.
 
 Whether every role that produces cache blocks has publisher configuration
 in its rendered `Pod`s. It reports configuration, not live traffic: a configured publisher that later
-crashes remains `True`. *Encode* holds no KV cache and produces no cache blocks, so it is excluded.
+crashes remains `True`. *Encode* and *Tokenize* hold no KV cache and produce no cache blocks, so both
+are excluded.
 
 | Value | Reason | Meaning |
 |---|---|---|
-| `True` | `Publishing` | every producing role is configured to publish |
-| `True` | `NotApplicable` | no router consumes cache events: unrouted *Server*-only deployments, deprecated `sglang-gateway`, `llm-d-router` with `SGLang` or multi-`Pod` DP `vLLM`, or `vllm-router` without `kv_aware` |
+| `True` | `Publishing` | every producing role is configured to publish (including *Prefill* on single-`Pod` *DP* *TEPD* on `vLLM` behind `llm-d-router`) |
+| `True` | `NotApplicable` | no router consumes cache events: unrouted *Server*-only deployments, deprecated `sglang-gateway`, `llm-d-router` with `SGLang`, pure *EPD* without *Tokenize*, or multi-`Pod` *DP* `vLLM`, or `vllm-router` without `kv_aware` |
 | `False` | `PublisherDisabled` | a producing role's rendered `Pod`s do not enable publishing |
 | `False` | `NoRouter` | a *prefill/decode* pair has no router to consume events |
 | `Unknown` | `RoleUnmanaged` | a producing role replaced its command line, so the operator cannot inspect what it does |

@@ -107,43 +107,23 @@ transports and per-role `Service`s.
 
 ### Tokenize role
 
-`kind: Tokenize` declares a CPU-only render server for disaggregated tokenization. The served shape
-is a *Server* role, a *prefill/decode (PD)* pair, or an *encode/prefill/decode (EPD)* triad; the
-tokenized shapes are *TS*, *TPD* and *tokenize/encode/prefill/decode (TEPD)*. Declare at most one
-*Tokenize* role, always with *`spec.router`*, and never alone:
+`kind: Tokenize` declares a CPU-only render server for disaggregated tokenization beside a
+*Server* role (*tokenize/server (TS)*), a *PD* pair (*tokenize/prefill/decode (TPD)*), or an
+*encode/prefill/decode (EPD)* triad (*tokenize/encode/prefill/decode (TEPD)*). Replicas schedule
+through kube-scheduler directly with no Kueue `Pod` group.
 
-- CPU-only: *`acceleratorType`*, a positive *`resources.accelerator`* and *`resources.interface`*
-  are refused.
-- Single-`Pod` instances (`size: 1`); *`pause: true`* is refused.
-- No *elastic expert parallelism (Elastic EP)* and no external or hybrid data-parallel shape.
-- Replicas schedule through kube-scheduler directly, with no Kueue `Pod` group.
+- **Role shape**: Declare at most one *Tokenize* role per deployment, always with *`spec.router`*
+  and never alone.
+- **CPU-only single `Pod`**: Admission requires `size: 1` and refuses *`acceleratorType`*,
+  positive *`resources.accelerator`*, *`resources.interface`*, *`pause: true`*, *elastic expert
+  parallelism (Elastic EP)*, and *external* or *hybrid* data-parallel modes.
+- **Managed vs take-over**: On `vLLM`, a managed *Tokenize* role runs `vllm launch render`;
+  `SGLang` requires *`roles[].command`*.
+- **Manual scaling**: `ModelDeploymentScaler` excludes *Tokenize* from bindings and the
+  replica-edit fence; scale its replicas manually.
 
-On `vLLM`, a managed *Tokenize* role runs `vllm launch render <model>` with `/health` probes. It
-loads tokenizer and config files without model weights and renders no KV-transfer, KV-events,
-encoder-cache or engine-sentinel configuration, so GPU roles need no `--enable-scale-out` behind
-`llm-d-router`.
-
-`SGLang` has no managed render server, so its *Tokenize* role must set
-*`roles[].command`*; a take-over *Tokenize* role is also allowed on vLLM, including inside a
-*TEPD* deployment.
-
-*`model.artifactRef`* deliveries reach it differently: `Engine`, `PVC` and `Image` deliveries work
-as declared, and a `Remote` (`Require` or `Prefer`) or `Node` delivery mounts a read-only
-metadata-only CSI view (`delivery=metadata` plus the discovery `ConfigMap`). CPU nodes then fetch
-config and tokenizer files from in-cluster `model-transfer` sources without pulling weights, and
-`Require` never blocks the deployment on the *Tokenize* role.
-
-Admission requires a managed *Tokenize* role to share every managed serving and encoding role's
-`(major, minor, patch)` *`engineVersion`* release line ([Engine Compatibility](/gpustack-operator/main/docs/modules/model-deployment/engine-versions/index.md)).
-Keep `--chat-template`, `--tokenizer`, `--tokenizer-mode`, `--enable-lora` and the parser flags
-(`--enable-auto-tool-choice`, `--reasoning-parser`) aligned across roles: the router forwards this
-role's token IDs and the serving roles execute them.
-
-*`ModelDeploymentScaler`* ignores *Tokenize*: a scaler binding cannot name the role in its roles or
-ratios, and the replica-edit fence skips it, so scale its replicas manually. Scale-down follows the
-same bounded withdrawal, drain and settle window as *Encode*. Before downgrading the operator to a
-release that predates `Tokenize`, delete every `ModelDeployment` declaring `kind: Tokenize`; an
-older operator cannot map the unknown role kind.
+[Disaggregated Tokenization](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md) covers manifests, metadata-only
+artifact delivery, `llm-d-router` request flow, version parity, and downgrade rules.
 
 ### Topology placement
 
@@ -452,6 +432,6 @@ For `RouterReady`, `EndpointEligibility` and per-group router qualification, see
 
 ---
 
-**See also** — [KV Cache Pools and Bindings](/gpustack-operator/main/docs/modules/kv-cache/pool/index.md) (namespace Binding grants and reuse domains) · [Elastic EP](/gpustack-operator/main/docs/modules/model-deployment/elastic-ep/index.md) (in-place collective expansion) · [Prefill and Decode](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md) (pairing *prefill* and *decode* roles) · [Accelerator Requests](/gpustack-operator/main/docs/modules/devices/requests/index.md) (request fields mirrored in *`roles[].resources`*) · [Model Deployment Routing](/gpustack-operator/main/docs/modules/model-deployment/routing/index.md) (endpoint eligibility and router policies) · [Online Runtime Control](/gpustack-operator/main/docs/modules/model-deployment/runtime-control/index.md) (live parameter tuning and role pause) · [Model Deployment Scaling](/gpustack-operator/main/docs/modules/model-deployment/scaling/index.md) (`ModelDeploymentScaler` and graceful retirement).
+**See also** — [KV Cache Pools and Bindings](/gpustack-operator/main/docs/modules/kv-cache/pool/index.md) (namespace Binding grants and reuse domains) · [Elastic EP](/gpustack-operator/main/docs/modules/model-deployment/elastic-ep/index.md) (in-place collective expansion) · [Prefill and Decode](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md) (pairing *prefill* and *decode* roles) · [Disaggregated Tokenization](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md) (CPU-only *Tokenize* role across *TS*, *TPD* and *TEPD*) · [Accelerator Requests](/gpustack-operator/main/docs/modules/devices/requests/index.md) (request fields mirrored in *`roles[].resources`*) · [Model Deployment Routing](/gpustack-operator/main/docs/modules/model-deployment/routing/index.md) (endpoint eligibility and router policies) · [Online Runtime Control](/gpustack-operator/main/docs/modules/model-deployment/runtime-control/index.md) (live parameter tuning and role pause) · [Model Deployment Scaling](/gpustack-operator/main/docs/modules/model-deployment/scaling/index.md) (`ModelDeploymentScaler` and graceful retirement).
 
 **Next** → [Accelerator Requests](/gpustack-operator/main/docs/modules/devices/requests/index.md)

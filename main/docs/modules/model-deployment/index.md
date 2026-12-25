@@ -37,6 +37,11 @@ flowchart TD
 - [Encode, Prefill and Decode](/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/index.md) adds multimodal disaggregation;
   [Encode, Prefill and Decode Benchmark](/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/index.md) compares
   *encode/prefill/decode (EPD)* against *PD* and aggregated serving.
+- [Disaggregated Tokenization](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md) offloads prompt tokenization to CPU
+  `Pod`s across *tokenize/server (TS)*, *tokenize/prefill/decode (TPD)* and
+  *tokenize/encode/prefill/decode (TEPD)*;
+  [Disaggregated Tokenization Benchmark](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/index.md) compares equal
+  3-GPU *EPD* and *TEPD* serving.
 - Follow [Prefill and Decode Walkthrough](/gpustack-operator/main/docs/walkthroughs/model-deployment/prefill-decode/index.md),
   [Encode, Prefill and Decode Walkthrough](/gpustack-operator/main/docs/walkthroughs/model-deployment/encode-prefill-decode/index.md)
   and [Multi-Host Serving Walkthrough](/gpustack-operator/main/docs/walkthroughs/model-deployment/multi-host/index.md) for

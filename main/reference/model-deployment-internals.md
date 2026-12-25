@@ -28,7 +28,7 @@ metadata:
     # AcceleratorType status.entrance; all Pods in one group agree
     kueue.x-k8s.io/queue-name: <accelerator-type-entrance>
     app.kubernetes.io/component: server  # Role name; Service selection and status attribution
-    modeldeployment.gpustack.ai/role-kind: server  # Effective kind in router spelling
+    modeldeployment.gpustack.ai/role-kind: server  # Effective kind (server|prefill|decode|encode|tokenize)
     modeldeployment.gpustack.ai/pod-ordinal: "0"  # Replica slot; scale-down sheds highest first
     modeldeployment.gpustack.ai/member-index: "0"  # Member index, present even at size 1
   annotations:
@@ -47,6 +47,16 @@ metadata:
   multi-member instances.
 - **No topology `nodeSelector`**: The operator never adds topology values to `spec.nodeSelector`;
   Kueue assigns the domain from the flavor's `Topology`.
+- **CPU-only `Tokenize` metadata**: *Tokenize* `Pod`s carry
+  `modeldeployment.gpustack.ai/role-kind: tokenize` and `modeldeployment.gpustack.ai/replica-size: "1"`,
+  and omit every Kueue label and annotation (`kueue.x-k8s.io/*`) because they schedule directly via
+  `kube-scheduler` with no `AcceleratorType`. They also omit
+  `modeldeployment.gpustack.ai/router-candidate` at render and during eligibility convergence.
+- **Reciprocal `Tokenize` and router affinity**: Rendered only when a *Tokenize* role is declared,
+  both workloads carry soft `podAffinity` (`weight: 50`, `topologyKey: kubernetes.io/hostname`):
+  *Tokenize* `Pod`s prefer the deployment's router `Pod`s (`app.kubernetes.io/name: model-deployment`,
+  `app.kubernetes.io/instance: <md>`, `modeldeployment.gpustack.ai/router: <router>`), and the
+  router `Deployment` prefers `modeldeployment.gpustack.ai/role-kind: tokenize`.
 
 ## Operator-owned keys
 
@@ -92,11 +102,12 @@ Ownership is scoped per `(engine, key)` (`modelDeploymentOwnedKeys`):
   serving port while publishing `Pod`s expose `5557`/`<replayPort>`. Under `llm-d-router`, single-`Pod`
   `vLLM` multi-DP subscribes to `RankIndex=0` (`5557`) only, publishing roles share the max
   publishing DP span for `replaySocketPort`, and `@` in *`spec.model.name`* is refused.
-- **`KVEventsPublishing` condition**: Reports `True/Publishing` when all expected roles publish,
-  `True/NotApplicable` for unrouted *Server* roles, `SGLang + llm-d-router`, multi-`Pod` `vLLM` DP
-  behind `llm-d-router`, `vllm-router` without `kv_aware`, and frozen `sglang-gateway`,
+- **`KVEventsPublishing` condition**: Reports `True/Publishing` when all expected roles publish
+  (including single-`Pod` *DP* *TEPD* on `vLLM` behind `llm-d-router`), `True/NotApplicable` for
+  unrouted *Server* roles, `SGLang + llm-d-router`, pure *EPD* without *Tokenize*, multi-`Pod`
+  `vLLM` *DP* behind `llm-d-router`, `vllm-router` without `kv_aware`, and frozen `sglang-gateway`,
   `Unknown/RoleUnmanaged` when an expected role sets *`roles[].command`*, and `False` for unrouted
-  *PD* (`NoRouter`) or missing config (`PublisherDisabled`).
+  *PD* (`NoRouter`) or missing config (`PublisherDisabled`). *Encode* and *Tokenize* never publish.
 
 ### Defaulted cache and env
 
@@ -220,7 +231,7 @@ engine version backfill; validating for the rules below) plus CRD schema checks 
 | Invalid engine version syntax | Field path and `major.minor[.patch][rcN|.rcN|.postN]` grammar |
 | Mismatched engine and router pairing | Router name and allowed engines (`sgl-router`/`sglang-gateway` → `SGLang`, `vllm-router` → `vLLM`, `llm-d-router` → both) |
 | `vllm-router` `kv_aware` with `vLLM < 0.31.0` or unresolved version | Role, `0.31.0` floor (`GET /kv_event_sources`), and version field path |
-| `@` in *`spec.model.name`* with `llm-d-router` KV events active | *`spec.model.name`* and `llm-d-router` `"kv@pod@<model>"` `@`-delimiter split rule |
+| `@` in *`spec.model.name`* with `llm-d-router` KV events active (including single-`Pod` *DP* *TEPD*) | *`spec.model.name`* and `llm-d-router` `"kv@pod@<model>"` `@`-delimiter split rule |
 | Mixed Ascend *PD* connector generation (`< 0.30.0` paired with `>= 0.30.0`) | Both roles, resolved versions, and `MooncakeConnectorV1`/`V2` alignment rule |
 | Invalid `VLLM_EC_SIDE_CHANNEL_PORT` or HTTP port collision | Role, port (`0` or `1`–`65535`), and `ECCPUConnector` side-channel conflict |
 | More than 10 roles | Operator's own role-count limit (each role renders replicas, `Service`s, and queues) |
@@ -237,7 +248,18 @@ engine version backfill; validating for the rules below) plus CRD schema checks 
 | Colliding derived `Service` names (e.g., role `x-r0` vs multi-member `x`) | Shared name and both claimants (checked on every edit) |
 | Invalid *`topology.requiredLevel`* (including `kubernetes.io/hostname`) | Field path and topology field rule |
 | *`replicas`* `> 1024` or *`size`* `> 64` | Schema ceiling |
-| `kind: Server` beside another kind | Conflict between standalone server and disaggregated kinds |
+| `kind: Server` beside `Prefill`, `Decode`, or `Encode` | Conflict between standalone server and disaggregated serving kinds (`Tokenize` composes with `Server` for *TS*) |
+| More than one `Tokenize` role | First `Tokenize` role name and non-`Server` single-role rule |
+| `Tokenize` role without *`spec.router`* | *`spec.router`* requirement (no router-name allowlist at admission) |
+| Standalone `Tokenize` role (neither `Server` nor `Prefill` + `Decode`) | Role *`kind`* and required serving shape (*TS*, *TPD*, or *TEPD*) |
+| `Tokenize` role setting `acceleratorType`, positive *`resources.accelerator`*, or positive *`resources.interface`* | Field path and CPU-only constraint (enforced on take-over roles too) |
+| `Tokenize` role with *`size`* other than `1` (or omitted) | *`size`* and single-`Pod` non-Kueue rule (enforced on take-over roles too) |
+| `Tokenize` role with `pause: true` or *`runtimeControl`* | Field path; pause and runtime control apply to serving roles only |
+| Elastic *EP* on or beside a `Tokenize` role | *`spec.roles`* and Elastic *EP* single-`Server`-role rule |
+| Managed `Tokenize` role with External or Hybrid *DP* flags | *`extraArgs`* and single render-server rule (take-over *`command`* skipped) |
+| Managed `Tokenize` role on `SGLang` without *`roles[].command`* | Engine, `Tokenize`, and *`roles[].command`* take-over requirement (`Tokenize` is exempt from the *EPD* take-over ban) |
+| `Tokenize` role using HTTPS or non-TCP under a managed router | *`spec.router`* and plaintext/TCP requirement (`Tokenize` is exempt from shared serving-port equality across routed roles) |
+| Managed `Tokenize` `engineVersion` differing in `(major, minor, patch)` from another managed role | Both role names, versions, and `(major, minor, patch)` release-line parity (pre-release suffixes on one line accepted; take-over and deleting objects skipped) |
 | Unsupported role *`kind`* for engine | Engine and kind |
 | Owned key in *`extraArgs`* or *`env`* (including `kv_aware` conditional keys and router owned flags) | Key, engine/router, and *`roles[].command`* alternative |
 | `--kv-cache-dtype` in *`extraArgs`* with *`spec.kvCache`* | Binding `dtype` ownership and ways out |

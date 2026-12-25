@@ -768,8 +768,26 @@
   
   
 
+  
+  
+
+  
+  
 
 
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
   
 
   
@@ -901,6 +919,27 @@
               
                 
                   <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Disaggregated Tokenization" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/" >Disaggregated Tokenization</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Disaggregated Tokenization Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/" >Benchmark</a>
                 
               
             </div>
@@ -1264,7 +1303,7 @@ Prometheus datasource <code>uid: prometheus</code>).</p>
 					<td><code>gpustack-forger-live-observability</code></td>
 					<td><code>forger</code></td>
 					<td><code>-dashboards-forger</code></td>
-					<td><a href="https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json">forger-live-observability.json</a>
+					<td><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json">forger-live-observability.json</a>
 </td>
 					<td>Live <code>ForgeSandbox</code> build jobs, queue and phase latency, kernel cache hit/miss rates, and Forger controller diagnostics from <code>gpustack-operator-worker</code> <code>/metrics</code>.</td>
 			</tr>
@@ -1274,7 +1313,7 @@ Prometheus datasource <code>uid: prometheus</code>).</p>
 					<td><code>gpustack-devices-observability</code></td>
 					<td><code>devices</code></td>
 					<td><code>-dashboards-devices</code></td>
-					<td><a href="https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json">devices-observability.json</a>
+					<td><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json">devices-observability.json</a>
 </td>
 					<td>Fleet-to-single-device visibility across physical accelerators (<code>gpustack_accelerator_*</code>), hardware partitions (<code>Partitioned</code>, <code>gpustack_accelerator_partition_*</code>), logical slices (<code>Sliced</code>), and collapsible collector, capability, and health diagnostics for <code>ModelDeployment</code>, <code>Instance</code>, and idle <code>Node</code>s.</td>
 			</tr>
@@ -1284,7 +1323,7 @@ Prometheus datasource <code>uid: prometheus</code>).</p>
 					<td><code>gpustack-instances-observability</code></td>
 					<td><code>instances</code></td>
 					<td><code>-dashboards-instances</code></td>
-					<td><a href="https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json">instances-observability.json</a>
+					<td><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json">instances-observability.json</a>
 </td>
 					<td>Per-<code>Instance</code> fleet overview and single-<code>Instance</code> drilldown across CPU, host RAM, ephemeral storage, and accelerator usage (<code>gpustack_instance_*</code>) for <code>Exclusive</code>, <code>Shared</code>, <code>Sliced</code> (including <code>&gt; 100%</code> over-cap alerts), and <code>Partitioned</code> modes, plus collapsible exporter and capability diagnostics.</td>
 			</tr>
@@ -1442,11 +1481,11 @@ Prometheus scraper <code>Pod</code>s through <code>deviceManager.networkPolicy.s
 <p>Import the three JSON files from <code>deploy/gpustack-operator/chart/files/dashboards/</code> into your
 external Grafana instance and configure a Prometheus datasource with <code>uid: prometheus</code>:</p>
 <ul>
-<li><a href="https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json">forger-live-observability.json</a>
+<li><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json">forger-live-observability.json</a>
 </li>
-<li><a href="https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json">devices-observability.json</a>
+<li><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json">devices-observability.json</a>
 </li>
-<li><a href="https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json">instances-observability.json</a>
+<li><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json">instances-observability.json</a>
 </li>
 </ul>
 <nav class="reading-footer" aria-label="Further reading">

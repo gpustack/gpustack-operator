@@ -768,8 +768,26 @@
   
   
 
+  
+  
+
+  
+  
 
 
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
   
 
   
@@ -901,6 +919,27 @@
               
                 
                   <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Disaggregated Tokenization" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/" >Disaggregated Tokenization</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Disaggregated Tokenization Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/" >Benchmark</a>
                 
               
             </div>
@@ -1356,40 +1395,24 @@ group. An admission check holds every group until the whole set reserves quota.<
  covers connectors, <em><code>spec.router</code></em>, direct transfer
 transports and per-role <code>Service</code>s.</p>
 <h3 id="tokenize-role">Tokenize role</h3>
-<p><code>kind: Tokenize</code> declares a CPU-only render server for disaggregated tokenization. The served shape
-is a <em>Server</em> role, a <em>prefill/decode (PD)</em> pair, or an <em>encode/prefill/decode (EPD)</em> triad; the
-tokenized shapes are <em>TS</em>, <em>TPD</em> and <em>tokenize/encode/prefill/decode (TEPD)</em>. Declare at most one
-<em>Tokenize</em> role, always with <em><code>spec.router</code></em>, and never alone:</p>
+<p><code>kind: Tokenize</code> declares a CPU-only render server for disaggregated tokenization beside a
+<em>Server</em> role (<em>tokenize/server (TS)</em>), a <em>PD</em> pair (<em>tokenize/prefill/decode (TPD)</em>), or an
+<em>encode/prefill/decode (EPD)</em> triad (<em>tokenize/encode/prefill/decode (TEPD)</em>). Replicas schedule
+through kube-scheduler directly with no Kueue <code>Pod</code> group.</p>
 <ul>
-<li>CPU-only: <em><code>acceleratorType</code></em>, a positive <em><code>resources.accelerator</code></em> and <em><code>resources.interface</code></em>
-are refused.</li>
-<li>Single-<code>Pod</code> instances (<code>size: 1</code>); <em><code>pause: true</code></em> is refused.</li>
-<li>No <em>elastic expert parallelism (Elastic EP)</em> and no external or hybrid data-parallel shape.</li>
-<li>Replicas schedule through kube-scheduler directly, with no Kueue <code>Pod</code> group.</li>
+<li><strong>Role shape</strong>: Declare at most one <em>Tokenize</em> role per deployment, always with <em><code>spec.router</code></em>
+and never alone.</li>
+<li><strong>CPU-only single <code>Pod</code></strong>: Admission requires <code>size: 1</code> and refuses <em><code>acceleratorType</code></em>,
+positive <em><code>resources.accelerator</code></em>, <em><code>resources.interface</code></em>, <em><code>pause: true</code></em>, <em>elastic expert
+parallelism (Elastic EP)</em>, and <em>external</em> or <em>hybrid</em> data-parallel modes.</li>
+<li><strong>Managed vs take-over</strong>: On <code>vLLM</code>, a managed <em>Tokenize</em> role runs <code>vllm launch render</code>;
+<code>SGLang</code> requires <em><code>roles[].command</code></em>.</li>
+<li><strong>Manual scaling</strong>: <code>ModelDeploymentScaler</code> excludes <em>Tokenize</em> from bindings and the
+replica-edit fence; scale its replicas manually.</li>
 </ul>
-<p>On <code>vLLM</code>, a managed <em>Tokenize</em> role runs <code>vllm launch render &lt;model&gt;</code> with <code>/health</code> probes. It
-loads tokenizer and config files without model weights and renders no KV-transfer, KV-events,
-encoder-cache or engine-sentinel configuration, so GPU roles need no <code>--enable-scale-out</code> behind
-<code>llm-d-router</code>.</p>
-<p><code>SGLang</code> has no managed render server, so its <em>Tokenize</em> role must set
-<em><code>roles[].command</code></em>; a take-over <em>Tokenize</em> role is also allowed on vLLM, including inside a
-<em>TEPD</em> deployment.</p>
-<p><em><code>model.artifactRef</code></em> deliveries reach it differently: <code>Engine</code>, <code>PVC</code> and <code>Image</code> deliveries work
-as declared, and a <code>Remote</code> (<code>Require</code> or <code>Prefer</code>) or <code>Node</code> delivery mounts a read-only
-metadata-only CSI view (<code>delivery=metadata</code> plus the discovery <code>ConfigMap</code>). CPU nodes then fetch
-config and tokenizer files from in-cluster <code>model-transfer</code> sources without pulling weights, and
-<code>Require</code> never blocks the deployment on the <em>Tokenize</em> role.</p>
-<p>Admission requires a managed <em>Tokenize</em> role to share every managed serving and encoding role&rsquo;s
-<code>(major, minor, patch)</code> <em><code>engineVersion</code></em> release line (<a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/">Engine Compatibility</a>
-).
-Keep <code>--chat-template</code>, <code>--tokenizer</code>, <code>--tokenizer-mode</code>, <code>--enable-lora</code> and the parser flags
-(<code>--enable-auto-tool-choice</code>, <code>--reasoning-parser</code>) aligned across roles: the router forwards this
-role&rsquo;s token IDs and the serving roles execute them.</p>
-<p><em><code>ModelDeploymentScaler</code></em> ignores <em>Tokenize</em>: a scaler binding cannot name the role in its roles or
-ratios, and the replica-edit fence skips it, so scale its replicas manually. Scale-down follows the
-same bounded withdrawal, drain and settle window as <em>Encode</em>. Before downgrading the operator to a
-release that predates <code>Tokenize</code>, delete every <code>ModelDeployment</code> declaring <code>kind: Tokenize</code>; an
-older operator cannot map the unknown role kind.</p>
+<p><a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+ covers manifests, metadata-only
+artifact delivery, <code>llm-d-router</code> request flow, version parity, and downgrade rules.</p>
 <h3 id="topology-placement">Topology placement</h3>
 <p><em><code>roles[].topology.requiredLevel</code></em> takes a configured topology label key, such as a region, zone,
 rack or Topograph level. All <em><code>size</code></em> <code>Pod</code>s of each replica group must then fit in one domain at
@@ -1758,7 +1781,8 @@ engine answered on all <em><code>size</code></em> members.</p>
       <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/modules/kv-cache/pool/">KV Cache Pools and Bindings</a>
  (namespace Binding grants and reuse domains)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/elastic-ep/">Elastic EP</a>
  (in-place collective expansion)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/">Prefill and Decode</a>
- (pairing <em>prefill</em> and <em>decode</em> roles)</li><li><a href="/gpustack-operator/main/docs/modules/devices/requests/">Accelerator Requests</a>
+ (pairing <em>prefill</em> and <em>decode</em> roles)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+ (CPU-only <em>Tokenize</em> role across <em>TS</em>, <em>TPD</em> and <em>TEPD</em>)</li><li><a href="/gpustack-operator/main/docs/modules/devices/requests/">Accelerator Requests</a>
  (request fields mirrored in <em><code>roles[].resources</code></em>)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/routing/">Model Deployment Routing</a>
  (endpoint eligibility and router policies)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/runtime-control/">Online Runtime Control</a>
  (live parameter tuning and role pause)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/scaling/">Model Deployment Scaling</a>

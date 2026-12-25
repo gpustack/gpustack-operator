@@ -177,9 +177,13 @@ unhealthy *Tokenize* replica still holds `RoleKindsReady` down.
 
 A *Tokenize* role may declare its own TCP port; it is exempt from the shared serving-port equality
 check the other routed roles follow. Managed routers still require plaintext HTTP on every routed
-role, *Tokenize* included. Its per-role `Service` is `<deployment>-<role>`, and its readiness,
-KV-event discovery and bounded retirement windows behave as on *Encode*
-([Tokenize role](/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/index.md#tokenize-role)).
+role, *Tokenize* included.
+
+Its per-role `Service` is `<deployment>-<role>`
+([Placement and services](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md#placement-and-services)), and *Tokenize*
+is excluded from KV-event publishing ([Request flow](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md#request-flow)).
+Its readiness and bounded retirement window behave as on *Encode*
+([Status and scaling](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md#status-and-scaling)).
 
 ## Default routing policies
 
@@ -336,6 +340,7 @@ kubectl -n <namespace> get modeldeployment <name> -o json \
 
 **See also** — [Prefill and Decode](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md) (*`spec.router`* pairing and refused flags) ·
 [Encode, Prefill and Decode](/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/index.md) (*EPD* disaggregation and connectors) ·
+[Disaggregated Tokenization](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md) (CPU-only *Tokenize* role configuration and operations) ·
 [Model Deployment Configuration](/gpustack-operator/main/docs/modules/model-deployment/configuration/index.md) (readiness probes and rollout behavior) ·
 [Online Runtime Control](/gpustack-operator/main/docs/modules/model-deployment/runtime-control/index.md) (router hash decoupling and role pause)
 

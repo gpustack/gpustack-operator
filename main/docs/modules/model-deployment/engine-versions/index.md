@@ -45,7 +45,7 @@ disaggregated-tokenization (*Tokenize*) configurations.
 - **Tokenize floor**: Pick a vLLM image carrying `vllm launch render` (`>= 0.19.0`) and, when the
   router forwards rendered IDs, workers that accept `prompt_token_ids` (`>= 0.27.0`); admission
   does not enforce these upstream floors. `SGLang` renders no managed *Tokenize* role; set
-  *`roles[].command`*.
+  *`roles[].command`* ([Disaggregated Tokenization](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md)).
 - **Mooncake client and store**: Each runner image embeds its Mooncake client (ROCm images compile
   their own). Match `KVCacheBackend` members to the client's minor line: the default store image
   (`gpustack/mirrored-mooncake:0.3.14-cpu`) pairs with `vLLM >= 0.34.0` and `SGLang >= 1.0.0`, while
@@ -89,7 +89,8 @@ standard `gpustack/runner` image tags on both creation and update.
   as `0.30.0rc1` or `0.34.0rc0` satisfy their release line (`0.30.0` or `0.34.0`).
 - **Tokenize parity**: A managed *Tokenize* role must share every managed serving and encoding
   role's release line. Pre-release suffixes on one line compare equal (`0.30.0` beside
-  `0.30.0rc1`); admission refuses mixed lines and skips take-over roles.
+  `0.30.0rc1`); admission refuses mixed lines and skips take-over roles
+  ([Admission constraints](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md#admission-constraints)).
 - **Empty stored version baseline**: In controller rendering, an empty stored version falls back to
   the `< 0.30.0` baseline without re-parsing container image tags.
 
@@ -191,6 +192,7 @@ kubectl -n gpustack-system patch setting model-deployment-tcp-tw-reuse \
 **See also** — [Model Deployment Configuration](/gpustack-operator/main/docs/modules/model-deployment/configuration/index.md) (fields that reference these images) ·
 [Prefill and Decode](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md) (pairing *prefill* and *decode* roles) ·
 [Encode, Prefill and Decode](/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/index.md) (*encode*, *prefill* and *decode* disaggregation) ·
+[Disaggregated Tokenization](/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/index.md) (CPU-only *Tokenize* role configuration and operations) ·
 [KV Cache Backend](/gpustack-operator/main/docs/modules/kv-cache/backend/index.md) (store version alignment) ·
 [RDMA Operations](/gpustack-operator/main/docs/modules/rdma/operations/index.md) (fabric devices and EFA engine images)
 

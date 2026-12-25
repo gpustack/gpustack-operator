@@ -768,8 +768,26 @@
   
   
 
+  
+  
+
+  
+  
 
 
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
   
 
   
@@ -901,6 +919,27 @@
               
                 
                   <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Disaggregated Tokenization" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/" >Disaggregated Tokenization</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Disaggregated Tokenization Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/" >Benchmark</a>
                 
               
             </div>
@@ -1377,7 +1416,8 @@ no <code>--enable-scale-out</code> (<a href="/gpustack-operator/main/docs/module
 <li><strong>Tokenize floor</strong>: Pick a vLLM image carrying <code>vllm launch render</code> (<code>&gt;= 0.19.0</code>) and, when the
 router forwards rendered IDs, workers that accept <code>prompt_token_ids</code> (<code>&gt;= 0.27.0</code>); admission
 does not enforce these upstream floors. <code>SGLang</code> renders no managed <em>Tokenize</em> role; set
-<em><code>roles[].command</code></em>.</li>
+<em><code>roles[].command</code></em> (<a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+).</li>
 <li><strong>Mooncake client and store</strong>: Each runner image embeds its Mooncake client (ROCm images compile
 their own). Match <code>KVCacheBackend</code> members to the client&rsquo;s minor line: the default store image
 (<code>gpustack/mirrored-mooncake:0.3.14-cpu</code>) pairs with <code>vLLM &gt;= 0.34.0</code> and <code>SGLang &gt;= 1.0.0</code>, while
@@ -1447,7 +1487,9 @@ version, admission refuses the update. Update or clear the version field alongsi
 as <code>0.30.0rc1</code> or <code>0.34.0rc0</code> satisfy their release line (<code>0.30.0</code> or <code>0.34.0</code>).</li>
 <li><strong>Tokenize parity</strong>: A managed <em>Tokenize</em> role must share every managed serving and encoding
 role&rsquo;s release line. Pre-release suffixes on one line compare equal (<code>0.30.0</code> beside
-<code>0.30.0rc1</code>); admission refuses mixed lines and skips take-over roles.</li>
+<code>0.30.0rc1</code>); admission refuses mixed lines and skips take-over roles
+(<a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/#admission-constraints">Admission constraints</a>
+).</li>
 <li><strong>Empty stored version baseline</strong>: In controller rendering, an empty stored version falls back to
 the <code>&lt; 0.30.0</code> baseline without re-parsing container image tags.</li>
 </ul>
@@ -1671,7 +1713,8 @@ without a store and at most 16 with a <code>TCP</code> store.</li>
       <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/">Model Deployment Configuration</a>
  (fields that reference these images)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/">Prefill and Decode</a>
  (pairing <em>prefill</em> and <em>decode</em> roles)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/">Encode, Prefill and Decode</a>
- (<em>encode</em>, <em>prefill</em> and <em>decode</em> disaggregation)</li><li><a href="/gpustack-operator/main/docs/modules/kv-cache/backend/">KV Cache Backend</a>
+ (<em>encode</em>, <em>prefill</em> and <em>decode</em> disaggregation)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+ (CPU-only <em>Tokenize</em> role configuration and operations)</li><li><a href="/gpustack-operator/main/docs/modules/kv-cache/backend/">KV Cache Backend</a>
  (store version alignment)</li><li><a href="/gpustack-operator/main/docs/modules/rdma/operations/">RDMA Operations</a>
  (fabric devices and EFA engine images)</li></ul>
     </section><section class="next-page">

@@ -768,8 +768,26 @@
   
   
 
+  
+  
+
+  
+  
 
 
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
   
 
   
@@ -901,6 +919,27 @@
               
                 
                   <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Disaggregated Tokenization" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/" >Disaggregated Tokenization</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Disaggregated Tokenization Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/" >Benchmark</a>
                 
               
             </div>
@@ -1389,10 +1428,15 @@ routers). Sets uncached prompt tokens needed to split a request; <code>0</code> 
 their own logging flags.</li>
 </ul>
 <h3 id="router-token-counting">Router token counting</h3>
-<p><strong>Non-<em>Encode</em> vLLM deployments behind <code>llm-d-router</code> require <code>--enable-scale-out</code> on every role.</strong>
-The router counts prompt tokens via <code>POST /v1/chat/completions/render</code>, which vLLM exposes only
-under <code>--enable-scale-out</code> (floor: vLLM <code>0.30.0</code>, vLLM-Ascend <code>0.30.0rc1</code>). Admission does not
-check for the flag, and the operator does not inject it.</p>
+<p><strong>Non-<em>Encode</em> vLLM deployments without a <em>Tokenize</em> role require <code>--enable-scale-out</code> on every
+role behind <code>llm-d-router</code>.</strong> The router counts prompt tokens via <code>POST /v1/chat/completions/render</code>,
+which vLLM exposes only under <code>--enable-scale-out</code> (floor: vLLM <code>0.30.0</code>, vLLM-Ascend
+<code>0.30.0rc1</code>). Admission does not check for the flag, and the operator does not inject it.</p>
+<p>When a <em>Tokenize</em> role is declared beside any serving shape (<em>Server</em>, <em>Prefill</em> and <em>Decode</em>, or
+<em>Encode</em>, <em>Prefill</em> and <em>Decode</em>), the CPU <em>Tokenize</em> <code>Pod</code>s serve <code>/v1/*/render</code> unconditionally,
+so GPU roles need <strong>no</strong> <code>--enable-scale-out</code>
+(<a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+).</p>
 <table>
 	<thead>
 			<tr>
@@ -1404,28 +1448,34 @@ check for the flag, and the operator does not inject it.</p>
 	</thead>
 	<tbody>
 			<tr>
+					<td>Any shape with <em>Tokenize</em></td>
+					<td>CPU <em>Tokenize</em> <code>/v1/*/render</code> call</td>
+					<td>No</td>
+					<td>None</td>
+			</tr>
+			<tr>
 					<td><em>Encode</em>, <em>Prefill</em>, <em>Decode</em></td>
 					<td>Router built-in estimator; no HTTP call</td>
 					<td>No</td>
 					<td>None</td>
 			</tr>
 			<tr>
-					<td><em>Prefill</em>, <em>Decode</em></td>
+					<td><em>Prefill</em>, <em>Decode</em> (no <em>Tokenize</em>)</td>
 					<td>Engine <code>/v1/chat/completions/render</code> call</td>
 					<td>Yes</td>
 					<td>None</td>
 			</tr>
 			<tr>
-					<td>Single <em>Server</em> role</td>
+					<td><em>Server</em> (no <em>Tokenize</em>)</td>
 					<td>Engine <code>/v1/chat/completions/render</code> call</td>
 					<td>Yes</td>
 					<td>None</td>
 			</tr>
 	</tbody>
 </table>
-<p><strong>Without <code>--enable-scale-out</code>, disaggregation fails silently.</strong> Render calls return <code>404</code>, the
-router sends every request to <em>Decode</em> alone, clients receive <code>200</code>, and <em>Prefill</em> receives zero
-completions (<a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/#verification">Verification</a>
+<p><strong>Without <code>--enable-scale-out</code> on a non-<em>Tokenize</em> pair, disaggregation fails silently.</strong> Render
+calls return <code>404</code>, the router sends every request to <em>Decode</em> alone, clients receive <code>200</code>, and
+<em>Prefill</em> receives zero completions (<a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/#verification">Verification</a>
 ).</p>
 <p>Add the flag to both roles of a vLLM <em>PD</em> deployment:</p>
 <div class="code-block">
@@ -1464,7 +1514,7 @@ router paths:</p>
 	<tbody>
 			<tr>
 					<td><code>llm-d-router</code> + <code>vLLM</code> / <code>vLLM-Ascend</code></td>
-					<td>Required on <code>&gt;= 0.30.0</code> (non-<em>Encode</em>)</td>
+					<td>Required on <code>&gt;= 0.30.0</code> (non-<em>Encode</em>, without <em>Tokenize</em>)</td>
 					<td>Publishes KV events (<code>kv@pod@&lt;model&gt;</code>) on <em>Server</em> and <em>Prefill</em></td>
 			</tr>
 			<tr>
@@ -1642,7 +1692,8 @@ replica is ready.</p>
     <section>
       <h2>See also</h2>
       <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/">Model Deployment Configuration</a>
- (role fields, owned keys and admission refusals)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/routing/">Model Deployment Routing</a>
+ (role fields, owned keys and admission refusals)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+ (offloading tokenization for <em>TPD</em>, <em>TEPD</em> and <em>TS</em>)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/routing/">Model Deployment Routing</a>
  (replica selection and endpoint eligibility)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/">Engine Compatibility</a>
  (supported versions and transports)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode-benchmark/">Prefill and Decode Benchmark</a>
  (equal-GPU comparison against aggregated serving)</li></ul>

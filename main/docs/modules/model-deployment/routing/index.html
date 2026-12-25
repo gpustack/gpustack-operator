@@ -768,8 +768,26 @@
   
   
 
+  
+  
+
+  
+  
 
 
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
   
 
   
@@ -901,6 +919,27 @@
               
                 
                   <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Disaggregated Tokenization" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/" >Disaggregated Tokenization</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Disaggregated Tokenization Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/" >Benchmark</a>
                 
               
             </div>
@@ -1574,9 +1613,14 @@ unhealthy <em>Tokenize</em> replica still holds <code>RoleKindsReady</code> down
 <h3 id="ports-and-status">Ports and status</h3>
 <p>A <em>Tokenize</em> role may declare its own TCP port; it is exempt from the shared serving-port equality
 check the other routed roles follow. Managed routers still require plaintext HTTP on every routed
-role, <em>Tokenize</em> included. Its per-role <code>Service</code> is <code>&lt;deployment&gt;-&lt;role&gt;</code>, and its readiness,
-KV-event discovery and bounded retirement windows behave as on <em>Encode</em>
-(<a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/#tokenize-role">Tokenize role</a>
+role, <em>Tokenize</em> included.</p>
+<p>Its per-role <code>Service</code> is <code>&lt;deployment&gt;-&lt;role&gt;</code>
+(<a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/#placement-and-services">Placement and services</a>
+), and <em>Tokenize</em>
+is excluded from KV-event publishing (<a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/#request-flow">Request flow</a>
+).
+Its readiness and bounded retirement window behave as on <em>Encode</em>
+(<a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/#status-and-scaling">Status and scaling</a>
 ).</p>
 <h2 id="default-routing-policies">Default routing policies</h2>
 <p><code>vllm-router</code> and <code>sglang-gateway</code> default to <code>cache_aware</code> (logging
@@ -1900,7 +1944,8 @@ after scale-down, retired workers remain in <code>smg_worker_health</code> with 
       <h2>See also</h2>
       <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/">Prefill and Decode</a>
  (<em><code>spec.router</code></em> pairing and refused flags)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/">Encode, Prefill and Decode</a>
- (<em>EPD</em> disaggregation and connectors)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/">Model Deployment Configuration</a>
+ (<em>EPD</em> disaggregation and connectors)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+ (CPU-only <em>Tokenize</em> role configuration and operations)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/">Model Deployment Configuration</a>
  (readiness probes and rollout behavior)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/runtime-control/">Online Runtime Control</a>
  (router hash decoupling and role pause)</li></ul>
     </section><section class="next-page">

@@ -768,8 +768,26 @@
   
   
 
+  
+  
+
+  
+  
 
 
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
   
 
   
@@ -901,6 +919,27 @@
               
                 
                   <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Disaggregated Tokenization" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/" >Disaggregated Tokenization</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Disaggregated Tokenization Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/" >Benchmark</a>
                 
               
             </div>
@@ -1267,6 +1306,13 @@ aggregated group.</li>
 <a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/">Encode, Prefill and Decode Benchmark</a>
  compares
 <em>encode/prefill/decode (EPD)</em> against <em>PD</em> and aggregated serving.</li>
+<li><a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+ offloads prompt tokenization to CPU
+<code>Pod</code>s across <em>tokenize/server (TS)</em>, <em>tokenize/prefill/decode (TPD)</em> and
+<em>tokenize/encode/prefill/decode (TEPD)</em>;
+<a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/">Disaggregated Tokenization Benchmark</a>
+ compares equal
+3-GPU <em>EPD</em> and <em>TEPD</em> serving.</li>
 <li>Follow <a href="/gpustack-operator/main/docs/walkthroughs/model-deployment/prefill-decode/">Prefill and Decode Walkthrough</a>
 ,
 <a href="/gpustack-operator/main/docs/walkthroughs/model-deployment/encode-prefill-decode/">Encode, Prefill and Decode Walkthrough</a>

@@ -768,8 +768,26 @@
   
   
 
+  
+  
+
+  
+  
 
 
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
   
 
   
@@ -901,6 +919,27 @@
               
                 
                   <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Disaggregated Tokenization" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/" >Disaggregated Tokenization</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Disaggregated Tokenization Benchmark" href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization-benchmark/" >Benchmark</a>
                 
               
             </div>
@@ -1231,9 +1270,9 @@ three roles: multimodal requests traverse <em>Encode</em> → <em>Prefill</em> �
 cache and loads no language weights), while text-only requests skip <em>Encode</em>. See
 <a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/">Model Deployment Configuration</a>
  for base role fields and admission rules.</p>
-<p>Adding the CPU-only <em>Tokenize</em> role extends the shape to <em>tokenize/encode/prefill/decode (TEPD)</em>
-(<a href="#tokenize-role">Tokenize role</a>
-).</p>
+<p>Adding a CPU-only <em>Tokenize</em> role extends <em>EPD</em> to <em>tokenize/encode/prefill/decode (TEPD)</em>; see
+<a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+.</p>
 <p><span class="diagram-scroll"><img src="/gpustack-operator/main/docs/assets/diagrams/model-deployment-epd.svg" alt="Multimodal and text-only request flows" decoding="async"></span></p>
 <!--
 flowchart LR
@@ -1245,8 +1284,6 @@ flowchart LR
 <h2 id="contents">Contents</h2>
 <ul>
 <li><a href="#configuration">Configuration</a>
-</li>
-<li><a href="#tokenize-role">Tokenize role</a>
 </li>
 <li><a href="#supported-serving-configurations">Supported serving configurations</a>
 </li>
@@ -1318,96 +1355,6 @@ their <code>AcceleratorType</code>; mixed or unknown platforms are refused.</li>
 <a href="#supported-serving-configurations">Supported serving configurations</a>
 ; admission does not read image tags.</li>
 </ul>
-<h2 id="tokenize-role">Tokenize role</h2>
-<p>A <em>Tokenize</em> role runs the engine&rsquo;s GPU-less render server on CPU <code>Pod</code>s and adds disaggregated
-tokenization to any served shape: <em>TEPD</em> beside <em>Encode</em>, <em>TPD</em> beside a <em>prefill/decode (PD)</em>
-pair, and <em>TS</em> beside a <em>Server</em> role. Admission allows one <em>Tokenize</em> role per deployment, always
-beside a serving shape and always with a router; see
-<a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/#tokenize-role">Tokenize role</a>
- for the full role contract.</p>
-<h3 id="tepd-configuration">TEPD configuration</h3>
-<div class="code-block">
-  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
-  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">worker.gpustack.ai/v1</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">ModelDeployment</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">qwen-vl-tepd</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">team-a</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">model</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">Qwen/Qwen3-VL-8B-Instruct</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">engine</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">vLLM </span><span class="w"> </span><span class="c"># enum: vLLM, SGLang</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack/runner:cuda13.0-vllm0.34.0 </span><span class="w"> </span><span class="c"># must meet the Encode matrix version floor</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">router</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">llm-d-router </span><span class="w"> </span><span class="c"># required: its token producer calls the Tokenize Service</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">roles</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">tokenize</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Tokenize </span><span class="w"> </span><span class="c"># CPU-only render server; at most one per deployment</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">replicas</span><span class="p">:</span><span class="w"> </span><span class="m">2</span><span class="w">  </span><span class="c"># scales on CPU, independent of the GPU roles</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="c"># Optional CPU image override. A non-runner image needs an explicit engineVersion</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="c"># on the serving roles&#39; (major, minor, patch) release line.</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="c"># image: vllm/vllm-openai-cpu:v0.34.0</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="c"># engineVersion: &#34;0.34.0&#34;</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;4&#34;</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">ram</span><span class="p">:</span><span class="w"> </span><span class="l">8Gi</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">encode</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Encode</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">replicas</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">acceleratorType</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack--nvidia-h100-80gb-hbm3-linux-amd64</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span><span class="w">  </span><span class="c"># defaults to 1 on an accelerated AcceleratorType</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">prefill</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Prefill</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">replicas</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">acceleratorType</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack--nvidia-h100-80gb-hbm3-linux-amd64</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">decode</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Decode</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">replicas</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">acceleratorType</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack--nvidia-h100-80gb-hbm3-linux-amd64</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span></span></span></code></pre></div>
-</div>
-<p>The GPU roles keep every rule in <a href="#configuration">Configuration</a>
- and
-<a href="#supported-serving-configurations">Supported serving configurations</a>
-. On vLLM the operator runs
-<code>vllm launch render &lt;model&gt;</code> in the <em>Tokenize</em> <code>Pod</code>s: it loads tokenizer and config files without
-model weights, serves <code>/v1/*/render</code> with <code>/health</code> probes, and renders no KV-transfer, KV-events,
-encoder-cache or engine-sentinel configuration, so GPU roles need no <code>--enable-scale-out</code>.</p>
-<p><code>SGLang</code> ships no managed render server, so its <em>Tokenize</em> role must take over with
-<em><code>roles[].command</code></em>; a take-over <em>Tokenize</em> role is also allowed on vLLM.</p>
-<h3 id="request-flow">Request flow</h3>
-<p>Under <code>llm-d-router</code> + vLLM, the router wires its <code>token-producer</code> (<code>vllm.url</code>) to the <em>Tokenize</em>
-<code>Service</code> (<code>&lt;deployment&gt;-&lt;role&gt;</code>):</p>
-<ul>
-<li>The producer calls <code>/v1/*/render</code> and reads <code>token_ids</code> plus the multimodal features
-(<code>mm_hashes</code>, <code>mm_placeholders</code>).</li>
-<li>On single-<code>Pod</code> DP <em>TEPD</em>, <em>Prefill</em> publishes KV events, so the router scores replicas with
-<code>precise-prefix-cache-producer</code> and the deployment reports <code>KVEventsPublishing=True</code>
-(<code>Publishing</code>). Multi-<code>Pod</code> DP keeps <code>approx-prefix-cache-producer</code>.</li>
-<li>Text-only prompts forward the rendered IDs: <code>forward-prompt-token-ids</code> in <code>epp.yaml</code>
-(<code>trustCallerTokenIDs: false</code>) and <code>--forward-prompt-token-ids</code> on the decode sidecar, so GPU
-workers skip re-tokenization.</li>
-<li>Multimodal prompts skip token-ID injection and traverse <em>Encode</em> → <em>Prefill</em> → <em>Decode</em> as in
-<em>EPD</em>.</li>
-</ul>
-<p>Two upstream limits hold: <code>llm-d-router</code> still invokes <em>Encode</em> on every multimodal request, even
-when a warm KV prefix already covers the image, and <code>@</code> in <em><code>spec.model.name</code></em> is refused on
-single-<code>Pod</code> DP <em>TEPD</em>, because KV event topics (<code>kv@pod@&lt;model&gt;</code>) split on <code>@</code>.</p>
-<h3 id="placement-and-status">Placement and status</h3>
-<p><em>Tokenize</em> <code>Pod</code>s schedule through kube-scheduler alone, with no Kueue <code>Pod</code> group, and carry soft
-hostname preferences toward their router
-(<a href="#role-placement-preferences">Role placement preferences</a>
-).</p>
-<p><em><code>status.roleSummary</code></em> orders <em>Tokenize</em> first: <code>1R2T1E1P1D</code> reads one ready router replica, two
-<em>Tokenize</em> replicas and one of each GPU role. <em>Tokenize</em> counts in <code>RoleKindsReady</code>, and its
-scale-down follows the same bounded withdrawal, drain and settle window as <em>Encode</em>
-(<a href="#replica-drain-and-retirement">Replica drain and retirement</a>
-).</p>
 <h2 id="supported-serving-configurations">Supported serving configurations</h2>
 <p>Admission accepts only these combinations:</p>
 <table>
@@ -1636,21 +1583,10 @@ across nodes:</p>
 					<td><em>Encode</em></td>
 					<td style="text-align: right">50</td>
 			</tr>
-			<tr>
-					<td><em>Tokenize</em></td>
-					<td>Router</td>
-					<td style="text-align: right">50</td>
-			</tr>
-			<tr>
-					<td>Router</td>
-					<td><em>Tokenize</em></td>
-					<td style="text-align: right">50</td>
-			</tr>
 	</tbody>
 </table>
 <p><em>Prefill</em> and <em>Decode</em> exchange KV cache on every request and get higher weight than <em>Encode</em> →
-<em>Prefill</em> embeddings. A <em>Tokenize</em> role never dials <em>Prefill</em>, so both of its terms target the
-deployment&rsquo;s router <code>Deployment</code>, and they render even without <em>Encode</em>.</p>
+<em>Prefill</em> embeddings.</p>
 <h3 id="request-routing-across-roles">Request routing across roles</h3>
 <p>Send client traffic to <em><code>status.endpoint</code></em>. <em>Encode</em> <code>Pod</code>s are excluded from the deployment
 <code>Service</code>, <em><code>status.endpoint</code></em> and KV-event discovery:</p>
@@ -1660,10 +1596,7 @@ transfer.</li>
 <li><strong><code>vllm-router</code> + vLLM</strong>: Drives <em>Encode</em>, <em>Prefill</em> and <em>Decode</em> directly via <code>--epd-config</code>.</li>
 <li><strong>SGLang</strong>: <em>Prefill</em> calls <em>Encode</em> directly; the router adds no <em>Encode</em> stage.</li>
 </ul>
-<p><em>Tokenize</em> <code>Pod</code>s share the exclusions and serve only the router&rsquo;s render calls
-(<a href="/gpustack-operator/main/docs/modules/model-deployment/routing/#tokenizer-routing">Tokenizer routing</a>
-). See
-<a href="/gpustack-operator/main/docs/modules/model-deployment/routing/#encode-stage-routing">Encode stage routing</a>
+<p>See <a href="/gpustack-operator/main/docs/modules/model-deployment/routing/#encode-stage-routing">Encode stage routing</a>
  for full router behavior.</p>
 <h3 id="replica-drain-and-retirement">Replica drain and retirement</h3>
 <p><em>Encode</em> exports no in-flight request gauges, so retirement uses a fixed window: <code>30 s</code> withdrawal,
@@ -1684,15 +1617,16 @@ vision encoding and cut long-prompt <em>ITL</em> tails. See
       <h2>See also</h2>
       <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/">Model Deployment Configuration</a>
  (base fields and admission rules)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/">Prefill and Decode</a>
- (pairing <em>prefill</em> and <em>decode</em> roles)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/">Encode, Prefill and Decode Benchmark</a>
+ (pairing <em>prefill</em> and <em>decode</em> roles)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+ (CPU-only <em>Tokenize</em> role for <em>TEPD</em>, <em>TPD</em> and <em>TS</em>)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode-benchmark/">Encode, Prefill and Decode Benchmark</a>
  (measured latency and throughput)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/">Engine Compatibility</a>
  (supported version floors)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/routing/">Model Deployment Routing</a>
  (router selection and endpoint eligibility)</li><li><a href="/gpustack-operator/main/docs/walkthroughs/model-deployment/encode-prefill-decode/">EPD Walkthrough</a>
  (deployment and multimodal checks)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>
-        <div><a href="/gpustack-operator/main/docs/modules/model-deployment/routing/">Model Deployment Routing</a>
- — choose a routing policy and inspect candidate endpoints.</div>
+        <div><a href="/gpustack-operator/main/docs/modules/model-deployment/disaggregated-tokenization/">Disaggregated Tokenization</a>
+ — offload prompt tokenization across <em>TS</em>, <em>TPD</em> and <em>TEPD</em>.</div>
       </section></nav>
 
       </article>
@@ -1706,13 +1640,6 @@ vision encoding and cut long-prompt <em>ITL</em> tails. See
     <li><a href="#configuration">Configuration</a>
       <ul>
         <li><a href="#admission-constraints">Admission constraints</a></li>
-      </ul>
-    </li>
-    <li><a href="#tokenize-role">Tokenize role</a>
-      <ul>
-        <li><a href="#tepd-configuration">TEPD configuration</a></li>
-        <li><a href="#request-flow">Request flow</a></li>
-        <li><a href="#placement-and-status">Placement and status</a></li>
       </ul>
     </li>
     <li><a href="#supported-serving-configurations">Supported serving configurations</a>
