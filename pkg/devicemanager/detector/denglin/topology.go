@@ -96,6 +96,9 @@ func (in *denglin) detectAcceleratorTopology(noPciCheck bool, sysfsRoot string) 
 			continue
 		}
 		pciBusID := pciInfo.GetBusId()
+		if canon, ok := device.NormalizePCIBDF(pciBusID); ok {
+			pciBusID = canon
+		}
 
 		memInfo, ret := dev.GetMemoryInfo()
 		if !ret.IsSuccess() {
