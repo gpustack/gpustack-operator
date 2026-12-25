@@ -70,7 +70,7 @@ image floors:
 |---|---|---|
 | Managed routers (`llm-d-router`, `vllm-router`, `sgl-router`) | `gpustack/llm-router >= v0.6.1` | Required for `llm-d-router` [Fault resilience](routing.md#fault-resilience); earlier `v0.6.0` images crash-loop on `epp.yaml`. |
 | `llm-d-router` *Decode* sidecar | `gpustack/mirrored-llm-d-router-disagg-sidecar >= v1.0.0` | Standing `v0.11.0` *Decode* `Pod`s stay compatible on basic *PD*/*EPD* and adopt `v1.1.0` on next trigger. |
-| `llm-d-router` serving a *Tokenize* role | `gpustack/llm-router` rebuilt with the observer patch (`> v0.6.4`) | Requires an `llm-d-router` `v1.1.0` image carrying `"forward-prompt-token-ids"` in `observer.SupportedPlugins`; the current default `v0.6.4` predates that patch and rejects `/observer/endpoints` on *Tokenize* profiles, so set *`spec.router.image`* until a patched release becomes the default. |
+| `llm-d-router` serving a *Tokenize* role | `gpustack/llm-router >= v0.6.5` | Bundles llm-d-router `v1.1.0` with `"forward-prompt-token-ids"` in `observer.SupportedPlugins`; earlier `v0.6.4` predates that patch and rejects `/observer/endpoints` on *Tokenize* profiles. |
 | `llm-d-router` *Decode* sidecar forwarding token IDs | `gpustack/mirrored-llm-d-router-disagg-sidecar >= v1.1.0` | Adds `--forward-prompt-token-ids`; the bundled `v1.1.0` sidecar already carries it. |
 
 ## Engine version resolution
