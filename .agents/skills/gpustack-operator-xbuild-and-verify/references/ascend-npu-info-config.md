@@ -25,7 +25,8 @@ vcann-rt README prescribes and guarantees global uniqueness.
 
 ## Verifying it loaded
 
-Run any process with libvruntime.so preloaded (e.g. `enpu-monitor`) at `ENPU_LOG_LEVEL=3`;
-each field logs `Success to load config: <key>, value: <v>` and then
-`Successfully to initialize vnpu device.` (full stack adds `Successfully to initialize all module.`
-once a real ACL `rtSetDevice` hook fires).
+Run `enpu-monitor --diagnose` (or any process with `libvruntime.so` preloaded) at
+`ENPU_LOG_LEVEL=3` (since ubs-virt `6815d64e`, plain `enpu-monitor` silences init/config
+logs unless `--diagnose` is passed); each field logs `Success to load config: <key>, value: <v>`
+and then `Successfully to initialize vnpu device.` (full stack adds
+`Successfully to initialize all module.` once a real ACL `rtSetDevice` hook fires).

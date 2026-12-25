@@ -21,8 +21,8 @@ ARG UBUNTU_IMAGE="ubuntu:24.04@sha256:c4a8d5503dfb2a3eb8ab5f807da5bc69a85730fb49
 
 # Logical-slicing preload-library sources, cloned inline per build stage at a pinned
 # commit (no git submodule). Bump the commit to update; the ARG busts the build cache.
-ARG LIB_UBS_VIRT_ENPU_COMMIT="8d66c6a63f6319d7581638d8dadb39c59faa749e"
-ARG LIB_HAMI_CORE_COMMIT="4314e0a7750eb53dbe865c86abe88b59143390cc"
+ARG LIB_UBS_VIRT_ENPU_COMMIT="6815d64e407c740307d9ab9ea25a211d2c1722a0"
+ARG LIB_HAMI_CORE_COMMIT="5e4d6a6e7620743b7033a191506a5448d3d1e176"
 
 # Intel Level Zero user-space runtime libraries bundled on amd64 for discrete XPU detection.
 ARG INTEL_COMPUTE_RUNTIME_VERSION="26.40.40196.8"
@@ -251,8 +251,9 @@ EOF
 # Build the vcann-rt runtime (libvruntime.so + enpu-monitor) once per CANN/family
 # target against the matching quay.io/ascend/cann base image. Each stage installs
 # its products under /out/{lib,tools}; the final image copies them into
-# ${GPUSTACK_LIB_DIR}/ascend/cann-<major>-<family>. dcmi is stubbed at link time
-# (see build-libvnpu.sh) since the driver is host-injected at runtime.
+# ${GPUSTACK_LIB_DIR}/ascend/cann-<major>-<family>. libdcmi.so is loaded via
+# runtime dlopen (no link-time stub), while build-libvnpu.sh passes CANN's
+# securec.h and libc_sec.so to CMake so artifacts stay compatible with CANN images.
 # =============================================================================
 FROM quay.io/ascend/cann:8.5.0-910b-ubuntu22.04-py3.11 AS xbuild-ascend-cann-8-910b
 ARG LIB_UBS_VIRT_ENPU_COMMIT

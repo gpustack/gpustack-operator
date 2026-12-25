@@ -18,7 +18,8 @@
 # correct quota bytes; baseline run reached > MEM. Embeds the validated memquota.py.
 #
 # Env: XB_WORKLOAD_IMAGE (default XB_IMAGE), XB_STAGE (/opt/enpu/vcann-rt),
-#      XB_NPU (0), XB_CHIP (0), XB_MEM (1024 MB).
+#      XB_NPU (0), XB_CHIP (0), XB_MEM (1024 MB),
+#      XB_ALLOC_SLEEP_S (1.2s — per-chunk delay on the injected run for driver 26.2+ DCMI refresh).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=../scripts/lib.sh
@@ -34,16 +35,21 @@ echo "# ASCEND-CASE 3 — memory-quota=${MEM}MB enforcement (image ${IMG}) on $(
 
 out="$(xsh \
   IMG="${IMG}" STAGE="${XB_STAGE:-/opt/enpu/vcann-rt}" \
-  NPU="${XB_NPU:-0}" CHIP="${XB_CHIP:-0}" MEM="${MEM}" <<'PAYLOAD'
+  NPU="${XB_NPU:-0}" CHIP="${XB_CHIP:-0}" MEM="${MEM}" \
+  ALLOC_SLEEP_S="${XB_ALLOC_SLEEP_S:-1.2}" <<'PAYLOAD'
 set -u
 row(){ printf '%s | %s | %s\n' "$1" "$2" "$3"; }
 fails=0
 T="${STAGE}/test"; mkdir -p "${T}"
 
-# validated HBM allocation probe (256MB chunks; frees on exit)
+# validated HBM allocation probe (256MB chunks; frees on exit).
+# Driver 26.2+ refreshes dcmi_get_device_resource_info on a ~1s cadence, so the injected
+# run paces allocations via XB_ALLOC_SLEEP_S (default 1.2s) instead of outrunning DCMI;
+# the baseline run keeps 0s so 60 chunks finish quickly.
 cat > "${T}/memquota.py" <<'PY'
-import acl, time
+import acl, os, time
 HUGE=0
+SLEEP_S=float(os.environ.get("XB_ALLOC_SLEEP_S", "0"))
 def ck(r,m):
     if r!=0: print("ERR",m,r); raise SystemExit(1)
 ck(acl.init(),"init"); ck(acl.rt.set_device(0),"setdev")
@@ -54,6 +60,8 @@ for i in range(60):
     if r!=0:
         print("FAILED at total=%dMB ret=%d" % (total//1024//1024, r)); break
     ptrs.append(p); total+=CHUNK
+    if SLEEP_S > 0:
+        time.sleep(SLEEP_S)
 else:
     print("reached %dMB without limit" % (total//1024//1024))
 print("STOP total=%dMB" % (total//1024//1024))
@@ -78,7 +86,7 @@ base="$(docker run --rm --runtime=ascend -e ASCEND_VISIBLE_DEVICES="${NPU}" \
 nbase="$(echo "${base}" | awk -F= '/STOP total=/{gsub(/MB/,"",$2);print $2}')"
 
 # B) injected — memory-quota=MEM
-inj="$(docker run --rm --runtime=ascend -e ASCEND_VISIBLE_DEVICES="${NPU}" -e ENPU_LOG_LEVEL=3 -e ENPU_DSMI_HOOK=1 \
+inj="$(docker run --rm --runtime=ascend -e ASCEND_VISIBLE_DEVICES="${NPU}" -e ENPU_LOG_LEVEL=3 -e ENPU_DSMI_HOOK=1 -e XB_ALLOC_SLEEP_S="${ALLOC_SLEEP_S:-1.2}" \
   ${base_dir} -v "${T}/memquota.py:/memquota.py:ro" "${IMG}" python3 /memquota.py 2>&1)"
 ninj="$(echo "${inj}" | awk -F= '/STOP total=/{gsub(/MB/,"",$2);print $2}')"
 

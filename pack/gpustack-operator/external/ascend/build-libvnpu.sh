@@ -50,35 +50,63 @@ for p in "${patches[@]}"; do
     patch -p1 --batch --forward <"${p}"
 done
 
-# vcann-rt links -ldcmi, but dcmi belongs to the host Ascend driver (HDK), which is
-# absent from the CANN toolkit image and only injected into the workload at runtime.
-# The dcmi entry points are declared weak in dcmi_wrapper.c, so we satisfy the link
-# with a stub libdcmi.so (compiled from the in-tree test stub); --as-needed drops it
-# from NEEDED and the real driver libdcmi binds at runtime by SONAME. The stub is
-# never shipped.
-fake_driver="/opt/enpu-fakedriver"
-mkdir -p "${fake_driver}/driver/include" "${fake_driver}/driver/lib64/driver"
-cp test/stub/dcmi_interface_api.h "${fake_driver}/driver/include/"
-gcc -shared -fPIC -I"${fake_driver}/driver/include" -Wl,-soname,libdcmi.so \
-    test/stub/dcmi_stub.c -o "${fake_driver}/driver/lib64/driver/libdcmi.so"
-export ENPU_ASCEND_DRIVER_PATH="${fake_driver}"
+# Upstream securec.cmake (since ubs-virt 3df4f28) searches default system paths for
+# libboundscheck.so, which Ubuntu CANN build and workload images do not ship. Resolve
+# CANN's own securec.h and libc_sec.so as a matched pair from a single prefix so the
+# built artifacts keep NEEDED libc_sec.so and avoid picking device/devlib/stub copies.
+c_sec_include=""
+c_sec_library=""
+for prefix in \
+    "${ASCEND_HOME_PATH}" \
+    "${ASCEND_HOME_PATH}/runtime" \
+    "/usr"; do
+    [ -f "${prefix}/include/securec.h" ] || continue
+    for lib in \
+        "${prefix}/lib64/libc_sec.so" \
+        "${prefix}"/lib/*/libc_sec.so; do
+        if [ -f "${lib}" ]; then
+            c_sec_include="${prefix}/include"
+            c_sec_library="${lib}"
+            break 2
+        fi
+    done
+done
+if [ -z "${c_sec_library}" ] && [ -d "${ASCEND_HOME_PATH}" ]; then
+    # Fallback for alternative CANN layouts: locate host libc_sec.so (excluding
+    # device/devlib/stub trees) and require its sibling ../include/securec.h.
+    while IFS= read -r lib; do
+        prefix="$(dirname "$(dirname "${lib}")")"
+        if [ -f "${prefix}/include/securec.h" ]; then
+            c_sec_include="${prefix}/include"
+            c_sec_library="${lib}"
+            break
+        fi
+    done < <(find -L "${ASCEND_HOME_PATH}" -maxdepth 4 \
+        -name 'libc_sec.so' \
+        ! -path '*/devlib/*' ! -path '*/device/*' ! -path '*/stub*' \
+        -print 2>/dev/null | sort)
+fi
+if [ -z "${c_sec_include}" ] || [ -z "${c_sec_library}" ]; then
+    echo "[ERROR] matched securec.h and libc_sec.so pair not found under ${ASCEND_HOME_PATH} or /usr (include + lib64/lib/*)." >&2
+    exit 1
+fi
 
-# enpu-monitor is an executable, so by default ld must fully resolve every symbol —
-# including the driver/toolkit symbols that ascendcl pulls in transitively through the
-# vendor shared objects: the HAL entry points (drv*/hal*) declared in libascend_hal.so
-# and ErrorManager::* declared in liberror_manager.so. In a toolkit-only image (no host
-# HDK driver) these transitive cross-references between the vendor .so files cannot all
-# be resolved at link time — they bind at runtime, where the real driver and the full
-# toolkit are present. Allow undefined symbols that originate from shared libraries so
-# the executable links against the SDK as shipped; enpu-monitor's own direct deps (dcmi
-# stub, c_sec, ascendcl) are still resolved strictly. This is arch-agnostic — it fixes
-# both amd64 and arm64 without arch-specific HAL-stub probing (CMake seeds
-# CMAKE_EXE_LINKER_FLAGS from LDFLAGS on first configure).
+# Upstream vcann-rt (since ubs-virt 3df4f28) dropped -ldcmi and CANN toolkit link
+# dependencies and loads libdcmi.so via dlopen at runtime (../common/src/enpu_dcmi.c).
+# Invoke cmake directly rather than make_build.sh so the C_SEC_BOUNDSCHECK_* cache
+# variables bind libc_sec.so instead of searching for libboundscheck.so. At commit
+# 6815d64e, upstream make_build.sh runs bare `cmake ..` + `make -j $(nproc)` with no
+# extra flags; CMakeLists.txt sets -O2 and hardening options via SECURE_COMPILE_OPTIONS.
 export LDFLAGS="-Wl,--allow-shlib-undefined ${LDFLAGS:-}"
 
-bash make_build.sh
+mkdir -p "${work}/build"
+cd "${work}/build"
+cmake .. \
+    -DC_SEC_BOUNDSCHECK_INCLUDE="${c_sec_include}" \
+    -DC_SEC_BOUNDSCHECK_LIBRARY="${c_sec_library}"
+make -j "$(nproc)"
 
 mkdir -p "${out}/lib" "${out}/tools"
-install -m 0644 build/libvruntime.so "${out}/lib/libvruntime.so"
-install -m 0755 build/enpu-monitor "${out}/tools/enpu-monitor"
+install -m 0644 "${work}/build/libvruntime.so" "${out}/lib/libvruntime.so"
+install -m 0755 "${work}/build/enpu-monitor" "${out}/tools/enpu-monitor"
 ls -la "${out}/lib/libvruntime.so" "${out}/tools/enpu-monitor"

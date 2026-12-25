@@ -11,10 +11,12 @@ plus the NVML library (`libnvidia-ml.so`). It is preloaded via `/etc/ld.so.prelo
 process in the container — including `nvidia-smi`, whose NVML calls it rewrites.
 
 Unlike Ascend's `enpu-monitor`+`libvruntime.so` pair, HAMi-core ships a **single** `libvgpu.so`. Its
-`NEEDED` are hard (not weak): `libcuda.so.1`, `libnvidia-ml.so.1`, `libc.so.6`. Those two NVIDIA libs are
-injected by the **NVIDIA container runtime** at `docker run` time (not present in the build image), so the
-build stage links fine and the lib only resolves them inside a GPU container. There is **no** libdcmi-style
-weak-symbol preload requirement (contrast `ascend-ld-preload-and-libdcmi.md`).
+load-time `NEEDED` deps are `libnvidia-ml.so.1` (pinned with `--no-as-needed`), `libdl.so.2`,
+`libpthread.so.0`, and `libc.so.6`. `libnvidia-ml.so.1` is injected by the **NVIDIA container runtime**
+at `docker run` time (not present in the build image), so the build stage links against the stub and
+the lib resolves it inside a GPU container. Since HAMi-core `0e1f382b` (PR #548), `libcuda.so.1` is
+deliberately **not** in `NEEDED` so graphics-only containers without CUDA can still start; HAMi-core
+opens `libcuda.so.1` via `dlopen` at runtime. There is **no** libdcmi-style preload requirement.
 
 ## The injection contract (what the allocator emits)
 `pkg/devicemanager/allocator/nvidia/deviceplugin.go: getSlicedContainerAllocateResponse` renders, for a

@@ -52,10 +52,13 @@ Concrete failure modes hit while building this skill, with fixes.
   do) — any long-lived container can wedge this way.
 
 ## Runtime (in-container)
-- **`enpu-monitor` exits 139 (SIGSEGV) after "Successfully to initialize vnpu device"** — libdcmi
-  not loaded ⇒ weak `dcmi_*` symbols are NULL. Add the libdcmi paths to `ld.so.preload` before
-  libvruntime.so (see `ascend-ld-preload-and-libdcmi.md`). Quick check:
-  `LD_PRELOAD=/usr/local/dcmi/libdcmi.so enpu-monitor`.
+- **`enpu-monitor` cannot load `libdcmi.so` (or exits 139 / SIGSEGV on pre-`3df4f28` builds)** —
+  on ubs-virt `>= 3df4f28`, `enpu_dcmi.c` loads `libdcmi.so` via `dlopen("libdcmi.so")` and logs an
+  error if `/usr/local/dcmi` or `/usr/local/Ascend/driver/lib64/driver` is not on `LD_LIBRARY_PATH`
+  or preloaded; on older pre-`3df4f28` builds, missing `libdcmi.so` left weak `dcmi_*` symbols NULL
+  and caused SIGSEGV. Keep the `libdcmi.so` paths in `ld.so.preload` before `libvruntime.so` (see
+  `ascend-ld-preload-and-libdcmi.md`). Quick check:
+  `LD_PRELOAD=/usr/local/dcmi/libdcmi.so enpu-monitor --diagnose`.
 - **`libc_sec.so` / `libboundscheck.so: cannot open shared object file`** — the workload image
   lacks the securec library. Use a CANN-based workload image (the built `vcann-build:*` image is
   exactly CANN-base + artifacts and works as the test image).

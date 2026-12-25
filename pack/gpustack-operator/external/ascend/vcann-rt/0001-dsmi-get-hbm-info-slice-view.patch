@@ -48,17 +48,16 @@ upstream's own writes to it are.
 This hook's own fprintf diagnostics are direct rather than routed through log_print, so
 they are unaffected and still reach the operator.
 
-AGAINST: ubs-virt bac3d461c9312acfaa388bed89e9ed2a61971d1a (the pin in
+AGAINST: ubs-virt 6815d64e407c740307d9ab9ea25a211d2c1722a0 (the pin in
 pack/gpustack-operator/Dockerfile), subdir ubs-virt-enpu/vcann-rt. Applied by
 external/ascend/build-libvnpu.sh with `patch -p1` in its work copy of that subdir.
-The hunks apply byte-clean to that pin; only this reference moved.
 
-REFRESHED from 476bb968d477a4eab7719197af212c6c3470ff0b for that pin, whose 310P dcmi
-adapter replaced `soc_version`'s `SOC_VERSION_NOT_ASCEND_950` with `SOC_VERSION_ASCEND_910`
-plus `SOC_VERSION_ASCEND_310`. This hook takes the 910 name and does not discriminate,
-because `register_callback()` gives 910 and 310 the same
-`get_device_resource_info_callback` and that is the only callback used here. Compiling the
-old patch against the new pin produced that one error and no other.
+REFRESHED from 8d66c6a63f6319d7581638d8dadb39c59faa749e for 6815d64e407c740307d9ab9ea25a211d2c1722a0:
+upstream 3df4f28 (!323) removed `-ldcmi` and weak `dcmi_*` declarations from vcann-rt in
+favor of runtime `dlopen("libdcmi.so")` via `enpu_dcmi_get_api()`. The CMakeLists.txt
+context is refreshed to apply at `--fuzz=0`, and `dsmi_hook.c` now probes
+`enpu_dcmi_get_api(NULL)->dcmi_get_card_id_device_id_from_phyid` instead of declaring a
+weak undefined `dcmi_*` symbol.
 
 LINE ENDINGS: upstream's CMakeLists.txt is CRLF, so this file's CMakeLists hunk carries
 CRLF context and must stay byte-exact - .gitattributes pins `-text` on it, because the
@@ -71,11 +70,11 @@ vcann-rt subdir and keep this header on top. Upstream would be the better home f
 (see the spec's Open Question 1), which would let this file be dropped.
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 8b3886e..7aa4150 100644
+index ad7778b..d8ac291 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -49,7 +49,9 @@ set(LINK_DIRS
- set(LINK_LIBS dcmi)
+@@ -36,7 +36,9 @@ set(LINK_LIBS pthread dl rt)
+ set(RUNTIME_ABI_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime_abi")
  
  message(STATUS "CMakeList build start")
 -add_library(vruntime SHARED src/ascend/hook.c ${SRC_LIST})
@@ -87,10 +86,10 @@ index 8b3886e..7aa4150 100644
      COMMAND chmod 400 $<TARGET_FILE:vruntime>
 diff --git a/src/dsmi/dsmi_hook.c b/src/dsmi/dsmi_hook.c
 new file mode 100644
-index 0000000..7521bd4
+index 0000000..138544a
 --- /dev/null
 +++ b/src/dsmi/dsmi_hook.c
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,211 @@
 +/*
 + * Copyright (c) GPUStack contributors. 2026.
 + * A vendored addition to ubs-virt-enpu/vcann-rt, licensed under Mulan PSL v2 like the
@@ -136,8 +135,8 @@ index 0000000..7521bd4
 +
 +/*
 + * From driver/include/dsmi_common_interface.h, declared here rather than included:
-+ * the build image carries no host HDK (build-libvnpu.sh stubs libdcmi from
-+ * test/stub), so no dsmi header exists at compile time. Sizes are in KB.
++ * the build image carries no host HDK, so no dsmi header exists at compile time.
++ * Sizes are in KB.
 + */
 +struct dsmi_hbm_info_stru {
 +    unsigned long long memory_size;
@@ -156,14 +155,6 @@ index 0000000..7521bd4
 + * queries logic id 0. dcmi, and therefore npu_info.config's physical-npu-id, stays
 + * physical, so the two only line up on card 0 — hence this mapping (measured). */
 +typedef int (*dsmi_get_phyid_from_logicid_fn)(unsigned int logicid, unsigned int *phyid);
-+
-+/*
-+ * Which dcmi family the driver ships. enpu_soc_init() answers that with
-+ * rtGetSocVersion, but npu-smi has no libruntime.so to ask, so probe the weak symbol
-+ * instead: an Ascend950 driver ships the dcmiv2_* entry points, the others dcmi_*.
-+ */
-+extern int dcmi_get_card_id_device_id_from_phyid(int *card_id, int *device_id, unsigned int device_phy_id)
-+    __attribute__((weak));
 +
 +static pthread_once_t g_hook_once = PTHREAD_ONCE_INIT;
 +static dsmi_get_hbm_info_fn g_real_hbm_info = NULL;
@@ -241,8 +232,14 @@ index 0000000..7521bd4
 +    g_quota_known = true;
 +
 +    /* Only the 950 branch matters here: register_callback() routes 910 and 310 to one
-+     * get_device_resource_info_callback, and that is the sole callback this hook uses. */
-+    soc = (dcmi_get_card_id_device_id_from_phyid != NULL) ? SOC_VERSION_ASCEND_910 : SOC_VERSION_ASCEND_950;
++     * get_device_resource_info_callback, and that is the sole callback this hook uses.
++     * Probe the dlopen'd DCMI table rather than calling enpu_soc_init() (npu-smi has no
++     * libruntime.so): an Ascend950 driver ships dcmiv2_* only, others ship dcmi_*. */
++    const enpu_dcmi_api_t *dcmi_api = enpu_dcmi_get_api(NULL);
++    if (dcmi_api == NULL) {
++        goto restore;
++    }
++    soc = (dcmi_api->dcmi_get_card_id_device_id_from_phyid != NULL) ? SOC_VERSION_ASCEND_910 : SOC_VERSION_ASCEND_950;
 +    if (register_callback(soc) != ENPU_SUCCESS) {
 +        goto restore;
 +    }

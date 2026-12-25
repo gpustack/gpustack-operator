@@ -8,9 +8,13 @@
 # produced HAMi-core artifact:
 #   - /out/libvgpu.so exists, mode 0644
 #   - ELF machine == the build platform's arch
-#   - NEEDED libcuda.so.1 + libnvidia-ml.so.1 (the runtime libs the NVIDIA container
-#     runtime injects; the build stage links against them but never ships them — see
-#     references/nvidia-hami-core-vgpu.md). These are HARD deps, not weak UND (contrast Ascend).
+#   - NEEDED libnvidia-ml.so.1 (the runtime lib the NVIDIA container runtime injects;
+#     the build stage links against it with --no-as-needed but never ships it — see
+#     references/nvidia-hami-core-vgpu.md)
+#   - NOT NEEDED libcuda.so: since HAMi-core 0e1f382b (PR #548), libvgpu.so dropped
+#     -lcuda so graphics-only containers without libcuda.so.1 can still start, and
+#     loads libcuda.so.1 via dlopen at runtime. Asserted in the negative as a revert
+#     tripwire (matching upstream test/vgpu_needed.sh).
 #
 # Prints a STATUS | CHECK | DETAIL table; exits non-zero on any FAIL.
 set -uo pipefail
@@ -48,10 +52,17 @@ else row FAIL "libvgpu.so exists" missing; fails=$((fails+1)); fi
 mach=$(readelf -h "$LV" 2>/dev/null | awk -F: '/Machine/{print $2}' | xargs)
 if [ -z "$EXPECT" ] || echo "$mach" | grep -q "$EXPECT"; then row PASS "arch libvgpu.so" "$mach"; else row FAIL "arch libvgpu.so==$EXPECT" "$mach"; fails=$((fails+1)); fi
 nd=$(readelf -d "$LV" 2>/dev/null | grep NEEDED)
-for need in libcuda.so.1 libnvidia-ml.so.1; do
-  echo "$nd" | grep -q "$need" && row PASS "NEEDED $need" ok || { row FAIL "NEEDED $need" absent; fails=$((fails+1)); }
-done
-row INFO "deps are HARD (runtime-injected)" "no weak-UND preload needed (contrast Ascend dcmi)"
+if [ -z "$nd" ]; then
+  row FAIL "readelf -d libvgpu.so" "no NEEDED output — cannot judge linking"; fails=$((fails+1))
+else
+  echo "$nd" | grep -q 'libnvidia-ml\.so\.1' && row PASS "NEEDED libnvidia-ml.so.1" ok || { row FAIL "NEEDED libnvidia-ml.so.1" absent; fails=$((fails+1)); }
+  if echo "$nd" | grep -q 'libcuda\.so'; then
+    row FAIL "NEEDED libcuda.so absent" "present — upstream reverted the dlopen change?"; fails=$((fails+1))
+  else
+    row PASS "NEEDED libcuda.so absent" "ok (dropped at HAMi-core 0e1f382b, dlopened at runtime)"
+  fi
+fi
+row INFO "libnvidia-ml.so.1 is HARD (runtime-injected)" "libcuda.so.1 is dlopened at runtime"
 echo "FAILS=${fails}"
 INNER
 PAYLOAD
