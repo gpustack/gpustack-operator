@@ -3857,8 +3857,9 @@ message ModelDeploymentForgerConcurrencyRegimeBaseline {
   // +optional
   optional .k8s.io.apimachinery.pkg.api.resource.Quantity oslP50 = 16;
 
-  // MeanConcurrency is the mean experienced concurrency within this regime during the
-  // observation window, used to normalize intra-bucket throughput comparisons.
+  // MeanConcurrency is the request-weighted mean of per-request time-averaged experienced
+  // concurrency within this regime during the observation window, used to normalize
+  // intra-bucket throughput comparisons.
   //
   // +optional
   optional .k8s.io.apimachinery.pkg.api.resource.Quantity meanConcurrency = 17;
@@ -4357,7 +4358,9 @@ message ModelDeploymentForgerPostDeployRegimeDelta {
   // +k8s:validation:enum=["low","medium","high","saturated"]
   optional string regime = 1;
 
-  // GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.
+  // GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline
+  // (normalized by meanConcurrency when both baseline and candidate report positive
+  // meanConcurrency).
   //
   // +optional
   optional .k8s.io.apimachinery.pkg.api.resource.Quantity goodputDeltaPct = 2;

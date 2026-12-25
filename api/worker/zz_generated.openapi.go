@@ -12813,7 +12813,7 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerConcurrencyRegimeB
 					},
 					"meanConcurrency": {
 						SchemaProps: spec.SchemaProps{
-							Description: "MeanConcurrency is the mean experienced concurrency within this regime during the observation window, used to normalize intra-bucket throughput comparisons.",
+							Description: "MeanConcurrency is the request-weighted mean of per-request time-averaged experienced concurrency within this regime during the observation window, used to normalize intra-bucket throughput comparisons.",
 							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
 						},
 					},
@@ -13696,7 +13696,7 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployRegimeDe
 					},
 					"goodputDeltaPct": {
 						SchemaProps: spec.SchemaProps{
-							Description: "GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.",
+							Description: "GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline (normalized by meanConcurrency when both baseline and candidate report positive meanConcurrency).",
 							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
 						},
 					},

@@ -6511,13 +6511,16 @@ def _verify_single_output_pair(
     return wl_ok, wl_abs, wl_rel, []
 
 
+MAX_PER_BUCKET_JITTER_CAP = 0.015
+
+
 def _compute_bucket_bootstrap_stats(
     ref_samples: Sequence[float],
     cand_samples: Sequence[float],
     ref_median: float,
     cand_median: float,
     *,
-    max_jitter_cap: float = 0.015,
+    max_jitter_cap: float = MAX_PER_BUCKET_JITTER_CAP,
     n_bootstrap: int = 400,
 ) -> tuple[float, float, float] | None:
     """Compute deterministic (speedup_median, speedup_ci_high, delta_floor) for multi-sample buckets."""
@@ -7473,9 +7476,6 @@ def _format_bucket_medians_diagnostic(performance: Mapping[str, Any]) -> str:
     extra = len(raw_buckets) - MAX_DIAGNOSTIC_BUCKETS
     suffix = f", +{extra} more" if extra > 0 else ""
     return f" (buckets: {', '.join(parts)}{suffix})"
-
-
-MAX_PER_BUCKET_JITTER_CAP = 0.015
 
 
 def _parse_optional_numeric_field(

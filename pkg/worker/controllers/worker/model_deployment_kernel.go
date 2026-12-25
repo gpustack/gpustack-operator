@@ -1753,6 +1753,7 @@ func baselineSnapshotFromPromotedStatus(
 type canaryWaveformEvalResult struct {
 	BothHaveRegimes          bool
 	ComparableCount          int
+	SkippedDriftRegimes      []string
 	Inconclusive             bool
 	InconclusiveReason       string
 	Failed                   bool
@@ -1916,7 +1917,7 @@ func evaluateCanaryWaveformGate(
 		weight                float64
 	}
 	comp := make([]regimeEval, 0, len(canonicalConcurrencyRegimes))
-	skippedConcurrencyDrift := false
+	var skippedDriftRegimes []string
 	for _, regime := range canonicalConcurrencyRegimes {
 		baseR, okB := baseSnap.ConcurrencyRegimes[regime]
 		candR, okC := gw.ConcurrencyRegimes[regime]
@@ -1950,7 +1951,7 @@ func evaluateCanaryWaveformGate(
 		}
 		if regimeHasValidMeanConcurrency(baseR, candR) {
 			if math.Abs(candR.MeanConcurrency-baseR.MeanConcurrency)/baseR.MeanConcurrency > canaryCohortMaxConcurrencyDrift {
-				skippedConcurrencyDrift = true
+				skippedDriftRegimes = append(skippedDriftRegimes, regime)
 				continue
 			}
 		}
@@ -1988,12 +1989,13 @@ func evaluateCanaryWaveformGate(
 	}
 
 	res.ComparableCount = len(comp)
+	res.SkippedDriftRegimes = skippedDriftRegimes
 
 	// Rule 0: Both baseline and canary report concurrency regimes, yet ZERO comparable regimes overlap.
 	// Refuse to compare mismatched aggregates across disjoint concurrency regimes or intra-bucket drift.
 	if len(comp) == 0 {
 		res.Inconclusive = true
-		if skippedConcurrencyDrift {
+		if len(skippedDriftRegimes) > 0 {
 			res.InconclusiveReason = "canary_concurrency_regime_intra_bucket_drift"
 		} else {
 			res.InconclusiveReason = "canary_concurrency_regime_mismatch"
@@ -2025,14 +2027,18 @@ func evaluateCanaryWaveformGate(
 		res.AggregateGoodputDeltaPct = &matchedPct
 		res.EvaluatedPrimaryDeltaPct = &matchedPct
 		res.EvaluatedPrimaryAxis = primaryAxis
+		driftSuffix := ""
+		if len(skippedDriftRegimes) > 0 {
+			driftSuffix = fmt.Sprintf(" [skipped_concurrency_drift: %s]", strings.Join(skippedDriftRegimes, ", "))
+		}
 		if gateGenTPS && !r.suppressRawThroughput && r.delta < -regFrac {
 			res.EvaluatedPrimaryAxis = canaryMetricAxisGenTPS
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched regime %q goodput_generation_tokens_per_second %.4f regressed %+.2f%% "+
-					"below baseline %.4f (maxRegression %.2f%%)",
+					"below baseline %.4f (maxRegression %.2f%%)%s",
 				r.regime, r.cand.GoodputGenerationTokensPerSecond, r.delta*100.0,
-				r.base.GoodputGenerationTokensPerSecond, regFrac*100.0,
+				r.base.GoodputGenerationTokensPerSecond, regFrac*100.0, driftSuffix,
 			)
 			return res
 		}
@@ -2042,9 +2048,9 @@ func evaluateCanaryWaveformGate(
 			res.EvaluatedPrimaryAxis = canaryMetricAxisRPS
 			res.Failed = true
 			res.Message = fmt.Sprintf(
-				"canary matched regime %q goodput_requests_per_second %.4f regressed %+.2f%% below baseline %.4f (maxRegression %.2f%%)",
+				"canary matched regime %q goodput_requests_per_second %.4f regressed %+.2f%% below baseline %.4f (maxRegression %.2f%%)%s",
 				r.regime, r.cand.GoodputRequestsPerSecond, r.rpsDelta*100.0,
-				r.base.GoodputRequestsPerSecond, regFrac*100.0,
+				r.base.GoodputRequestsPerSecond, regFrac*100.0, driftSuffix,
 			)
 			return res
 		}
@@ -2074,7 +2080,7 @@ func evaluateCanaryWaveformGate(
 			axisDelta = r.rpsDelta
 		}
 		suppressed := r.suppressRawThroughput
-		if axisDelta > r.eta {
+		if !suppressed && axisDelta > r.eta {
 			improvedCount++
 		}
 		if !suppressed && axisDelta < -r.eta {
@@ -2105,6 +2111,9 @@ func evaluateCanaryWaveformGate(
 			matchedCandReqs += r.cand.GoodputRequestsPerSecond * r.cand.ActiveSeconds
 		}
 		summaryParts = append(summaryParts, fmt.Sprintf("%s=%+.2f%%(eta=%.2f%%)", r.regime, axisDelta*100.0, r.eta*100.0))
+	}
+	for _, sr := range skippedDriftRegimes {
+		summaryParts = append(summaryParts, fmt.Sprintf("%s=skipped(concurrency_drift)", sr))
 	}
 	weightedDelta := 0.0
 	if weightedDen > 0 {

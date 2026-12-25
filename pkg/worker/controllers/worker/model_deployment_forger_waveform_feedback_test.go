@@ -2407,4 +2407,86 @@ func TestCanaryWaveformSLOGate_ConcurrencyNormalizedAndAmdahlAdvisory(t *testing
 		assert.True(t, hasCalibrated, "expected SLOTargetCalibrated event, got %v", events)
 		assert.True(t, hasAdvisory, "expected Warning SLOTargetExceedsAmdahlCeiling event, got %v", events)
 	})
+
+	t.Run("Suppressed unnormalized regime with positive raw drift cannot defeat WaveformSystematicRegression", func(t *testing.T) {
+		t.Parallel()
+		// low & medium have MeanConcurrency > 0 and genuinely regress (-3.0% and -4.0% within 5% agg tolerance);
+		// high lacks MeanConcurrency on baseline (rolling upgrade) and has flat ITLP50 with a spurious +35%
+		// raw GenTPS jump from upward intra-bucket concurrency drift. Suppressed high must NOT increment
+		// improvedCount, so Rule 2a (WaveformSystematicRegression) must still fire.
+		baseSnap := &modelDeploymentCanaryBaselineSnapshot{
+			SampleCount:                      120,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 400.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 100.0, 1.5, 66.7, 40.0, 50.0, 6.0, 7.0),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 5.0, 80.0, 60.0, 75.0, 7.5, 8.8),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 3.0, 600.0, 0, 0, 110.0, 140.0, 8.0, 9.2),
+			},
+		}
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			GoodputRequestsPerSecond:         2.2,
+			GoodputGenerationTokensPerSecond: 430.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 0.97, 97.0, 1.5, 64.7, 42.0, 52.0, 6.4, 7.5),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 1.92, 384.0, 5.0, 76.8, 63.0, 78.0, 8.0, 9.4),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 4.0, 810.0, 24.0, 33.75, 112.0, 142.0, 8.05, 9.25),
+			},
+		}
+		res := evaluateCanaryWaveformGate(baseSnap, candGW, nil, 30, 0.05, true, true)
+		assert.True(t, res.Failed, "suppressed high regime must not defeat WaveformSystematicRegression")
+		assert.Equal(t, waveformReasonSystematicRegression, res.WaveformReason)
+	})
+
+	t.Run("Partial intra-bucket concurrency drift surfaces SkippedDriftRegimes in result and summary message", func(t *testing.T) {
+		t.Parallel()
+		baseSnap := &modelDeploymentCanaryBaselineSnapshot{
+			SampleCount:                      120,
+			GoodputRequestsPerSecond:         2.5,
+			GoodputGenerationTokensPerSecond: 500.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 100.0, 1.5, 66.7, 40.0, 50.0, 6.0, 7.0),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 5.0, 80.0, 60.0, 75.0, 7.5, 8.8),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 3.5, 895.0, 26.0, 34.4, 120.0, 150.0, 8.1, 9.5),
+			},
+		}
+		// low & medium pass/fail normally while high drifts >25% (26.0 -> 11.0) and is skipped.
+		candPass := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 400.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 101.0, 1.5, 67.3, 40.0, 50.0, 6.0, 7.0),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 402.0, 5.0, 80.4, 60.0, 75.0, 7.5, 8.8),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 1.5, 378.0, 11.0, 34.36, 115.0, 145.0, 8.05, 9.4),
+			},
+		}
+		resPass := evaluateCanaryWaveformGate(baseSnap, candPass, nil, 30, 0.02, true, true)
+		assert.False(t, resPass.Failed)
+		assert.Equal(t, 2, resPass.ComparableCount)
+		assert.Equal(t, []string{"high"}, resPass.SkippedDriftRegimes)
+
+		// When medium has a cliff while high is skipped for drift, message surfaces high=skipped(concurrency_drift).
+		candCliff := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			GoodputRequestsPerSecond:         1.8,
+			GoodputGenerationTokensPerSecond: 360.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 101.0, 1.5, 67.3, 40.0, 50.0, 6.0, 7.0),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 1.8, 355.0, 5.0, 71.0, 68.0, 83.0, 8.4, 9.9),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 1.5, 378.0, 11.0, 34.36, 115.0, 145.0, 8.05, 9.4),
+			},
+		}
+		resCliff := evaluateCanaryWaveformGate(baseSnap, candCliff, nil, 30, 0.02, true, true)
+		assert.True(t, resCliff.Failed)
+		assert.Equal(t, []string{"high"}, resCliff.SkippedDriftRegimes)
+		assert.Contains(t, resCliff.Message, "high=skipped(concurrency_drift)")
+	})
 }

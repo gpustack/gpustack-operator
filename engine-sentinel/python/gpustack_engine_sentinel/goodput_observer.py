@@ -719,6 +719,9 @@ class GoodputObserver:
             else:
                 r_goodput_rps = 0.0
                 r_goodput_tps = 0.0
+            # Request-count-weighted arithmetic mean of per-request time-averaged
+            # experienced concurrency (exp_c), kept well-defined even when active_seconds == 0
+            # and paired directly with per-request mean_request_tok_per_sec.
             exp_concs = rb["exp_concurrencies"]
             r_mean_conc = (sum(exp_concs) / len(exp_concs)) if exp_concs else 0.0
             req_tps = rb["req_tok_per_sec"]

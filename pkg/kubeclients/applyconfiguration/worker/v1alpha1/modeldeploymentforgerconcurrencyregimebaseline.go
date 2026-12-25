@@ -62,8 +62,9 @@ type ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration struct {
 	// OSLP50 is the median output generation token length in this regime.
 	//
 	OSLP50 *resource.Quantity `json:"oslP50,omitempty"`
-	// MeanConcurrency is the mean experienced concurrency within this regime during the
-	// observation window, used to normalize intra-bucket throughput comparisons.
+	// MeanConcurrency is the request-weighted mean of per-request time-averaged experienced
+	// concurrency within this regime during the observation window, used to normalize
+	// intra-bucket throughput comparisons.
 	//
 	MeanConcurrency *resource.Quantity `json:"meanConcurrency,omitempty"`
 	// MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second
