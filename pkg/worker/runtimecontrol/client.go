@@ -798,6 +798,10 @@ type ConcurrencyRegimeMetrics struct {
 	ErrorRate                        float64 `json:"error_rate"`
 	ISLP50                           float64 `json:"isl_p50"`
 	OSLP50                           float64 `json:"osl_p50"`
+	// MeanConcurrency is the request-weighted mean of completed requests' time-averaged
+	// experienced concurrency in this regime.
+	MeanConcurrency      float64 `json:"mean_concurrency,omitempty"`
+	MeanRequestTokPerSec float64 `json:"mean_request_tok_per_sec,omitempty"`
 }
 
 // GoodputWindowQuery specifies optional query parameters for GET /gpustack/v1/goodput_window.

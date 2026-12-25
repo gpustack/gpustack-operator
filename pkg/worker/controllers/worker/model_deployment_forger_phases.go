@@ -1050,6 +1050,10 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 				r.Recorder.Eventf(mdf, core.EventTypeNormal, "SLOTargetCalibrated",
 					"pinned auto-calibrated SLO target (%s, appliedImprovement=%s%%) for role %s term %d",
 					targetDesc, ct.AppliedImprovementPercent.String(), roleSpec.Name, curTerm)
+				if adv := evaluateAmdahlCeilingAdvisory(roleSpec.SLO, trafficSnap, probeResp.Payload); adv.Exceeded {
+					r.Recorder.Eventf(mdf, core.EventTypeWarning, "SLOTargetExceedsAmdahlCeiling",
+						"role %s term %d: %s", roleSpec.Name, curTerm, adv.Message)
+				}
 			}
 		} else if _, certifiedZero := extractOptimizableKernelShare(trafficSnap, probeResp.Payload); certifiedZero &&
 			mode != workercore.ModelDeploymentForgerModeObserveOnly {

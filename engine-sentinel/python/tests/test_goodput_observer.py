@@ -1061,3 +1061,91 @@ def test_concurrency_regime_zero_occupancy_and_mixed_completion_safety() -> None
     assert mwin["concurrency_regimes"]["low"]["active_seconds"] == pytest.approx(
         11.0, abs=1e-6
     )
+
+
+def test_concurrency_regime_populates_mean_concurrency_and_mean_request_tok_per_sec() -> (
+    None
+):
+    now = [120.0]
+    obs = GoodputObserver(clock=lambda: now[0])
+
+    # Low regime (c=1): 2 sequential requests, 200 tokens over 2s -> 100 tok/s/req, mean_c=1.0.
+    for i in range(2):
+        t0 = 10.0 + i * 3.0
+        t1 = t0 + 2.0
+        rid, _ = obs.begin_request(arrival_ts=t0)
+        obs.end_request(
+            rid,
+            SanitizedRequestRecord(
+                arrival_ts=t0,
+                finish_ts=t1,
+                prompt_tokens=64,
+                generation_tokens=200,
+                ttft_milliseconds=40.0,
+                itl_milliseconds=10.0,
+                status_code=200,
+            ),
+        )
+
+    # High regime: 16 concurrent requests over [30, 40] (10s), 400 tokens each -> 40 tok/s/req, mean_c=16.0.
+    high_ids = [obs.begin_request(arrival_ts=30.0)[0] for _ in range(16)]
+    for rid in high_ids:
+        obs.end_request(
+            rid,
+            SanitizedRequestRecord(
+                arrival_ts=30.0,
+                finish_ts=40.0,
+                prompt_tokens=128,
+                generation_tokens=400,
+                ttft_milliseconds=100.0,
+                itl_milliseconds=20.0,
+                status_code=200,
+            ),
+        )
+
+    # High regime second wave: 20 concurrent requests over [50, 60] (10s), 300 tokens each -> 30 tok/s/req, mean_c=20.0.
+    # Combined high regime: (16*16 + 20*20) / 36 = 656/36 = 18.222222, mean_req_tps = (16*40 + 20*30) / 36 = 1240/36 = 34.444444.
+    high_ids_2 = [obs.begin_request(arrival_ts=50.0)[0] for _ in range(20)]
+    for rid in high_ids_2:
+        obs.end_request(
+            rid,
+            SanitizedRequestRecord(
+                arrival_ts=50.0,
+                finish_ts=60.0,
+                prompt_tokens=128,
+                generation_tokens=300,
+                ttft_milliseconds=110.0,
+                itl_milliseconds=22.0,
+                status_code=200,
+            ),
+        )
+
+    # Medium regime: 4 concurrent requests that ALL fail with 504 -> zero req_tok_per_sec samples, no div-by-zero.
+    err_ids = [obs.begin_request(arrival_ts=70.0)[0] for _ in range(4)]
+    for rid in err_ids:
+        obs.end_request(
+            rid,
+            SanitizedRequestRecord(
+                arrival_ts=70.0,
+                finish_ts=75.0,
+                prompt_tokens=128,
+                generation_tokens=0,
+                status_code=504,
+                timed_out=True,
+            ),
+        )
+
+    win = obs.compute_window(window_seconds=120.0, start_ts=0.0, end_ts=120.0)
+    regimes = win["concurrency_regimes"]
+    assert set(regimes.keys()) == {"low", "medium", "high"}
+
+    assert regimes["low"]["mean_concurrency"] == pytest.approx(1.0, rel=1e-5)
+    assert regimes["low"]["mean_request_tok_per_sec"] == pytest.approx(100.0, rel=1e-5)
+
+    assert regimes["high"]["mean_concurrency"] == pytest.approx(656.0 / 36.0, rel=1e-5)
+    assert regimes["high"]["mean_request_tok_per_sec"] == pytest.approx(
+        1240.0 / 36.0, rel=1e-5
+    )
+
+    assert regimes["medium"]["mean_concurrency"] == pytest.approx(4.0, rel=1e-5)
+    assert regimes["medium"]["mean_request_tok_per_sec"] == pytest.approx(0.0)

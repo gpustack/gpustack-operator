@@ -29,6 +29,16 @@ import (
 func makeTestRegime(
 	name string, rng [2]int, samples int64, activeSec, rps, genTPS, cv, ttft, itl, isl, osl float64,
 ) runtimecontrol.ConcurrencyRegimeMetrics {
+	meanConc := float64(rng[0])
+	if rng[1] > rng[0] {
+		meanConc = float64(rng[0]+rng[1]) / 2.0
+	} else if meanConc <= 0 {
+		meanConc = 1.0
+	}
+	meanReqTPS := 0.0
+	if meanConc > 0 && genTPS > 0 {
+		meanReqTPS = genTPS / meanConc
+	}
 	return runtimecontrol.ConcurrencyRegimeMetrics{
 		Regime:                           name,
 		ConcurrencyRange:                 rng,
@@ -45,6 +55,8 @@ func makeTestRegime(
 		ErrorRate:                        0,
 		ISLP50:                           isl,
 		OSLP50:                           osl,
+		MeanConcurrency:                  meanConc,
+		MeanRequestTokPerSec:             meanReqTPS,
 	}
 }
 
@@ -1780,3 +1792,701 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 
 // Verify ctrl.Request import stays cleanly used if extended; keep compiler happy.
 var _ = ctrl.Request{}
+
+func TestCanaryWaveformSLOGate_ConcurrencyNormalizedAndAmdahlAdvisory(t *testing.T) {
+	t.Parallel()
+
+	const targetKey = "sglang/0.5/nvidia/sm_90a/moe_fused_block/0123456789abcdef"
+	const manifestDigest = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	const dispatchDigest = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+
+	runScenario := func(
+		t *testing.T,
+		basePromoted *workercore.ModelDeploymentForgerGoodputBaseline,
+		baseGW *runtimecontrol.GoodputWindowResponse,
+		candGW *runtimecontrol.GoodputWindowResponse,
+	) (string, *modelDeploymentCanaryHold) {
+		t.Helper()
+		clockNow := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+		mka := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "norm-forger-decode-gen-1"},
+			Spec: workercore.ModelKernelArtifactSpec{
+				Source: workercore.ModelKernelArtifactSource{
+					NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+						ManifestDigest:         manifestDigest,
+						DispatchManifestDigest: dispatchDigest,
+						SizeBytes:              4096,
+						FileCount:              3,
+						SeedNode:               "node-0",
+						ForgerRef:              workercore.ModelKernelArtifactForgerReference{Name: "norm-forger", UID: "mdf-uid-norm"},
+					},
+				},
+				Compatibility: workercore.ModelKernelArtifactCompatibility{
+					Engine:        "SGLang",
+					EngineVersion: "0.5",
+					Manufacturer:  "nvidia",
+					Architecture:  "sm_90a",
+					KernelKeys:    []string{targetKey},
+				},
+			},
+			Status: workercore.ModelKernelArtifactStatus{
+				Resolved: &workercore.ModelKernelArtifactResolved{
+					ManifestDigest:         manifestDigest,
+					DispatchManifestDigest: dispatchDigest,
+					ResolvedTime:           meta.NewTime(clockNow.Add(-5 * time.Minute)),
+				},
+			},
+		}
+		ModelKernelArtifactConditionResolved.True(mka, workercore.ModelKernelArtifactReasonResolved, "resolved")
+
+		maxRegQty := resource.MustParse("2")
+		rs := workercore.ModelDeploymentForgerRoleStatus{
+			Name:                 "decode",
+			Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+			ActiveGeneration:     1,
+			ActiveKernelArtifact: mka.Name,
+		}
+		if basePromoted != nil {
+			rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{
+				PromotedGoodputBaseline: basePromoted,
+			}
+		} else if baseGW != nil {
+			require.True(t, writeUnpromotedGoodputBaseline(&rs, nil, baseGW, clockNow.Add(-2*time.Minute), true))
+		}
+
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace:  "team-a",
+				Name:       "norm-forger",
+				UID:        "mdf-uid-norm",
+				Generation: 1,
+				Finalizers: []string{workercore.ModelDeploymentForgerFinalizerKey},
+			},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: "qwen"},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode", MaxKernelsPerGeneration: 4, MinSpeedupRatio: "1.05"}},
+				Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+					MaxRetainedGenerations: 3,
+					FailureTimeoutSeconds:  600,
+					SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+						Enabled:                     true,
+						ObservationWindowSeconds:    60,
+						MinSamples:                  30,
+						MaxGoodputRegressionPercent: &maxRegQty,
+						MaxInconclusiveWindows:      3,
+					},
+				},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				ObservedGeneration: 1,
+				Binding:            &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-norm-uid", TargetName: "qwen", Term: 1},
+				Roles:              []workercore.ModelDeploymentForgerRoleStatus{rs},
+			},
+		}
+
+		bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: mdf.Name,
+			ForgerUID:  string(mdf.UID),
+			Term:       1,
+		})
+		require.NoError(t, err)
+
+		md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+			d.UID = "md-norm-uid"
+			d.Spec.Roles[0].Replicas = 1
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+			d.Annotations = map[string]string{
+				workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON),
+			}
+		})
+
+		baseSnap := baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+		startMeta := meta.NewTime(clockNow.Add(-65 * time.Second))
+		deadlineMeta := meta.NewTime(clockNow.Add(5 * time.Minute))
+		slot := modelDeploymentReplacementSlot{
+			Role:                   "decode",
+			Ordinal:                0,
+			Phase:                  modelDeploymentReplacementWaitingForAdmission,
+			RequireReadiness:       true,
+			DispatchManifestDigest: dispatchDigest,
+			CanaryHold: &modelDeploymentCanaryHold{
+				CanaryPodUIDs:          []types.UID{"pod-norm-0"},
+				ArtifactName:           mka.Name,
+				ArtifactDigest:         manifestDigest,
+				DispatchManifestDigest: dispatchDigest,
+				TargetKernelKeys:       []string{targetKey},
+				Role:                   "decode",
+				BindingTerm:            1,
+				InitialReplicas:        1,
+				BaselineSnapshot:       baseSnap,
+				BaselineDispatch: map[string]runtimecontrol.KernelDispatchStats{
+					targetKey: {ApplicableInvocations: 10, CompiledHits: 10},
+				},
+				BaselineWorkerBoots: map[string]string{"canary-0/rank-0": "wb-0"},
+				WindowStartedAt:     &startMeta,
+				HoldDeadline:        &deadlineMeta,
+				WarmupCompleted:     true,
+			},
+		}
+		rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+		require.NoError(t, err)
+		md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+
+		cli := newForgerTestFakeClient(md, mka, mdf)
+		pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-norm-0"}}
+		if candGW.CompletedBeforeWindow != nil && *candGW.CompletedBeforeWindow > 0 &&
+			candGW.PriorWindowCompleted == nil && candGW.InFlightAtWindowStart == nil {
+			candGW.PriorWindowCompleted = ptr.To(*candGW.CompletedBeforeWindow)
+		}
+		st := &ModelDeploymentKernelRuntimeState{
+			BootID:                 "boot-norm-0",
+			Ready:                  true,
+			DispatchManifestDigest: dispatchDigest,
+			LoadedKernelKeys:       []string{targetKey},
+			WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+				WorkerBootID:           "wb-0",
+				Rank:                   0,
+				DispatchManifestDigest: dispatchDigest,
+				LoadedKernelKeys:       []string{targetKey},
+				KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{
+					targetKey: {ApplicableInvocations: 110, CompiledHits: 110},
+				},
+			}},
+			GoodputWindow: candGW,
+		}
+		st.normalize()
+		rec := &ModelDeploymentReconciler{
+			Client:    cli,
+			APIReader: cli,
+			Recorder:  ctrlrecord.NewFakeRecorder(32),
+			clock:     func() time.Time { return clockNow },
+			runtimeControlTarget: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: "127.0.0.1", Port: 8000}, nil
+			},
+			KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+				return st, nil
+			},
+		}
+
+		why := rec.evaluateReplacementSlotCanarySLOGate(
+			context.Background(), md, &md.Spec.Roles[0], slot,
+			[]*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st},
+		)
+		var updatedMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &updatedMD))
+		updatedSlot, held := modelDeploymentReplacementSlotsOf(&updatedMD).slotFor("decode")
+		require.True(t, held)
+		return why, updatedSlot.CanaryHold
+	}
+
+	makeNormRegime := func(
+		name string, rng [2]int, samples int64, activeSec, rps, genTPS, meanConc, meanReqTPS, ttftP50, ttft, itlP50, itl float64,
+	) runtimecontrol.ConcurrencyRegimeMetrics {
+		return runtimecontrol.ConcurrencyRegimeMetrics{
+			Regime:                           name,
+			ConcurrencyRange:                 rng,
+			SampleCount:                      samples,
+			NGood:                            samples,
+			ActiveSeconds:                    activeSec,
+			GoodputRequestsPerSecond:         rps,
+			GoodputGenerationTokensPerSecond: genTPS,
+			RequestTokPerSecCV:               0.03,
+			TTFTP50Milliseconds:              ttftP50,
+			TTFTMilliseconds:                 ttft,
+			ITLP50Milliseconds:               itlP50,
+			ITLMilliseconds:                  itl,
+			ErrorRate:                        0,
+			ISLP50:                           512,
+			OSLP50:                           256,
+			MeanConcurrency:                  meanConc,
+			MeanRequestTokPerSec:             meanReqTPS,
+		}
+	}
+
+	t.Run("H100 stock-vs-stock intra-bucket concurrency shift passes with zero false WaveformRegimeCliff", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			GoodputRequestsPerSecond:         2.5,
+			GoodputGenerationTokensPerSecond: 580.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 5.0, 80.0, 60.0, 75.0, 7.50, 8.80),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 3.0, 757.58, 22.0, 34.435, 110.0, 140.0, 7.95, 9.20),
+			},
+		}
+		// High regime meanConcurrency drops 22.0 -> 17.0 (-22.7%), raw GoodputGenTPS drops 757.58 -> 584.95 (-22.8%),
+		// normalized GoodputGenTPS/MeanConcurrency is 34.435 -> 34.409 (-0.08%), ITLP50 flat 7.95 -> 8.05ms -> PASS!
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			GoodputRequestsPerSecond:         2.1,
+			GoodputGenerationTokensPerSecond: 492.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 401.0, 5.0, 80.2, 60.0, 75.0, 7.48, 8.78),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 2.32, 584.95, 17.0, 34.409, 112.0, 142.0, 8.05, 9.30),
+			},
+		}
+		why, hold := runScenario(t, nil, baseGW, candGW)
+		assert.Empty(t, why)
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, hold.Verdict)
+		assert.Empty(t, hold.WaveformReason)
+	})
+
+	t.Run("Extreme burst shift (>25pct meanConcurrency drift) marks Inconclusive with canary_concurrency_regime_intra_bucket_drift", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   50,
+			NGood:                            50,
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			GoodputRequestsPerSecond:         3.5,
+			GoodputGenerationTokensPerSecond: 895.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"high": makeNormRegime("high", [2]int{9, 32}, 50, 30.0, 3.5, 895.0, 26.0, 34.42, 120.0, 150.0, 8.10, 9.50),
+			},
+		}
+		// meanConcurrency drops 26.0 -> 11.0 (-57.7% > 25%) -> Inconclusive, deferred via maxInconclusiveWindows!
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   50,
+			NGood:                            50,
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			GoodputRequestsPerSecond:         1.5,
+			GoodputGenerationTokensPerSecond: 378.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"high": makeNormRegime("high", [2]int{9, 32}, 50, 30.0, 1.5, 378.0, 11.0, 34.36, 115.0, 145.0, 8.05, 9.40),
+			},
+		}
+		why, hold := runScenario(t, nil, baseGW, candGW)
+		require.Contains(t, why, "canary_concurrency_regime_intra_bucket_drift")
+		assert.Empty(t, hold.Verdict)
+		assert.Equal(t, int32(1), hold.InconclusiveWindows)
+	})
+
+	t.Run("Genuine matched-concurrency regression fails with CanarySLORegression and WaveformRegimeCliff", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 350.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 183.66, 1.0, 183.66, 40.0, 50.0, 5.45, 6.20),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 30.0, 2.0, 531.76, 4.0, 132.94, 65.0, 80.0, 7.52, 8.85),
+			},
+		}
+		// Medium matched concurrency (4.0 -> 4.0), ITLP50 regresses 7.52 -> 8.39ms (+11.6%), normalized goodput -10.3% -> FAIL!
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			GoodputRequestsPerSecond:         1.9,
+			GoodputGenerationTokensPerSecond: 330.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.01, 185.56, 1.0, 185.56, 40.0, 50.0, 5.39, 6.15),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 30.0, 1.80, 477.00, 4.0, 119.25, 68.0, 83.0, 8.39, 9.87),
+			},
+		}
+		why, hold := runScenario(t, nil, baseGW, candGW)
+		require.Contains(t, why, "CanarySLORegression")
+		require.Contains(t, why, waveformReasonRegimeCliff)
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, hold.Verdict)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonCanarySLORegression, hold.Reason)
+		assert.Equal(t, waveformReasonRegimeCliff, hold.WaveformReason)
+	})
+
+	t.Run("Mixed-version upgrade (meanConcurrency==nil) preserves 4-regime enum, avoids false rollback on flat ITLP50, and catches genuine ITLP50 regression", func(t *testing.T) {
+		t.Parallel()
+		// Verify 4-regime schema preservation via concurrencyRegimeBaselinesFromWindow.
+		fullGW := &runtimecontrol.GoodputWindowResponse{
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":       makeNormRegime("low", [2]int{1, 2}, 10, 10.0, 1.0, 100.0, 1.5, 66.7, 40, 50, 6.0, 7.0),
+				"medium":    makeNormRegime("medium", [2]int{3, 8}, 10, 10.0, 2.0, 400.0, 5.0, 80.0, 60, 75, 7.5, 8.8),
+				"high":      makeNormRegime("high", [2]int{9, 32}, 10, 10.0, 3.0, 757.58, 22.0, 34.435, 110, 140, 7.95, 9.2),
+				"saturated": makeNormRegime("saturated", [2]int{33, 0}, 10, 10.0, 4.0, 1000.0, 40.0, 25.0, 200, 260, 12.0, 15.0),
+				"unknown":   makeNormRegime("unknown", [2]int{9, 16}, 10, 10.0, 3.0, 500.0, 12.0, 41.6, 100, 120, 8.0, 9.0),
+			},
+		}
+		baselines := concurrencyRegimeBaselinesFromWindow(fullGW)
+		require.Len(t, baselines, 4, "must strictly preserve maxItems=4 canonical regimes")
+		assert.Equal(t, []string{"low", "medium", "high", "saturated"}, []string{
+			baselines[0].Regime, baselines[1].Regime, baselines[2].Regime, baselines[3].Regime,
+		})
+		require.NotNil(t, baselines[2].MeanConcurrency)
+		assert.InDelta(t, 22.0, baselines[2].MeanConcurrency.AsApproximateFloat64(), 1e-4)
+		require.NotNil(t, baselines[2].MeanRequestTokPerSec)
+		assert.InDelta(t, 34.435, baselines[2].MeanRequestTokPerSec.AsApproximateFloat64(), 1e-4)
+
+		// Legacy persisted CR with MeanConcurrency == nil and MeanRequestTokPerSec == nil.
+		legacyBaseline := &workercore.ModelDeploymentForgerGoodputBaseline{
+			SampleCount:                      80,
+			GoodputRequestsPerSecond:         forgerDecimalQuantity(2.5),
+			GoodputGenerationTokensPerSecond: forgerDecimalQuantity(580.0),
+			ConcurrencyRegimes: []workercore.ModelDeploymentForgerConcurrencyRegimeBaseline{
+				{
+					Regime:                           "medium",
+					MinConcurrency:                   3,
+					MaxConcurrency:                   8,
+					SampleCount:                      40,
+					NGood:                            40,
+					ActiveSeconds:                    forgerDecimalQuantity(20.0),
+					GoodputRequestsPerSecond:         forgerDecimalQuantity(2.0),
+					GoodputGenerationTokensPerSecond: forgerDecimalQuantity(400.0),
+					RequestTokPerSecCV:               forgerDecimalQuantity(0.03),
+					TTFTP50Milliseconds:              forgerDecimalQuantity(60.0),
+					TTFTMilliseconds:                 forgerDecimalQuantity(75.0),
+					ITLP50Milliseconds:               forgerDecimalQuantity(7.52),
+					ITLMilliseconds:                  forgerDecimalQuantity(8.85),
+					ISLP50:                           forgerDecimalQuantity(512.0),
+					OSLP50:                           forgerDecimalQuantity(256.0),
+					MeanConcurrency:                  nil,
+					MeanRequestTokPerSec:             nil,
+				},
+				{
+					Regime:                           "high",
+					MinConcurrency:                   9,
+					MaxConcurrency:                   32,
+					SampleCount:                      40,
+					NGood:                            40,
+					ActiveSeconds:                    forgerDecimalQuantity(30.0),
+					GoodputRequestsPerSecond:         forgerDecimalQuantity(3.0),
+					GoodputGenerationTokensPerSecond: forgerDecimalQuantity(757.58),
+					RequestTokPerSecCV:               forgerDecimalQuantity(0.03),
+					TTFTP50Milliseconds:              forgerDecimalQuantity(110.0),
+					TTFTMilliseconds:                 forgerDecimalQuantity(140.0),
+					ITLP50Milliseconds:               forgerDecimalQuantity(7.95),
+					ITLMilliseconds:                  forgerDecimalQuantity(9.20),
+					ISLP50:                           forgerDecimalQuantity(512.0),
+					OSLP50:                           forgerDecimalQuantity(256.0),
+					MeanConcurrency:                  nil,
+					MeanRequestTokPerSec:             nil,
+				},
+			},
+		}
+
+		// Subcase A: flat ITLP50 (7.95 -> 8.05ms) with -22.8% raw GoodputGenTPS drop -> zero false rollback!
+		candFlatITL := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			GoodputRequestsPerSecond:         2.1,
+			GoodputGenerationTokensPerSecond: 492.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 5.0, 80.0, 60.0, 75.0, 7.52, 8.85),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 2.32, 584.95, 17.0, 34.409, 112.0, 142.0, 8.05, 9.30),
+			},
+		}
+		whyFlat, holdFlat := runScenario(t, legacyBaseline, nil, candFlatITL)
+		assert.Empty(t, whyFlat)
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, holdFlat.Verdict)
+
+		// Subcase B: genuine ITLP50 regression (7.52 -> 8.39ms, +11.6%) with -10.3% GoodputGenTPS drop -> FAILS!
+		candRegITL := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			GoodputRequestsPerSecond:         2.4,
+			GoodputGenerationTokensPerSecond: 550.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 1.80, 358.8, 0, 0, 63.0, 78.0, 8.39, 9.87),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 3.0, 758.0, 0, 0, 110.0, 140.0, 7.95, 9.20),
+			},
+		}
+		whyReg, holdReg := runScenario(t, legacyBaseline, nil, candRegITL)
+		require.Contains(t, whyReg, "CanarySLORegression")
+		require.Contains(t, whyReg, waveformReasonRegimeCliff)
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holdReg.Verdict)
+	})
+
+	t.Run("Amdahl ceiling advisory surfaces when targetImprovementPercent exceeds probed share without failing calibration", func(t *testing.T) {
+		t.Parallel()
+		snap := &modelforger.ForgeTrafficSnapshot{
+			IsSaturated: true,
+			NonOverlappedShareInterval: modelforger.ForgeShareInterval{
+				Tuple: &[2]float64{0.10, 0.15},
+			},
+		}
+		// Theoretical Amdahl ceiling for share=0.15 is 1/(1-0.15) - 1 = 17.647%.
+		cases := []struct {
+			name         string
+			targetPct    string
+			snap         *modelforger.ForgeTrafficSnapshot
+			wantExceeded bool
+		}{
+			{
+				name:         "target 25% exceeds 17.65% Amdahl ceiling for share=0.15",
+				targetPct:    "25",
+				snap:         snap,
+				wantExceeded: true,
+			},
+			{
+				name:         "target 10% stays within 17.65% Amdahl ceiling for share=0.15",
+				targetPct:    "10",
+				snap:         snap,
+				wantExceeded: false,
+			},
+			{
+				name:         "missing probe share produces no advisory",
+				targetPct:    "25",
+				snap:         nil,
+				wantExceeded: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				spec := &workercore.ModelDeploymentForgerRoleSLOSpec{
+					WindowSeconds:            60,
+					Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+					TargetImprovementPercent: ptr.To(resource.MustParse(tc.targetPct)),
+				}
+				adv := evaluateAmdahlCeilingAdvisory(spec, tc.snap, nil)
+				assert.Equal(t, tc.wantExceeded, adv.Exceeded)
+				if tc.wantExceeded {
+					assert.InDelta(t, 17.647, adv.TheoreticalCeilingPct, 0.05)
+					assert.InDelta(t, 0.15, adv.OptimizableShareRatio, 1e-6)
+					assert.Contains(t, adv.Message, "17.65%")
+					assert.Contains(t, adv.Message, "25.00%")
+					// Confirm calibration itself still succeeds non-breaking (clamped).
+					gw := &runtimecontrol.GoodputWindowResponse{
+						TotalCompleted:                   40,
+						GoodputGenerationTokensPerSecond: 300.0,
+					}
+					ct, ok := calibrateRoleSLOTarget(spec, 1, gw, tc.snap, nil, time.Now())
+					require.True(t, ok)
+					require.NotNil(t, ct)
+				} else {
+					assert.Empty(t, adv.Message)
+				}
+			})
+		}
+	})
+
+	t.Run("RPS-only SLO rolling-upgrade (meanConcurrency==nil) suppresses raw drop on flat ITLP50 and catches genuine ITLP50 regression", func(t *testing.T) {
+		t.Parallel()
+		baseSnap := &modelDeploymentCanaryBaselineSnapshot{
+			SampleCount:              80,
+			GoodputRequestsPerSecond: 2.5,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 0, 0, 60.0, 75.0, 7.52, 8.85),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 3.0, 757.58, 0, 0, 110.0, 140.0, 7.95, 9.20),
+			},
+		}
+		// Flat ITLP50 with -22.7% raw RPS intra-bucket drift -> suppressed, no false rollback!
+		candFlat := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:            60,
+			TotalCompleted:           80,
+			NGood:                    80,
+			GoodputRequestsPerSecond: 2.1,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 5.0, 80.0, 60.0, 75.0, 7.52, 8.85),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 2.32, 584.95, 17.0, 34.409, 112.0, 142.0, 8.05, 9.30),
+			},
+		}
+		resFlat := evaluateCanaryWaveformGate(baseSnap, candFlat, nil, 30, 0.02, true, false)
+		assert.False(t, resFlat.Failed, "RPS-only rolling-upgrade must suppress raw drop when ITLP50 is flat: %s", resFlat.Message)
+
+		// Single-regime RPS-only rolling-upgrade with flat ITLP50 -> also suppressed!
+		baseSingle := &modelDeploymentCanaryBaselineSnapshot{
+			SampleCount:              40,
+			GoodputRequestsPerSecond: 3.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"high": makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 3.0, 757.58, 0, 0, 110.0, 140.0, 7.95, 9.20),
+			},
+		}
+		candSingleFlat := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:            60,
+			TotalCompleted:           40,
+			NGood:                    40,
+			GoodputRequestsPerSecond: 2.32,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"high": makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 2.32, 584.95, 17.0, 34.409, 112.0, 142.0, 8.05, 9.30),
+			},
+		}
+		resSingleFlat := evaluateCanaryWaveformGate(baseSingle, candSingleFlat, nil, 30, 0.02, true, false)
+		assert.False(t, resSingleFlat.Failed, "single-regime RPS-only rolling-upgrade must suppress raw drop when ITLP50 is flat: %s", resSingleFlat.Message)
+
+		// Genuine ITLP50 regression (+11.6%) with -10% RPS drop -> MUST FAIL with WaveformRegimeCliff!
+		candReg := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:            60,
+			TotalCompleted:           80,
+			NGood:                    80,
+			GoodputRequestsPerSecond: 2.4,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 1.80, 358.8, 0, 0, 63.0, 78.0, 8.39, 9.87),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 30.0, 3.0, 758.0, 0, 0, 110.0, 140.0, 7.95, 9.20),
+			},
+		}
+		resReg := evaluateCanaryWaveformGate(baseSnap, candReg, nil, 30, 0.02, true, false)
+		assert.True(t, resReg.Failed)
+		assert.Equal(t, waveformReasonRegimeCliff, resReg.WaveformReason)
+	})
+
+	t.Run("Reconciler emits SLOTargetExceedsAmdahlCeiling warning event when targetImprovementPercent exceeds probed share", func(t *testing.T) {
+		t.Parallel()
+		sentinel := newMockSentinelServer(t, targetKey)
+		sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+			WindowElapsedUs:            60_000_000,
+			StepCount:                  120,
+			IsSaturated:                true,
+			NonOverlappedShareInterval: []float64{0.12, 0.171},
+		}
+		readyAt := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		curNow := readyAt.Add(305 * time.Second)
+
+		md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+			d.Spec.Roles[0].Replicas = 1
+		})
+		pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+		mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+			m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+				TargetImprovementPercent: ptr.To(resource.MustParse("25")),
+			}
+		})
+		gc := &staticGoodputClient{
+			resp: &runtimecontrol.GoodputWindowResponse{
+				TotalCompleted:                        180,
+				GoodputRequestsPerSecond:              1.2,
+				GoodputRequestsPerSecondCILow:         1.1,
+				GoodputGenerationTokensPerSecond:      347.5,
+				GoodputGenerationTokensPerSecondCILow: 335.0,
+				TTFTMilliseconds:                      180,
+				TTFTMillisecondsCIHigh:                220,
+				ITLMilliseconds:                       22,
+				ITLMillisecondsCIHigh:                 26,
+				ErrorRate:                             0,
+			},
+		}
+		cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+		recorder := ctrlrecord.NewFakeRecorder(32)
+		rec := &ModelDeploymentForgerReconciler{
+			Client:        cli,
+			APIReader:     cli,
+			Recorder:      recorder,
+			Now:           func() time.Time { return curNow },
+			GoodputClient: gc,
+			OperatorImage: "gpustack/gpustack-operator:test",
+			ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+			},
+		}
+		req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+		for range 4 {
+			_, err := rec.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+		}
+
+		var events []string
+		for len(recorder.Events) > 0 {
+			events = append(events, <-recorder.Events)
+		}
+		hasCalibrated := false
+		hasAdvisory := false
+		for _, ev := range events {
+			if strings.Contains(ev, "Normal SLOTargetCalibrated") {
+				hasCalibrated = true
+			}
+			if strings.Contains(ev, "Warning SLOTargetExceedsAmdahlCeiling") && strings.Contains(ev, "25.00%") {
+				hasAdvisory = true
+			}
+		}
+		assert.True(t, hasCalibrated, "expected SLOTargetCalibrated event, got %v", events)
+		assert.True(t, hasAdvisory, "expected Warning SLOTargetExceedsAmdahlCeiling event, got %v", events)
+	})
+
+	t.Run("Suppressed unnormalized regime with positive raw drift cannot defeat WaveformSystematicRegression", func(t *testing.T) {
+		t.Parallel()
+		// low & medium have MeanConcurrency > 0 and genuinely regress (-3.0% and -4.0% within 5% agg tolerance);
+		// high lacks MeanConcurrency on baseline (rolling upgrade) and has flat ITLP50 with a spurious +35%
+		// raw GenTPS jump from upward intra-bucket concurrency drift. Suppressed high must NOT increment
+		// improvedCount, so Rule 2a (WaveformSystematicRegression) must still fire.
+		baseSnap := &modelDeploymentCanaryBaselineSnapshot{
+			SampleCount:                      120,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 400.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 100.0, 1.5, 66.7, 40.0, 50.0, 6.0, 7.0),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 5.0, 80.0, 60.0, 75.0, 7.5, 8.8),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 3.0, 600.0, 0, 0, 110.0, 140.0, 8.0, 9.2),
+			},
+		}
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			GoodputRequestsPerSecond:         2.2,
+			GoodputGenerationTokensPerSecond: 430.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 0.97, 97.0, 1.5, 64.7, 42.0, 52.0, 6.4, 7.5),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 1.92, 384.0, 5.0, 76.8, 63.0, 78.0, 8.0, 9.4),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 4.0, 810.0, 24.0, 33.75, 112.0, 142.0, 8.05, 9.25),
+			},
+		}
+		res := evaluateCanaryWaveformGate(baseSnap, candGW, nil, 30, 0.05, true, true)
+		assert.True(t, res.Failed, "suppressed high regime must not defeat WaveformSystematicRegression")
+		assert.Equal(t, waveformReasonSystematicRegression, res.WaveformReason)
+	})
+
+	t.Run("Partial intra-bucket concurrency drift surfaces SkippedDriftRegimes in result and summary message", func(t *testing.T) {
+		t.Parallel()
+		baseSnap := &modelDeploymentCanaryBaselineSnapshot{
+			SampleCount:                      120,
+			GoodputRequestsPerSecond:         2.5,
+			GoodputGenerationTokensPerSecond: 500.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 100.0, 1.5, 66.7, 40.0, 50.0, 6.0, 7.0),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 5.0, 80.0, 60.0, 75.0, 7.5, 8.8),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 3.5, 895.0, 26.0, 34.4, 120.0, 150.0, 8.1, 9.5),
+			},
+		}
+		// low & medium pass/fail normally while high drifts >25% (26.0 -> 11.0) and is skipped.
+		candPass := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 400.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 101.0, 1.5, 67.3, 40.0, 50.0, 6.0, 7.0),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 402.0, 5.0, 80.4, 60.0, 75.0, 7.5, 8.8),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 1.5, 378.0, 11.0, 34.36, 115.0, 145.0, 8.05, 9.4),
+			},
+		}
+		resPass := evaluateCanaryWaveformGate(baseSnap, candPass, nil, 30, 0.02, true, true)
+		assert.False(t, resPass.Failed)
+		assert.Equal(t, 2, resPass.ComparableCount)
+		assert.Equal(t, []string{"high"}, resPass.SkippedDriftRegimes)
+
+		// When medium has a cliff while high is skipped for drift, message surfaces high=skipped(concurrency_drift).
+		candCliff := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			GoodputRequestsPerSecond:         1.8,
+			GoodputGenerationTokensPerSecond: 360.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeNormRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 101.0, 1.5, 67.3, 40.0, 50.0, 6.0, 7.0),
+				"medium": makeNormRegime("medium", [2]int{3, 8}, 40, 20.0, 1.8, 355.0, 5.0, 71.0, 68.0, 83.0, 8.4, 9.9),
+				"high":   makeNormRegime("high", [2]int{9, 32}, 40, 20.0, 1.5, 378.0, 11.0, 34.36, 115.0, 145.0, 8.05, 9.4),
+			},
+		}
+		resCliff := evaluateCanaryWaveformGate(baseSnap, candCliff, nil, 30, 0.02, true, true)
+		assert.True(t, resCliff.Failed)
+		assert.Equal(t, []string{"high"}, resCliff.SkippedDriftRegimes)
+		assert.Contains(t, resCliff.Message, "high=skipped(concurrency_drift)")
+	})
+}

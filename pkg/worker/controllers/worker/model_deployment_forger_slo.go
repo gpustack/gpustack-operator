@@ -1075,6 +1075,68 @@ func calibrateRoleSLOTarget(
 	return ct, true
 }
 
+type amdahlCeilingAdvisory struct {
+	Exceeded              bool
+	RequestedGainPercent  float64
+	OptimizableShareRatio float64
+	TheoreticalCeilingPct float64
+	PracticalFeasiblePct  float64
+	Message               string
+}
+
+// evaluateAmdahlCeilingAdvisory checks whether spec.TargetImprovementPercent exceeds the
+// theoretical Amdahl speedup ceiling (1/(1-share) - 1) implied by the probed optimizable GPU
+// time share. It is strictly advisory and never blocks calibration or promotion.
+func evaluateAmdahlCeilingAdvisory(
+	spec *workercore.ModelDeploymentForgerRoleSLOSpec,
+	snap *modelforger.ForgeTrafficSnapshot,
+	payload *runtimecontrol.ProbePayload,
+) amdahlCeilingAdvisory {
+	if spec == nil || roleSpecHasExplicitThroughputTarget(spec) ||
+		spec.TargetImprovementPercent == nil || spec.TargetImprovementPercent.Sign() <= 0 {
+		return amdahlCeilingAdvisory{}
+	}
+	requestedPct := spec.TargetImprovementPercent.AsApproximateFloat64()
+	if math.IsNaN(requestedPct) || math.IsInf(requestedPct, 0) || requestedPct <= 0 {
+		return amdahlCeilingAdvisory{}
+	}
+	share, certifiedZero := extractOptimizableKernelShare(snap, payload)
+	if certifiedZero {
+		return amdahlCeilingAdvisory{
+			Exceeded:              true,
+			RequestedGainPercent:  requestedPct,
+			OptimizableShareRatio: 0,
+			TheoreticalCeilingPct: 0,
+			PracticalFeasiblePct:  0,
+			Message: fmt.Sprintf(
+				"advisory: targetImprovementPercent %.2f%% exceeds Amdahl theoretical ceiling 0.00%% for certified zero probed optimizable GPU time share",
+				requestedPct,
+			),
+		}
+	}
+	if share <= 0 || share >= 1.0 {
+		return amdahlCeilingAdvisory{}
+	}
+	theoreticalCeilingPct := (1.0/(1.0-share) - 1.0) * 100.0
+	practicalFeasiblePct := (1.0/(1.0-share+share/forgerAutoCalibrationKernelSpeedupCap) - 1.0) * 100.0
+	if requestedPct <= theoreticalCeilingPct {
+		return amdahlCeilingAdvisory{}
+	}
+	return amdahlCeilingAdvisory{
+		Exceeded:              true,
+		RequestedGainPercent:  requestedPct,
+		OptimizableShareRatio: share,
+		TheoreticalCeilingPct: theoreticalCeilingPct,
+		PracticalFeasiblePct:  practicalFeasiblePct,
+		Message: fmt.Sprintf(
+			"advisory: targetImprovementPercent %.2f%% exceeds Amdahl theoretical ceiling %.2f%% "+
+				"for probed optimizable GPU time share %.1f%% (practical 2x-kernel bound %.2f%%); "+
+				"calibrated target will clamp without failing reconciliation",
+			requestedPct, theoreticalCeilingPct, share*100.0, practicalFeasiblePct,
+		),
+	}
+}
+
 // resolveForgeSLOContextForRole resolves the effective ForgeSLOContext for a role, overlaying a
 // pinned status.roles[].sloState.calibratedTarget for the current binding term whenever no
 // explicit absolute throughput target is configured.
@@ -2615,6 +2677,12 @@ func concurrencyRegimeBaselinesFromWindow(
 		}
 		if m.OSLP50 > 0 {
 			entry.OSLP50 = forgerDecimalQuantity(m.OSLP50)
+		}
+		if m.MeanConcurrency > 0 {
+			entry.MeanConcurrency = forgerDecimalQuantity(m.MeanConcurrency)
+		}
+		if m.MeanRequestTokPerSec > 0 {
+			entry.MeanRequestTokPerSec = forgerDecimalQuantity(m.MeanRequestTokPerSec)
 		}
 		out = append(out, entry)
 	}

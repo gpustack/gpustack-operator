@@ -15,7 +15,9 @@ type ModelDeploymentForgerPostDeployRegimeDeltaApplyConfiguration struct {
 	// Regime identifies the dyadic concurrency regime ("low", "medium", "high", or "saturated").
 	//
 	Regime *string `json:"regime,omitempty"`
-	// GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.
+	// GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline
+	// (normalized by meanConcurrency when both baseline and candidate report positive
+	// meanConcurrency).
 	//
 	GoodputDeltaPct *resource.Quantity `json:"goodputDeltaPct,omitempty"`
 	// TTFTDeltaMs is the TTFT delta in milliseconds (candidate minus baseline).

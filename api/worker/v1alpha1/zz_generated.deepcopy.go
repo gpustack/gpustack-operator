@@ -2899,6 +2899,16 @@ func (in *ModelDeploymentForgerConcurrencyRegimeBaseline) DeepCopyInto(out *Mode
 		x := (*in).DeepCopy()
 		*out = &x
 	}
+	if in.MeanConcurrency != nil {
+		in, out := &in.MeanConcurrency, &out.MeanConcurrency
+		x := (*in).DeepCopy()
+		*out = &x
+	}
+	if in.MeanRequestTokPerSec != nil {
+		in, out := &in.MeanRequestTokPerSec, &out.MeanRequestTokPerSec
+		x := (*in).DeepCopy()
+		*out = &x
+	}
 	return
 }
 

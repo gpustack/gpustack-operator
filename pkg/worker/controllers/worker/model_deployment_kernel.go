@@ -1168,6 +1168,7 @@ const (
 	defaultSLOGateMaxRegressionPercent           = 2.0
 	canaryCohortMaxArrivalDrift                  = 0.30
 	canaryCohortMaxLengthDrift                   = 0.25
+	canaryCohortMaxConcurrencyDrift              = 0.25
 
 	canaryWarmupPositiveRampZ            = 1.0
 	canaryColdCacheMinTTFTRelativeExcess = 0.15
@@ -1734,6 +1735,12 @@ func baselineSnapshotFromPromotedStatus(
 			if r.OSLP50 != nil {
 				m.OSLP50 = max(0.0, r.OSLP50.AsApproximateFloat64())
 			}
+			if r.MeanConcurrency != nil {
+				m.MeanConcurrency = max(0.0, r.MeanConcurrency.AsApproximateFloat64())
+			}
+			if r.MeanRequestTokPerSec != nil {
+				m.MeanRequestTokPerSec = max(0.0, r.MeanRequestTokPerSec.AsApproximateFloat64())
+			}
 			regimes[r.Regime] = m
 		}
 		if len(regimes) > 0 {
@@ -1746,6 +1753,7 @@ func baselineSnapshotFromPromotedStatus(
 type canaryWaveformEvalResult struct {
 	BothHaveRegimes          bool
 	ComparableCount          int
+	SkippedDriftRegimes      []string
 	Inconclusive             bool
 	InconclusiveReason       string
 	Failed                   bool
@@ -1756,6 +1764,70 @@ type canaryWaveformEvalResult struct {
 	EvaluatedPrimaryDeltaPct *float64
 	EvaluatedPrimaryAxis     string
 	RegimeDeltas             []modelforger.ForgePostDeployRegimeDelta
+}
+
+func isFinitePositive(v float64) bool {
+	return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func regimeHasValidMeanConcurrency(baseR, candR runtimecontrol.ConcurrencyRegimeMetrics) bool {
+	return isFinitePositive(baseR.MeanConcurrency) && isFinitePositive(candR.MeanConcurrency)
+}
+
+func regimeDecodeITLRegressed(baseR, candR runtimecontrol.ConcurrencyRegimeMetrics) bool {
+	return canaryDecodeITLRegressionSignal(
+		baseR.TTFTP50Milliseconds, candR.TTFTP50Milliseconds, baseR.ITLP50Milliseconds, candR.ITLP50Milliseconds,
+	) || canaryDecodeITLRegressionSignal(
+		baseR.TTFTMilliseconds, candR.TTFTMilliseconds, baseR.ITLMilliseconds, candR.ITLMilliseconds,
+	)
+}
+
+func regimeNormalizedThroughputDeltas(
+	baseR, candR runtimecontrol.ConcurrencyRegimeMetrics,
+	decodeITLRegressed bool,
+) (delta, rpsDelta float64, hasRPS, hasMeanConc bool) {
+	hasMeanConc = regimeHasValidMeanConcurrency(baseR, candR)
+	hasRPS = baseR.GoodputRequestsPerSecond > 0
+	if hasMeanConc {
+		if baseR.GoodputGenerationTokensPerSecond > 0 {
+			if baseR.MeanConcurrency == candR.MeanConcurrency {
+				delta = (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) /
+					baseR.GoodputGenerationTokensPerSecond
+			} else {
+				baseNorm := baseR.GoodputGenerationTokensPerSecond / baseR.MeanConcurrency
+				candNorm := candR.GoodputGenerationTokensPerSecond / candR.MeanConcurrency
+				delta = (candNorm - baseNorm) / baseNorm
+			}
+			if decodeITLRegressed && isFinitePositive(baseR.MeanRequestTokPerSec) && isFinitePositive(candR.MeanRequestTokPerSec) {
+				reqDelta := (candR.MeanRequestTokPerSec - baseR.MeanRequestTokPerSec) / baseR.MeanRequestTokPerSec
+				if reqDelta < delta {
+					delta = reqDelta
+				}
+			}
+		} else if isFinitePositive(baseR.MeanRequestTokPerSec) && isFinitePositive(candR.MeanRequestTokPerSec) {
+			delta = (candR.MeanRequestTokPerSec - baseR.MeanRequestTokPerSec) / baseR.MeanRequestTokPerSec
+		}
+		if hasRPS {
+			if baseR.MeanConcurrency == candR.MeanConcurrency {
+				rpsDelta = (candR.GoodputRequestsPerSecond - baseR.GoodputRequestsPerSecond) /
+					baseR.GoodputRequestsPerSecond
+			} else {
+				baseNormRPS := baseR.GoodputRequestsPerSecond / baseR.MeanConcurrency
+				candNormRPS := candR.GoodputRequestsPerSecond / candR.MeanConcurrency
+				rpsDelta = (candNormRPS - baseNormRPS) / baseNormRPS
+			}
+		}
+		return delta, rpsDelta, hasRPS, true
+	}
+	if baseR.GoodputGenerationTokensPerSecond > 0 {
+		delta = (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) /
+			baseR.GoodputGenerationTokensPerSecond
+	}
+	if hasRPS {
+		rpsDelta = (candR.GoodputRequestsPerSecond - baseR.GoodputRequestsPerSecond) /
+			baseR.GoodputRequestsPerSecond
+	}
+	return delta, rpsDelta, hasRPS, false
 }
 
 func computeCanaryGoodputDeltas(
@@ -1792,8 +1864,8 @@ func computeCanaryGoodputDeltas(
 		if baseR.GoodputGenerationTokensPerSecond <= 0 {
 			continue
 		}
-		deltaPct := math.Round(((candR.GoodputGenerationTokensPerSecond-baseR.GoodputGenerationTokensPerSecond)/
-			baseR.GoodputGenerationTokensPerSecond)*100.0*1e4) / 1e4
+		rawDelta, _, _, _ := regimeNormalizedThroughputDeltas(baseR, candR, false)
+		deltaPct := math.Round(rawDelta*100.0*1e4) / 1e4
 		entry := modelforger.ForgePostDeployRegimeDelta{
 			Regime:          regime,
 			GoodputDeltaPct: deltaPct,
@@ -1832,16 +1904,20 @@ func evaluateCanaryWaveformGate(
 
 	minRegimeSamples := max(waveformMinRegimeSamples, minSamples/4)
 	type regimeEval struct {
-		regime   string
-		base     runtimecontrol.ConcurrencyRegimeMetrics
-		cand     runtimecontrol.ConcurrencyRegimeMetrics
-		delta    float64
-		rpsDelta float64
-		hasRPS   bool
-		eta      float64
-		weight   float64
+		regime                string
+		base                  runtimecontrol.ConcurrencyRegimeMetrics
+		cand                  runtimecontrol.ConcurrencyRegimeMetrics
+		delta                 float64
+		rpsDelta              float64
+		hasRPS                bool
+		hasMeanConc           bool
+		decodeITLRegressed    bool
+		suppressRawThroughput bool
+		eta                   float64
+		weight                float64
 	}
 	comp := make([]regimeEval, 0, len(canonicalConcurrencyRegimes))
+	var skippedDriftRegimes []string
 	for _, regime := range canonicalConcurrencyRegimes {
 		baseR, okB := baseSnap.ConcurrencyRegimes[regime]
 		candR, okC := gw.ConcurrencyRegimes[regime]
@@ -1873,18 +1949,19 @@ func evaluateCanaryWaveformGate(
 				continue
 			}
 		}
+		if regimeHasValidMeanConcurrency(baseR, candR) {
+			if math.Abs(candR.MeanConcurrency-baseR.MeanConcurrency)/baseR.MeanConcurrency > canaryCohortMaxConcurrencyDrift {
+				skippedDriftRegimes = append(skippedDriftRegimes, regime)
+				continue
+			}
+		}
 
-		var delta float64
-		if baseR.GoodputGenerationTokensPerSecond > 0 {
-			delta = (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) /
-				baseR.GoodputGenerationTokensPerSecond
-		}
-		var rpsDelta float64
-		hasRPS := baseR.GoodputRequestsPerSecond > 0
-		if hasRPS {
-			rpsDelta = (candR.GoodputRequestsPerSecond - baseR.GoodputRequestsPerSecond) /
-				baseR.GoodputRequestsPerSecond
-		}
+		decodeITLRegressed := regimeDecodeITLRegressed(baseR, candR)
+		delta, rpsDelta, hasRPS, hasMeanConc := regimeNormalizedThroughputDeltas(baseR, candR, decodeITLRegressed)
+		// Rolling-upgrade fallback: when either baseline or candidate lacks MeanConcurrency (0),
+		// suppress raw throughput (GenTPS and RPS) cliff/regression unless decode ITL also regressed.
+		suppressRawThroughput := !hasMeanConc && !decodeITLRegressed
+
 		cvBase := 0.0
 		if !math.IsNaN(baseR.RequestTokPerSecCV) && !math.IsInf(baseR.RequestTokPerSecCV, 0) && baseR.RequestTokPerSecCV > 0 {
 			cvBase = baseR.RequestTokPerSecCV
@@ -1897,26 +1974,36 @@ func evaluateCanaryWaveformGate(
 		eta := max(waveformMinNoiseFloor, waveformOneSidedZ90*se)
 		weight := 1.0 / (eta * eta)
 		comp = append(comp, regimeEval{
-			regime:   regime,
-			base:     baseR,
-			cand:     candR,
-			delta:    delta,
-			rpsDelta: rpsDelta,
-			hasRPS:   hasRPS,
-			eta:      eta,
-			weight:   weight,
+			regime:                regime,
+			base:                  baseR,
+			cand:                  candR,
+			delta:                 delta,
+			rpsDelta:              rpsDelta,
+			hasRPS:                hasRPS,
+			hasMeanConc:           hasMeanConc,
+			decodeITLRegressed:    decodeITLRegressed,
+			suppressRawThroughput: suppressRawThroughput,
+			eta:                   eta,
+			weight:                weight,
 		})
 	}
 
 	res.ComparableCount = len(comp)
+	res.SkippedDriftRegimes = skippedDriftRegimes
 
 	// Rule 0: Both baseline and canary report concurrency regimes, yet ZERO comparable regimes overlap.
-	// Refuse to compare mismatched aggregates across disjoint concurrency regimes.
+	// Refuse to compare mismatched aggregates across disjoint concurrency regimes or intra-bucket drift.
 	if len(comp) == 0 {
 		res.Inconclusive = true
-		res.InconclusiveReason = "canary_concurrency_regime_mismatch"
+		if len(skippedDriftRegimes) > 0 {
+			res.InconclusiveReason = "canary_concurrency_regime_intra_bucket_drift"
+		} else {
+			res.InconclusiveReason = "canary_concurrency_regime_mismatch"
+		}
 		return res
 	}
+
+	tauCliff := effectiveSLOGateMaxRegimeRegressionFraction(gate, regFrac)
 
 	// Rule 1: Single overlapping comparable regime -> align strictly on that matched regime r
 	// instead of comparing a single-regime canary against a multi-regime baseline aggregate.
@@ -1940,26 +2027,30 @@ func evaluateCanaryWaveformGate(
 		res.AggregateGoodputDeltaPct = &matchedPct
 		res.EvaluatedPrimaryDeltaPct = &matchedPct
 		res.EvaluatedPrimaryAxis = primaryAxis
-		if gateGenTPS && r.delta < -regFrac {
+		driftSuffix := ""
+		if len(skippedDriftRegimes) > 0 {
+			driftSuffix = fmt.Sprintf(" [skipped_concurrency_drift: %s]", strings.Join(skippedDriftRegimes, ", "))
+		}
+		if gateGenTPS && !r.suppressRawThroughput && r.delta < -regFrac {
 			res.EvaluatedPrimaryAxis = canaryMetricAxisGenTPS
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched regime %q goodput_generation_tokens_per_second %.4f regressed %+.2f%% "+
-					"below baseline %.4f (maxRegression %.2f%%)",
+					"below baseline %.4f (maxRegression %.2f%%)%s",
 				r.regime, r.cand.GoodputGenerationTokensPerSecond, r.delta*100.0,
-				r.base.GoodputGenerationTokensPerSecond, regFrac*100.0,
+				r.base.GoodputGenerationTokensPerSecond, regFrac*100.0, driftSuffix,
 			)
 			return res
 		}
-		if gateRPS && r.hasRPS && r.rpsDelta < -regFrac {
+		if gateRPS && r.hasRPS && !r.suppressRawThroughput && r.rpsDelta < -regFrac {
 			rpsPct := math.Round(r.rpsDelta*100.0*1e4) / 1e4
 			res.EvaluatedPrimaryDeltaPct = &rpsPct
 			res.EvaluatedPrimaryAxis = canaryMetricAxisRPS
 			res.Failed = true
 			res.Message = fmt.Sprintf(
-				"canary matched regime %q goodput_requests_per_second %.4f regressed %+.2f%% below baseline %.4f (maxRegression %.2f%%)",
+				"canary matched regime %q goodput_requests_per_second %.4f regressed %+.2f%% below baseline %.4f (maxRegression %.2f%%)%s",
 				r.regime, r.cand.GoodputRequestsPerSecond, r.rpsDelta*100.0,
-				r.base.GoodputRequestsPerSecond, regFrac*100.0,
+				r.base.GoodputRequestsPerSecond, regFrac*100.0, driftSuffix,
 			)
 			return res
 		}
@@ -1973,6 +2064,7 @@ func evaluateCanaryWaveformGate(
 		maxEta            float64
 		minDelta          = math.Inf(1)
 		worstRegime       string
+		hasCliffCandidate bool
 		weightedNum       float64
 		weightedDen       float64
 		matchedBaseGenTok float64
@@ -1987,33 +2079,46 @@ func evaluateCanaryWaveformGate(
 		if useRPSWaveform && r.hasRPS {
 			axisDelta = r.rpsDelta
 		}
-		if axisDelta > r.eta {
+		suppressed := r.suppressRawThroughput
+		if !suppressed && axisDelta > r.eta {
 			improvedCount++
 		}
-		if axisDelta < -r.eta {
+		if !suppressed && axisDelta < -r.eta {
 			regressedCount++
 		}
 		if r.eta > maxEta {
 			maxEta = r.eta
 		}
-		if axisDelta < minDelta {
+		if !suppressed && axisDelta < minDelta {
 			minDelta = axisDelta
 			worstRegime = r.regime
+			hasCliffCandidate = true
 		}
-		weightedNum += r.weight * axisDelta
-		weightedDen += r.weight
-		if r.base.GoodputGenerationTokensPerSecond > 0 {
-			matchedBaseGenTok += r.base.GoodputGenerationTokensPerSecond * r.cand.ActiveSeconds
+		if !suppressed {
+			weightedNum += r.weight * axisDelta
+			weightedDen += r.weight
+		}
+		concScale := 1.0
+		if r.hasMeanConc {
+			concScale = r.cand.MeanConcurrency / r.base.MeanConcurrency
+		}
+		if r.base.GoodputGenerationTokensPerSecond > 0 && !r.suppressRawThroughput {
+			matchedBaseGenTok += r.base.GoodputGenerationTokensPerSecond * concScale * r.cand.ActiveSeconds
 			matchedCandGenTok += r.cand.GoodputGenerationTokensPerSecond * r.cand.ActiveSeconds
 		}
-		if r.hasRPS {
-			matchedBaseReqs += r.base.GoodputRequestsPerSecond * r.cand.ActiveSeconds
+		if r.hasRPS && !r.suppressRawThroughput {
+			matchedBaseReqs += r.base.GoodputRequestsPerSecond * concScale * r.cand.ActiveSeconds
 			matchedCandReqs += r.cand.GoodputRequestsPerSecond * r.cand.ActiveSeconds
 		}
 		summaryParts = append(summaryParts, fmt.Sprintf("%s=%+.2f%%(eta=%.2f%%)", r.regime, axisDelta*100.0, r.eta*100.0))
 	}
-	weightedDelta := weightedNum / weightedDen
-	tauCliff := effectiveSLOGateMaxRegimeRegressionFraction(gate, regFrac)
+	for _, sr := range skippedDriftRegimes {
+		summaryParts = append(summaryParts, fmt.Sprintf("%s=skipped(concurrency_drift)", sr))
+	}
+	weightedDelta := 0.0
+	if weightedDen > 0 {
+		weightedDelta = weightedNum / weightedDen
+	}
 
 	var primaryDelta float64
 	var primaryAxis string
@@ -2041,7 +2146,7 @@ func evaluateCanaryWaveformGate(
 	// single-regime cliff cannot be shadowed by systematic regression and false-deferred.
 	if gateGenTPS || gateRPS {
 		// Rule 2b: Single-Regime Cliff.
-		if minDelta < -tauCliff {
+		if hasCliffCandidate && minDelta < -tauCliff {
 			res.RegimeCliffBreached = true
 			res.Failed = true
 			res.WaveformReason = waveformReasonRegimeCliff
@@ -2054,7 +2159,7 @@ func evaluateCanaryWaveformGate(
 
 		// Rule 2a: Systematic Multi-Regime No-Win Regression.
 		sysThreshold := min(regFrac, maxEta)
-		if improvedCount == 0 && regressedCount >= 2 && weightedDelta < -sysThreshold {
+		if weightedDen > 0 && improvedCount == 0 && regressedCount >= 2 && weightedDelta < -sysThreshold {
 			res.Failed = true
 			res.WaveformReason = waveformReasonSystematicRegression
 			res.Message = fmt.Sprintf(
@@ -2172,6 +2277,10 @@ func canaryColdCacheWarmupSignal(
 				math.Abs(candR.OSLP50-baseR.OSLP50)/baseR.OSLP50 > canaryCohortMaxLengthDrift {
 				continue
 			}
+			if regimeHasValidMeanConcurrency(baseR, candR) &&
+				math.Abs(candR.MeanConcurrency-baseR.MeanConcurrency)/baseR.MeanConcurrency > canaryCohortMaxConcurrencyDrift {
+				continue
+			}
 			cvBase := 0.0
 			if !math.IsNaN(baseR.RequestTokPerSecCV) && !math.IsInf(baseR.RequestTokPerSecCV, 0) && baseR.RequestTokPerSecCV > 0 {
 				cvBase = baseR.RequestTokPerSecCV
@@ -2184,33 +2293,31 @@ func canaryColdCacheWarmupSignal(
 			eta := max(waveformMinNoiseFloor, waveformOneSidedZ90*se)
 			tol := min(regFrac, eta)
 
+			decodeITLRegressed := regimeDecodeITLRegressed(baseR, candR)
+			genDelta, rpsDelta, hasRPS, _ := regimeNormalizedThroughputDeltas(baseR, candR, decodeITLRegressed)
+
 			regressed := false
 			switch failedAxis {
 			case canaryMetricAxisRPS:
-				if baseR.GoodputRequestsPerSecond > 0 {
-					rpsDelta := (candR.GoodputRequestsPerSecond - baseR.GoodputRequestsPerSecond) / baseR.GoodputRequestsPerSecond
+				if hasRPS {
 					regressed = rpsDelta < -tol
 				}
 			case canaryMetricAxisGenTPS:
 				if baseR.GoodputGenerationTokensPerSecond > 0 {
-					genDelta := (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) / baseR.GoodputGenerationTokensPerSecond
 					regressed = genDelta < -tol
 				}
 			default:
 				if gateGenTPS && baseR.GoodputGenerationTokensPerSecond > 0 {
-					genDelta := (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) / baseR.GoodputGenerationTokensPerSecond
 					if genDelta < -tol {
 						regressed = true
 					}
 				}
-				if gateRPS && baseR.GoodputRequestsPerSecond > 0 {
-					rpsDelta := (candR.GoodputRequestsPerSecond - baseR.GoodputRequestsPerSecond) / baseR.GoodputRequestsPerSecond
+				if gateRPS && hasRPS {
 					if rpsDelta < -tol {
 						regressed = true
 					}
 				}
 				if !gateGenTPS && !gateRPS && baseR.GoodputGenerationTokensPerSecond > 0 {
-					genDelta := (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) / baseR.GoodputGenerationTokensPerSecond
 					if genDelta < -tol {
 						regressed = true
 					}

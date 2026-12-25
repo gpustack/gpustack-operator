@@ -542,6 +542,7 @@ class GoodputObserver:
                 "sum_good_gen_tokens": 0,
                 "error_or_timeout_count": 0,
                 "req_tok_per_sec": [],
+                "exp_concurrencies": [],
                 "ttft": [],
                 "itl": [],
                 "isl": [],
@@ -565,6 +566,8 @@ class GoodputObserver:
 
             total_completed += 1
             rb["sample_count"] += 1
+            if math.isfinite(exp_c) and exp_c > 0.0:
+                rb["exp_concurrencies"].append(float(exp_c))
             prompt_toks = max(0, int(rec.prompt_tokens))
             gen_toks = max(0, int(rec.generation_tokens))
             isl_samples.append(prompt_toks)
@@ -716,6 +719,13 @@ class GoodputObserver:
             else:
                 r_goodput_rps = 0.0
                 r_goodput_tps = 0.0
+            # Request-count-weighted arithmetic mean of per-request time-averaged
+            # experienced concurrency (exp_c), kept well-defined even when active_seconds == 0
+            # and paired directly with per-request mean_request_tok_per_sec.
+            exp_concs = rb["exp_concurrencies"]
+            r_mean_conc = (sum(exp_concs) / len(exp_concs)) if exp_concs else 0.0
+            req_tps = rb["req_tok_per_sec"]
+            r_mean_req_tps = (sum(req_tps) / len(req_tps)) if req_tps else 0.0
             concurrency_regimes[regime_name] = {
                 "regime": regime_name,
                 "concurrency_range": list(_REGIME_RANGES[regime_name]),
@@ -724,7 +734,9 @@ class GoodputObserver:
                 "active_seconds": round(r_active_s, 6),
                 "goodput_requests_per_second": round(r_goodput_rps, 6),
                 "goodput_generation_tokens_per_second": round(r_goodput_tps, 6),
-                "request_tok_per_sec_cv": round(_sample_cv(rb["req_tok_per_sec"]), 6),
+                "request_tok_per_sec_cv": round(_sample_cv(req_tps), 6),
+                "mean_concurrency": round(r_mean_conc, 6),
+                "mean_request_tok_per_sec": round(r_mean_req_tps, 6),
                 "ttft_p50_milliseconds": round(_empirical_quantile(r_ttft, 0.50), 3),
                 "ttft_milliseconds": round(_empirical_quantile(r_ttft, eff_q), 3),
                 "itl_p50_milliseconds": round(_empirical_quantile(r_itl, 0.50), 3),

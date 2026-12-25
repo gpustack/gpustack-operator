@@ -1369,7 +1369,9 @@ type ModelDeploymentForgerPostDeployRegimeDelta struct {
 	// +k8s:validation:enum=["low","medium","high","saturated"]
 	Regime string `json:"regime" protobuf:"bytes,1,name=regime"`
 
-	// GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.
+	// GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline
+	// (normalized by meanConcurrency when both baseline and candidate report positive
+	// meanConcurrency).
 	//
 	// +optional
 	GoodputDeltaPct *resource.Quantity `json:"goodputDeltaPct,omitempty" protobuf:"bytes,2,opt,name=goodputDeltaPct"`
@@ -1748,6 +1750,19 @@ type ModelDeploymentForgerConcurrencyRegimeBaseline struct {
 	//
 	// +optional
 	OSLP50 *resource.Quantity `json:"oslP50,omitempty" protobuf:"bytes,16,opt,name=oslP50"`
+
+	// MeanConcurrency is the request-weighted mean of per-request time-averaged experienced
+	// concurrency within this regime during the observation window, used to normalize
+	// intra-bucket throughput comparisons.
+	//
+	// +optional
+	MeanConcurrency *resource.Quantity `json:"meanConcurrency,omitempty" protobuf:"bytes,17,opt,name=meanConcurrency"`
+
+	// MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second
+	// per user) observed in this regime.
+	//
+	// +optional
+	MeanRequestTokPerSec *resource.Quantity `json:"meanRequestTokPerSec,omitempty" protobuf:"bytes,18,opt,name=meanRequestTokPerSec"` // nolint: lll
 }
 
 // ModelDeploymentForgerRolePhase names the closed-loop phase of one targeted role.

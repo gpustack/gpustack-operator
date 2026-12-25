@@ -9250,7 +9250,7 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																							},
 																							Properties: map[string]v1.JSONSchemaProps{
 																								"goodputDeltaPct": {
-																									Description: "GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.",
+																									Description: "GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline\n(normalized by meanConcurrency when both baseline and candidate report positive\nmeanConcurrency).",
 																									Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
 																									AnyOf: []v1.JSONSchemaProps{
 																										{
@@ -9475,6 +9475,34 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																							Description: "MaxConcurrency is the inclusive upper concurrency bound of this regime (0 denotes unbounded).",
 																							Type:        "integer",
 																							Format:      "int32",
+																						},
+																						"meanConcurrency": {
+																							Description: "MeanConcurrency is the request-weighted mean of per-request time-averaged experienced\nconcurrency within this regime during the observation window, used to normalize\nintra-bucket throughput comparisons.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"meanRequestTokPerSec": {
+																							Description: "MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second\nper user) observed in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
 																						},
 																						"minConcurrency": {
 																							Description: "MinConcurrency is the inclusive lower concurrency bound of this regime.",
@@ -9797,6 +9825,34 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																							Description: "MaxConcurrency is the inclusive upper concurrency bound of this regime (0 denotes unbounded).",
 																							Type:        "integer",
 																							Format:      "int32",
+																						},
+																						"meanConcurrency": {
+																							Description: "MeanConcurrency is the request-weighted mean of per-request time-averaged experienced\nconcurrency within this regime during the observation window, used to normalize\nintra-bucket throughput comparisons.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"meanRequestTokPerSec": {
+																							Description: "MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second\nper user) observed in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
 																						},
 																						"minConcurrency": {
 																							Description: "MinConcurrency is the inclusive lower concurrency bound of this regime.",
