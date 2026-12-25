@@ -1407,8 +1407,8 @@ image floors:</p>
 			</tr>
 			<tr>
 					<td><code>llm-d-router</code> serving a <em>Tokenize</em> role</td>
-					<td><code>gpustack/llm-router</code> rebuilt with the observer patch (<code>&gt; v0.6.4</code>)</td>
-					<td>Requires an <code>llm-d-router</code> <code>v1.1.0</code> image carrying <code>&quot;forward-prompt-token-ids&quot;</code> in <code>observer.SupportedPlugins</code>; the current default <code>v0.6.4</code> predates that patch and rejects <code>/observer/endpoints</code> on <em>Tokenize</em> profiles, so set <em><code>spec.router.image</code></em> until a patched release becomes the default.</td>
+					<td><code>gpustack/llm-router &gt;= v0.6.5</code></td>
+					<td>Bundles llm-d-router <code>v1.1.0</code> with <code>&quot;forward-prompt-token-ids&quot;</code> in <code>observer.SupportedPlugins</code>; earlier <code>v0.6.4</code> predates that patch and rejects <code>/observer/endpoints</code> on <em>Tokenize</em> profiles.</td>
 			</tr>
 			<tr>
 					<td><code>llm-d-router</code> <em>Decode</em> sidecar forwarding token IDs</td>

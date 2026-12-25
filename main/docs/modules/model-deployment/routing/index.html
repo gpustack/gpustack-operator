@@ -1543,11 +1543,9 @@ is declared, and <code>epp.yaml</code> renders no <em>Tokenize</em> filter or sc
 producer wired.</li>
 <li><em>Tokenize</em> stays out of <em><code>status.router.roles[]</code></em>, the router-candidate label, and the
 <code>&lt;deployment&gt;</code> front <code>Service</code>; <em><code>status.endpoint</code></em> never targets it.</li>
-<li><em>Tokenize</em> behind <code>llm-d-router</code> requires an <code>llm-d-router</code> <code>v1.1.0</code> image carrying the
-<code>&quot;forward-prompt-token-ids&quot;</code> observer allowlist patch (<code>gpustack/llm-router &gt; v0.6.4</code>) and the
-decode sidecar <code>&gt;= v1.1.0</code>; because the current default <code>v0.6.4</code> predates that patch, pin a
-patched build via <em><code>spec.router.image</code></em> until the next default release
-(<a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/#router-image-floors">Router image floors</a>
+<li>Pinning custom images needs <code>gpustack/llm-router &gt;= v0.6.5</code> (llm-d-router <code>v1.1.0</code> with the
+<code>&quot;forward-prompt-token-ids&quot;</code> observer allowlist patch) and the decode sidecar <code>&gt;= v1.1.0</code>; both
+are the operator&rsquo;s defaults (<a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/#router-image-floors">Router image floors</a>
 ).</li>
 </ul>
 <h3 id="idle-under-other-routers">Idle under other routers</h3>
