@@ -177,8 +177,12 @@ unhealthy *Tokenize* replica still holds `RoleKindsReady` down.
 
 A *Tokenize* role may declare its own TCP port; it is exempt from the shared serving-port equality
 check the other routed roles follow. Managed routers still require plaintext HTTP on every routed
-role, *Tokenize* included. Its per-role `Service` is `<deployment>-<role>`, and its readiness,
-KV-event discovery and bounded retirement windows behave as on *Encode*
+role, *Tokenize* included.
+
+Its per-role `Service` is `<deployment>-<role>`
+([Placement and services](disaggregated-tokenization.md#placement-and-services)), and *Tokenize*
+is excluded from KV-event publishing ([Request flow](disaggregated-tokenization.md#request-flow)).
+Its readiness and bounded retirement window behave as on *Encode*
 ([Status and scaling](disaggregated-tokenization.md#status-and-scaling)).
 
 ## Default routing policies
