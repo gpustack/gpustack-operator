@@ -21,7 +21,7 @@ ARG UBUNTU_IMAGE="ubuntu:24.04@sha256:c4a8d5503dfb2a3eb8ab5f807da5bc69a85730fb49
 
 # Logical-slicing preload-library sources, cloned inline per build stage at a pinned
 # commit (no git submodule). Bump the commit to update; the ARG busts the build cache.
-ARG LIB_UBS_VIRT_ENPU_COMMIT="8d66c6a63f6319d7581638d8dadb39c59faa749e"
+ARG LIB_UBS_VIRT_ENPU_COMMIT="6815d64e407c740307d9ab9ea25a211d2c1722a0"
 ARG LIB_HAMI_CORE_COMMIT="5e4d6a6e7620743b7033a191506a5448d3d1e176"
 
 # Intel Level Zero user-space runtime libraries bundled on amd64 for discrete XPU detection.

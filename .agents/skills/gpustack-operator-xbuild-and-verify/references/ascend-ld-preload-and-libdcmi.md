@@ -17,28 +17,26 @@ It lists, **in order**:
 `ld.so.preload` has no comment syntax — every non-empty token is a library path; a missing
 path is silently skipped (so listing both libdcmi candidates is safe).
 
-## Why libdcmi MUST be preloaded (real-hardware finding)
-vcann-rt declares the dcmi entry points `__attribute__((weak))` and the build drops
-`libdcmi.so` from the artifact's `NEEDED` (`--as-needed`, dcmi is host-injected, not in the
-toolkit). At runtime a weak undefined symbol resolves to **NULL unless libdcmi is actually
-loaded** into the process — calling it then segfaults.
+## How vcann-rt loads libdcmi (and why ld.so.preload keeps it)
+Since ubs-virt `3df4f28` (`!323`), vcann-rt dropped `-ldcmi` and all `__attribute__((weak))`
+`dcmi_*` declarations. Both `libvruntime.so` and `enpu-monitor` now resolve DCMI at runtime via
+`dlopen("libdcmi.so", RTLD_NOW | RTLD_LOCAL)` in `../common/src/enpu_dcmi.c`, and our vendored
+`dsmi_hook.c` queries that same `enpu_dcmi_get_api(NULL)` table.
 
 libdcmi is injected by the Ascend container runtime at two paths:
 - `/usr/local/dcmi/libdcmi.so`
-- `/usr/local/Ascend/driver/lib64/driver/libdcmi.so` (this dir is on `LD_LIBRARY_PATH`)
+- `/usr/local/Ascend/driver/lib64/driver/libdcmi.so` (normally on `LD_LIBRARY_PATH`)
 
-…but it is **not auto-loaded**: it is neither `NEEDED` by anything nor in `ld.so.cache`, and
-`LD_LIBRARY_PATH` only governs *where* libraries are found, not *which* are loaded. Verified
-that even a full `acl.init()` + `aclrtSetDevice(0)` does **not** pull libdcmi in. Therefore:
-- `enpu-monitor` (calls dcmi directly) → SIGSEGV (exit 139) without libdcmi loaded;
-- the preloaded `libvruntime.so` (its `aclrtMalloc` memory-quota hook calls dcmi) → would
-  segfault the workload on its first NPU allocation.
-
-Listing the libdcmi paths **before** libvruntime.so in `ld.so.preload` fixes both. Same
-SONAME (`libdcmi.so`) ⇒ the loader dedupes, so listing two candidates loads only one.
+Keeping both `libdcmi.so` paths before `libvruntime.so` in `ld.so.preload` remains safe and
+useful as a fallback: if a workload or tool process runs without `/usr/local/dcmi` or
+`/usr/local/Ascend/driver/lib64/driver` on `LD_LIBRARY_PATH`, preloading loads `libdcmi.so` first
+and `dlopen("libdcmi.so", ...)` finds the already-loaded SONAME immediately. Same SONAME
+(`libdcmi.so`) means the loader deduplicates the two entries.
 
 ## Also required in the workload container
-libvruntime.so / enpu-monitor `NEEDED` = `libc_sec.so` + `libascendcl.so`. Both ship with CANN
-in the same toolkit `lib64` (on `LD_LIBRARY_PATH`), so any CANN-based workload image satisfies
-them. `libc_sec.so` is CANN's name for the securec / libboundscheck library — a non-CANN image
-(plain ubuntu/alpine) lacks it and the preload fails (`cannot open shared object file`).
+`libvruntime.so` and `enpu-monitor` carry `NEEDED libc_sec.so` (and **neither** `libascendcl.so`
+nor `libdcmi.so`). `libc_sec.so` ships with CANN in the toolkit `lib64` directory (on
+`LD_LIBRARY_PATH`), so any CANN-based workload image satisfies it. Upstream `securec.cmake`
+switched to searching for openEuler's `libboundscheck.so`, which Ubuntu CANN images do not ship,
+so `build-libvnpu.sh` passes CANN's `securec.h` and `libc_sec.so` to CMake explicitly. A non-CANN
+image (plain ubuntu/alpine) lacks `libc_sec.so` and fails preload (`cannot open shared object file`).

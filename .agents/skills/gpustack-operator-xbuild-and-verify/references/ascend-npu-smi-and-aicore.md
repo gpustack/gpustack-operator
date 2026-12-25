@@ -18,7 +18,7 @@ conflate:
 | layer | library | who uses it |
 |---|---|---|
 | CANN runtime `rt*` | `libruntime.so` (behind `libascendcl.so`) | **what vcann-rt interposes** — `libvruntime.so` defines **80** global rt-prefixed FUNCs (65 `rt[A-Z]` + 15 lowercase-s `rts*` STARS/RTS entries such as `rtsLaunchKernelWithConfig`, `rtsModelExecute`) and, **upstream**, zero `dcmi_*`/`dsmi_*` — our vendored patch adds exactly one `dsmi_*`, see *The shipped fix*. `hami-vnpu-core`'s `libvnpu.so` interposes the same layer (10 `rt*`, incl. `rtMemGetInfoEx`) |
-| `dcmi` | `libdcmi.so` (host driver, injected) | vcann-rt is a **client**: 8 *weak undefined* `dcmi_*` imports (`dcmi_init`, `dcmi_get_device_utilization_rate`, …). It calls dcmi; it does not shadow it |
+| `dcmi` | `libdcmi.so` (host driver, injected) | vcann-rt is a **client**: loads `libdcmi.so` via runtime `dlopen` (`enpu_dcmi.c`, since ubs-virt `3df4f28`). It calls dcmi; it does not shadow it |
 | `dsmi` | `libdrvdsmi_host.so` (host driver, injected) | **what `npu-smi` uses** |
 
 `ldd` on the injected in-container `npu-smi` (`/usr/local/bin/npu-smi`, placed there by
@@ -85,7 +85,7 @@ gets the driver's own numbers. Identifying "the sliced one" needs the numbering 
 caller names the device by *logic* id and the config carries the *physical* one — so the hook maps
 with `dsmi_get_phyid_from_logicid` (declared at `dsmi_common_interface.h:2268`) and reports the card
 untouched if that mapping is unavailable. Because `npu-smi` has no `libruntime.so`, it also cannot
-use `enpu_soc_init` to learn the SoC: it probes the weak `dcmi_get_card_id_device_id_from_phyid` to
+use `enpu_soc_init` to learn the SoC: it probes `enpu_dcmi_get_api(NULL)->dcmi_get_card_id_device_id_from_phyid` to
 pick the dcmi family, and falls back to reporting the quota with the card's usage if the dcmi ids
 will not resolve.
 ASCEND-CASE 1 asserts the symbol is present; ASCEND-CASE 4 asserts both halves of the gate.

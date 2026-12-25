@@ -24,8 +24,10 @@
 #     none, and our vendored patch (external/ascend/vcann-rt/) adds it for the npu-smi
 #     slice view. A patch that silently stopped applying fails here.
 #     See references/ascend-npu-smi-and-aicore.md.
-#   - both carry WEAK UND dcmi_* symbols: that is why libdcmi must be preloaded at
-#     runtime (with nothing preloaded, enpu-monitor SIGSEGVs — ASCEND-CASE 2/4)
+#   - neither NEEDED libdcmi.so: since ubs-virt 3df4f28, vcann-rt dropped -ldcmi
+#     and all weak UND dcmi_* imports in favor of runtime dlopen("libdcmi.so") in
+#     ../common/src/enpu_dcmi.c. Both binaries carry zero weak UND dcmi_* symbols
+#     and reference libdcmi.so for dlopen (see references/ascend-ld-preload-and-libdcmi.md).
 #
 # Prints a STATUS | CHECK | DETAIL table; exits non-zero on any FAIL.
 set -uo pipefail
@@ -75,9 +77,14 @@ for f in "$LV" "$EM"; do
   fi
   echo "$nd" | grep -q libc_sec.so && row PASS "NEEDED libc_sec.so ($(basename $f))" ok || { row FAIL "NEEDED libc_sec.so ($(basename $f))" absent; fails=$((fails+1)); }
   if echo "$nd" | grep -q libascendcl.so; then
-    row FAIL "NEEDED libascendcl.so absent ($(basename $f))" "present — upstream reverted the dlopen change?"; fails=$((fails+1))
+    row FAIL "NEEDED libascendcl.so absent ($(basename "$f"))" "present — upstream reverted the dlopen change?"; fails=$((fails+1))
   else
-    row PASS "NEEDED libascendcl.so absent ($(basename $f))" "ok (dropped at ubs-virt 476bb968)"
+    row PASS "NEEDED libascendcl.so absent ($(basename "$f"))" "ok (dropped at ubs-virt 476bb968)"
+  fi
+  if echo "$nd" | grep -q libdcmi.so; then
+    row FAIL "NEEDED libdcmi.so absent ($(basename "$f"))" "present — upstream reverted the dlopen change?"; fails=$((fails+1))
+  else
+    row PASS "NEEDED libdcmi.so absent ($(basename "$f"))" "ok (dropped at ubs-virt 3df4f28, dlopened at runtime)"
   fi
 done
 # libvruntime.so's rt exports ARE the interposition surface; dcmi/dsmi are only called.
@@ -92,7 +99,7 @@ else
   [ "${h}" -gt 0 ] && row PASS "libvruntime.so rt hooks defined" "${h} (incl. ${hs} rts* STARS entries)" \
                    || { row FAIL "libvruntime.so rt hooks defined" 0; fails=$((fails+1)); }
   # A numeric Ndx means defined; UND would mean merely called. WEAK/IFUNC included so a
-  # weak *definition* of dcmi_*/dsmi_* cannot slip past (upstream already emits weak dcmi UNDs).
+  # weak *definition* of dcmi_*/dsmi_* cannot slip past.
   d=$(echo "$syms" | grep -cE "(FUNC|IFUNC) +(GLOBAL|WEAK) +DEFAULT +[0-9]+ dcmi" || true)
   [ "${d}" -eq 0 ] && row PASS "libvruntime.so defines no dcmi" "0 (dcmi client, not interposer)" || { row FAIL "libvruntime.so defines no dcmi" "${d}"; fails=$((fails+1)); }
   # The dsmi side is no longer empty: our vendored patch defines exactly one getter, the
@@ -107,8 +114,13 @@ else
 fi
 for f in "$LV" "$EM"; do
   w=$(readelf -sW "$f" 2>/dev/null | grep -cE "WEAK +DEFAULT +UND +dcmi" || true)
-  [ "${w}" -gt 0 ] && row PASS "weak UND dcmi syms ($(basename $f))" "${w} (=> libdcmi must be preloaded, see ASCEND-CASE 2/4)" \
-                   || { row FAIL "weak UND dcmi syms ($(basename $f))" 0; fails=$((fails+1)); }
+  [ "${w}" -eq 0 ] && row PASS "no weak UND dcmi syms ($(basename "$f"))" "0 (dlopen libdcmi.so since ubs-virt 3df4f28)" \
+                   || { row FAIL "no weak UND dcmi syms ($(basename "$f"))" "${w} — stale weak dcmi declaration?"; fails=$((fails+1)); }
+  if strings -a "$f" 2>/dev/null | grep -qF "libdcmi.so"; then
+    row PASS "dlopen target libdcmi.so ($(basename "$f"))" ok
+  else
+    row FAIL "dlopen target libdcmi.so ($(basename "$f"))" absent; fails=$((fails+1))
+  fi
 done
 echo "FAILS=${fails}"
 INNER
