@@ -343,7 +343,7 @@ Each task is a vertical tracer bullet with disjoint `Owns:` globs so parallel wa
       Acceptance: Read-only RDMA reader reuses `sysfsTree`, discovers physical `pci` and `ub` (`hrn5_*`) ports across states `0..5`, excludes virtual/parentless `rxe`/`siw` and SR-IOV VFs (`physfn`), resolves `netdev` preferring host `device/net` PF then falling back to `gid_attrs/ndevs/*` (skipping empty/`EINVAL` slots), scales IB 4-byte word counters (`x4`) vs Ethernet netdev (`x1`), maps missing/unreadable/`EOPNOTSUPP`/`UINT64_MAX` to `nil`, keeps all 3 FEC counters distinct, and implements pure-Go Generic Netlink `ethtool` TLV codec + batched locked-thread `setns(/proc/1/ns/net)` with 2s socket timeouts, `os.SameFile` netns check, and host `ifindex` verification (degrading silently on non-Linux or missing host `ifindex`).
       Verify: `CGO_ENABLED=1 go test -race -count=1 -run 'Test.*(RDMAHealth|RDMAPort|Ethtool|Netlink)' ./pkg/devicemanager/detector/...`
 
-- [ ] **T3 · Per-lane topology for NVIDIA, MThreads, and T-Head**
+- [x] **T3 · Per-lane topology for NVIDIA, MThreads, and T-Head**
       Blocked by: T1
       Owns: `binding/nvml/library_device.go`, `binding/mtml/library_device.go`, `binding/hgml/library_device.go`, `pkg/devicemanager/detector/nvidia/topology.go`, `pkg/devicemanager/detector/nvidia/topology_test.go`, `pkg/devicemanager/detector/mthreads/topology.go`, `pkg/devicemanager/detector/mthreads/topology_test.go`, `pkg/devicemanager/detector/thead/topology.go`, `pkg/devicemanager/detector/thead/topology_test.go`
       Gate: review

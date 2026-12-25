@@ -91,6 +91,31 @@ func (info PciInfo) GetBusId() string {
 	return fmt.Sprintf("%04x:%02x:%02x.0", info.Domain, info.Bus, info.Device)
 }
 
+// GetCanonicalBusId returns the PCI bus ID string, preferring the 32-byte BusId field over
+// the legacy 16-byte BusIdLegacy field, and falling back to Domain/Bus/Device when both are empty.
+func (info PciInfo) GetCanonicalBusId() string {
+	if busID := strings.TrimSpace(binding.GoStringN(info.BusId[:])); busID != "" {
+		return busID
+	}
+	if busID := strings.TrimSpace(binding.GoStringN(info.BusIdLegacy[:])); busID != "" {
+		return busID
+	}
+	if info.Domain != 0 || info.Bus != 0 || info.Device != 0 {
+		return info.GetBusId()
+	}
+	return ""
+}
+
+func (l PciInfoHandler) V3() (PciInfo, Return) {
+	if l.so.Lookup("nvmlDeviceGetPciInfo_v3") != nil {
+		return PciInfo{}, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var pciInfo PciInfo
+	ret := nvmlDeviceGetPciInfo_v3(l.handle, &pciInfo)
+	return pciInfo, ret
+}
+
 func (l PciInfoHandler) V2() (PciInfo, Return) {
 	if l.so.Lookup("nvmlDeviceGetPciInfo_v2") != nil {
 		return PciInfo{}, ERROR_FUNCTION_NOT_FOUND
@@ -371,6 +396,49 @@ func (l Device) GetNvLinkState(link int) (EnableState, Return) {
 	var isActive EnableState
 	ret := nvmlDeviceGetNvLinkState(l.handle, uint32(link), &isActive)
 	return isActive, ret
+}
+
+// GetNvLinkRemoteDeviceType retrieves the device type connected to the specified NVLink lane.
+func (l Device) GetNvLinkRemoteDeviceType(link int) (IntNvLinkDeviceType, Return) {
+	if l.so.Lookup("nvmlDeviceGetNvLinkRemoteDeviceType") != nil {
+		return NVLINK_DEVICE_TYPE_UNKNOWN, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var devType IntNvLinkDeviceType
+	ret := nvmlDeviceGetNvLinkRemoteDeviceType(l.handle, uint32(link), &devType)
+	return devType, ret
+}
+
+// GetNvLinkRemotePciInfo retrieves the PCI information of the remote device connected to the
+// specified NVLink lane, preferring nvmlDeviceGetNvLinkRemotePciInfo_v2 when available.
+func (l Device) GetNvLinkRemotePciInfo(link int) (PciInfo, Return) {
+	if l.so.Lookup("nvmlDeviceGetNvLinkRemotePciInfo_v2") == nil {
+		var pciInfo PciInfo
+		ret := nvmlDeviceGetNvLinkRemotePciInfo_v2(l.handle, uint32(link), &pciInfo)
+		if ret.IsSuccess() || l.so.Lookup("nvmlDeviceGetNvLinkRemotePciInfo") != nil {
+			return pciInfo, ret
+		}
+		if ret != ERROR_FUNCTION_NOT_FOUND && ret != ERROR_NOT_SUPPORTED && ret != ERROR_ARGUMENT_VERSION_MISMATCH {
+			return pciInfo, ret
+		}
+	}
+	if l.so.Lookup("nvmlDeviceGetNvLinkRemotePciInfo") == nil {
+		var pciInfo PciInfo
+		ret := nvmlDeviceGetNvLinkRemotePciInfo(l.handle, uint32(link), &pciInfo)
+		return pciInfo, ret
+	}
+	return PciInfo{}, ERROR_FUNCTION_NOT_FOUND
+}
+
+// GetP2PStatus retrieves the peer-to-peer capability status between this device and device2.
+func (l Device) GetP2PStatus(device2 Device, p2pIndex GpuP2PCapsIndex) (GpuP2PStatus, Return) {
+	if l.so.Lookup("nvmlDeviceGetP2PStatus") != nil {
+		return P2P_STATUS_UNKNOWN, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var status GpuP2PStatus
+	ret := nvmlDeviceGetP2PStatus(l.handle, device2.handle, p2pIndex, &status)
+	return status, ret
 }
 
 // GetMigMode retrieves the current and pending MIG mode of the device,
