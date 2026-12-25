@@ -1220,6 +1220,8 @@ which replicas receive traffic.</p>
 </li>
 <li><a href="#traffic-targets">Traffic targets</a>
 </li>
+<li><a href="#tokenizer-routing">Tokenizer routing</a>
+</li>
 <li><a href="#default-routing-policies">Default routing policies</a>
 </li>
 <li><a href="#policy-overrides">Policy overrides</a>
@@ -1273,14 +1275,14 @@ resilience controls, and disaggregation features:</p>
 			</tr>
 			<tr>
 					<td>Real-time KV events</td>
-					<td><code>vLLM</code>, <code>vLLM-Ascend</code> <em>Server</em>/<em>Prefill</em> (non-<em>EPD</em>, single-<code>Pod</code> DP)</td>
+					<td><code>vLLM</code>, <code>vLLM-Ascend</code> <em>Server</em>/<em>Prefill</em> (single-<code>Pod</code> DP; <em>EPD</em> only with a <em>Tokenize</em> role)</td>
 					<td><code>kv_aware</code> (<code>&gt;= 0.31.0</code>, hybrid models, <em>Server</em>/<em>Prefill</em>)</td>
 					<td>Native <code>kv-events</code> (<em>Server</em>/<em>Prefill</em>)</td>
 					<td>None</td>
 			</tr>
 			<tr>
 					<td><em>PD</em> and <em>EPD</em></td>
-					<td><em>PD</em>/<em>EPD</em> with the decode sidecar (concurrent <em>PD</em> cancel, per-rank EC, <code>/metrics</code>)</td>
+					<td><em>PD</em>/<em>EPD</em> with the decode sidecar (concurrent <em>PD</em> cancel, per-rank EC, <code>/metrics</code>); <code>token-producer</code> targets <em>Tokenize</em></td>
 					<td>Native <em>PD</em>, post-prefill <em>Decode</em> pick, cancellation-safe load, <em>EPD</em> consumer <code>DP &gt; 1</code></td>
 					<td>Native <em>PD</em> via selectors; <em>Prefill</em> dials <code>--encoder-urls</code></td>
 					<td>Native <code>--pd-disaggregation</code>; <em>Prefill</em> dials <code>--encoder-urls</code></td>
@@ -1361,6 +1363,10 @@ those candidates.</p>
 			<tr>
 					<td><em>Encode</em> group</td>
 					<td>Excluded from answering candidates and deployment <code>Service</code></td>
+			</tr>
+			<tr>
+					<td><em>Tokenize</em> group</td>
+					<td>Excluded from answering candidates; only the <code>llm-d-router</code> token producer calls it</td>
 			</tr>
 	</tbody>
 </table>
@@ -1517,6 +1523,48 @@ label marks membership only; actual routing intersects it with native role and m
 media requests through <em>Encode</em> first, and routes text-only requests straight to <em>Prefill</em> and
 <em>Decode</em>. See <a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/#supported-serving-configurations">Supported serving configurations</a>
  for the accepted combinations.</p>
+<h2 id="tokenizer-routing">Tokenizer routing</h2>
+<p>A declared <em>Tokenize</em> role gives <code>llm-d-router</code> a render endpoint for disaggregated tokenization:
+<em>TEPD</em> (<em>Tokenize</em> beside <em>Encode</em>), <em>TPD</em> (a <em>PD</em> pair), and <em>TS</em> (a <em>Server</em> role).</p>
+<p>The operator wires the router&rsquo;s <code>token-producer</code> (<code>vllm.url</code>) to the <em>Tokenize</em> <code>Service</code>
+(<code>&lt;deployment&gt;-&lt;role&gt;</code>) instead of a <em>Prefill</em> or <em>Server</em> endpoint. GPU workers stop serving
+<code>/render</code>, so <em>PD</em>, <em>EPD</em> and <em>Server</em> shapes behind <code>llm-d-router</code> need no <code>--enable-scale-out</code>
+on vLLM <code>0.30.0</code>+.</p>
+<p>The <code>epp.yaml</code> config carries <code>forward-prompt-token-ids</code> with <code>trustCallerTokenIDs: false</code>, and on
+split <em>PD</em>/<em>TEPD</em> shapes the decode sidecar runs <code>--forward-prompt-token-ids</code>. Text prompts
+forward the rendered <code>prompt_token_ids</code>; multimodal prompts skip injection, because upstream vLLM
+requires processed features beside forwarded IDs.</p>
+<h3 id="llm-d-router-integration">llm-d-router integration</h3>
+<ul>
+<li><code>endpointSelectorTerms</code> appends <code>modeldeployment.gpustack.ai/role-kind!=tokenize</code> when <em>Tokenize</em>
+is declared, and <code>epp.yaml</code> renders no <em>Tokenize</em> filter or scheduling profile.</li>
+<li>On single-<code>Pod</code> DP shapes, KV events publish and <code>precise-prefix-cache-producer</code> replaces
+<code>approx-prefix-cache-producer</code>; multi-<code>Pod</code> DP keeps the approximate producer with the token
+producer wired.</li>
+<li><em>Tokenize</em> stays out of <em><code>status.router.roles[]</code></em>, the router-candidate label, and the
+<code>&lt;deployment&gt;</code> front <code>Service</code>; <em><code>status.endpoint</code></em> never targets it.</li>
+<li><em>Tokenize</em> behind <code>llm-d-router</code> requires an <code>llm-d-router</code> <code>v1.1.0</code> image carrying the
+<code>&quot;forward-prompt-token-ids&quot;</code> observer allowlist patch (<code>gpustack/llm-router &gt; v0.6.4</code>) and the
+decode sidecar <code>&gt;= v1.1.0</code>; because the current default <code>v0.6.4</code> predates that patch, pin a
+patched build via <em><code>spec.router.image</code></em> until the next default release
+(<a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/#router-image-floors">Router image floors</a>
+).</li>
+</ul>
+<h3 id="idle-under-other-routers">Idle under other routers</h3>
+<p>Admission admits <em>Tokenize</em> under <code>vllm-router</code>, <code>sgl-router</code> and <code>sglang-gateway</code>, and <code>SGLang</code>
+behind <code>llm-d-router</code> wires no token producer either: no router in those pairs consumes an external
+tokenizer today.</p>
+<p>The selectors still exclude <em>Tokenize</em> from every answering set (<code>vllm-router</code>
+and <code>sglang-gateway</code> stamp <code>role-kind=server</code> on undivided shapes; <code>sgl-router</code> skips the
+<code>tokenize</code> kind), so <em>Tokenize</em> <code>Pod</code>s stay idle until a router gains a token producer. An
+unhealthy <em>Tokenize</em> replica still holds <code>RoleKindsReady</code> down.</p>
+<h3 id="ports-and-status">Ports and status</h3>
+<p>A <em>Tokenize</em> role may declare its own TCP port; it is exempt from the shared serving-port equality
+check the other routed roles follow. Managed routers still require plaintext HTTP on every routed
+role, <em>Tokenize</em> included. Its per-role <code>Service</code> is <code>&lt;deployment&gt;-&lt;role&gt;</code>, and its readiness,
+KV-event discovery and bounded retirement windows behave as on <em>Encode</em>
+(<a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/#tokenize-role">Tokenize role</a>
+).</p>
 <h2 id="default-routing-policies">Default routing policies</h2>
 <p><code>vllm-router</code> and <code>sglang-gateway</code> default to <code>cache_aware</code> (logging
 <code>policy: CacheAware { cache_threshold: 0.3, ... }</code>), <code>sgl-router</code> defaults to <code>power_of_two</code> under
@@ -1866,6 +1914,13 @@ after scale-down, retired workers remain in <code>smg_worker_health</code> with 
         <li><a href="#excluded-replica-groups">Excluded replica groups</a></li>
         <li><a href="#managed-and-custom-roles">Managed and custom roles</a></li>
         <li><a href="#encode-stage-routing">Encode stage routing</a></li>
+      </ul>
+    </li>
+    <li><a href="#tokenizer-routing">Tokenizer routing</a>
+      <ul>
+        <li><a href="#llm-d-router-integration">llm-d-router integration</a></li>
+        <li><a href="#idle-under-other-routers">Idle under other routers</a></li>
+        <li><a href="#ports-and-status">Ports and status</a></li>
       </ul>
     </li>
     <li><a href="#default-routing-policies">Default routing policies</a>

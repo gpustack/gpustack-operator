@@ -1228,8 +1228,8 @@ older engine release.</p>
 </li>
 </ul>
 <h2 id="minimum-versions">Minimum versions</h2>
-<p>The matrix covers aggregated serving, <em>prefill/decode (PD)</em> and <em>encode/prefill/decode (EPD)</em>
-configurations.</p>
+<p>The matrix covers aggregated serving, <em>prefill/decode (PD)</em>, <em>encode/prefill/decode (EPD)</em> and
+disaggregated-tokenization (<em>Tokenize</em>) configurations.</p>
 <table>
 	<thead>
 			<tr>
@@ -1327,15 +1327,42 @@ configurations.</p>
 					<td><code>0.3.12.post1</code></td>
 					<td>—</td>
 			</tr>
+			<tr>
+					<td>vLLM</td>
+					<td><em>Tokenize</em> render server, managed (<code>vllm launch render</code>), CPU-only</td>
+					<td><code>0.19.0</code>, the upstream release that ships it</td>
+					<td>—</td>
+					<td>—</td>
+			</tr>
+			<tr>
+					<td>vLLM</td>
+					<td>workers executing <em>Tokenize</em>-forwarded <code>prompt_token_ids</code></td>
+					<td><code>0.27.0</code>, the upstream release that accepts them</td>
+					<td>—</td>
+					<td>—</td>
+			</tr>
+			<tr>
+					<td>SGLang</td>
+					<td><em>Tokenize</em></td>
+					<td>take-over only (<code>roles[].command</code>); no managed render server upstream</td>
+					<td>—</td>
+					<td>—</td>
+			</tr>
 	</tbody>
 </table>
 <h3 id="engine-image-requirements">Engine image requirements</h3>
 <ul>
-<li><strong>Render flag</strong>: Non-<em>Encode</em> vLLM deployments behind <code>llm-d-router</code> need <code>--enable-scale-out</code>
-starting at vLLM <code>0.30.0</code> or vLLM-Ascend <code>0.30.0rc1</code>
+<li><strong>Render flag</strong>: Non-<em>Encode</em> vLLM deployments without a <em>Tokenize</em> role need <code>--enable-scale-out</code>
+behind <code>llm-d-router</code> starting at vLLM <code>0.30.0</code> or vLLM-Ascend <code>0.30.0rc1</code>
 (<a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#router-token-counting">Router token counting</a>
 ). Earlier <code>0.29.0</code>/<code>0.23.0</code>
-floors predate that dependency.</li>
+floors predate that dependency. A <em>Tokenize</em> role serves <code>/render</code> itself, so its GPU roles need
+no <code>--enable-scale-out</code> (<a href="/gpustack-operator/main/docs/modules/model-deployment/routing/#tokenizer-routing">Tokenizer routing</a>
+).</li>
+<li><strong>Tokenize floor</strong>: Pick a vLLM image carrying <code>vllm launch render</code> (<code>&gt;= 0.19.0</code>) and, when the
+router forwards rendered IDs, workers that accept <code>prompt_token_ids</code> (<code>&gt;= 0.27.0</code>); admission
+does not enforce these upstream floors. <code>SGLang</code> renders no managed <em>Tokenize</em> role; set
+<em><code>roles[].command</code></em>.</li>
 <li><strong>Mooncake client and store</strong>: Each runner image embeds its Mooncake client (ROCm images compile
 their own). Match <code>KVCacheBackend</code> members to the client&rsquo;s minor line: the default store image
 (<code>gpustack/mirrored-mooncake:0.3.14-cpu</code>) pairs with <code>vLLM &gt;= 0.34.0</code> and <code>SGLang &gt;= 1.0.0</code>, while
@@ -1378,6 +1405,16 @@ image floors:</p>
 					<td><code>gpustack/mirrored-llm-d-router-disagg-sidecar &gt;= v1.0.0</code></td>
 					<td>Standing <code>v0.11.0</code> <em>Decode</em> <code>Pod</code>s stay compatible on basic <em>PD</em>/<em>EPD</em> and adopt <code>v1.1.0</code> on next trigger.</td>
 			</tr>
+			<tr>
+					<td><code>llm-d-router</code> serving a <em>Tokenize</em> role</td>
+					<td><code>gpustack/llm-router</code> rebuilt with the observer patch (<code>&gt; v0.6.4</code>)</td>
+					<td>Requires an <code>llm-d-router</code> <code>v1.1.0</code> image carrying <code>&quot;forward-prompt-token-ids&quot;</code> in <code>observer.SupportedPlugins</code>; the current default <code>v0.6.4</code> predates that patch and rejects <code>/observer/endpoints</code> on <em>Tokenize</em> profiles, so set <em><code>spec.router.image</code></em> until a patched release becomes the default.</td>
+			</tr>
+			<tr>
+					<td><code>llm-d-router</code> <em>Decode</em> sidecar forwarding token IDs</td>
+					<td><code>gpustack/mirrored-llm-d-router-disagg-sidecar &gt;= v1.1.0</code></td>
+					<td>Adds <code>--forward-prompt-token-ids</code>; the bundled <code>v1.1.0</code> sidecar already carries it.</td>
+			</tr>
 	</tbody>
 </table>
 <h2 id="engine-version-resolution">Engine version resolution</h2>
@@ -1393,6 +1430,9 @@ including when a role overrides <em><code>roles[].image</code></em> with a diffe
 version, admission refuses the update. Update or clear the version field alongside the image.</li>
 <li><strong>Milestone comparison</strong>: Gates compare <code>(major, minor, patch)</code> tuples, so pre-release tags such
 as <code>0.30.0rc1</code> or <code>0.34.0rc0</code> satisfy their release line (<code>0.30.0</code> or <code>0.34.0</code>).</li>
+<li><strong>Tokenize parity</strong>: A managed <em>Tokenize</em> role must share every managed serving and encoding
+role&rsquo;s release line. Pre-release suffixes on one line compare equal (<code>0.30.0</code> beside
+<code>0.30.0rc1</code>); admission refuses mixed lines and skips take-over roles.</li>
 <li><strong>Empty stored version baseline</strong>: In controller rendering, an empty stored version falls back to
 the <code>&lt; 0.30.0</code> baseline without re-parsing container image tags.</li>
 </ul>

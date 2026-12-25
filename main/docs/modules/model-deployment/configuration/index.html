@@ -1320,7 +1320,7 @@ group. An admission check holds every group until the whole set reserves quota.<
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">example/engine:tag</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">roles</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">prefill </span><span class="w"> </span><span class="c"># becomes the Kueue PodSet name</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Prefill </span><span class="w"> </span><span class="c"># enum: Server (default), Prefill, Decode, Encode</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Prefill </span><span class="w"> </span><span class="c"># enum: Server (default), Prefill, Decode, Encode, Tokenize</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">replicas</span><span class="p">:</span><span class="w"> </span><span class="m">2</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">acceleratorType</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack--nvidia-h20-linux-amd64</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
@@ -1340,6 +1340,41 @@ group. An admission check holds every group until the whole set reserves quota.<
 <p><a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/">Prefill and Decode</a>
  covers connectors, <em><code>spec.router</code></em>, direct transfer
 transports and per-role <code>Service</code>s.</p>
+<h3 id="tokenize-role">Tokenize role</h3>
+<p><code>kind: Tokenize</code> declares a CPU-only render server for disaggregated tokenization. The served shape
+is a <em>Server</em> role, a <em>prefill/decode (PD)</em> pair, or an <em>encode/prefill/decode (EPD)</em> triad; the
+tokenized shapes are <em>TS</em>, <em>TPD</em> and <em>tokenize/encode/prefill/decode (TEPD)</em>. Declare at most one
+<em>Tokenize</em> role, always with <em><code>spec.router</code></em>, and never alone:</p>
+<ul>
+<li>CPU-only: <em><code>acceleratorType</code></em>, a positive <em><code>resources.accelerator</code></em> and <em><code>resources.interface</code></em>
+are refused.</li>
+<li>Single-<code>Pod</code> instances (<code>size: 1</code>); <em><code>pause: true</code></em> is refused.</li>
+<li>No <em>elastic expert parallelism (Elastic EP)</em> and no external or hybrid data-parallel shape.</li>
+<li>Replicas schedule through kube-scheduler directly, with no Kueue <code>Pod</code> group.</li>
+</ul>
+<p>On <code>vLLM</code>, a managed <em>Tokenize</em> role runs <code>vllm launch render &lt;model&gt;</code> with <code>/health</code> probes. It
+loads tokenizer and config files without model weights and renders no KV-transfer, KV-events,
+encoder-cache or engine-sentinel configuration, so GPU roles need no <code>--enable-scale-out</code> behind
+<code>llm-d-router</code>.</p>
+<p><code>SGLang</code> has no managed render server, so its <em>Tokenize</em> role must set
+<em><code>roles[].command</code></em>; a take-over <em>Tokenize</em> role is also allowed on vLLM, including inside a
+<em>TEPD</em> deployment.</p>
+<p><em><code>model.artifactRef</code></em> deliveries reach it differently: <code>Engine</code>, <code>PVC</code> and <code>Image</code> deliveries work
+as declared, and a <code>Remote</code> (<code>Require</code> or <code>Prefer</code>) or <code>Node</code> delivery mounts a read-only
+metadata-only CSI view (<code>delivery=metadata</code> plus the discovery <code>ConfigMap</code>). CPU nodes then fetch
+config and tokenizer files from in-cluster <code>model-transfer</code> sources without pulling weights, and
+<code>Require</code> never blocks the deployment on the <em>Tokenize</em> role.</p>
+<p>Admission requires a managed <em>Tokenize</em> role to share every managed serving and encoding role&rsquo;s
+<code>(major, minor, patch)</code> <em><code>engineVersion</code></em> release line (<a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/">Engine Compatibility</a>
+).
+Keep <code>--chat-template</code>, <code>--tokenizer</code>, <code>--tokenizer-mode</code>, <code>--enable-lora</code> and the parser flags
+(<code>--enable-auto-tool-choice</code>, <code>--reasoning-parser</code>) aligned across roles: the router forwards this
+role&rsquo;s token IDs and the serving roles execute them.</p>
+<p><em><code>ModelDeploymentScaler</code></em> ignores <em>Tokenize</em>: a scaler binding cannot name the role in its roles or
+ratios, and the replica-edit fence skips it, so scale its replicas manually. Scale-down follows the
+same bounded withdrawal, drain and settle window as <em>Encode</em>. Before downgrading the operator to a
+release that predates <code>Tokenize</code>, delete every <code>ModelDeployment</code> declaring <code>kind: Tokenize</code>; an
+older operator cannot map the unknown role kind.</p>
 <h3 id="topology-placement">Topology placement</h3>
 <p><em><code>roles[].topology.requiredLevel</code></em> takes a configured topology label key, such as a region, zone,
 rack or Topograph level. All <em><code>size</code></em> <code>Pod</code>s of each replica group must then fit in one domain at
@@ -1615,7 +1650,7 @@ or restate the full role:</p>
 	<tbody>
 			<tr>
 					<td>Role structure</td>
-					<td><code>&gt; 10</code> roles, duplicate role <code>name</code>, <code>replicas &gt; 1024</code>, <code>size &gt; 64</code>, <code>kind: Server</code> mixed with other kinds, frozen identity edits, DNS-1035 / colliding <code>&lt;deployment&gt;-&lt;role&gt;</code> <code>Service</code> names, unnameable members</td>
+					<td><code>&gt; 10</code> roles, duplicate role <code>name</code>, <code>replicas &gt; 1024</code>, <code>size &gt; 64</code>, <code>kind: Server</code> mixed with other serving kinds, frozen identity edits, DNS-1035 / colliding <code>&lt;deployment&gt;-&lt;role&gt;</code> <code>Service</code> names, unnameable members</td>
 			</tr>
 			<tr>
 					<td>Resources and placement</td>
@@ -1646,7 +1681,7 @@ picks ports within <code>ASCEND_BASE_PORT + physical_id * 100</code>.</li>
 <li>The startup <code>ERROR</code> line <code>&quot;Local segment descriptor not found&quot;</code> is benign on clients.</li>
 </ul>
 <h3 id="readiness-and-status">Readiness and status</h3>
-<p>Check the phase and the <code>ROLES</code> summary, such as <code>1R2S</code> or <code>1R1E1P1D</code>. Then list the conditions:</p>
+<p>Check the phase and the <code>ROLES</code> summary, such as <code>1R2S</code>, <code>1R1E1P1D</code> or <code>1R2T1E1P1D</code>. Then list the conditions:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n &lt;namespace&gt; get modeldeployment &lt;name&gt;
@@ -1690,7 +1725,7 @@ engine answered on all <em><code>size</code></em> members.</p>
 			<tr>
 					<td><code>RoleKindsReady</code></td>
 					<td><code>AllKindsReady</code>, <code>KindsNotReady</code></td>
-					<td>Inspect <code>Pod</code> logs and events for any role kind (<code>Encode</code>, <code>Prefill</code>, <code>Decode</code>, <code>Server</code>) with zero ready replicas.</td>
+					<td>Inspect <code>Pod</code> logs and events for any role kind (<code>Tokenize</code>, <code>Encode</code>, <code>Prefill</code>, <code>Decode</code>, <code>Server</code>) with zero ready replicas.</td>
 			</tr>
 			<tr>
 					<td><code>CacheAttached</code></td>
@@ -1730,6 +1765,7 @@ engine answered on all <em><code>size</code></em> members.</p>
       <ul>
         <li><a href="#multi-member-instances">Multi-member instances</a></li>
         <li><a href="#prefill-and-decode">Prefill and decode</a></li>
+        <li><a href="#tokenize-role">Tokenize role</a></li>
         <li><a href="#topology-placement">Topology placement</a></li>
         <li><a href="#kv-cache-reuse-domain">KV cache reuse domain</a></li>
         <li><a href="#role-images">Role images</a></li>
