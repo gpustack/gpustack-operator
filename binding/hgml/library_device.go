@@ -369,12 +369,6 @@ type MigDevice interface {
 	// on the same terms as the whole-device query of that name. It is the only query that answers
 	// for one partition: the parent device's answers for the whole accelerator.
 	GetComputeRunningProcesses() ([]ProcessInfo, Return)
-	// GpmQueryDeviceSupportV retrieves the support information for GPU performance metrics (GPM) on the device,
-	// returning a handler that can be used to access different versions of the GPM support information.
-	GpmQueryDeviceSupportV() GpmSupportHandler
-	// GpmMetricsGetV retrieves the performance metrics of the device for GPU performance monitoring (GPM),
-	// returning a handler that can be used to access different versions of the GPM metrics information.
-	GpmMetricsGetV() GpmMetricsGetHandler
 }
 
 type _MigDevice struct {
