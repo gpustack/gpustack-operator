@@ -11,6 +11,7 @@ synthetic evaluation bounds.
 - [Disaggregated unit math](#disaggregated-unit-math)
 - [Identity normalization](#identity-normalization)
 - [Prior lifecycle and persistence](#prior-lifecycle-and-persistence)
+- [Tokenize role exclusion](#tokenize-role-exclusion)
 - [Status schemas](#status-schemas)
 - [Local synthetic evaluation](#local-synthetic-evaluation)
 
@@ -111,8 +112,9 @@ profiles:
 
 ## Disaggregated unit math
 
-For *PD* and *EPD* targets with *`capacityPrior`*, explicit manual capacities on both `Prefill` and
-`Decode` bypass catalog lookup; partial per-role overrides are refused.
+For *PD*, *EPD*, *TPD*, and *TEPD* targets with *`capacityPrior`*, *Tokenize* is excluded and
+explicit manual capacities on both `Prefill` and `Decode` bypass catalog lookup; partial per-role
+overrides are refused.
 
 Catalog resolution requires fixed connected *`spec.ratios`* across all roles (`min == max` on every
 edge, reducing to a consistent positive integer unit vector `u` with `gcd == 1`), a non-empty
@@ -179,6 +181,28 @@ matching:
   *`stabilizationHistory`*. Steady passes compare prior quantities by semantic `Quantity` equality
   (`1.5k == 1500`) and suppress `status` writes until control-plane state changes or a predictor
   advances by `16` samples.
+
+## Tokenize role exclusion
+
+`ModelDeploymentScaler` excludes CPU-only *Tokenize* roles at every stage because they hold no
+accelerators and export no inference gauges:
+
+- **Catalog priors and unit vectors**: `ModelDeploymentScalerNeedsCapacityPrior`,
+  `ResolveModelDeploymentScalerCapacityPriors`, disaggregated stage matching, fixed whole-unit ratio
+  solving (`solveFixedWholeUnitVector`), and whole-unit fingerprints skip *Tokenize*, so *TEPD*
+  resolves as *EPD*, *TPD* as *PD*, and *TS* as *Server*.
+- **Bounds, ratios, and constraints**: Admission (`validateModelDeploymentScalerAgainstTarget`) and
+  controller eligibility (`targetRolesEligibility`) refuse explicit *`spec.roles`* bounds or
+  *`spec.ratios`* entries naming a *Tokenize* role. `currentVectorConflict` and `wholeUnitMultiplier`
+  count only non-*Tokenize* roles so *TS*, *TPD*, and *TEPD* scalers never stall at `BoundsConflict`.
+- **Sampler and planner**: `modelDeploymentScalerSampler` never scrapes *Tokenize* `Pod`s, so absent
+  inference gauges never fail `MetricsReady` or assert `HoldScaleDown`. `planWithPriors`,
+  `buildWholeUnitObservation`, and `planWholeUnitStates` omit *Tokenize*, and
+  `modelDeploymentScalerRoleKind` maps it to `RoleKindUnknown`.
+- **Actuation and webhook replica fence**: `deploymentReplicaVector` excludes *Tokenize*, so scale
+  commits, rollbacks, and abort restores never overwrite manual *Tokenize* replica counts.
+  `ModelDeploymentWebhook` (`modelDeploymentScalerReplicaCountsChanged`) ignores *Tokenize* replica
+  changes under an active `scaler-binding`, letting operators scale *Tokenize* directly.
 
 ## Status schemas
 
