@@ -37,6 +37,11 @@ flowchart TD
 - [Encode, Prefill and Decode](encode-prefill-decode.md) adds multimodal disaggregation;
   [Encode, Prefill and Decode Benchmark](encode-prefill-decode-benchmark.md) compares
   *encode/prefill/decode (EPD)* against *PD* and aggregated serving.
+- [Disaggregated Tokenization](disaggregated-tokenization.md) offloads prompt tokenization to CPU
+  `Pod`s across *tokenize/server (TS)*, *tokenize/prefill/decode (TPD)* and
+  *tokenize/encode/prefill/decode (TEPD)*;
+  [Disaggregated Tokenization Benchmark](disaggregated-tokenization-benchmark.md) compares equal
+  3-GPU *EPD* and *TEPD* serving.
 - Follow [Prefill and Decode Walkthrough](../../walkthroughs/model-deployment/prefill-decode.md),
   [Encode, Prefill and Decode Walkthrough](../../walkthroughs/model-deployment/encode-prefill-decode.md)
   and [Multi-Host Serving Walkthrough](../../walkthroughs/model-deployment/multi-host.md) for

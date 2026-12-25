@@ -72,6 +72,11 @@ A listener that refuses the read, answers an HTTP error or fails the TLS handsha
 once, since there is nothing it can measure. A read that times out counts as busy, and so does a
 sample the hook cannot parse.
 
+A *Tokenize* `Pod` (like *Encode*) runs the inline Python `preStop` script without `engine-sentinel`.
+Because `vllm launch render` exports none of the counted gauges, the inline script exits right after
+the 5 s settle window, so [Unqueued roles](#unqueued-roles) in the retirement protocol is what
+protects retiring *Tokenize* replicas.
+
 Adding the hook and the grace changed every replica's `Pod` spec, so upgrading to the release that
 carries them turns each existing replica over once; see
 [Rollout behavior](../modules/model-deployment/configuration.md#rollout-behavior).
@@ -187,6 +192,22 @@ Answering-member selection is not part of this. It stays keyed on the vLLM data-
 alone, so a multi-`Pod` leader-served *prefill* or *decode* replica still answers through its leader
 rather than through every member. A member whose parallelism flags cannot be read is still held as
 unsupported.
+
+### Unqueued roles
+
+*Tokenize* shares the unqueued bounded retirement protocol with *Encode*. The controller classifies
+both from the `modeldeployment.gpustack.ai/role-kind` label on every member `Pod`
+(`modelDeploymentRetirementReplicaUnqueuedKind`), so the rule still holds after a role is dropped.
+
+Because neither role exports language-model in-flight gauges, `Draining` skips `pods/exec` reads and
+never judges missing gauges as idle. After `Withdrawing` (`30 s` budget), the reservation holds with
+`modelDeploymentRetirementUnqueuedWithdrawn` (`the target runs the <kind> role, which exports no
+in-flight queue this protocol can read; it is withdrawn from discovery and leaving on the window`)
+for the full `240 s` drain budget.
+
+Once the `240 s` window elapses, the protocol captures release evidence, deletes the `Pod`s, and
+completes `Settling` (`30 s` budget, within the `300 s` overall budget). If release capture keeps
+failing past the overall `300 s` deadline, the operation aborts rather than holding forever.
 
 ### Retirement adoption
 

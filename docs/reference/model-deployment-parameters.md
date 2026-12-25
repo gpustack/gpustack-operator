@@ -49,6 +49,7 @@ Managed roles (`roles[].command` empty) resolve an effective engine version from
 | Runner tag mismatch | Parseable `gpustack/runner` image with explicit version | Refused at admission if explicit version disagrees with the parsed tag; update or clear the version field alongside the image. |
 | Version syntax and comparison | Any non-empty version | Must match `major.minor[.patch[.micro]][(a|b|rc|post|dev)N]`. Milestone gates compare `(major, minor, patch)`, so `0.30.0rc1` satisfies `>= 0.30.0` and `0.34.0rc0` satisfies `>= 0.34.0`. |
 | Deletion bypass | `DeletionTimestamp != nil` | All version and router admission rules short-circuit so finalizer removal never deadlocks. |
+| *Tokenize* release-line parity | Managed *Tokenize* and all other managed roles | Resolved `(major, minor, patch)` must match across every managed role (pre-release suffixes on one line, such as `0.30.0` beside `0.30.0rc1`, accepted; take-over roles and deleting objects skipped). |
 
 ## Override tiers
 
@@ -66,10 +67,11 @@ conditions and existing workloads. Ownership is scoped per `(engine, key)` and a
 | Component | Tier | Engine Version | Trigger | Injected | Note |
 |---|---|---|---|---|---|
 | Engine | Owned | All | Managed serving | `vllm serve <model>` or `python3 -m sglang.launch_server --model-path <model> --enable-metrics` | Skipped when *`roles[].command`* is set. |
+| `vLLM` | Owned | All | Managed *Tokenize* role | `vllm launch render <model>` | Standalone CPU render entrypoint; `SGLang` has no managed render command and requires *`roles[].command`* take-over. |
 | Engine | Owned | All | *`spec.model.artifactRef`* set | `--model` or `--model-path`, `--revision`, `--tokenizer-revision` (vLLM), `--download-dir`, and Hub/ModelScope env (`HF_*`, `MODELSCOPE_*`, `VLLM_USE_MODELSCOPE`/`SGLANG_USE_MODELSCOPE`) | Rejected in user args/env while *`artifactRef`* is set. |
 | Engine | Owned | All | *Decode* role with `routing-proxy` | `--port 8200` | Loopback port behind `routing-proxy` (which serves the role HTTP port). |
 | Engine | Owned | All | Multi-member replica (`size > 1`) | `GPUSTACK_REPLICA_LEADER_ADDRESS`, `GPUSTACK_REPLICA_SIZE`, `GPUSTACK_MEMBER_INDEX` | Reserved on all engines at every *`size`*. |
-| Engine | Defaulted | All | Managed serving | `--served-model-name=<spec.model.name>` | User *`extraArgs`* may repeat it only with value equal to *`spec.model.name`*. |
+| Engine | Defaulted | All | Managed serving (*`artifactRef`* set) or managed *Tokenize* | `--served-model-name <spec.model.name>` | Always defaulted on managed *Tokenize*; user *`extraArgs`* may repeat it only with value equal to *`spec.model.name`*. |
 | Engine | Defaulted | All | Managed serving (no sidecar) | `--host 0.0.0.0`, `--port <service-port>` | User `--host` or `--port` takes precedence. |
 | Engine | Defaulted | All | Managed role | `/var/lib/gpustack/cache` (`HostPath` at `<mfg>-<engine>/<model-identity>` for accelerated roles, `EmptyDir` for CPU-only) | Explicit user mount covering `/var/lib/gpustack/cache` takes precedence. |
 | Engine | Defaulted | All | Managed role | `VLLM_CACHE_ROOT` (vLLM) or `SGLANG_CACHE_DIR` (SGLang) at `/var/lib/gpustack/cache/<shape>-<hash8>`; `SGLANG_JIT_CACHE_DIR`, `SGLANG_DG_CACHE_DIR` under `/var/lib/gpustack/cache/jit/<jitHash8>` | User *`roles[].env`* wins. |
@@ -85,12 +87,17 @@ conditions and existing workloads. Ownership is scoped per `(engine, key)` and a
   ignored.
 - **JIT and weight tiers**: `jit/<jitHash8>` tracks only effective image and
   `TORCH_CUDA_ARCH_LIST`, while model weights stay at the `<model-identity>` mount root.
+- **Managed *Tokenize* omissions**: Managed `vLLM` *Tokenize* `Pod`s run
+  `vllm launch render <model> --served-model-name <spec.model.name> --host 0.0.0.0 --port <port>`
+  with a flat `EmptyDir` at `/var/lib/gpustack/cache` and omit `--kv-transfer-config`,
+  `--kv-events-config`, `--ec-transfer-config`, Mooncake env and mounts, `--load-format=model-transfer`,
+  `routing-proxy`, `engine-sentinel`, and fabric capabilities. `SGLang` requires *`roles[].command`*.
 
 ## Shared cache parameters
 
 `KVCache` (*`spec.kvCache`*) attaches KV-bearing managed roles to a shared `KVCachePoolBinding`.
-*Encode* carries no KV cache and is skipped; the pool stores language-model KV blocks only, not
-multimodal encoder embeddings.
+*Encode* and *Tokenize* carry no KV cache and are skipped; the pool stores language-model KV blocks
+only, not multimodal encoder embeddings.
 
 It is orthogonal to `KVTransfer`: when both are active on `vLLM`, *Prefill* composes both inside
 `MultiConnector` (direct leg first, store connector second with `kv_role: "kv_both"`), while
@@ -179,7 +186,7 @@ except under `sgl-router`, its per-role `Service`.
 
 | Router | Engine | Engine Version | Publishing roles | Injected config | Condition (`KVEventsPublishing`) |
 |---|---|---|---|---|---|
-| `llm-d-router` | `vLLM`, `vLLM-Ascend` | All | *Server*, *Prefill* (non-EPD, single-`Pod` DP only) | `--kv-events-config` (`enable_kv_cache_events: true`, `publisher: "zmq"`, `tcp://*:5557`, `tcp://*:<replayPort>`, `buffer_steps: 10000`, `hwm: 100000`, `max_queue_size: 100000`, `topic: "kv@pod@<spec.model.name>"`), ports `5557`/`<replayPort>`; router subscribes with `topicFilter: "kv@"` (*`spec.model.name`* must not contain `@`; EPD and multi-`Pod` DP fall back to `approx-prefix-cache-producer`) | `True/Publishing` (`True/NotApplicable` on EPD or multi-`Pod` DP) |
+| `llm-d-router` | `vLLM`, `vLLM-Ascend` | All | *Server*, *Prefill* (non-*EPD* and single-`Pod` *DP* *TEPD*; single-`Pod` *DP* only) | `--kv-events-config` (`enable_kv_cache_events: true`, `publisher: "zmq"`, `tcp://*:5557`, `tcp://*:<replayPort>`, `buffer_steps: 10000`, `hwm: 100000`, `max_queue_size: 100000`, `topic: "kv@pod@<spec.model.name>"`), ports `5557`/`<replayPort>`; router subscribes with `topicFilter: "kv@"` (*`spec.model.name`* must not contain `@`; pure *EPD* without *Tokenize* and multi-`Pod` *DP* fall back to `approx-prefix-cache-producer`; *Tokenize* never publishes) | `True/Publishing` (`True/NotApplicable` on pure *EPD* or multi-`Pod` *DP*) |
 | `llm-d-router` | `SGLang` | All | None | Router uses `approx-prefix-cache-producer` (cache events are wired only for vLLM behind `llm-d-router`) | `True/NotApplicable` |
 | `sgl-router` | `SGLang` | All | *Server*, *Prefill* (including store-less *Server*) | `--kv-events-config` (`publisher: "zmq"`, `tcp://*:5557`, `tcp://*:<replayPort>`, `topic: "kv-events"`), emitted before `--encoder-urls`, `Pod` ports `5557`/`<replayPort>` (per-role `Service` exposes only the HTTP serving port) | `True/Publishing` |
 | `vllm-router` (default `cache_aware`) | `vLLM`, `vLLM-Ascend` | All | None | No KV events flags or ports | `True/NotApplicable` |
@@ -210,7 +217,8 @@ except under `sgl-router`, its per-role `Service`.
 ## Encoder cache parameters
 
 `ECTransfer` (*encode/prefill/decode (EPD)*) moves multimodal embeddings from *Encode* to *Prefill*.
-*Encode* carries no KV cache and never receives `KVCache`, `KVTransfer`, or `KVEvents` parameters.
+*Encode* carries no KV cache and never receives `KVCache`, `KVTransfer`, or `KVEvents` parameters;
+*Tokenize* never receives `ECTransfer` parameters.
 
 | Component | Tier | Engine Version | Trigger | Injected | Note |
 |---|---|---|---|---|---|
@@ -229,7 +237,7 @@ Admission enforces a strict engine-router matrix: `sgl-router` and deprecated `s
 | Component | Tier | Trigger | Injected | Note |
 |---|---|---|---|---|
 | `llm-d-router` | Owned | Managed router (`gpustack/llm-router >= v0.6.1`) | `--endpoint-selector`, `--endpoint-target-ports`, `--config-file`, `--secure-serving=false`, `--grpc-health-port`, `--metrics-endpoint-auth=false`, `--allow-experimental-plugins=true` | `--allow-experimental-plugins=true` enables alpha `endpoint-health-filter`. Mounted `epp.yaml` sets `precise-prefix-cache-producer` (`topicFilter: "kv@"`) for `vLLM`/`vLLM-Ascend` and `approx-prefix-cache-producer` for `SGLang`. |
-| `routing-proxy` | Owned | *Decode* sidecar under `llm-d-router` (`gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0`) | `--kv-connector=mooncake` + `--mooncake-bootstrap-port=8998` (vLLM Mooncake), `--kv-connector=nixlv2` (vLLM NIXL or Ascend), `--kv-connector=sglang` (SGLang), plus `--ec-connector=ec-nixl` or `ec-example` on vLLM *EPD* | Intercepts *Decode* service port and forwards to engine loopback `:8200`. Standing `v0.11.0` *Decode* `Pod`s stay compatible on basic *PD* and *EPD* and adopt `v1.1.0` (concurrent *PD* failure cancellation, per-rank EC binding, `/metrics`, `/v1/responses`, `SIGTERM` drain, streaming hold until the prefill outcome) on next trigger. |
+| `routing-proxy` | Owned | *Decode* sidecar under `llm-d-router` (`gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0`) | `--kv-connector=mooncake` + `--mooncake-bootstrap-port=8998` (vLLM Mooncake), `--kv-connector=nixlv2` (vLLM NIXL or Ascend), `--kv-connector=sglang` (SGLang), plus `--ec-connector=ec-nixl` or `ec-example` on vLLM *EPD*, plus `--forward-prompt-token-ids` when *Tokenize* + `vLLM` + `llm-d-router` is active | Intercepts *Decode* service port and forwards to engine loopback `:8200`. Standing `v0.11.0` *Decode* `Pod`s stay compatible on basic *PD* and *EPD* and adopt `v1.1.0` (concurrent *PD* failure cancellation, per-rank EC binding, `/metrics`, `/v1/responses`, `SIGTERM` drain, streaming hold until the prefill outcome) on next trigger. |
 | `vllm-router` | Owned | Managed router | `--host`, `--port`, `--prometheus-host=0.0.0.0`, `--prometheus-port=9090`, `--kv-connector=mooncake|nixl`, `--service-discovery`, `--service-discovery-namespace`, `--service-discovery-port`, `--selector` (or `--vllm-pd-disaggregation`, `--epd-config`, `--prefill-selector`, `--decode-selector`), optional `--request-timeout-secs` | Runs behind Envoy allowlist sidecar (`:8000` API, `:9091` `/observer/endpoints`). Supports hybrid `kv_aware` prefix reuse, post-prefill *Decode* selection, cancellation-safe load accounting, and *EPD* consumer `DP > 1`. |
 | `sgl-router` | Owned | Managed router (`SGLang`) | `--host`, `--port`, `--model-id=<spec.model.name>`, `--chat-routing=reorg`, `--no-tokenizer` (conditional), `--service-discovery`, `--service-discovery-namespace`, `--selector` (or `--prefill-selector` + `--decode-selector`; no `--pd-disaggregation`, `--service-discovery-port`, or `--prometheus-port`), `--dp-aware` (External DP and multi-DP *PD*), optional `--request-timeout-secs` | Uses Kubernetes `EndpointSlice` discovery (`discovery.k8s.io/endpointslices` `get, list, watch` RBAC; per-role `Service` carries `modeldeployment.gpustack.ai/role-kind` and exposes only the HTTP serving port, while publishing `Pod`s expose `5557`/`<replayPort>`). Runs behind Envoy (`:8000` API, `:9090` `/metrics` proxy, `:9091` `/observer/endpoints` via observer patch). Supports `--dp-rank-policy least_tokens`, `--decode-dp-rank-policy`, `--cache-media-affinity-ttl-ms`, stateless `/v1/responses`, and rejects legacy `sgl-model-gateway` flags. |
 | `sglang-gateway` | Owned | Managed router (`SGLang`, deprecated, frozen at `gateway-v0.3.1`) | `--host`, `--port`, `--prometheus-host=0.0.0.0`, `--prometheus-port=9090`, `--service-discovery`, `--service-discovery-namespace`, `--service-discovery-port`, `--selector` (or `--pd-disaggregation`, `--prefill-selector`, `--decode-selector`), `--dp-aware` (undivided External DP only), optional `--request-timeout-secs` | Frozen; prefer `sgl-router` for new SGLang deployments. |
@@ -238,6 +246,27 @@ Admission enforces a strict engine-router matrix: `sgl-router` and deprecated `s
   - `endpoint-health-filter` is rendered immediately after `<kind>-pods` on `server`, `prefill`, and `decode` profiles only, and is strictly absent from `encode` (encoders do not export metrics to `metrics-data-source`).
   - Parameters: `responseFailureThreshold: 5`, `responseFailureCodes: [502, 503]`, `maxEjectionPercent: 50`, and `pollFailureThreshold: 3` (or `0` when any non-`encode` role is an unmanaged take-over role with `len(role.Command) > 0`).
   - External DP `server` profiles (managed roles only, `len(role.Command) == 0`) omit `prefix-cache-scorer` while keeping `queue-scorer` (`weight: 2`), `kv-cache-utilization-scorer` (`weight: 2`), and `max-score-picker` (round-robin tie-breaking). Non-External-DP `server` and `prefill` profiles keep `prefix-cache-scorer` (`weight: 3`).
+- **`llm-d-router` *Tokenize* synthesis (`vLLM` only)**:
+  - `token-producer` renders `parameters.modelName: <spec.model.name>` and `parameters.vllm.url`
+    targeting the *Tokenize* `<deployment>-<role>` `Service` (`http://<md>-<role>.<ns>.svc:<port>`)
+    under both precise and approximate prefix producers.
+  - `forward-prompt-token-ids` renders with `parameters.trustCallerTokenIDs: false`, writing
+    `kv_transfer_params.prompt_token_ids` on text requests and skipping multimodal requests.
+  - Single-`Pod` *DP* *TEPD* (`vLLM` behind `llm-d-router >= v1.1.0`) activates
+    `precise-prefix-cache-producer` (`topicFilter: "kv@"`) and sets
+    `prefixMatchInfoProducerName: precise-prefix-cache-producer` on both `prefix-cache-scorer` and
+    `prefix-based-pd-decider`.
+  - `endpointSelectorTerms` appends `modeldeployment.gpustack.ai/role-kind!=tokenize` (only when
+    *Tokenize* is declared); `epp.yaml` never creates a `tokenize-pods` filter or `tokenize`
+    scheduling profile. Under `SGLang`, `llm-d-router` emits no `token-producer` or
+    `forward-prompt-token-ids` plugin and *Tokenize* stays idle.
+- **Argv router selector hygiene with *Tokenize***:
+  - *Tokenize* is stripped before router role rendering and excluded from `--prefill-selector`,
+    `--decode-selector`, and `--epd-config`.
+  - On undivided *TS* shapes, `vllm-router` and `sglang-gateway` append
+    `modeldeployment.gpustack.ai/role-kind=server` to `--selector` (only when *Tokenize* is
+    declared), and `sgl-router` skips `tokenize` when picking the answering role kind
+    (`modeldeployment.gpustack.ai/role-kind=server`).
 - **`sgl-router` `--no-tokenizer` omission**: Emitted by default so `sgl-router` starts offline in
   air-gapped clusters without calling Hugging Face Hub. Automatically omitted when
   *`spec.router.extraArgs`* supplies `--tokenizer-path`, `--bucket-config`, or sets `--policy` to
@@ -256,6 +285,7 @@ Admission enforces a strict engine-router matrix: `sgl-router` and deprecated `s
 | Engine | Defaulted | All | Ascend A5 (`Family == "950"`), HIXL remote delivery, `interface: 0` | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` | Deduplicated with KV connector defaults; user *`roles[].env`* wins. |
 | Engine | Defaulted | All | Ascend A5 (`Family == "950"`), HIXL remote delivery, `interface > 0` | `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"]}'` | *Server* and symmetric *PD* roles on `vLLM` or `SGLang`; SDK resolves `/etc/hixlep` (mounted conditionally by `device-manager` or *`additionalVolumes`*) with CANN 9.3 auto-gen fallback; user *`roles[].env`* wins. |
 | Engine | Defaulted | All | Remote delivery | `GPUSTACK_MODEL_TRANSFER_TIMEOUT=1800` | User environment wins. |
+| Engine | Owned | All | *Tokenize* role under `Node` or `Remote` (`Prefer`/`Require`) `ModelArtifact` | Read-only `model.csi.gpustack.ai` volume at `/var/lib/gpustack/model` with `model-transfer.gpustack.ai/delivery=metadata` and `model-transfer.gpustack.ai/client-config=<discovery-configmap>` (also reconciled under `Node` delivery when *Tokenize* is declared) | Omits broker token, staged wheel, `--load-format=model-transfer`, `GPUSTACK_MODEL_TRANSFER_*` env, fabric capabilities, delivery annotation, and weight placement preference; `Engine`, `PVC`, and `Image` deliveries stay unchanged; never blocks `Require` delivery or `WeightsReady`. |
 | Engine | Owned | All | Sentinel-supported or *`runtimeControl`* role (reserved); rendered when *`spec.roles[*].kernelArtifactRef`* is set | `GPUSTACK_KERNEL_ARTIFACT_DIR=/var/lib/gpustack/kernels`, read-only CSI or OCI image volume at `/var/lib/gpustack/kernels` | User `GPUSTACK_KERNEL_ARTIFACT_DIR` is refused on all sentinel-supported and *`runtimeControl`* roles; `ConfigMap` mounts overlapping `/var/lib/gpustack/kernels` are refused (`ConfigMapKernelMountForbidden`). |
 
 ---

@@ -65,6 +65,8 @@ order:
     - prefill-decode-benchmark
     - encode-prefill-decode
     - encode-prefill-decode-benchmark
+    - disaggregated-tokenization
+    - disaggregated-tokenization-benchmark
     - elastic-ep
     - elastic-ep-benchmark
     - external-dp
@@ -96,6 +98,8 @@ children:
     - prefill-decode-benchmark
   /docs/modules/model-deployment/encode-prefill-decode/:
     - encode-prefill-decode-benchmark
+  /docs/modules/model-deployment/disaggregated-tokenization/:
+    - disaggregated-tokenization-benchmark
   /docs/modules/model-deployment/elastic-ep/:
     - elastic-ep-benchmark
   /docs/modules/model-deployment/external-dp/:
@@ -141,6 +145,8 @@ labels:
   /docs/modules/model-deployment/prefill-decode-benchmark/: Benchmark
   /docs/modules/model-deployment/encode-prefill-decode/: Encode, Prefill and Decode
   /docs/modules/model-deployment/encode-prefill-decode-benchmark/: Benchmark
+  /docs/modules/model-deployment/disaggregated-tokenization/: Disaggregated Tokenization
+  /docs/modules/model-deployment/disaggregated-tokenization-benchmark/: Benchmark
   /docs/modules/model-deployment/elastic-ep/: Elastic EP
   /docs/modules/model-deployment/elastic-ep-benchmark/: Benchmark
   /docs/modules/model-deployment/external-dp/: External DP

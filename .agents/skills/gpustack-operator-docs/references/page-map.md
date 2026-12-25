@@ -298,8 +298,10 @@ renders, the router block and its fields, the direct transfer's transport, roles
 hardware, and a role's own Service.
 
 **Never** — the deployment-level contract around the pair (`configuration.md`), the KV cache path's
-transport (`../kv-cache/backend.md`), or the measured disaggregated-versus-aggregated numbers
-(`prefill-decode-benchmark.md`); this page owns the P/D path.
+transport (`../kv-cache/backend.md`), the measured disaggregated-versus-aggregated numbers
+(`prefill-decode-benchmark.md`), or the standalone CPU `Tokenize` role contract
+(`disaggregated-tokenization.md`); this page owns the P/D path and keeps only the *TPD*
+`--enable-scale-out` exemption pointer.
 
 ## `docs/modules/model-deployment/prefill-decode-benchmark.md`
 
@@ -318,8 +320,10 @@ platform/engine/router matrix, encoder-cache connectors (`ECCPUConnector` over N
 pairing rules, soft co-location affinity (`Prefill`↔`Decode` weight 100, `Encode`↔`Prefill` weight 50),
 and the bounded 240s encoder drain window.
 
-**Never** — the two-role KV cache path (`prefill-decode.md` owns that), the measured comparison of three configurations
-latency and throughput numbers (`encode-prefill-decode-benchmark.md` owns those), or the live walkthrough sequence
+**Never** — the two-role KV cache path (`prefill-decode.md` owns that), the CPU-only `Tokenize`
+role across *TS*, *TPD*, and *TEPD* (`disaggregated-tokenization.md` owns that), the measured
+comparison of three configurations latency and throughput numbers
+(`encode-prefill-decode-benchmark.md` owns those), or the live walkthrough sequence
 (`../../walkthroughs/model-deployment/encode-prefill-decode.md`).
 
 ## `docs/modules/model-deployment/encode-prefill-decode-benchmark.md`
@@ -329,9 +333,38 @@ token, time per output token, end-to-end latency and throughput at each concurre
 model and workload behind the numbers, the conditions under which EPD helps, and the limits of the
 run that produced them.
 
-**Never** — the connector each topology renders (`encode-prefill-decode.md` and `prefill-decode.md` own those), or the
-admission rules that admit a configuration. A number stated here as a measurement must not restate as a
-guarantee, and a row the run did not exercise stays unverified wherever it is already marked so.
+**Never** — the connector each topology renders (`encode-prefill-decode.md` and `prefill-decode.md` own those),
+the admission rules that admit a configuration, or the equal 3-GPU *EPD* versus *TEPD* benchmark
+comparison (`disaggregated-tokenization-benchmark.md` owns that). A number stated here as a
+measurement must not restate as a guarantee, and a row the run did not exercise stays unverified
+wherever it is already marked so.
+
+## `docs/modules/model-deployment/disaggregated-tokenization.md`
+
+**Owns** — CPU-only `kind: Tokenize` disaggregated tokenization across *TS*, *TPD*, and *TEPD*:
+role configuration, optional CPU image/version overrides, `SGLang` take-over command, metadata-only
+CSI model artifact delivery, `llm-d-router` `/v1/*/render` and `forward-prompt-token-ids` request
+flow, admission rules, reciprocal `Tokenize`↔router soft affinity, `status.roleSummary` `T`-first
+ordering, bounded retirement, `ModelDeploymentScaler`/`ModelDeploymentForger` exclusion, downgrade
+deletion prerequisites, and upstream limitations.
+
+**Never** — base `ModelDeployment` field contracts (`configuration.md`), router selector hygiene or
+router image floors (`routing.md`), engine compatibility matrices (`engine-versions.md`), three-role
+*EPD* connector contracts (`encode-prefill-decode.md`), the equal 3-GPU *EPD* versus *TEPD*
+measurements (`disaggregated-tokenization-benchmark.md`), or exhaustive wire/flag/refusal tables
+(the `ModelDeployment` contracts under `docs/reference/` own those off the public site).
+
+## `docs/modules/model-deployment/disaggregated-tokenization-benchmark.md`
+
+**Owns** — the measured 4 × NVIDIA L40S equal 3-GPU cross-node TCP comparison of *EPD* (`1R1E1P1D`)
+and *TEPD* (`1R2T1E1P1D`) across Suites 1–4 (multimodal context scaling, mixed vision and decode,
+repeated images, long-context text), stage completion/render verification counts, EPP telemetry,
+and measurement boundaries (including the cold-cache `8k` `c=4` re-run and unmeasured *TPD*, *TS*,
+and *RDMA* runs).
+
+**Never** — the `Tokenize` role, router, or admission contract (`disaggregated-tokenization.md`
+owns that), or the H100 *EPD* TCP/InfiniBand RDMA benchmark comparison
+(`encode-prefill-decode-benchmark.md` owns that).
 
 ## `docs/modules/model-deployment/elastic-ep.md`
 

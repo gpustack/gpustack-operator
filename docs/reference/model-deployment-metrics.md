@@ -88,6 +88,10 @@ token any KV connector supplies as an external hit, the point-to-point path of a
 *Decode*'s path supplies the blocks the *prefill* half sends, so every token *decode* lacks counts as a hit
 and the rate stays at one, with or without a store; it is not read on *decode*.
 
+*Encode* and *Tokenize* `Pod`s serve no tokens, so latency (`ttft`, `tpot`, `itl`) and prefix
+cache-hit ratios (*`cacheHits[]`*) are not read from them. Request gauges (`running`, `waiting`) are
+still checked in case an engine exports them.
+
 The *prefill* half's path never supplies a token, so with a pool that half's rate is the store's, and
 without one it is not read. Measured on a pair with a store and on one without: *decode* hits
 equalled queries, *prefill* hits were zero.
@@ -233,7 +237,14 @@ counter beside the transfer size. No fraction is derived from it.
 
 The second is a source the deployment's configuration does not provide: the vLLM router's *PD* processing
 gauges, `external-store` on a vLLM `Pod` without a KV connector or without a pool, or on the *decode*
-half of a vLLM pair, and an SGLang tier the `Pod` does not build, all described above.
+half of a vLLM pair, an SGLang tier the `Pod` does not build, and absent language-model request gauges
+on healthy *Encode* or *Tokenize* `Pod`s.
+
+Healthy *Tokenize* `Pod`s running `vllm launch render` answer `/metrics` with HTTP `200` and no
+`vllm:*` inference gauges. Their absent request gauges appear in *`missing[]`* with the `Tokenize`
+unsupported-source reason (`modelDeploymentTokenizeNoRequestGauge`) and do not set `partial: true`.
+A failed scrape of a *Tokenize* `Pod` (non-200 HTTP, timeout, connection, TLS, or parse error) is not
+exempt and still sets `partial: true` with a `scrape` entry in *`missing[]`*.
 
 The third is a `Pod` that served no request in the sampling window, which its *TTFT* histogram shows by
 recording none. Its latency histograms and cache-hit counters then have no new sample and are listed

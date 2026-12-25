@@ -129,20 +129,26 @@ Admission matches *`spec.router.name`* to *`spec.engine.name`* and rejects cross
 
 ### Router token counting
 
-**Non-*Encode* vLLM deployments behind `llm-d-router` require `--enable-scale-out` on every role.**
-The router counts prompt tokens via `POST /v1/chat/completions/render`, which vLLM exposes only
-under `--enable-scale-out` (floor: vLLM `0.30.0`, vLLM-Ascend `0.30.0rc1`). Admission does not
-check for the flag, and the operator does not inject it.
+**Non-*Encode* vLLM deployments without a *Tokenize* role require `--enable-scale-out` on every
+role behind `llm-d-router`.** The router counts prompt tokens via `POST /v1/chat/completions/render`,
+which vLLM exposes only under `--enable-scale-out` (floor: vLLM `0.30.0`, vLLM-Ascend
+`0.30.0rc1`). Admission does not check for the flag, and the operator does not inject it.
+
+When a *Tokenize* role is declared beside any serving shape (*Server*, *Prefill* and *Decode*, or
+*Encode*, *Prefill* and *Decode*), the CPU *Tokenize* `Pod`s serve `/v1/*/render` unconditionally,
+so GPU roles need **no** `--enable-scale-out`
+([Disaggregated Tokenization](disaggregated-tokenization.md)).
 
 | Declared roles | Token counting | Flag needed | Rendered flag |
 |---|---|---|---|
+| Any shape with *Tokenize* | CPU *Tokenize* `/v1/*/render` call | No | None |
 | *Encode*, *Prefill*, *Decode* | Router built-in estimator; no HTTP call | No | None |
-| *Prefill*, *Decode* | Engine `/v1/chat/completions/render` call | Yes | None |
-| Single *Server* role | Engine `/v1/chat/completions/render` call | Yes | None |
+| *Prefill*, *Decode* (no *Tokenize*) | Engine `/v1/chat/completions/render` call | Yes | None |
+| *Server* (no *Tokenize*) | Engine `/v1/chat/completions/render` call | Yes | None |
 
-**Without `--enable-scale-out`, disaggregation fails silently.** Render calls return `404`, the
-router sends every request to *Decode* alone, clients receive `200`, and *Prefill* receives zero
-completions ([Verification](encode-prefill-decode-benchmark.md#verification)).
+**Without `--enable-scale-out` on a non-*Tokenize* pair, disaggregation fails silently.** Render
+calls return `404`, the router sends every request to *Decode* alone, clients receive `200`, and
+*Prefill* receives zero completions ([Verification](encode-prefill-decode-benchmark.md#verification)).
 
 Add the flag to both roles of a vLLM *PD* deployment:
 
@@ -174,7 +180,7 @@ router paths:
 
 | Router path | `--enable-scale-out` status | Configuration path |
 |---|---|---|
-| `llm-d-router` + `vLLM` / `vLLM-Ascend` | Required on `>= 0.30.0` (non-*Encode*) | Publishes KV events (`kv@pod@<model>`) on *Server* and *Prefill* |
+| `llm-d-router` + `vLLM` / `vLLM-Ascend` | Required on `>= 0.30.0` (non-*Encode*, without *Tokenize*) | Publishes KV events (`kv@pod@<model>`) on *Server* and *Prefill* |
 | `vllm-router` + `vLLM` / `vLLM-Ascend` | Not established | Uses router *PD* mode and selectors; `kv_aware` (`>= 0.31.0`) enables KV events; *encode/prefill/decode (EPD)* renders [`--epd-config`](routing.md#encode-stage-routing) |
 | `sgl-router` + `SGLang` | Not applicable | Uses `EndpointSlice` selectors, SGLang native disaggregation flags, and native KV events (`kv-events`) on *Server* and *Prefill*; *EPD* uses `--encoder-urls` |
 | `sglang-gateway` + `SGLang` (deprecated) | Not applicable | Frozen at `gateway-v0.3.1`; uses `--pd-disaggregation` and SGLang native disaggregation flags |
@@ -343,6 +349,7 @@ replica is ready.
 ---
 
 **See also** — [Model Deployment Configuration](configuration.md) (role fields, owned keys and admission refusals) ·
+[Disaggregated Tokenization](disaggregated-tokenization.md) (offloading tokenization for *TPD*, *TEPD* and *TS*) ·
 [Model Deployment Routing](routing.md) (replica selection and endpoint eligibility) ·
 [Engine Compatibility](engine-versions.md) (supported versions and transports) ·
 [Prefill and Decode Benchmark](prefill-decode-benchmark.md) (equal-GPU comparison against aggregated serving)

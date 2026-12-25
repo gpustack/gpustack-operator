@@ -177,9 +177,13 @@ unhealthy *Tokenize* replica still holds `RoleKindsReady` down.
 
 A *Tokenize* role may declare its own TCP port; it is exempt from the shared serving-port equality
 check the other routed roles follow. Managed routers still require plaintext HTTP on every routed
-role, *Tokenize* included. Its per-role `Service` is `<deployment>-<role>`, and its readiness,
-KV-event discovery and bounded retirement windows behave as on *Encode*
-([Tokenize role](encode-prefill-decode.md#tokenize-role)).
+role, *Tokenize* included.
+
+Its per-role `Service` is `<deployment>-<role>`
+([Placement and services](disaggregated-tokenization.md#placement-and-services)), and *Tokenize*
+is excluded from KV-event publishing ([Request flow](disaggregated-tokenization.md#request-flow)).
+Its readiness and bounded retirement window behave as on *Encode*
+([Status and scaling](disaggregated-tokenization.md#status-and-scaling)).
 
 ## Default routing policies
 
@@ -336,6 +340,7 @@ kubectl -n <namespace> get modeldeployment <name> -o json \
 
 **See also** — [Prefill and Decode](prefill-decode.md) (*`spec.router`* pairing and refused flags) ·
 [Encode, Prefill and Decode](encode-prefill-decode.md) (*EPD* disaggregation and connectors) ·
+[Disaggregated Tokenization](disaggregated-tokenization.md) (CPU-only *Tokenize* role configuration and operations) ·
 [Model Deployment Configuration](configuration.md) (readiness probes and rollout behavior) ·
 [Online Runtime Control](runtime-control.md) (router hash decoupling and role pause)
 
