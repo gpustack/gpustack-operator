@@ -2175,8 +2175,8 @@ func validateModelDeploymentRoleKinds(md *workercore.ModelDeployment) field.Erro
 			if len(role.Command) == 0 &&
 				!workerctrl.ModelDeploymentSupportsRoleKind(md.Spec.Engine.Name, kind) {
 				errs = append(errs, field.Invalid(kindPath, kind, fmt.Sprintf(
-					"engine %q has no managed render command for kind %q and requires %s: SGLang ships "+
-						"no standalone render server, so a Tokenize role is admitted only in take-over form",
+					"engine %q has no managed render command for kind %q and requires %s: "+
+						"a Tokenize role under this engine is admitted only in take-over form",
 					md.Spec.Engine.Name, kind, rolesPath.Index(i).Child("command"),
 				)))
 			}

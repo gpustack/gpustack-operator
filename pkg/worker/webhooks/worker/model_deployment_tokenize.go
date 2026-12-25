@@ -68,7 +68,7 @@ func validateModelDeploymentTokenize(md *workercore.ModelDeployment) field.Error
 			field.NewPath("spec", "roles").Index(tokenizeIdx).Child("kind"),
 			`a "Tokenize" role cannot stand alone: it hands rendered prompts to a serving shape, `+
 				`so it needs either a "Server" role or both a "Prefill" and a "Decode" role `+
-				`(optionally beside an "Encode" role), and none of those is declared`,
+				`(optionally beside an "Encode" role) beside it`,
 		))
 	}
 
