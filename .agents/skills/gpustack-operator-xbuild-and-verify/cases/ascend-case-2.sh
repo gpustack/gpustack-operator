@@ -10,8 +10,8 @@
 #   2. render npu_info.config (0644) — the same 6 fields the Ascend allocator emits
 #      (renderNPUInfoConfig in pkg/devicemanager/allocator/ascend/deviceplugin.go)
 #   3. write ld.so.preload listing the two host-injected libdcmi paths BEFORE
-#      libvruntime.so (libdcmi must be loaded or the weak dcmi_* symbols segfault —
-#      see references/ascend-ld-preload-and-libdcmi.md)
+#      libvruntime.so (fallback for runtime dlopen("libdcmi.so") when host driver
+#      dirs are absent from LD_LIBRARY_PATH — see references/ascend-ld-preload-and-libdcmi.md)
 #   4. docker run (ascend runtime, ASCEND_VISIBLE_DEVICES, ENPU_DSMI_HOOK=1) the staged
 #      enpu-monitor --diagnose; ENPU_DSMI_HOOK=1 matches the product default the Ascend
 #      allocator injects into every sliced container, and --diagnose keeps ENPU_LOG_LEVEL

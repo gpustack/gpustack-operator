@@ -18,7 +18,8 @@
 # correct quota bytes; baseline run reached > MEM. Embeds the validated memquota.py.
 #
 # Env: XB_WORKLOAD_IMAGE (default XB_IMAGE), XB_STAGE (/opt/enpu/vcann-rt),
-#      XB_NPU (0), XB_CHIP (0), XB_MEM (1024 MB).
+#      XB_NPU (0), XB_CHIP (0), XB_MEM (1024 MB),
+#      XB_ALLOC_SLEEP_S (1.2s — per-chunk delay on the injected run for driver 26.2+ DCMI refresh).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=../scripts/lib.sh

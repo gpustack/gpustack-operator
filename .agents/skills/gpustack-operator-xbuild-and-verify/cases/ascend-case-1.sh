@@ -4,10 +4,9 @@
 #
 #   ascend-case-1.sh <TARGET>
 #
-# Assumes build.sh already built XB_IMAGE for <TARGET>. A successful build IS the
-# link test: the enpu-monitor executable only links because build-libvnpu.sh passes
-# -Wl,--allow-shlib-undefined (the vendor .so cross-refs — HAL drv*, ErrorManager::* —
-# resolve at runtime, not link time). This case then inspects the produced artifacts:
+# Assumes build.sh already built XB_IMAGE for <TARGET>. A successful build verifies
+# that vcann-rt compiles with CANN's securec.h/libc_sec.so and our vendored patch
+# applied (see build-libvnpu.sh). This case then inspects the produced artifacts:
 #   - /out/lib/libvruntime.so   exists, mode 0644
 #   - /out/tools/enpu-monitor   exists, mode 0755
 #   - both ELF machine == the build platform's arch
@@ -113,9 +112,16 @@ else
                                      || { row FAIL "libvruntime.so defines exactly dsmi_get_hbm_info" "got: ${ds:-<none>}"; fails=$((fails+1)); }
 fi
 for f in "$LV" "$EM"; do
-  w=$(readelf -sW "$f" 2>/dev/null | grep -cE "WEAK +DEFAULT +UND +dcmi" || true)
-  [ "${w}" -eq 0 ] && row PASS "no weak UND dcmi syms ($(basename "$f"))" "0 (dlopen libdcmi.so since ubs-virt 3df4f28)" \
-                   || { row FAIL "no weak UND dcmi syms ($(basename "$f"))" "${w} — stale weak dcmi declaration?"; fails=$((fails+1)); }
+  # Gate the zero-symbol check on readelf having produced output at all: an empty
+  # $sym would otherwise count 0 and print PASS on no evidence.
+  sym=$(readelf -sW "$f" 2>/dev/null)
+  if [ -z "$sym" ]; then
+    row FAIL "readelf -sW ($(basename "$f"))" "no symbol output — cannot judge weak dcmi syms"; fails=$((fails+1))
+  else
+    w=$(echo "$sym" | grep -cE "WEAK +DEFAULT +UND +dcmi" || true)
+    [ "${w}" -eq 0 ] && row PASS "no weak UND dcmi syms ($(basename "$f"))" "0 (dlopen libdcmi.so since ubs-virt 3df4f28)" \
+                     || { row FAIL "no weak UND dcmi syms ($(basename "$f"))" "${w} — stale weak dcmi declaration?"; fails=$((fails+1)); }
+  fi
   if strings -a "$f" 2>/dev/null | grep -qF "libdcmi.so"; then
     row PASS "dlopen target libdcmi.so ($(basename "$f"))" ok
   else

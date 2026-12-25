@@ -134,7 +134,7 @@ The remote host is **never hardcoded** — always ask the user for it.
 | Case | Title | Needs NPU | Asserts |
 |---|---|---|---|
 | 1 | Build artifacts + linking | no | `libvruntime.so` (0644) + `enpu-monitor` (0755) exist; ELF arch == build platform; both `NEEDED` `libc_sec.so` and **not** `libascendcl.so` (dropped at ubs-virt `476bb968`) or `libdcmi.so` (dropped at ubs-virt `3df4f28` for runtime `dlopen` — both asserted in the negative as revert tripwires); `libvruntime.so` defines the rt-layer interposition surface (`rt*` + lowercase-s `rts*`) and **no** `dcmi_*` definition, i.e. dcmi client not interposer; it defines **exactly one** `dsmi_*`, `dsmi_get_hbm_info` — the vendored `external/ascend/vcann-rt/` patch, so a patch that stopped applying fails here instead of shipping silently; both carry **zero** weak UND `dcmi_*` syms and reference `libdcmi.so` for runtime `dlopen` |
-| 2 | Inject + enpu-monitor | yes | VDie-ID→`shm-id`; render `npu_info.config`; preload (libdcmi×2 + libvruntime); container `enpu-monitor` loads all 6 fields, initializes, and prints `Aicore Limit Quota`/`Memory Limit quota` matching the config |
+| 2 | Inject + enpu-monitor | yes | VDie-ID→`shm-id`; render `npu_info.config`; preload (libdcmi×2 + libvruntime); container `enpu-monitor --diagnose` loads all 6 fields, initializes, and prints `Aicore Limit Quota`/`Memory Limit quota` matching the config |
 | 3 | Memory-quota enforcement | yes | injected HBM alloc capped at `memory-quota` (the `Out of memory! … quota:<bytes>` log); baseline (no inject) exceeds it |
 | 4 | npu-smi slice visibility | yes | `npu-smi` links `libdrvdsmi_host.so` and **neither** `libruntime.so` nor `libdcmi.so`, imports no `rt*` symbol, and is not setuid — so the rt-layer hooks cannot reach it; the shipped gate, both halves: `ENPU_DSMI_HOOK` unset ⇒ `npu-smi` shows the physical card, `=1` ⇒ it shows the quota, with `enpu-monitor` and the plain non-CANN binaries unaffected either way; a throwaway **dsmi** interposer halves `npu-smi`'s HBM as the mechanism control (`rewritten`); `hami-vnpu-core`, if staged at `XB_HAMI`, still has the blind spot while its hooked `rtMemGetInfoEx` reports the quota and enforces it (rows WARN-skip when unstaged) |
 
@@ -185,6 +185,8 @@ while the other keeps its own `_1`, so the fallback arm of the precedence is mea
 `XB_STAGE` (Ascend `/opt/enpu/vcann-rt` | NVIDIA `/opt/vgpu` | THead `/tmp/vppu` | AMD `/tmp/vrocm`);
 `XB_REMOTE_CTX` (remote build-context dir); `XB_ROCM_PATH` (AMD in-place ROCm prefix, `/opt/rocm`).
 - Ascend: `XB_NPU`/`XB_CHIP` (card/chip, default 0); `XB_VNPU` (0); `XB_AICORE` (20); `XB_MEM` (1024 MB);
+  `XB_ALLOC_SLEEP_S` (case 3 only — per-chunk delay in seconds on the injected run so allocations do not
+  outrun driver 26.2+'s ~1s `dcmi_get_device_resource_info` refresh cadence, default `1.2`);
   `XB_HAMI` (case 4 only — where a `hami-vnpu-core` `libvnpu.so`/`libvnpu-needed.so` is staged for
   the comparison rows, default `/opt/hami-vnpu-core`; absent ⇒ those rows WARN-skip).
 - NVIDIA: `XB_GPU` (single-card index, 0); `XB_GPUS` (multi-card csv, `0,1`); `XB_MEM` (MiB, 4096);

@@ -251,8 +251,9 @@ EOF
 # Build the vcann-rt runtime (libvruntime.so + enpu-monitor) once per CANN/family
 # target against the matching quay.io/ascend/cann base image. Each stage installs
 # its products under /out/{lib,tools}; the final image copies them into
-# ${GPUSTACK_LIB_DIR}/ascend/cann-<major>-<family>. dcmi is stubbed at link time
-# (see build-libvnpu.sh) since the driver is host-injected at runtime.
+# ${GPUSTACK_LIB_DIR}/ascend/cann-<major>-<family>. libdcmi.so is loaded via
+# runtime dlopen (no link-time stub), while build-libvnpu.sh passes CANN's
+# securec.h and libc_sec.so to CMake so artifacts stay compatible with CANN images.
 # =============================================================================
 FROM quay.io/ascend/cann:8.5.0-910b-ubuntu22.04-py3.11 AS xbuild-ascend-cann-8-910b
 ARG LIB_UBS_VIRT_ENPU_COMMIT
