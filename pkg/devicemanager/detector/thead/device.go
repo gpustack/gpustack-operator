@@ -582,7 +582,7 @@ func enumerateLiveMigPartitions(
 ) ([]device.AcceleratorPartitionMetrics, []migGpmTarget, map[migGpmPartitionKey]migGpmReading) {
 	maxCount, ret := dev.GetMaxMigDeviceCount()
 	if !ret.IsSuccess() {
-		logger.V(3).Error(ret, "failed to get max MIG device count", "device", parentUUID)
+		logger.Error(ret, "failed to get max MIG device count", "device", parentUUID)
 		return nil, nil, nil
 	}
 	if maxCount <= 0 {
@@ -765,6 +765,9 @@ func (in *thead) restoreCachedDetected(
 	(*grpList)[grpIndex].Accelerators = append((*grpList)[grpIndex].Accelerators, accel)
 }
 
+// restoreCachedMonitored keeps an unqueryable slot visible with static identity/capacity
+// and Unhealthy=true. Live telemetry — including MIG Partitions — is intentionally omitted
+// so stale readings from prior ticks are never reported while the card is unreadable.
 func (in *thead) restoreCachedMonitored(
 	slot int, unqueryableSlots map[int]struct{}, accels *[]device.AcceleratorMetrics,
 ) {
