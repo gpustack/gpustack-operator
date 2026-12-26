@@ -156,6 +156,11 @@ type (
 		// externally owned ones.
 		RDMAInterfaceInventory func() *device.RDMASnapshot
 
+		// OnDevicesDeleted is called when this node's Devices object is deleted, waking the
+		// detector so it recreates the object promptly instead of waiting for the periodic detect
+		// floor.
+		OnDevicesDeleted func()
+
 		// rdmaSelectionMutex guards rdmaSelection.
 		rdmaSelectionMutex sync.RWMutex
 		// rdmaSelection is the selection the RDMA selection observer last applied. A nil
@@ -554,9 +559,7 @@ func (r *DevicesReconciler) SetupController(ctx context.Context, opts controller
 			&workercore.Devices{},
 			ctrlbuilder.WithPredicates(
 				// Interested in the Devices object corresponding to the current node.
-				ctrlpredicate.NewPredicateFuncs(func(object ctrlcli.Object) bool {
-					return object.GetName() == r.NodeName
-				}),
+				r.devicesPredicate(),
 			),
 		).
 		Watches(
@@ -592,6 +595,31 @@ func (r *DevicesReconciler) SetupController(ctx context.Context, opts controller
 			),
 		).
 		Complete(r)
+}
+
+// devicesPredicate filters Devices events to this node and notifies OnDevicesDeleted on delete so
+// the detector recreates a deleted Devices object promptly.
+func (r *DevicesReconciler) devicesPredicate() ctrlpredicate.Predicate {
+	return ctrlpredicate.Funcs{
+		CreateFunc: func(e ctrlevent.CreateEvent) bool {
+			return e.Object != nil && e.Object.GetName() == r.NodeName
+		},
+		UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
+			return e.ObjectNew != nil && e.ObjectNew.GetName() == r.NodeName
+		},
+		DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
+			if e.Object == nil || e.Object.GetName() != r.NodeName {
+				return false
+			}
+			if r.OnDevicesDeleted != nil {
+				r.OnDevicesDeleted()
+			}
+			return true
+		},
+		GenericFunc: func(e ctrlevent.GenericEvent) bool {
+			return e.Object != nil && e.Object.GetName() == r.NodeName
+		},
+	}
 }
 
 // enqueueDevicesForThisNode enqueues this node's Devices whatever the event carried. It serves the

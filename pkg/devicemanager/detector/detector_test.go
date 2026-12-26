@@ -3044,3 +3044,70 @@ func TestReportDevices_UnreadableNodeCreatesNothing(t *testing.T) {
 	_, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
 	assert.True(t, kerrors.IsNotFound(err), "%v", err)
 }
+
+// TestStartRecreatesDeletedDevicesOnNotify verifies that NotifyDevicesDeleted wakes a healthy
+// monitor loop to recreate a deleted Devices CR (preserving pools-last-known) well before the
+// periodic detectEveryNMonitorRounds floor, and coalesces repeated notifications safely.
+func TestStartRecreatesDeletedDevicesOnNotify(t *testing.T) {
+	const (
+		nodeName     = "node-recreate"
+		manufacturer = "alpha"
+		record       = `{"dev-0":"pool-a"}`
+	)
+
+	t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+	node := &core.Node{ObjectMeta: meta.ObjectMeta{
+		Name:        nodeName,
+		UID:         "uid-recreate",
+		Annotations: map[string]string{deviceplugin.LastKnownAcceleratorPoolsAnnoKey: record},
+	}}
+	cli := configureFakeLoopbackClient(t, node)
+
+	// Scripted hardware stays identical across every detect and monitor pass so only
+	// NotifyDevicesDeleted (or the 40-round floor) can trigger a second detect pass.
+	publishedCh := make(chan sets.Set[string], 8)
+	d := &Detector{
+		manufacturers: sets.New(manufacturer),
+		detectors: []device.Detector{newScriptedDetector(manufacturer,
+			[]scriptedPass{{groups: groupsFixture(manufacturer, "dev-0")}},
+			[]scriptedPass{{groups: groupsFixture(manufacturer, "dev-0")}},
+		)},
+		monitorPeriod:           50 * time.Millisecond,
+		detectedManufacturersCh: publishedCh,
+		rdmaInterfaceReader:     func() ([]device.RDMADevice, error) { return nil, nil },
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = d.Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// Wait for the initial detect pass to create Devices.
+	select {
+	case <-publishedCh:
+	case <-time.After(detectorTimeout):
+		t.Fatal("initial detect pass never ran")
+	}
+	require.Eventually(t, func() bool {
+		_, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
+		return err == nil
+	}, detectorTimeout, 10*time.Millisecond)
+
+	// Delete Devices and burst-notify; repeated calls must coalesce and never block.
+	require.NoError(t, cli.WorkerV1alpha1().Devices().Delete(context.Background(), nodeName, meta.DeleteOptions{}))
+	for range 5 {
+		d.NotifyDevicesDeleted()
+	}
+
+	// Recreation must happen within a few monitor periods (well under 40 * 50ms = 2s).
+	require.Eventually(t, func() bool {
+		got, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
+		return err == nil && got.Annotations[deviceplugin.AcceleratorPoolsAnnoKey] == record
+	}, 750*time.Millisecond, 10*time.Millisecond, "deleted Devices was not recreated promptly with its pool record")
+}
