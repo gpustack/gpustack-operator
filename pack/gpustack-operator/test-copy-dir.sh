@@ -146,8 +146,13 @@ write_file "${src_d1}/engine-sentinel/sitecustomize.py" "# sentinel v2"
 write_file "${src_d1}/engine-sentinel/gpustack_engine_sentinel/observer.py" "V=2"
 write_file "${src_d1}/engine-sentinel/gpustack_engine_sentinel-0.2.0.dist-info/METADATA" "Version: 0.2.0"
 
-"${BASH}" "${copy_dir}" "${src_d1}" "${dst_a}"
+warn_d1="$("${BASH}" "${copy_dir}" "${src_d1}" "${dst_a}" 2>&1)"
 
+if [[ "${warn_d1}" == *"model-transfer is absent"* ]]; then
+    pass "staging operator lib tree without model-transfer warns on stderr"
+else
+    fail "staging operator lib tree without model-transfer warns on stderr" "expected warning, got '${warn_d1}'"
+fi
 assert_file_eq "staging without model-transfer preserves existing wheel" \
     "${dst_a}/model-transfer/gpustack_model_transfer-0.2.0-py3-none-any.whl" "wheel-0.2.0"
 assert_file_eq "staging without model-transfer preserves vendor slicing lib" \

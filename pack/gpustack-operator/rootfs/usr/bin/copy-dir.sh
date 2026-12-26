@@ -45,7 +45,7 @@ copy_file() {
 mkdir -p "${dst}"
 
 if command -v flock >/dev/null 2>&1; then
-    exec 9>"${dst}/.copy-dir.lock"
+    exec 9>>"${dst}/.copy-dir.lock"
     flock 9
 fi
 
@@ -118,6 +118,9 @@ case "${src_base}" in
         prune_tree "."
         ;;
     *)
+        if [[ -d "${src}/engine-sentinel" && ! -d "${src}/model-transfer" ]]; then
+            echo "copy-dir.sh: warning: ${src}/model-transfer is absent; ModelExpress and remote weight delivery require the gpustack_model_transfer wheel from an up-to-date stageLibs image" >&2
+        fi
         prune_tree "engine-sentinel"
         prune_tree "model-transfer"
         ;;
