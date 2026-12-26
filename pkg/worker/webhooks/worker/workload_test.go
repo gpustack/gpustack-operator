@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -92,8 +93,12 @@ func fitWorkload(queue string, podSets ...kueue.PodSet) *kueue.Workload {
 }
 
 var (
-	_slice800k = map[core.ResourceName]string{"nvidia.com/gpu.sliced": "1", "nvidia.com/gpu.sliced.units": "800000"}
-	_shared2   = map[core.ResourceName]string{"nvidia.com/gpu.shared": "2"}
+	_slice800k             = map[core.ResourceName]string{"nvidia.com/gpu.sliced": "1", "nvidia.com/gpu.sliced.units": "800000"}
+	_shared1               = map[core.ResourceName]string{"nvidia.com/gpu.shared": "1"}
+	_shared2               = map[core.ResourceName]string{"nvidia.com/gpu.shared": "2"}
+	_exclusive2            = map[core.ResourceName]string{"nvidia.com/gpu": "2"}
+	_fitPooledExclusiveKey = nodefeature.FitPooledNodeExclusiveFreeCardsLabelKey(_fitGroup)
+	_fitPooledSharedKey    = nodefeature.FitPooledNodeSharedFreeCardsLabelKey(_fitGroup)
 )
 
 // requiredTerms returns a PodSet's required node-selector terms, nil when it has none.
@@ -107,6 +112,10 @@ func requiredTerms(ps kueue.PodSet) []core.NodeSelectorTerm {
 
 func gt(key, v string) core.NodeSelectorRequirement {
 	return core.NodeSelectorRequirement{Key: key, Operator: core.NodeSelectorOpGt, Values: []string{v}}
+}
+
+func notIn(key string, values ...string) core.NodeSelectorRequirement {
+	return core.NodeSelectorRequirement{Key: key, Operator: core.NodeSelectorOpNotIn, Values: values}
 }
 
 func TestWorkloadWebhook_NodeDeliveryRequiresRegisteredPlugin(t *testing.T) {
@@ -174,14 +183,14 @@ func TestWorkloadWebhook_Default(t *testing.T) {
 			terms: [][]core.NodeSelectorTerm{{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "1")}}}},
 		},
 		{
-			name:  "a shared request of one is not pinned",
-			wl:    fitWorkload(_fitQueue, fitPodSet("main", map[core.ResourceName]string{"nvidia.com/gpu.shared": "1"})),
-			terms: [][]core.NodeSelectorTerm{nil},
+			name:  "a shared request of one avoids only a node whose free shares all belong to pools",
+			wl:    fitWorkload(_fitQueue, fitPodSet("main", _shared1)),
+			terms: [][]core.NodeSelectorTerm{{{MatchExpressions: []core.NodeSelectorRequirement{notIn(_fitPooledSharedKey, "0")}}}},
 		},
 		{
-			name:  "exclusive is not pinned",
-			wl:    fitWorkload(_fitQueue, fitPodSet("main", map[core.ResourceName]string{"nvidia.com/gpu": "2"})),
-			terms: [][]core.NodeSelectorTerm{nil},
+			name:  "an exclusive request avoids only a node with too few free cards outside pools",
+			wl:    fitWorkload(_fitQueue, fitPodSet("main", _exclusive2)),
+			terms: [][]core.NodeSelectorTerm{{{MatchExpressions: []core.NodeSelectorRequirement{notIn(_fitPooledExclusiveKey, "0", "1")}}}},
 		},
 		{
 			name: "a partition is not pinned",
@@ -632,10 +641,44 @@ func TestWorkloadWebhook_PoolClaimTakesNoFitPin(t *testing.T) {
 			pod := &core.Pod{ObjectMeta: meta.ObjectMeta{
 				Namespace: _fitNamespace, Name: "p", UID: "uid-p", Annotations: c.annotations,
 			}}
-			wl := fitWorkload(_fitQueue, fitPodSet("main", _slice800k))
-			wl.OwnerReferences = []meta.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: pod.UID}}
-			require.NoError(t, newWorkloadWebhook(append(fitChain(), pod)...).Default(context.Background(), wl))
-			assert.Equal(t, c.wantPinned, len(requiredTerms(wl.Spec.PodSets[0])) > 0)
+			for shape, reqs := range map[string]map[core.ResourceName]string{
+				"slice": _slice800k, "one share": _shared1, "two shares": _shared2, "exclusive": _exclusive2,
+			} {
+				wl := fitWorkload(_fitQueue, fitPodSet("main", reqs))
+				wl.OwnerReferences = []meta.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: pod.UID}}
+				require.NoError(t, newWorkloadWebhook(append(fitChain(), pod)...).Default(context.Background(), wl))
+				assert.Equal(t, c.wantPinned, len(requiredTerms(wl.Spec.PodSets[0])) > 0, shape)
+			}
+		})
+	}
+}
+
+// TestWorkloadWebhook_PooledNodePinAdmits evaluates the pins against node labels as Kueue does. A node
+// without resource-pool cards must stay eligible even when it is full: Kueue preempts lower-priority
+// Workloads only on nodes the affinity matches.
+func TestWorkloadWebhook_PooledNodePinAdmits(t *testing.T) {
+	cases := []struct {
+		name   string
+		reqs   map[core.ResourceName]string
+		labels map[string]string
+		want   bool
+	}{
+		{name: "exclusive, full node without a pool", reqs: _exclusive2, labels: map[string]string{_fitSharedKey: "0"}, want: true},
+		{name: "exclusive, only pool cards free", reqs: _exclusive2, labels: map[string]string{_fitPooledExclusiveKey: "0"}},
+		{name: "exclusive, one card short", reqs: _exclusive2, labels: map[string]string{_fitPooledExclusiveKey: "1"}},
+		{name: "exclusive, enough cards beside the pool", reqs: _exclusive2, labels: map[string]string{_fitPooledExclusiveKey: "2"}, want: true},
+		{name: "one share, full node without a pool", reqs: _shared1, labels: map[string]string{_fitSharedKey: "0"}, want: true},
+		{name: "one share, only pool cards free", reqs: _shared1, labels: map[string]string{_fitSharedKey: "0", _fitPooledSharedKey: "0"}},
+		{name: "one share, a card beside the pool", reqs: _shared1, labels: map[string]string{_fitSharedKey: "1", _fitPooledSharedKey: "1"}, want: true},
+	}
+	seedFitAffinity(t, "true")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wl := fitWorkload(_fitQueue, fitPodSet("main", c.reqs))
+			require.NoError(t, newWorkloadWebhook(fitChain()...).Default(context.Background(), wl))
+			selector, err := nodeaffinity.NewNodeSelector(&core.NodeSelector{NodeSelectorTerms: requiredTerms(wl.Spec.PodSets[0])})
+			require.NoError(t, err)
+			assert.Equal(t, c.want, selector.Match(&core.Node{ObjectMeta: meta.ObjectMeta{Name: "n", Labels: c.labels}}))
 		})
 	}
 }

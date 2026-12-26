@@ -858,8 +858,7 @@ func fitExclusiveDemand(cards []cardLedger, budgets []cardBudget, d familyDemand
 	var fit int32
 	for i := range cards {
 		if budgets[i].whole || budgets[i].shares > 0 || budgets[i].slices > 0 ||
-			cards[i].capability.Unhealthy || !cards[i].coveredBy(d) ||
-			!cards[i].servesFamily(d.family) || cards[i].remaining < nodefeature.ResourceMaxUnits {
+			!cards[i].coveredBy(d) || !cards[i].isFreeWhole() {
 			continue
 		}
 		budgets[i].whole = true
@@ -952,6 +951,13 @@ func fitSlicedDemand(cards []cardLedger, budgets []cardBudget, d familyDemand) (
 		budgets[best].slices++
 	}
 	return kueue.CheckStateReady, demandVerdictMessage(kueue.CheckStateReady, d)
+}
+
+// isFreeWhole reports whether an exclusive request can take the card before any demand of this Workload
+// is charged: it is healthy, can serve a whole-card family, and nothing of it is taken.
+func (c cardLedger) isFreeWhole() bool {
+	return !c.capability.Unhealthy && c.servesFamily(nodefeature.ResourceFamilyExclusive) &&
+		c.remaining >= nodefeature.ResourceMaxUnits
 }
 
 // freeShares returns how many ownership shares the card can still grant before any demand of this
