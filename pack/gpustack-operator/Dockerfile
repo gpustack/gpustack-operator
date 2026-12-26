@@ -247,6 +247,55 @@ RUN --mount=type=bind,src=engine-sentinel/python,target=/tmp/engine-sentinel-src
 EOF
 
 # =============================================================================
+# Stage: wheel-model-transfer
+# Build the universal pure-Python gpustack_model_transfer wheel locked to
+# GPUSTACK_GIT_VERSION so device-manager stages it onto the host for offline
+# ModelExpress use without requiring model-transfer DaemonSets.
+# =============================================================================
+FROM --platform=${BUILDPLATFORM} ${UBUNTU_IMAGE} AS wheel-model-transfer
+SHELL ["/bin/bash", "-c"]
+
+ARG GPUSTACK_GIT_VERSION="0.0.0"
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN <<EOF
+    set -exo pipefail
+    apt-get update -y
+    apt-get install -y --no-install-recommends \
+        ca-certificates python3 python3-pip \
+        python3-hatchling python3-hatch-vcs python3-packaging
+    rm -rf /var/lib/apt/lists/*
+EOF
+
+RUN --mount=type=bind,src=model-transfer/python,target=/tmp/model-transfer-src,ro <<EOF
+    set -exo pipefail
+    mkdir -p /build/model-transfer/python
+    cp /tmp/model-transfer-src/pyproject.toml \
+        /tmp/model-transfer-src/hatch.toml \
+        /tmp/model-transfer-src/README.md \
+        /build/model-transfer/python/
+    cp -r /tmp/model-transfer-src/gpustack_model_transfer /build/model-transfer/python/
+    cd /build/model-transfer/python
+    version="$(python3 -c '
+import sys
+from packaging.version import InvalidVersion, Version
+try:
+    print(Version(sys.argv[1]))
+except InvalidVersion:
+    print("warning: GPUSTACK_GIT_VERSION is not a Python package version; "
+          "using 0.0.0 for the SDK wheel", file=sys.stderr)
+    print("0.0.0")
+' "${GPUSTACK_GIT_VERSION}")"
+    export SETUPTOOLS_SCM_PRETEND_VERSION="${version}"
+    export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_GPUSTACK_MODEL_TRANSFER="${version}"
+    export PIP_BREAK_SYSTEM_PACKAGES=1
+    python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir /out/wheels .
+    test -n "$(ls /out/wheels/gpustack_model_transfer-*-py3-none-any.whl 2>/dev/null)"
+    ls -la /out/wheels/
+    rm -rf /build/model-transfer
+EOF
+
+# =============================================================================
 # Stages: xbuild-ascend-cann-* (Ascend logical-slicing)
 # Build the vcann-rt runtime (libvruntime.so + enpu-monitor) once per CANN/family
 # target against the matching quay.io/ascend/cann base image. Each stage installs
@@ -609,6 +658,9 @@ COPY --from=xbuild-amd-rocm /out ${GPUSTACK_LIB_DIR}/amd
 
 ## Copy the unpacked pure-Python engine-sentinel package (version locked to GPUSTACK_GIT_VERSION).
 COPY --from=builder /out/engine-sentinel ${GPUSTACK_LIB_DIR}/engine-sentinel
+
+## Copy the pure-Python gpustack_model_transfer wheel (version locked to GPUSTACK_GIT_VERSION).
+COPY --from=wheel-model-transfer /out/wheels ${GPUSTACK_LIB_DIR}/model-transfer
 
 ## Copy CLI binaries from the build stages
 

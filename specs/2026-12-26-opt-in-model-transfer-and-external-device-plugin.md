@@ -337,7 +337,7 @@ Execution waves (all parallel tasks own strictly disjoint paths):
       Acceptance: `v1alpha1.DevicesGroup` carries optional `AllocatorMode` (`""`/`"Managed"`/`"External"`, protobuf tag 12, empty defaults to `Managed`, exposed on `v1.Devices`) and `v1alpha1.InstanceTypeAcceleratorDetail` carries optional `AllocatorMode` (`""`/`"Managed"`/`"External"`/`"Mixed"`, protobuf tag 8); condition constants (`ExternalResourceReady`, `ExternalCapacityDegraded`, `ExternalCapacityWarning`) are defined; `make generate` produces clean generated code and passes `hack/check/api-descriptions.sh`; unit tests cover zero-value backward compatibility and `v1` projection.
       Verify: `make generate && go test -count=1 ./api/worker/... && bash hack/check/api-descriptions.sh .`
 
-- [ ] **T2 · ModelExpress wheel packaging and atomic stage-libs pruning**
+- [x] **T2 · ModelExpress wheel packaging and atomic stage-libs pruning**
       Blocked by: None
       Owns: `pack/gpustack-operator/Dockerfile`, `pack/gpustack-operator/rootfs/usr/bin/copy-dir.sh`, `pack/gpustack-operator/test-copy-dir.sh`
       Gate: review
