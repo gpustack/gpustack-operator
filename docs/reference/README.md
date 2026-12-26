@@ -46,6 +46,7 @@ tables, raw captures and deterministic simulations; public guides own operator p
 | `Devices`, `gpustack-cpu-info`, `LogicalSliced`, `GetPreferredAllocation`, `ExternalResourceMode` | API / Ledger | [Device Discovery](devices-discovery.md#stage-2-device-manager-dm) |
 | `ExternalResourceReady`, `AmbiguousExternalResources`, `ExternalCapacityDegraded`, `PartialExternalSharedCapacity`, `ExternalCapacityWarning`, `ExternalSharedCapacityOverAdvertised` | Condition / Reason | [Device Discovery](devices-discovery.md#devices-ledger) |
 | `device.gpustack.ai/accelerator.preferred-id`, `device.gpustack.ai/accelerator.preferred-index` | Placement | [Device Discovery](devices-discovery.md#preferred-card-annotations) |
+| `device.gpustack.ai/accelerator.required-id`, `device.gpustack.ai/accelerator.pool`, `device.gpustack.ai/accelerator.pools`, `device.gpustack.ai/accelerator.pools-last-known` | Placement | [Device Discovery](devices-discovery.md#accelerator-claim-annotations) |
 | `AcceleratorType`, `InstanceType`, `ResourceFlavor`, `ClusterQueue`, `LocalQueue` | Scheduling | [Scheduling Chain](devices-scheduling.md#stage-4-kueue-chain) |
 | `gpustack-node-devices`, `OnceMaxRequest`, `EX` / `SH` / `SL` / `PT` | Admission | [Admission](devices-admission.md#four-view-status) |
 | `nvidia.com/gpu.partitioned.mig-*`, `mig-3g.40gb`, `device.gpustack.ai/accelerator.allocated` | Capture | [NVIDIA MIG Transcripts](devices-mig-transcripts.md#all-physical-configuration) |

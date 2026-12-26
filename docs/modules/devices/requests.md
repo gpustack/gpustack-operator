@@ -246,6 +246,107 @@ spec:
   annotations.
 - **Pod scope**: Both annotations apply at `Pod` scope across all containers requesting accelerators.
 
+### Required accelerator placement
+
+Confine a `Pod` to named cards, with no fallback. Set the annotation when the `Pod` is created, and
+pin the `Node` that holds the cards:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: required-card-pod
+  labels:
+    kueue.x-k8s.io/queue-name: <local-queue-name>  # required; without it the Pod fails instead of waiting
+  annotations:
+    device.gpustack.ai/accelerator.required-id: "GPU-..."  # comma-separated Devices accelerator IDs
+    device.gpustack.ai/accelerator.pool: "pool-a"  # only for a card assigned to a resource pool
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: gpu-node-0
+  containers:
+    - name: main
+      image: ubuntu:24.04
+      resources:
+        limits:
+          nvidia.com/gpu: "1"
+```
+
+- **`Managed` mode only**: The `Node` must hand out its cards through GPUStack, see
+  [Claims on External nodes](#claims-on-external-nodes).
+- **Busy cards**: The `Pod` stays `Pending` until the required cards free, even with other cards idle.
+- **Request size**: Name at least as many cards as the largest request in the `Pod`.
+- **Empty value**: A present but empty annotation allows no card.
+- **Same claim per PodSet**: `Pod`s of one PodSet with different claims are held.
+- **Unlabeled `Pod`s**: Without a queue label, a `Pod` whose cards are busy fails with
+  `UnexpectedAdmissionError`.
+- **Preferred annotations**: They still order the cards the claim allows.
+
+### Resource pool accelerators
+
+Reserve cards for the `Pod`s of one resource pool by annotating the `Devices` object named after the
+`Node` with a JSON object from accelerator ID to pool name:
+
+```bash
+kubectl annotate devices <node> --overwrite \
+  device.gpustack.ai/accelerator.pools='{"GPU-...": "pool-a"}'
+```
+
+Remove the annotation to release the cards and clear the copy on the `Node`:
+
+```bash
+kubectl annotate devices <node> \
+  device.gpustack.ai/accelerator.pools-
+```
+
+Older operator builds return `503` on a `v1` write; use `devices.v1alpha1.worker.gpustack.ai` there.
+
+- **`Managed` mode only**: A pool holds its cards only on `Node`s in `Managed` mode, see
+  [Claims on External nodes](#claims-on-external-nodes).
+- **Pool `Pod`s**: A `Pod` annotated `device.gpustack.ai/accelerator.pool` takes only cards of that pool.
+- **Ordinary `Pod`s**: A `Pod` without the annotation never takes a pool card, idle or not, in any
+  request mode.
+- **Unreadable record**: Invalid JSON or an empty name withholds every card of the `Node` from new
+  `Pod`s.
+- **Deleted `Devices`**: The device manager creates the object again with the record it had. Deleting it
+  therefore releases no card; remove the annotation instead.
+- **Record owner gone**: Nothing expires the record; if GPUStack Server is permanently offline, run
+  `kubectl annotate devices <node> device.gpustack.ai/accelerator.pools-` (and
+  `kubectl annotate node <node> device.gpustack.ai/accelerator.pools-last-known-` if `Devices` is
+  absent) to release its cards. Do not run this while GPUStack Server is still running or only
+  temporarily down: ordinary `Pod`s could take cards the Server still counts as pool cards, and a
+  running Server writes the record back.
+- **Running `Pod`s**: A `Pod` keeps the card it holds when that card joins a pool. Check the card is
+  free before relying on it.
+- **Capacity views**: `InstanceType` and `Node` capacity still count pool cards.
+- **Queueing delay**: A held `Workload` keeps its quota for about 30 s per retry, so waiting ordinary
+  `Pod`s can delay a pool `Pod` whose card is idle.
+- **Priority**: The queue preempts lower-priority `Workload`s. A pool `Pod` given a higher priority can
+  evict running ordinary `Pod`s.
+- **Trust boundary**: The annotations steer placement and do not authorize it. Restrict who may set
+  them.
+
+### Claims on External nodes
+
+Resource pools and required cards need a `Node` in allocator mode `Managed`. On a `Node` in
+[`External` mode](../../getting-started/vendor-prerequisites.md#external-plugin-reuse) the vendor's
+device plugin picks the cards and reads neither annotation.
+
+- **Held, not started**: A queued `Pod` that claims a pool or a card is not admitted to an `External`
+  `Node`. It stays `Pending`, and the `Evicted` condition of its `Workload` names the claim and says it
+  needs a `Node` in `Managed` mode ([how to read it](#diagnosing-pending-workloads)).
+- **Mixed clusters**: Such a `Pod` prefers the `Managed` `Node`s of its queue. While none of them has
+  room it can show the `External` message, and it goes on once one frees.
+- **Switching a `Node` to `Managed`**: A held `Pod` is judged again about every 30 s and goes on without
+  being created again.
+- **What the preference needs**: The setting `workload-fit-affinity` and the Kueue feature gate
+  `TASRespectNodeAffinityPreferred`, both on by default. With either off, pin the `Managed` `Node`s with
+  a `nodeSelector`; otherwise the `Pod` can be held although one of them has room.
+
+> **Known limit: a pool does not reserve cards on an `External` `Node`.** The vendor's device plugin can
+> give a pool card to a `Pod` without a claim. A `Pod` without a queue label skips the check, so there
+> its claim has no effect.
+
 ## Request rules
 
 Admission groups containers by lifetime: standard *`spec.initContainers`* (without
@@ -551,7 +652,12 @@ is on `Hold` (`empty-plan-hold` or `spec.inactive: true`), verify `ResourceFlavo
 | Webhook refusal | `kubectl apply` or `kubectl -n <ns> get events` | `Forbidden`, `Invalid value`, or `Required value` (no `Pod` created) | Fix manifest against [Request rules](#request-rules) or offered pool profiles. |
 | Queued demand | `kubectl -n <ns> describe workload <name>` | `Pod` gated by `kueue.x-k8s.io/admission`; `QuotaReserved=False` | Wait for quota, add `Node`s, or reduce requested resources. |
 | Card fragmentation (affinity) | `kubectl -n <ns> describe workload <name>` | `excluded: affinity` despite free aggregate pool credits | Wait for a contiguous card or request a smaller slice. |
-| Card fragmentation (check / kubelet) | `kubectl -n <ns> get workload <name> -o jsonpath='{.status.admissionChecks}'` | `gpustack-node-devices` in `Retry`, or `Pod` `Failed` (`UnexpectedAdmissionError`) | Inspect `Devices` `remaining` / `allocatedSlices` and `fit.gpustack.ai` labels below; delete failed unqueued `Pod`s. |
+| Card fragmentation (check / kubelet) | `kubectl -n <ns> describe workload <name>` | `Evicted` condition names `gpustack-node-devices`, or `Pod` `Failed` (`UnexpectedAdmissionError`) | Inspect `Devices` `remaining` / `allocatedSlices` and `fit.gpustack.ai` labels below; delete failed unqueued `Pod`s. |
+| Card claim | `kubectl -n <ns> describe workload <name>` | `Evicted` condition contains `may take only accelerators …` or `is left out because …` | Free the claimed card, or correct the [pool record](#resource-pool-accelerators). |
+| Claim on an `External` node | `kubectl -n <ns> describe workload <name>` | `Evicted` condition contains `allocator mode External` | Free or add a `Managed` node, see [Claims on External nodes](#claims-on-external-nodes). |
+
+Read the reason of a held `Workload` in its `Evicted` condition. Kueue resets the message in
+*`status.admissionChecks`* at every retry, so the reason shows there only briefly.
 
 ```bash
 kubectl get devices <node> -o yaml

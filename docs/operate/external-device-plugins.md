@@ -120,6 +120,9 @@ allocations:
   accelerated SSH `Instance`s work on `External`, `Mixed`, and `Managed` pools alike.
 - **Vendor MIG**: Vendor-managed MIG resources (`nvidia.com/mig-*`) are not modeled as GPUStack
   partitioning pools.
+- **Resource pools and required cards**: Both need `Managed` mode. A queued `Pod` that claims either is
+  held on `External` nodes, and a pool does not keep other `Pod`s off its cards there
+  ([Claims on External nodes](../modules/devices/requests.md#claims-on-external-nodes)).
 
 ## Mode switching runbook
 
