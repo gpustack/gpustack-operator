@@ -2069,6 +2069,11 @@ func (m *DevicesGroup) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	i -= len(m.AllocatorMode)
+	copy(dAtA[i:], m.AllocatorMode)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.AllocatorMode)))
+	i--
+	dAtA[i] = 0x62
 	{
 		size, err := m.AcceleratorSlicedDetail.MarshalToSizedBuffer(dAtA[:i])
 		if err != nil {
@@ -3487,6 +3492,11 @@ func (m *InstanceTypeAcceleratorDetail) MarshalToSizedBuffer(dAtA []byte) (int, 
 	_ = i
 	var l int
 	_ = l
+	i -= len(m.AllocatorMode)
+	copy(dAtA[i:], m.AllocatorMode)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.AllocatorMode)))
+	i--
+	dAtA[i] = 0x42
 	if len(m.RuntimeVersions) > 0 {
 		for iNdEx := len(m.RuntimeVersions) - 1; iNdEx >= 0; iNdEx-- {
 			i -= len(m.RuntimeVersions[iNdEx])
@@ -18011,6 +18021,8 @@ func (m *DevicesGroup) Size() (n int) {
 	}
 	l = m.AcceleratorSlicedDetail.Size()
 	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.AllocatorMode)
+	n += 1 + l + sovGenerated(uint64(l))
 	return n
 }
 
@@ -18523,6 +18535,8 @@ func (m *InstanceTypeAcceleratorDetail) Size() (n int) {
 			n += 1 + l + sovGenerated(uint64(l))
 		}
 	}
+	l = len(m.AllocatorMode)
+	n += 1 + l + sovGenerated(uint64(l))
 	return n
 }
 
@@ -24002,6 +24016,7 @@ func (this *DevicesGroup) String() string {
 		`Family:` + fmt.Sprintf("%v", this.Family) + `,`,
 		`Accelerators:` + repeatedStringForAccelerators + `,`,
 		`AcceleratorSlicedDetail:` + strings.Replace(strings.Replace(this.AcceleratorSlicedDetail.String(), "AcceleratorSlicedDetail", "AcceleratorSlicedDetail", 1), `&`, ``, 1) + `,`,
+		`AllocatorMode:` + fmt.Sprintf("%v", this.AllocatorMode) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -24395,6 +24410,7 @@ func (this *InstanceTypeAcceleratorDetail) String() string {
 		`CPU:` + strings.Replace(strings.Replace(this.CPU.String(), "InstanceTypeAcceleratorCPU", "InstanceTypeAcceleratorCPU", 1), `&`, ``, 1) + `,`,
 		`RuntimeVersion:` + fmt.Sprintf("%v", this.RuntimeVersion) + `,`,
 		`RuntimeVersions:` + fmt.Sprintf("%v", this.RuntimeVersions) + `,`,
+		`AllocatorMode:` + fmt.Sprintf("%v", this.AllocatorMode) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -33212,6 +33228,38 @@ func (m *DevicesGroup) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 12:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AllocatorMode", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.AllocatorMode = DeviceAllocatorMode(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])
@@ -37432,6 +37480,38 @@ func (m *InstanceTypeAcceleratorDetail) Unmarshal(dAtA []byte) error {
 				return io.ErrUnexpectedEOF
 			}
 			m.RuntimeVersions = append(m.RuntimeVersions, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 8:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AllocatorMode", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.AllocatorMode = DeviceAllocatorMode(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

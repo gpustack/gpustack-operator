@@ -2,6 +2,10 @@
 
 package v1alpha1
 
+import (
+	workerv1alpha1 "gpustack.ai/gpustack/api/worker/v1alpha1"
+)
+
 // InstanceTypeAcceleratorDetailApplyConfiguration represents a declarative configuration of the InstanceTypeAcceleratorDetail type for use
 // with apply.
 //
@@ -47,6 +51,12 @@ type InstanceTypeAcceleratorDetailApplyConfiguration struct {
 	SlicedDetail *AcceleratorSlicedDetailApplyConfiguration `json:"slicedDetail,omitempty"`
 	// CPU describes the CPU information of the accelerator.
 	CPU *InstanceTypeAcceleratorCPUApplyConfiguration `json:"cpu,omitempty"`
+	// AllocatorMode summarizes who owns accelerator allocation across the nodes backing this
+	// pool: Managed when every node uses GPUStack's allocator, External when every node reuses
+	// an external vendor device plugin, or Mixed when both coexist in the pool. Absent on a
+	// ready accelerated pool defaults to Managed for backward compatibility.
+	//
+	AllocatorMode *workerv1alpha1.DeviceAllocatorMode `json:"allocatorMode,omitempty"`
 }
 
 // InstanceTypeAcceleratorDetailApplyConfiguration constructs a declarative configuration of the InstanceTypeAcceleratorDetail type for use with
@@ -110,5 +120,13 @@ func (b *InstanceTypeAcceleratorDetailApplyConfiguration) WithSlicedDetail(value
 // If called multiple times, the CPU field is set to the value of the last call.
 func (b *InstanceTypeAcceleratorDetailApplyConfiguration) WithCPU(value *InstanceTypeAcceleratorCPUApplyConfiguration) *InstanceTypeAcceleratorDetailApplyConfiguration {
 	b.CPU = value
+	return b
+}
+
+// WithAllocatorMode sets the AllocatorMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the AllocatorMode field is set to the value of the last call.
+func (b *InstanceTypeAcceleratorDetailApplyConfiguration) WithAllocatorMode(value workerv1alpha1.DeviceAllocatorMode) *InstanceTypeAcceleratorDetailApplyConfiguration {
+	b.AllocatorMode = &value
 	return b
 }

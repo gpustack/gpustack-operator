@@ -226,6 +226,37 @@ type InstanceTypeAcceleratorDetail struct {
 
 	// CPU describes the CPU information of the accelerator.
 	CPU InstanceTypeAcceleratorCPU `json:"cpu,omitempty" protobuf:"bytes,5,opt,name=cpu"`
+
+	// AllocatorMode summarizes who owns accelerator allocation across the nodes backing this
+	// pool: Managed when every node uses GPUStack's allocator, External when every node reuses
+	// an external vendor device plugin, or Mixed when both coexist in the pool. Absent on a
+	// ready accelerated pool defaults to Managed for backward compatibility.
+	//
+	// +optional
+	// +k8s:validation:enum=["Managed","External","Mixed"]
+	AllocatorMode DeviceAllocatorMode `json:"allocatorMode,omitempty" protobuf:"bytes,8,opt,name=allocatorMode,casttype=DeviceAllocatorMode"` // nolint: lll
+}
+
+// EffectiveAllocatorMode returns the pool's allocation ownership mode, treating an empty
+// value as Managed for backward compatibility with records written before AllocatorMode
+// existed. Callers should check InstanceTypeDetail.AcceleratorReady before treating an
+// unpopulated detail as a ready pool.
+func (in InstanceTypeAcceleratorDetail) EffectiveAllocatorMode() DeviceAllocatorMode {
+	if in.AllocatorMode == "" {
+		return DeviceAllocatorModeManaged
+	}
+	return in.AllocatorMode
+}
+
+// IsExternalAllocator reports whether every node in the pool reuses an external vendor device
+// plugin for accelerator allocation.
+func (in InstanceTypeAcceleratorDetail) IsExternalAllocator() bool {
+	return in.AllocatorMode == DeviceAllocatorModeExternal
+}
+
+// IsMixedAllocator reports whether the pool mixes Managed and External allocator nodes.
+func (in InstanceTypeAcceleratorDetail) IsMixedAllocator() bool {
+	return in.AllocatorMode == DeviceAllocatorModeMixed
 }
 
 // IsLogicallySliceable reports whether the pool can serve a logical (software) slice — its

@@ -192,3 +192,117 @@ func conditionByType(conditions []gpustack.Condition, conditionType string) (gpu
 	}
 	return gpustack.Condition{}, false
 }
+
+func TestDevicesPublicProxyCarriesAllocatorMode(t *testing.T) {
+	now := meta.NewTime(time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC))
+
+	cases := []struct {
+		name  string
+		mode  workercore.DeviceAllocatorMode
+		conds []gpustack.Condition
+	}{
+		{
+			name: "empty allocator mode stays empty on wire",
+			mode: "",
+		},
+		{
+			name: "managed allocator mode roundtrips",
+			mode: workercore.DeviceAllocatorModeManaged,
+		},
+		{
+			name: "external allocator mode and external conditions roundtrip",
+			mode: workercore.DeviceAllocatorModeExternal,
+			conds: []gpustack.Condition{
+				selectionCondition(workercore.DevicesConditionExternalResourceReady, meta.ConditionTrue, "Ready",
+					"external resource nvidia.com/gpu is advertised", 1, now),
+				selectionCondition(workercore.DevicesConditionExternalCapacityDegraded, meta.ConditionFalse, "Healthy",
+					"all cards exposed", 1, now),
+				selectionCondition(workercore.DevicesConditionExternalCapacityWarning, meta.ConditionFalse, "Nominal",
+					"no over-advertisement", 1, now),
+			},
+		},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			spec := workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{
+					{
+						ID:            "nvidia-a100",
+						Manufacturer:  "nvidia",
+						Name:          "A100",
+						Memory:        81920,
+						AllocatorMode: c.mode,
+					},
+				},
+			}
+			status := workercore.DevicesStatus{Conditions: c.conds}
+
+			t.Run("public to internal", func(t *testing.T) {
+				public := &Devices{Spec: spec, Status: status}
+				internal := &workercore.Devices{}
+				require.NoError(t, Convert_v1_Devices_To_v1alpha1_Devices(public, internal, nil))
+				require.Len(t, internal.Spec.Groups, 1)
+				assert.Equal(t, c.mode, internal.Spec.Groups[0].AllocatorMode)
+				assertDevicesStatusRoundtrip(t, status, internal.Status)
+			})
+			t.Run("internal to public", func(t *testing.T) {
+				internal := &workercore.Devices{Spec: spec, Status: status}
+				public := &Devices{}
+				require.NoError(t, Convert_v1alpha1_Devices_To_v1_Devices(internal, public, nil))
+				require.Len(t, public.Spec.Groups, 1)
+				assert.Equal(t, c.mode, public.Spec.Groups[0].AllocatorMode)
+				assertDevicesStatusRoundtrip(t, status, public.Status)
+			})
+		})
+	}
+}
+
+func TestPoolTypesPublicProxyCarriesAllocatorMode(t *testing.T) {
+	modes := []workercore.DeviceAllocatorMode{
+		"",
+		workercore.DeviceAllocatorModeManaged,
+		workercore.DeviceAllocatorModeExternal,
+		workercore.DeviceAllocatorModeMixed,
+	}
+
+	for _, mode := range modes {
+		mode := mode
+		name := string(mode)
+		if name == "" {
+			name = "empty"
+		}
+		t.Run(name, func(t *testing.T) {
+			detail := workercore.InstanceTypeDetail{
+				Manufacturer: "nvidia",
+				InstanceTypeAcceleratorDetail: workercore.InstanceTypeAcceleratorDetail{
+					Memory:        "81920Mi",
+					AllocatorMode: mode,
+				},
+			}
+
+			t.Run("InstanceType", func(t *testing.T) {
+				internal := &workercore.InstanceType{Status: workercore.InstanceTypeStatus{Detail: detail}}
+				public := &InstanceType{}
+				require.NoError(t, Convert_v1alpha1_InstanceType_To_v1_InstanceType(internal, public, nil))
+				assert.Equal(t, mode, public.Status.Detail.AllocatorMode)
+
+				roundtrip := &workercore.InstanceType{}
+				require.NoError(t, Convert_v1_InstanceType_To_v1alpha1_InstanceType(public, roundtrip, nil))
+				assert.Equal(t, mode, roundtrip.Status.Detail.AllocatorMode)
+			})
+
+			t.Run("AcceleratorType", func(t *testing.T) {
+				internal := &workercore.AcceleratorType{Status: workercore.AcceleratorTypeStatus{Detail: detail}}
+				public := &AcceleratorType{}
+				require.NoError(t, Convert_v1alpha1_AcceleratorType_To_v1_AcceleratorType(internal, public, nil))
+				assert.Equal(t, mode, public.Status.Detail.AllocatorMode)
+
+				roundtrip := &workercore.AcceleratorType{}
+				require.NoError(t, Convert_v1_AcceleratorType_To_v1alpha1_AcceleratorType(public, roundtrip, nil))
+				assert.Equal(t, mode, roundtrip.Status.Detail.AllocatorMode)
+			})
+		})
+	}
+}
