@@ -124,7 +124,8 @@ write_file "${src_c}/engine-sentinel/gpustack_engine_sentinel-0.1.0.dist-info/ME
 write_file "${src_c}/nvidia/cuda-12/libvgpu.so" "libvgpu-cuda12"
 write_file "${dst_a}/model-transfer/stale-subdir/old-artifact.whl" "stale-nested"
 
-"${BASH}" "${copy_dir}" "${src_c}" "${dst_a}"
+out_c="$("${BASH}" "${copy_dir}" "${src_c}" "${dst_a}" 2>&1)"
+assert_eq "staging operator lib tree with model-transfer emits no warning" "" "${out_c}"
 
 assert_file_eq "stages new model-transfer 0.2.0 wheel" \
     "${dst_a}/model-transfer/gpustack_model_transfer-0.2.0-py3-none-any.whl" "wheel-0.2.0"
