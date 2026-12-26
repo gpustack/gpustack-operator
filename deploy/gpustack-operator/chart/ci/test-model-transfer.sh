@@ -913,10 +913,18 @@ dm_mixed="$(render \
 dm_mixed_nvidia="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-nvidia$/{on=1} on' <<<"${dm_mixed}")"
 dm_mixed_hygon="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-hygon$/{on=1} on' <<<"${dm_mixed}")"
 dm_mixed_amd="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-amd$/{on=1} on' <<<"${dm_mixed}")"
-if ! grep -q '^            - --no-accelerator-allocator$' <<<"${dm_mixed_nvidia}" \
+if ! grep -q '^            - --manufacturer=nvidia$' <<<"${dm_mixed_nvidia}" \
+  || ! grep -q '^            - --manufacturer=hygon$' <<<"${dm_mixed_hygon}" \
+  || ! grep -q '^            - --manufacturer=amd$' <<<"${dm_mixed_amd}" \
+  || ! grep -q '^            - --no-accelerator-allocator$' <<<"${dm_mixed_nvidia}" \
   || grep -q -- '--no-accelerator-allocator' <<<"${dm_mixed_hygon}" \
   || grep -q -- '--no-accelerator-allocator' <<<"${dm_mixed_amd}"; then
   echo 'device-manager mixed matrix: per-manufacturer allocatorEnabled override mismatch' >&2
+  exit 1
+fi
+
+if render --set-string global.manufacturers.nvidia.allocatorEnabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string allocatorEnabled must fail render' >&2
   exit 1
 fi
 

@@ -12,11 +12,19 @@
 {{- $rdmaAllocatorCfg := $allocatorCfg.rdma | default dict }}
 {{- $globalAccAllocator := true }}
 {{- if and (hasKey $accAllocatorCfg "enabled") (not (kindIs "invalid" $accAllocatorCfg.enabled)) }}
-{{-   $globalAccAllocator = eq $accAllocatorCfg.enabled true }}
+{{-   if kindIs "bool" $accAllocatorCfg.enabled }}
+{{-     $globalAccAllocator = $accAllocatorCfg.enabled }}
+{{-   else }}
+{{-     fail (printf "deviceManager.allocator.accelerator.enabled must be a boolean, got %v (%T)" $accAllocatorCfg.enabled $accAllocatorCfg.enabled) }}
+{{-   end }}
 {{- end }}
 {{- $rdmaAllocator := true }}
 {{- if and (hasKey $rdmaAllocatorCfg "enabled") (not (kindIs "invalid" $rdmaAllocatorCfg.enabled)) }}
-{{-   $rdmaAllocator = eq $rdmaAllocatorCfg.enabled true }}
+{{-   if kindIs "bool" $rdmaAllocatorCfg.enabled }}
+{{-     $rdmaAllocator = $rdmaAllocatorCfg.enabled }}
+{{-   else }}
+{{-     fail (printf "deviceManager.allocator.rdma.enabled must be a boolean, got %v (%T)" $rdmaAllocatorCfg.enabled $rdmaAllocatorCfg.enabled) }}
+{{-   end }}
 {{- end }}
 {{- if .Values.deviceManager.mock.enabled }}
 {{- $mock := $root.Values.deviceManager.mock }}
@@ -230,7 +238,11 @@ spec:
 {{- $identity := index $root.Values.global.manufacturers $manu }}
 {{- $accAllocator := $globalAccAllocator }}
 {{- if and (hasKey $identity "allocatorEnabled") (not (kindIs "invalid" (index $identity "allocatorEnabled"))) }}
-{{-   $accAllocator = eq (index $identity "allocatorEnabled") true }}
+{{-   if kindIs "bool" (index $identity "allocatorEnabled") }}
+{{-     $accAllocator = index $identity "allocatorEnabled" }}
+{{-   else }}
+{{-     fail (printf "global.manufacturers.%s.allocatorEnabled must be a boolean or null, got %v (%T)" $manu (index $identity "allocatorEnabled") (index $identity "allocatorEnabled")) }}
+{{-   end }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -408,6 +420,8 @@ spec:
             - name: GPUSTACK_CONTAINERD_CONFIG_DIR
               value: {{ . | quote }}
             {{- end }}
+            # Propagate every manufacturer's identity so mixed-vendor nodes' shared DevicesReconciler
+            # resolves custom resourceName overrides across all manufacturers present on Devices.
             {{- range $envManu := (keys $root.Values.global.manufacturers | sortAlpha) }}
             {{- with (include "gpustack-operator.manufacturer.env"
                   (dict "name" $envManu "identity" (index $root.Values.global.manufacturers $envManu)) | trim) }}

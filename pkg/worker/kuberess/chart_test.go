@@ -1954,7 +1954,10 @@ func TestCopyDirScriptPrunesStaleModelTransferWheels(t *testing.T) {
 
 		write(t, filepath.Join(srcV2, "gpustack_model_transfer-0.2.0-py3-none-any.whl"), "wheel-0.2.0")
 		write(t, filepath.Join(srcV1, "gpustack_model_transfer-0.1.0-py3-none-any.whl"), "wheel-0.1.0")
-		write(t, filepath.Join(dst, ".copy-dir.lock"), "lock")
+		lockPath := filepath.Join(dst, ".copy-dir.lock")
+		write(t, lockPath, "lock")
+		lockBefore, err := os.Stat(lockPath)
+		require.NoError(t, err)
 
 		out, err := exec.Command("bash", scriptPath, srcV2, dst).CombinedOutput()
 		require.NoError(t, err, "copy-dir.sh v2 failed: %s", string(out))
@@ -1962,9 +1965,9 @@ func TestCopyDirScriptPrunesStaleModelTransferWheels(t *testing.T) {
 		gotV2, err := os.ReadFile(filepath.Join(dst, "gpustack_model_transfer-0.2.0-py3-none-any.whl"))
 		require.NoError(t, err)
 		assert.Equal(t, "wheel-0.2.0", string(gotV2))
-		gotLock, err := os.ReadFile(filepath.Join(dst, ".copy-dir.lock"))
+		lockAfterV2, err := os.Stat(lockPath)
 		require.NoError(t, err)
-		assert.Equal(t, "lock", string(gotLock))
+		assert.True(t, os.SameFile(lockBefore, lockAfterV2), ".copy-dir.lock must not be unlinked")
 
 		out, err = exec.Command("bash", scriptPath, srcV1, dst).CombinedOutput()
 		require.NoError(t, err, "copy-dir.sh v1 rollback failed: %s", string(out))
@@ -1974,9 +1977,9 @@ func TestCopyDirScriptPrunesStaleModelTransferWheels(t *testing.T) {
 		assert.Equal(t, "wheel-0.1.0", string(gotV1))
 		_, err = os.Stat(filepath.Join(dst, "gpustack_model_transfer-0.2.0-py3-none-any.whl"))
 		assert.True(t, os.IsNotExist(err), "stale v2 wheel must be pruned on rollback")
-		gotLock, err = os.ReadFile(filepath.Join(dst, ".copy-dir.lock"))
+		lockAfterV1, err := os.Stat(lockPath)
 		require.NoError(t, err)
-		assert.Equal(t, "lock", string(gotLock))
+		assert.True(t, os.SameFile(lockBefore, lockAfterV1), ".copy-dir.lock must survive rollback un-unlinked")
 	})
 }
 
