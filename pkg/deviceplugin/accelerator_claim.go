@@ -22,6 +22,10 @@ const (
 	// RequiredAcceleratorIDAnnoKey names the Pod annotation listing the only accelerator IDs the Pod
 	// may take, comma-separated. Unlike the preferred annotations it never falls back.
 	RequiredAcceleratorIDAnnoKey = "device.gpustack.ai/accelerator.required-id"
+	// LastKnownAcceleratorPoolsAnnoKey names the Node annotation holding a copy of the pool record,
+	// which outlives the Devices object. The worker keeps it up to date, and the detector starts a
+	// Devices object it creates from it.
+	LastKnownAcceleratorPoolsAnnoKey = "device.gpustack.ai/accelerator.pools-last-known"
 )
 
 // AcceleratorPools is a node's assignment of accelerators to resource pools. The zero value assigns
@@ -51,6 +55,11 @@ func AcceleratorPoolsOf(devs *workercore.Devices) AcceleratorPools {
 		byID[id] = trimmedPool
 	}
 	return AcceleratorPools{byID: byID}
+}
+
+// AssignsNone reports whether no accelerator is withheld from an ordinary Pod.
+func (p AcceleratorPools) AssignsNone() bool {
+	return !p.unreadable && len(p.byID) == 0
 }
 
 // AcceleratorClaim is which accelerators a Pod's annotations let it take. The zero value is an

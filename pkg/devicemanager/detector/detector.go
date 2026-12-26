@@ -27,6 +27,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/kuberess"
 	"gpustack.ai/gpustack/pkg/devicemanager/mockspec"
 	"gpustack.ai/gpustack/pkg/devicemanager/procattr"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclientset"
 	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
@@ -808,10 +809,9 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 	if lpCli == nil {
 		return errors.New("loopback kube client is not configured")
 	}
-	nd, err := lpCli.CoreV1().Nodes().Get(ctx, ndName,
-		meta.GetOptions{
-			ResourceVersion: "0",
-		})
+	// Read the latest Node, not a cached one: a Devices object created below starts from the pool
+	// record on it. A failed read ends the pass, so no object is created without that record.
+	nd, err := lpCli.CoreV1().Nodes().Get(ctx, ndName, meta.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -958,11 +958,20 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 			MockDevicesAnnotationKey: "true",
 		}
 	}
+	// A created object starts with the last pool record, in the same write, so no reader sees it
+	// without one. The alignment below leaves the record out: on an existing object it belongs to the
+	// control plane, and a missing one means there are no pools.
+	createAnnotations := devsAnnotations
+	if raw := nd.Annotations[deviceplugin.LastKnownAcceleratorPoolsAnnoKey]; raw != "" {
+		createAnnotations = mapx.Merge(devsAnnotations, map[string]string{
+			deviceplugin.AcceleratorPoolsAnnoKey: raw,
+		})
+	}
 	eDevs := &workercore.Devices{
 		ObjectMeta: meta.ObjectMeta{
 			Name:        ndName,
 			Labels:      devsLabels,
-			Annotations: devsAnnotations,
+			Annotations: createAnnotations,
 		},
 		Spec: workercore.DevicesSpec{
 			Groups:     eGroups,
