@@ -2930,3 +2930,301 @@ func TestInstanceWebhook_ValidateUpdate_Interface(t *testing.T) {
 		})
 	}
 }
+
+func TestInstanceWebhook_ExternalAndMixedAllocatorMode(t *testing.T) {
+	mkAccelIT := func(name string, mode workercore.DeviceAllocatorMode, ready bool) *worker.InstanceType {
+		it := &worker.InstanceType{
+			ObjectMeta: meta.ObjectMeta{Name: name},
+			Spec: workercore.InstanceTypeSpec{
+				Acceleratable: true,
+				UnitResources: workercore.InstanceTypeUnitResources{CPU: "8", RAM: "32Gi"},
+				LocalStorage:  "100Gi",
+			},
+			Status: workercore.InstanceTypeStatus{
+				Accelerator: workercore.InstanceTypeResource{
+					Capacity:       resource.MustParse("4"),
+					OnceMaxRequest: resource.MustParse("4"),
+					Remaining:      resource.MustParse("4"),
+				},
+			},
+		}
+		if ready {
+			it.Status.Detail.Manufacturer = "nvidia"
+			it.Status.Detail.AllocatorMode = mode
+		}
+		return it
+	}
+	cpuIT := &worker.InstanceType{
+		ObjectMeta: meta.ObjectMeta{Name: "cpu-it"},
+		Spec: workercore.InstanceTypeSpec{
+			Acceleratable: false,
+			UnitResources: workercore.InstanceTypeUnitResources{CPU: "4", RAM: "16Gi"},
+			LocalStorage:  "100Gi",
+		},
+		Status: workercore.InstanceTypeStatus{
+			CPU: workercore.InstanceTypeResource{
+				Capacity:       resource.MustParse("16"),
+				OnceMaxRequest: resource.MustParse("16"),
+				Remaining:      resource.MustParse("16"),
+			},
+		},
+	}
+
+	extIT := mkAccelIT("ext-it", workercore.DeviceAllocatorModeExternal, true)
+	mixedIT := mkAccelIT("mixed-it", workercore.DeviceAllocatorModeMixed, true)
+	managedIT := mkAccelIT("managed-it", workercore.DeviceAllocatorModeManaged, true)
+	notReadyIT := mkAccelIT("notready-it", "", false)
+
+	sshKey := &core.LocalObjectReference{Name: "my-ssh-key"}
+	qty := func(v string) *resource.Quantity {
+		q := resource.MustParse(v)
+		return &q
+	}
+
+	mkInst := func(itName string, ssh *core.LocalObjectReference, ress *workercore.InstanceResources) *workercore.Instance {
+		inst := webhookInstance("inst", itName)
+		inst.Spec.SSHPublicKey = ssh
+		inst.Spec.Resources = ress
+		return inst
+	}
+
+	baseRess := func(acc *resource.Quantity) *workercore.InstanceResources {
+		return &workercore.InstanceResources{
+			CPU:          resource.MustParse("4"),
+			RAM:          resource.MustParse("16Gi"),
+			LocalStorage: resource.MustParse("10Gi"),
+			Accelerator:  acc,
+		}
+	}
+
+	createCases := []struct {
+		name          string
+		inst          *workercore.Instance
+		wantErr       bool
+		wantRetryable bool
+		wantSubstr    string
+	}{
+		{
+			name:       "Create accelerated SSH (accelerator=1) rejected on External pool",
+			inst:       mkInst("ext-it", sshKey, baseRess(qty("1"))),
+			wantErr:    true,
+			wantSubstr: "device.gpustack.ai/nvidia.visibility",
+		},
+		{
+			name:       "Create accelerated SSH (accelerator=nil) rejected on External pool",
+			inst:       mkInst("ext-it", sshKey, baseRess(nil)),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name:       "Create accelerated SSH (Resources=nil) rejected on External pool",
+			inst:       mkInst("ext-it", sshKey, nil),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name:       "Create accelerated SSH (accelerator=1) rejected on Mixed pool",
+			inst:       mkInst("mixed-it", sshKey, baseRess(qty("1"))),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=Mixed",
+		},
+		{
+			name:       "Create accelerated SSH (accelerator=nil) rejected on Mixed pool",
+			inst:       mkInst("mixed-it", sshKey, baseRess(nil)),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=Mixed",
+		},
+		{
+			name:          "Create accelerated SSH returns retryable error when pool detail not ready",
+			inst:          mkInst("notready-it", sshKey, baseRess(qty("1"))),
+			wantErr:       true,
+			wantRetryable: true,
+			wantSubstr:    "not ready yet",
+		},
+		{
+			name: "Create accelerated SSH allowed on Managed pool",
+			inst: mkInst("managed-it", sshKey, baseRess(qty("1"))),
+		},
+		{
+			name: "Create CPU-only SSH allowed",
+			inst: mkInst("cpu-it", sshKey, baseRess(nil)),
+		},
+		{
+			name: "Create accelerator=0 SSH allowed on External pool",
+			inst: mkInst("ext-it", sshKey, baseRess(qty("0"))),
+		},
+		{
+			name: "Create accelerator=0 SSH allowed on Mixed pool",
+			inst: mkInst("mixed-it", sshKey, baseRess(qty("0"))),
+		},
+		{
+			name: "Create non-SSH accelerated whole-card Instance allowed on External pool",
+			inst: mkInst("ext-it", nil, baseRess(qty("2"))),
+		},
+		{
+			name: "Create non-SSH accelerated whole-card Instance allowed on Mixed pool",
+			inst: mkInst("mixed-it", nil, baseRess(qty("2"))),
+		},
+		{
+			name: "Create logically sliced Instance rejected with actionable opt-in error on External pool",
+			inst: mkInst("ext-it", nil, &workercore.InstanceResources{
+				CPU:                               resource.MustParse("4"),
+				RAM:                               resource.MustParse("16Gi"),
+				LocalStorage:                      resource.MustParse("10Gi"),
+				Accelerator:                       qty("1"),
+				AcceleratorSlicedMemoryPercentage: 50,
+			}),
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+		{
+			name: "Create partitioned Instance rejected with actionable opt-in error on External pool",
+			inst: mkInst("ext-it", nil, &workercore.InstanceResources{
+				CPU:                           resource.MustParse("4"),
+				RAM:                           resource.MustParse("16Gi"),
+				LocalStorage:                  resource.MustParse("10Gi"),
+				Accelerator:                   qty("1"),
+				AcceleratorPartitionedProfile: "2g.20gb",
+			}),
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+	}
+
+	w := newInstanceWebhook(extIT, mixedIT, managedIT, notReadyIT, cpuIT)
+	for _, c := range createCases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := w.ValidateCreate(context.Background(), c.inst)
+			if !c.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			if c.wantRetryable {
+				assert.True(t, kerrors.IsInternalError(err), "expected retryable InternalError, got %v", err)
+			}
+			if c.wantSubstr != "" {
+				assert.Contains(t, err.Error(), c.wantSubstr)
+			}
+		})
+	}
+
+	updateCases := []struct {
+		name          string
+		oldInst       *workercore.Instance
+		newInst       *workercore.Instance
+		wantErr       bool
+		wantRetryable bool
+		wantSubstr    string
+	}{
+		{
+			name: "Start-from-Stopped accelerated SSH (accelerator=1) rejected on External pool",
+			oldInst: func() *workercore.Instance {
+				i := mkInst("ext-it", sshKey, baseRess(qty("1")))
+				i.Spec.Stop = true
+				i.Status.Phase = workerctrl.InstancePhaseStopped
+				return i
+			}(),
+			newInst:    mkInst("ext-it", sshKey, baseRess(qty("1"))),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name: "Start-from-Stopped accelerated SSH (accelerator=nil) rejected on Mixed pool",
+			oldInst: func() *workercore.Instance {
+				i := mkInst("mixed-it", sshKey, baseRess(nil))
+				i.Spec.Stop = true
+				i.Status.Phase = workerctrl.InstancePhaseStopped
+				return i
+			}(),
+			newInst:    mkInst("mixed-it", sshKey, baseRess(nil)),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=Mixed",
+		},
+		{
+			name: "Start-from-Stopped accelerated SSH returns retryable error when pool detail not ready",
+			oldInst: func() *workercore.Instance {
+				i := mkInst("notready-it", sshKey, baseRess(qty("1")))
+				i.Spec.Stop = true
+				i.Status.Phase = workerctrl.InstancePhaseStopped
+				return i
+			}(),
+			newInst:       mkInst("notready-it", sshKey, baseRess(qty("1"))),
+			wantErr:       true,
+			wantRetryable: true,
+			wantSubstr:    "not ready yet",
+		},
+		{
+			name: "Start-from-Stopped accelerator=0 SSH allowed on External pool",
+			oldInst: func() *workercore.Instance {
+				i := mkInst("ext-it", sshKey, baseRess(qty("0")))
+				i.Spec.Stop = true
+				i.Status.Phase = workerctrl.InstancePhaseStopped
+				return i
+			}(),
+			newInst: mkInst("ext-it", sshKey, baseRess(qty("0"))),
+		},
+		{
+			name: "Start-from-Stopped non-SSH accelerated allowed on External pool",
+			oldInst: func() *workercore.Instance {
+				i := mkInst("ext-it", nil, baseRess(qty("1")))
+				i.Spec.Stop = true
+				i.Status.Phase = workerctrl.InstancePhaseStopped
+				return i
+			}(),
+			newInst: mkInst("ext-it", nil, baseRess(qty("1"))),
+		},
+		{
+			name: "Stop of pre-existing accelerated SSH Instance allowed on External pool",
+			oldInst: func() *workercore.Instance {
+				i := mkInst("ext-it", sshKey, baseRess(qty("1")))
+				i.Status.Phase = workerctrl.InstancePhaseReady
+				return i
+			}(),
+			newInst: func() *workercore.Instance {
+				i := mkInst("ext-it", sshKey, baseRess(qty("1")))
+				i.Spec.Stop = true
+				i.Status.Phase = workerctrl.InstancePhaseReady
+				return i
+			}(),
+		},
+		{
+			name: "Stop of pre-existing accelerated SSH Instance allowed on Mixed pool",
+			oldInst: func() *workercore.Instance {
+				i := mkInst("mixed-it", sshKey, baseRess(qty("1")))
+				i.Status.Phase = workerctrl.InstancePhaseReady
+				return i
+			}(),
+			newInst: func() *workercore.Instance {
+				i := mkInst("mixed-it", sshKey, baseRess(qty("1")))
+				i.Spec.Stop = true
+				i.Status.Phase = workerctrl.InstancePhaseReady
+				return i
+			}(),
+		},
+	}
+
+	for _, c := range updateCases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := w.ValidateUpdate(context.Background(), c.oldInst, c.newInst)
+			if !c.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			if c.wantRetryable {
+				assert.True(t, kerrors.IsInternalError(err), "expected retryable InternalError, got %v", err)
+			}
+			if c.wantSubstr != "" {
+				assert.Contains(t, err.Error(), c.wantSubstr)
+			}
+		})
+	}
+
+	t.Run("Delete of pre-existing accelerated SSH Instance allowed on External and Mixed pools", func(t *testing.T) {
+		_, err := w.ValidateDelete(context.Background(), mkInst("ext-it", sshKey, baseRess(qty("1"))))
+		require.NoError(t, err)
+		_, err = w.ValidateDelete(context.Background(), mkInst("mixed-it", sshKey, baseRess(qty("1"))))
+		require.NoError(t, err)
+	})
+}

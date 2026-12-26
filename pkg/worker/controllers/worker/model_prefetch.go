@@ -799,6 +799,9 @@ func (r *ModelPrefetchReconciler) writeStatus(
 	// being prepared. The disk half's own answer — Available above, delivered or not — keeps its
 	// voice, because a refusal that never touches disk delivery must not drag a fully delivered
 	// prefetch back to NotEnoughNodes.
+	sourceImageMissingMsg := "no source-worker DaemonSet is deployed for every pool the target set names: enable " +
+		"modelTransfer.enabled=true and configure modelTransfer.images in the Helm chart " +
+		"(or pass --enable-applications=model-transfer in image mode) for the target manufacturers"
 	switch {
 	case source != nil && source.placementMissing:
 		progressing.Status, progressing.Reason = meta.ConditionFalse, "SourcePlacementMissing"
@@ -821,8 +824,7 @@ func (r *ModelPrefetchReconciler) writeStatus(
 			"Prefer policy; the deployment falls back to Node-to-Node Peer Sync or the local CSI disk load"
 	case source != nil && source.imageMissing:
 		progressing.Status, progressing.Reason = meta.ConditionFalse, "SourceWorkerImageMissing"
-		progressing.Message = "no source-worker DaemonSet is deployed for every pool the target set names: configure " +
-			"modelTransfer.images in the Helm chart for the target manufacturers; the disk delivery is unaffected"
+		progressing.Message = sourceImageMissingMsg + "; the disk delivery is unaffected"
 	case source != nil && source.authorityUnknown:
 		progressing.Status, progressing.Reason = meta.ConditionFalse, "SourceAuthorityUnknown"
 		progressing.Message = "the source reservation cannot be verified; admission and readiness are unknown"
@@ -860,6 +862,8 @@ func (r *ModelPrefetchReconciler) writeStatus(
 		switch {
 		case pf.Spec.Source == nil:
 			ready.Reason, ready.Message = "SourceDisabled", "this prefetch does not request a serving source"
+		case source != nil && source.imageMissing:
+			ready.Reason, ready.Message = "SourceWorkerImageMissing", sourceImageMissingMsg
 		case source != nil && source.authorityUnknown:
 			ready.Reason, ready.Message = "SourceAuthorityUnknown", "the source authority could not be verified"
 		case source != nil && source.admitted && pf.Status.Transfer != nil && source.serving != nil &&

@@ -435,6 +435,21 @@ func crd_gpustack_api_worker_v1alpha1_AcceleratorType() *v1.CustomResourceDefini
 											Description: "Detail is the observed hardware descriptor of the AcceleratorType, computed by the\nreconciler from the matched ResourceFlavor's notes and the pool's Devices ledger.",
 											Type:        "object",
 											Properties: map[string]v1.JSONSchemaProps{
+												"allocatorMode": {
+													Description: "AllocatorMode summarizes who owns accelerator allocation across the nodes backing this\npool: Managed when every node uses GPUStack's allocator, External when every node reuses\nan external vendor device plugin, or Mixed when both coexist in the pool. Absent on a\nready accelerated pool defaults to Managed for backward compatibility.",
+													Type:        "string",
+													Enum: []v1.JSON{
+														{
+															Raw: []byte(`"Managed"`),
+														},
+														{
+															Raw: []byte(`"External"`),
+														},
+														{
+															Raw: []byte(`"Mixed"`),
+														},
+													},
+												},
 												"cache": {
 													Description: "Cache describes the cache information of the CPU.",
 													Type:        "object",
@@ -1084,6 +1099,18 @@ func crd_gpustack_api_worker_v1alpha1_Devices() *v1.CustomResourceDefinition {
 															},
 															XListType: ptr.To[string]("map"),
 														},
+														"allocatorMode": {
+															Description: "AllocatorMode identifies whether GPUStack's managed device plugin or an external vendor\ndevice plugin allocates the accelerators in this group. Absent means Managed for\nbackward compatibility with records written before this field existed.",
+															Type:        "string",
+															Enum: []v1.JSON{
+																{
+																	Raw: []byte(`"Managed"`),
+																},
+																{
+																	Raw: []byte(`"External"`),
+																},
+															},
+														},
 														"computeCapability": {
 															Description: "ComputeCapability is the compute capability of the device.",
 															Type:        "string",
@@ -1347,7 +1374,7 @@ func crd_gpustack_api_worker_v1alpha1_Devices() *v1.CustomResourceDefinition {
 									Type: "object",
 									Properties: map[string]v1.JSONSchemaProps{
 										"conditions": {
-											Description: "Conditions is the observed condition set, keyed by type. RDMASelectionResolved is the\nRDMA selection's single condition: it reports whether the node resolved a selection —\nincluding the no-policy default, whose resolved state carries no policyRef — and its\nmessage names the cause whenever the resolution failed. A missing reference alone is\nneither success nor default, and an absent condition is unreported, not satisfied.",
+											Description: "Conditions is the observed condition set, keyed by type. RDMASelectionResolved reports\nwhether the node resolved its RDMA selection — including the no-policy default, whose\nresolved state carries no policyRef — and names the cause whenever resolution failed.\nExternalResourceReady, ExternalCapacityDegraded, and ExternalCapacityWarning report the\navailability and capacity alignment of external vendor device plugins for External-mode\ngroups. A missing reference alone is neither success nor default, and an absent condition\nis unreported, not satisfied.",
 											Type:        "array",
 											Items: &v1.JSONSchemaPropsOrArray{
 												Schema: &v1.JSONSchemaProps{
@@ -3051,6 +3078,21 @@ func crd_gpustack_api_worker_v1alpha1_InstanceType() *v1.CustomResourceDefinitio
 											Description: "Detail is the observed hardware descriptor of the InstanceType, computed by the\nreconciler from the matched ResourceFlavor's notes and the pool's Devices ledger.",
 											Type:        "object",
 											Properties: map[string]v1.JSONSchemaProps{
+												"allocatorMode": {
+													Description: "AllocatorMode summarizes who owns accelerator allocation across the nodes backing this\npool: Managed when every node uses GPUStack's allocator, External when every node reuses\nan external vendor device plugin, or Mixed when both coexist in the pool. Absent on a\nready accelerated pool defaults to Managed for backward compatibility.",
+													Type:        "string",
+													Enum: []v1.JSON{
+														{
+															Raw: []byte(`"Managed"`),
+														},
+														{
+															Raw: []byte(`"External"`),
+														},
+														{
+															Raw: []byte(`"Mixed"`),
+														},
+													},
+												},
 												"cache": {
 													Description: "Cache describes the cache information of the CPU.",
 													Type:        "object",

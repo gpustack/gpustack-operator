@@ -85,9 +85,17 @@ The worker keeps it `Active`; an accelerated queue references it in *`spec.admis
 only once it is ([Queue quota and draining](devices-scheduling.md#queue-quota-and-draining)).
 
 Once Kueue reserves quota, the check reads each node's `Devices` ledger for per-accelerator
-`Remaining ≥ demand`: a whole accelerator for exclusive, `.sliced.units` for sliced, an owner share for
-shared, a free placement of the profile for a partition. It rebuilds that ledger from the `Pod`s bound to
-the node, one uncached read, with the Device Manager's own aggregation.
+`Remaining >= demand`: a whole accelerator for exclusive, `.sliced.units` for sliced, an owner share
+for shared, a free placement of the profile for a partition.
+
+It rebuilds that ledger from the `Pod`s bound to the node, one uncached read, with
+`Node.status.allocatable` (falling back to `Node.status.capacity`) supplied so `External` groups
+synthesize whole-card `Exclusive` occupancy for all bound `<base>` `Pod`s (including foreign
+non-Kueue `Pod`s).
+
+In `External` mode, `cardLedger.servesFamily` restricts cards to `Exclusive` demands, preventing
+Gate 3 and `NodeFitLabelReconciler` from admitting or advertising non-exclusive modes on `External`
+nodes, and bound terminated `External` `Pod`s remain `podCharged=true` for inflight deduplication.
 
 **A `Workload` answered `Ready` holds its accelerators before its `Pod`s do.** The ledger moves only when
 `Allocate` records a `Pod`, after Kueue admits the `Workload`, the scheduler binds its `Pod`s and the kubelet
@@ -260,9 +268,13 @@ a credits fold-down:
 | `AcceleratorPartitioned` | **PT** | hardware partition instances the pool's partitioned accelerators can still host |
 
 Each accelerator feeds **exactly one** group, by the capability it reports and never its scalar ledger:
-`EX`/`SH`/`SL` count unpartitioned accelerators, `PT` partitioned ones. A partition-only pool thus reads
-`0/0 0/0 0/0` for the first three, a logical-only pool `0/0` for `PT`, and an exclusive tenant is never
-shown capacity a partitioned accelerator could not serve.
+`EX`/`SH`/`SL` count unpartitioned `Managed` accelerators, `PT` partitioned `Managed` ones.
+`External` groups compute `EX` from the whole-card ledger and are excluded from `SH`, `SL`, `PT`,
+and *`status.detail.slicedDetail`*, with *`status.detail.allocatorMode`* set to `Managed`,
+`External`, or `Mixed`.
+
+A partition-only pool thus reads `0/0 0/0 0/0` for the first three, a logical-only pool `0/0` for
+`PT`, and an exclusive tenant is never shown capacity a partitioned accelerator could not serve.
 
 `OnceMaxRequest` differs per view:
 
@@ -337,6 +349,13 @@ edit touches only the `InstanceType`, never a `Node` or the `ClusterQueue` notes
   `schedule.gpustack.ai/queue-entrance` (the `LocalQueue` name format); descriptors enriched
   from a matching `ResourceFlavor`; and when awareness is on, that flavor's `cpuDetail` note folded into
   *`spec.cpu`* (generic) or *`spec.accelerator.cpu`* (accelerated).
+- **`Pod`, `ModelDeployment`, and `ModelDeploymentForger` external-mode gates** — reject `.shared`
+  (including `.shared: 1`), `.sliced*`, and `.partitioned*` requests against `External` pools with an
+  actionable opt-in error while keeping `!detail.AcceleratorReady()` retryable.
+- **`Instance` external-mode SSH gate** — rejects Create and Start-from-Stopped when
+  `instType.Spec.Acceleratable`, `sshPublicKey` is set, `accelerator > 0` (or unset), and
+  *`status.detail.allocatorMode`* is `External` or `Mixed`. CPU-only SSH, `accelerator: 0` SSH,
+  non-SSH whole-card `Instance`s, and `Stop`/`Delete` remain allowed.
 - **`Instance` validating** — enforces the unit spec on **Create and Update**: a submission's RAM must not
   exceed `unitRAM × count`, its local storage not the `InstanceType`'s `LocalStorage`. Creating a new
   `Instance` or starting a stopped `Instance` on an `InstanceType` with `spec.inactive: true` is refused.

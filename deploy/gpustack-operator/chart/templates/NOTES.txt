@@ -9,8 +9,39 @@ Components:
     waiting for whatever provides it.
 {{- end }}
 {{- if .Values.deviceManager.enabled }}
+{{- $allocatorCfg := .Values.deviceManager.allocator | default dict }}
+{{- $accAllocatorCfg := $allocatorCfg.accelerator | default dict }}
+{{- $rdmaAllocatorCfg := $allocatorCfg.rdma | default dict }}
+{{- $globalAccAllocator := true }}
+{{- if and (hasKey $accAllocatorCfg "enabled") (not (kindIs "invalid" $accAllocatorCfg.enabled)) }}
+{{-   if kindIs "bool" $accAllocatorCfg.enabled }}
+{{-     $globalAccAllocator = $accAllocatorCfg.enabled }}
+{{-   else }}
+{{-     fail (printf "deviceManager.allocator.accelerator.enabled must be a boolean, got %v (%T)" $accAllocatorCfg.enabled $accAllocatorCfg.enabled) }}
+{{-   end }}
+{{- end }}
+{{- $rdmaAllocator := true }}
+{{- if and (hasKey $rdmaAllocatorCfg "enabled") (not (kindIs "invalid" $rdmaAllocatorCfg.enabled)) }}
+{{-   if kindIs "bool" $rdmaAllocatorCfg.enabled }}
+{{-     $rdmaAllocator = $rdmaAllocatorCfg.enabled }}
+{{-   else }}
+{{-     fail (printf "deviceManager.allocator.rdma.enabled must be a boolean, got %v (%T)" $rdmaAllocatorCfg.enabled $rdmaAllocatorCfg.enabled) }}
+{{-   end }}
+{{- end }}
+{{- $accOverrides := list }}
+{{- range $manu := (keys .Values.global.manufacturers | sortAlpha) }}
+{{-   $identity := index $.Values.global.manufacturers $manu }}
+{{-   if and (kindIs "map" $identity) (hasKey $identity "allocatorEnabled") (not (kindIs "invalid" $identity.allocatorEnabled)) }}
+{{-     if not (kindIs "bool" $identity.allocatorEnabled) }}
+{{-       fail (printf "global.manufacturers.%s.allocatorEnabled must be a boolean or null, got %v (%T)" $manu $identity.allocatorEnabled $identity.allocatorEnabled) }}
+{{-     end }}
+{{-     $modeLabel := ternary "managed" "external" $identity.allocatorEnabled }}
+{{-     $accOverrides = append $accOverrides (printf "%s=%s" $manu $modeLabel) }}
+{{-   end }}
+{{- end }}
   - Device managers: one DaemonSet per manufacturer ({{ join ", " (keys .Values.global.manufacturers | sortAlpha) }})
     Each only schedules on nodes that NFD labels with the matching PCI vendor.
+    Accelerator allocator: {{ if $globalAccAllocator }}enabled (managed){{ else }}disabled (external vendor plugin reuse){{ end }}{{ if $accOverrides }} [per-manufacturer overrides: {{ join ", " $accOverrides }}]{{ end }}; RDMA allocator: {{ if $rdmaAllocator }}enabled{{ else }}disabled{{ end }}.
 
   Before a manufacturer's Pods can use its accelerators, its driver must already be on the node —
   and, where our allocator hands the container a *_VISIBLE_DEVICES variable instead of injecting
@@ -57,6 +88,11 @@ Components:
   - No S3 CSI driver: it is disabled, so the cluster must register its own as
     {{ (index .Values "csi-driver-s3").driver.name }} — the provisioner the worker writes into every StorageClass it manages
 {{- end }}
+{{- if .Values.modelTransfer.enabled }}
+  - Model transfer (remote weight delivery): enabled (policy: {{ .Values.modelTransfer.policy | default "<admin-owned>" }})
+{{- else }}
+  - Model transfer (remote weight delivery): disabled by default (opt-in via `--set modelTransfer.enabled=true`)
+{{- end }}
 {{- if .Values.worker.enabled }}
 
 Check the worker rollout:
@@ -100,3 +136,17 @@ also stay behind. Run the chart's files/drain.sh BEFORE the uninstall and its fi
 after, or install with `--set cleanupOnUninstall=true` to have two hook Jobs do both — which is
 safe only where this release exclusively owns those CRDs.
 {{- end }}
+
+NOTE: `model-transfer` is opt-in by default (`modelTransfer.enabled=false`). To enable remote
+weight delivery, pass `--set modelTransfer.enabled=true` (with `modelTransfer.policy` defaulting
+to `Prefer`; set `modelTransfer.policy=""` to keep the runtime Setting administrator-owned).
+Clusters upgrading from a release that relied on `model-transfer` must pass
+`--set modelTransfer.enabled=true` on `helm upgrade`.
+
+NOTE: To reuse an existing external vendor device plugin for whole-card scheduling while keeping
+GPUStack discovery, topology, metrics, and RDMA allocation active, install or upgrade with
+`--set deviceManager.allocator.accelerator.enabled=false` (cluster-wide) or
+`--set global.manufacturers.<mfr>.allocatorEnabled=false` (per manufacturer). When switching a
+node between Managed and External allocation modes in either direction, run the standard
+drain-and-switch sequence per node: `kubectl cordon <node>` -> drain live GPU Pods -> switch the
+vendor plugin / Helm values -> `kubectl uncordon <node>`.

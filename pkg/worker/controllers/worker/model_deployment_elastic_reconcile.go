@@ -248,14 +248,28 @@ func elasticSameRuntime(before, after []core.Pod) bool {
 	}
 	for i := range before {
 		a, b := &before[i], &after[i]
-		if a.Name != b.Name || a.UID != b.UID || a.Status.PodIP != b.Status.PodIP || a.DeletionTimestamp != nil || b.DeletionTimestamp != nil ||
+		if a.Name != b.Name || a.UID != b.UID || a.Spec.NodeName != b.Spec.NodeName ||
+			a.Status.PodIP != b.Status.PodIP || a.Status.Phase != b.Status.Phase ||
+			a.DeletionTimestamp != nil || b.DeletionTimestamp != nil ||
 			!reflect.DeepEqual(a.OwnerReferences, b.OwnerReferences) || !reflect.DeepEqual(a.Status.ContainerStatuses, b.Status.ContainerStatuses) ||
 			!reflect.DeepEqual(a.Spec, b.Spec) ||
-			a.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] != b.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] {
+			!elasticSameAllocationClaim(a, b) {
 			return false
 		}
 	}
 	return true
+}
+
+func elasticSameAllocationClaim(a, b *core.Pod) bool {
+	if a.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] != b.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] {
+		return false
+	}
+	if a.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] != "" {
+		return true
+	}
+	left, leftErr := podExclusiveRequests(a)
+	right, rightErr := podExclusiveRequests(b)
+	return leftErr == nil && rightErr == nil && slices.Equal(left, right)
 }
 
 func elasticRankMapComplete(obs modelDeploymentElasticObservation, width int, master types.UID) bool {
@@ -1281,9 +1295,10 @@ func (r *ModelDeploymentReconciler) elasticDeleteCaptured(
 			return fmt.Errorf("captured worker identity changed")
 		}
 		matched := false
-		for _, member := range op.Release.Members {
-			if member.PodUID == worker.UID && member.Name == worker.Name && member.Claim == pod.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] {
+		for i := range op.Release.Members {
+			if releaseMemberMatchesPod(&op.Release.Members[i], pod) {
 				matched = true
+				break
 			}
 		}
 		if !matched {

@@ -8481,3 +8481,124 @@ func TestModelDeploymentWebhook_HostPID(t *testing.T) {
 		assert.Empty(t, errs)
 	})
 }
+
+func TestModelDeploymentWebhook_ExternalAllocatorMode(t *testing.T) {
+	extPool := &worker.AcceleratorType{
+		ObjectMeta: meta.ObjectMeta{Name: "h20-ext"},
+		Spec: workercore.AcceleratorTypeSpec{
+			AcceleratorGroup: "nvidia-h20",
+			OS:               "linux",
+			Arch:             "amd64",
+		},
+		Status: workercore.AcceleratorTypeStatus{
+			Detail: workercore.InstanceTypeDetail{
+				Manufacturer: nodefeature.ManufacturerNVIDIA,
+				InstanceTypeAcceleratorDetail: workercore.InstanceTypeAcceleratorDetail{
+					AllocatorMode: workercore.DeviceAllocatorModeExternal,
+				},
+			},
+			Accelerator: workercore.InstanceTypeResource{
+				Capacity: resource.MustParse("8"),
+			},
+		},
+	}
+	notReadyPool := &worker.AcceleratorType{
+		ObjectMeta: meta.ObjectMeta{Name: "h20-notready"},
+		Spec: workercore.AcceleratorTypeSpec{
+			AcceleratorGroup: "nvidia-h20",
+			OS:               "linux",
+			Arch:             "amd64",
+		},
+	}
+
+	mkMD := func(accType string, ress *workercore.ModelDeploymentRoleResources) *workercore.ModelDeployment {
+		md := modelDeployment(workercore.ModelDeploymentEngineVLLM, workercore.ModelDeploymentRole{
+			Name:            "server",
+			Replicas:        1,
+			AcceleratorType: accType,
+			Resources:       ress,
+		})
+		md.Spec.KVCache = nil
+		return md
+	}
+
+	cases := []struct {
+		name          string
+		md            *workercore.ModelDeployment
+		wantErr       bool
+		wantRetryable bool
+		wantSubstr    string
+	}{
+		{
+			name: "whole-card ModelDeployment allowed on External pool",
+			md: mkMD("h20-ext", &workercore.ModelDeploymentRoleResources{
+				Accelerator: ptr.To(resource.MustParse("2")),
+			}),
+		},
+		{
+			name: "logical slicing (memory percentage) rejected with actionable error on External pool",
+			md: mkMD("h20-ext", &workercore.ModelDeploymentRoleResources{
+				Accelerator:                       ptr.To(resource.MustParse("1")),
+				AcceleratorSlicedMemoryPercentage: 50,
+			}),
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+		{
+			name: "logical slicing (cores percentage) rejected with actionable error on External pool",
+			md: mkMD("h20-ext", &workercore.ModelDeploymentRoleResources{
+				Accelerator:                      ptr.To(resource.MustParse("1")),
+				AcceleratorSlicedCoresPercentage: 50,
+			}),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name: "hardware partitioning rejected with actionable error on External pool",
+			md: mkMD("h20-ext", &workercore.ModelDeploymentRoleResources{
+				Accelerator:                   ptr.To(resource.MustParse("1")),
+				AcceleratorPartitionedProfile: "3g.40gb",
+			}),
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+		{
+			name: "slicing against not-ready pool returns retryable error",
+			md: mkMD("h20-notready", &workercore.ModelDeploymentRoleResources{
+				Accelerator:                       ptr.To(resource.MustParse("1")),
+				AcceleratorSlicedMemoryPercentage: 50,
+			}),
+			wantErr:       true,
+			wantRetryable: true,
+			wantSubstr:    "not ready yet",
+		},
+		{
+			name: "partitioning against not-ready pool returns retryable error",
+			md: mkMD("h20-notready", &workercore.ModelDeploymentRoleResources{
+				Accelerator:                   ptr.To(resource.MustParse("1")),
+				AcceleratorPartitionedProfile: "3g.40gb",
+			}),
+			wantErr:       true,
+			wantRetryable: true,
+			wantSubstr:    "not ready yet",
+		},
+	}
+
+	w := newModelDeploymentWebhookWith([]ctrlcli.Object{extPool, notReadyPool})
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := w.ValidateCreate(context.Background(), c.md)
+			if !c.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			if c.wantRetryable {
+				assert.True(t, kerrors.IsInternalError(err), "expected retryable InternalError, got %v", err)
+			}
+			if c.wantSubstr != "" {
+				assert.Contains(t, err.Error(), c.wantSubstr)
+			}
+		})
+	}
+}

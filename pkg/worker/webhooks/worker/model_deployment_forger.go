@@ -198,7 +198,11 @@ func (r *ModelDeploymentForgerWebhook) ValidateCreate(
 	ctx context.Context, obj runtime.Object,
 ) (ctrladmission.Warnings, error) {
 	mdf := obj.(*workercore.ModelDeploymentForger)
-	if errs := r.validateModelDeploymentForger(ctx, nil, mdf); len(errs) > 0 {
+	errs, err := r.validateModelDeploymentForger(ctx, nil, mdf)
+	if err != nil {
+		return nil, err
+	}
+	if len(errs) > 0 {
 		return nil, kerrors.NewInvalid(
 			workercore.SchemeGroupVersionKind("ModelDeploymentForger").GroupKind(), mdf.Name, errs,
 		)
@@ -219,7 +223,11 @@ func (r *ModelDeploymentForgerWebhook) ValidateUpdate(
 	}
 	old, _ := oldObj.(*workercore.ModelDeploymentForger)
 
-	if errs := r.validateModelDeploymentForger(ctx, old, mdf); len(errs) > 0 {
+	errs, err := r.validateModelDeploymentForger(ctx, old, mdf)
+	if err != nil {
+		return nil, err
+	}
+	if len(errs) > 0 {
 		return nil, kerrors.NewInvalid(
 			workercore.SchemeGroupVersionKind("ModelDeploymentForger").GroupKind(), mdf.Name, errs,
 		)
@@ -326,7 +334,7 @@ func defaultModelDeploymentForger(mdf *workercore.ModelDeploymentForger) {
 
 func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForger(
 	ctx context.Context, old, mdf *workercore.ModelDeploymentForger,
-) field.ErrorList {
+) (field.ErrorList, error) {
 	effective := mdf.DeepCopy()
 	defaultModelDeploymentForger(effective)
 
@@ -343,15 +351,15 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForger(
 	errs = append(errs, validateModelDeploymentForgerRollout(&effective.Spec.Rollout)...)
 
 	if len(errs) > 0 {
-		return errs
+		return errs, nil
 	}
 
 	md, err := r.readModelDeploymentForgerTarget(ctx, effective)
 	if err != nil {
-		return append(errs, field.InternalError(field.NewPath("spec", "targetRef", "name"), err))
+		return append(errs, field.InternalError(field.NewPath("spec", "targetRef", "name"), err)), nil
 	}
 	if md == nil {
-		return nil
+		return nil, nil
 	}
 
 	return r.validateModelDeploymentForgerAgainstTarget(ctx, effective, md)
@@ -1563,7 +1571,7 @@ func validateModelDeploymentForgerSLOGate(
 
 func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerAgainstTarget(
 	ctx context.Context, mdf *workercore.ModelDeploymentForger, md *workercore.ModelDeployment,
-) field.ErrorList {
+) (field.ErrorList, error) {
 	declared := make(map[string]*workercore.ModelDeploymentRole, len(md.Spec.Roles))
 	for i := range md.Spec.Roles {
 		declared[md.Spec.Roles[i].Name] = &md.Spec.Roles[i]
@@ -1612,6 +1620,11 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerAgainstTarge
 				continue
 			}
 			if found {
+				if !detail.AcceleratorReady() {
+					return nil, kerrors.NewInternalError(
+						fmt.Errorf("accelerator type %s is not ready yet; retry", role.AcceleratorType),
+					)
+				}
 				errs = append(errs, validateForgerSandboxResourcesAgainstPoolDetail(
 					role.AcceleratorType, detail, res, resPath,
 				)...)
@@ -1619,7 +1632,7 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerAgainstTarge
 		}
 	}
 
-	return errs
+	return errs, nil
 }
 
 func (r *ModelDeploymentForgerWebhook) readForgerTargetPoolDetail(
@@ -1670,6 +1683,11 @@ func validateForgerSandboxResourcesAgainstPoolDetail(
 	case res.AcceleratorPartitionedProfile != "":
 		profile := res.AcceleratorPartitionedProfile
 		profilePath := resPath.Child("acceleratorPartitionedProfile")
+		if detail.IsExternalAllocator() {
+			errs = append(errs, field.Forbidden(profilePath,
+				externalAllocatorModeRejectionMessage("accelerator type", typeName, "hardware partitioning")))
+			return errs
+		}
 		if nodefeature.GetAcceleratablePartitionedProfileResourceName(detail.Manufacturer, profile) == "" {
 			errs = append(errs, field.Invalid(profilePath, profile,
 				fmt.Sprintf("accelerator type %s (manufacturer %q) does not support partition profile %q",
@@ -1694,7 +1712,10 @@ func validateForgerSandboxResourcesAgainstPoolDetail(
 				typeName, offered)))
 
 	case res.AcceleratorSlicedMemoryPercentage > 0 || res.AcceleratorSlicedCoresPercentage > 0:
-		if !detail.IsLogicallySliceable() {
+		if detail.IsExternalAllocator() {
+			errs = append(errs, field.Forbidden(resPath.Child("acceleratorSlicedMemoryPercentage"),
+				externalAllocatorModeRejectionMessage("accelerator type", typeName, "logical slicing")))
+		} else if !detail.IsLogicallySliceable() {
 			errs = append(errs, field.Forbidden(resPath.Child("acceleratorSlicedMemoryPercentage"),
 				fmt.Sprintf("accelerator type %s does not offer logical slicing", typeName)))
 		}

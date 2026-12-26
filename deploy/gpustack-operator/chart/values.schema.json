@@ -525,6 +525,39 @@
     },
     "deviceManager": {
       "properties": {
+        "allocator": {
+          "properties": {
+            "accelerator": {
+              "properties": {
+                "enabled": {
+                  "default": true,
+                  "description": "Enable GPUStack managed accelerator device-plugin allocation across nodes (`--no-accelerator-allocator`\nwhen false). Set to false to reuse external vendor Kubernetes device plugins for whole-card\nscheduling while keeping discovery, topology, metrics, and RDMA allocation active; individual\nmanufacturers can override this via `global.manufacturers.\u003cmfr\u003e.allocatorEnabled`.",
+                  "title": "enabled",
+                  "type": "boolean"
+                }
+              },
+              "required": [],
+              "title": "accelerator",
+              "type": "object"
+            },
+            "rdma": {
+              "properties": {
+                "enabled": {
+                  "default": true,
+                  "description": "Enable GPUStack RDMA device-plugin allocation across nodes (`--no-rdma-allocator` when false),\nindependent of accelerator allocation.",
+                  "title": "enabled",
+                  "type": "boolean"
+                }
+              },
+              "required": [],
+              "title": "rdma",
+              "type": "object"
+            }
+          },
+          "required": [],
+          "title": "allocator",
+          "type": "object"
+        },
         "containerdConfigDir": {
           "default": "/etc/containerd",
           "description": "Directory holding the container engine's `config.toml`, mounted read-only into every\ndevice manager at that same path and named to them as `GPUSTACK_CONTAINERD_CONFIG_DIR`.\n\nA distribution that keeps it elsewhere is served by naming that directory here: k3s uses\n`/var/lib/rancher/k3s/agent/etc/containerd` and RKE2 `/var/lib/rancher/rke2/agent/etc/containerd`.\nSet it to the directory itself, never the tree above it — on those two distributions that tree\nalso holds the cluster's tokens and keys. An empty value mounts nothing and passes nothing.\n\nIt is read for one purpose: a device-injection strategy of `auto` needs to know whether the\ncontainer engine resolves CDI requests, and which runtime handler a Pod naming no\n`runtimeClassName` runs under. With the configuration unreadable, `auto` keeps the\nenvironment-variable channel. Nothing else depends on it.",
@@ -737,7 +770,7 @@
         "stageLibs": {
           "properties": {
             "image": {
-              "description": "Per-initContainer image overrides (`repository`/`tag`/`pullPolicy`) for the\n`stage-libs` initContainer that stages `/etc/gpustack/lib` (logical-slicing preload\nlibraries and `engine-sentinel`) onto the host; unset keys fall back to the chart-level\n`image` (independent of `deviceManager.image`). Any override image must ship\n`/usr/bin/copy-dir.sh` and the `/etc/gpustack/lib` staging tree, or `stage-libs`\nfails and blocks the DaemonSet rollout.",
+              "description": "Per-initContainer image overrides (`repository`/`tag`/`pullPolicy`) for the\n`stage-libs` initContainer that stages `/etc/gpustack/lib` (logical-slicing preload\nlibraries, `engine-sentinel`, and the `gpustack_model_transfer` wheel) onto the host;\nunset keys fall back to the chart-level `image` (independent of `deviceManager.image`). Any override image must ship\n`/usr/bin/copy-dir.sh` and the `/etc/gpustack/lib` staging tree, or `stage-libs`\nfails and blocks the DaemonSet rollout.",
               "required": [],
               "title": "image",
               "type": "object"
@@ -870,10 +903,19 @@
           "type": "string"
         },
         "manufacturers": {
-          "description": "Accelerator manufacturers to manage, one row per manufacturer holding everything the\nrelease needs to know about it. `pciVendorID` is what NFD labels its devices with,\n`resourceName` what its device-plugin advertises to the kubelet, `runtimeName` the\nRuntimeClass its workloads run under, and `partitionKind` its own name for hardware\npartitioning (\"mig\" is NVIDIA's name for the concept, not the concept's). Each of those\nfour is also a `pkg/nodefeature` default overridable by a `GPUSTACK_\u003cMANUFACTURER\u003e_*`\nvariable, and this chart fans every stated one out as that variable to the worker and to\nthe device-managers — so a row here decides them rather than restating them, and a field\nleft out keeps the operator's own default. The two `runtimeInjects*` fields are the\nexception, deployment facts no Go code holds, and they answer different questions:\n\n  `runtimeInjectsDriver` marks a manufacturer whose user-space driver reaches a container\n  only through its container runtime, so that manufacturer's device-manager runs under the\n  RuntimeClass too. Every other vendor's device-manager reads its management library from a\n  hostPath mount the DaemonSet already makes.\n\n  `runtimeInjectsDevices` marks a manufacturer whose allocator contributes no device node of\n  its own, so its container runtime is the only thing that turns an allocation into `/dev`\n  entries inside the container. This is the WORKLOAD's need, not the device-manager's: such a\n  device-manager still reads its library from a hostPath and does not run under the class.\n  Ascend and Iluvatar are the cases in point: their allocators emit `ASCEND_VISIBLE_DEVICES` and\n  `IX_VISIBLE_DEVICES` and no device node, so without their runtime the container starts with the\n  variable set and no accelerator behind it — and no error anywhere. AMD used to be a third and\n  is not any more: its allocator injects `/dev/kfd` and the accelerator's DRM nodes itself.\n\nEither of the two — never `runtimeName` — is what decides which RuntimeClasses this chart\ncreates (`deviceManager.createRuntimeClasses`), because either one means the runtime's\npresence can be inferred: a vendor missing what it names cannot work at all unless its\ncontainer toolkit registered the handler. `runtimeName` alone is only the class the operator\nwill USE for a vendor. A vendor with neither field injects its own device nodes and needs no\nRuntimeClass, so the handler may well be absent while its accelerators work — and creating\none there would break them: the operator attaches a RuntimeClass to a workload whenever one\nexists, so the kubelet would reject every Pod of that vendor for a runtime nothing\nconfigured. A class the vendor's own operator created is still used; this chart just never\nconjures one.\n\nThe keys are the manufacturer list: they become the worker's `--manufacturer` flag (which\nis where the `gpustack-cpu-info` NodeFeatureRule's vendor IDs come from, since the worker\nrenders that rule itself), one device-manager DaemonSet each, and Kueue's credits mapping.\nEach DaemonSet only schedules on nodes NFD labelled with the matching PCI vendor, so\nadding a row is all it takes for a new vendor's devices to be labelled, detected and given\na device-manager, and a row no node in the cluster carries simply runs nothing.\n\nIt lives under `global` because the vendored Kueue subchart reads it too, and `global` is\nthe only channel Helm gives a subchart to this chart's values. The defaults are every\nmanufacturer `pkg/nodefeature` knows, which a Go test asserts. Narrow the list by setting a\nrow to `null` — an unwanted row is otherwise harmless (its DaemonSet schedules on no node),\nso this is about how much a release renders, not about what works.",
+          "description": "Accelerator manufacturers to manage, one row per manufacturer holding everything the\nrelease needs to know about it. `pciVendorID` is what NFD labels its devices with,\n`resourceName` what its device-plugin advertises to the kubelet, `runtimeName` the\nRuntimeClass its workloads run under, and `partitionKind` its own name for hardware\npartitioning (\"mig\" is NVIDIA's name for the concept, not the concept's). Each of those\nfour is also a `pkg/nodefeature` default overridable by a `GPUSTACK_\u003cMANUFACTURER\u003e_*`\nvariable, and this chart fans every stated one out as that variable to the worker and to\nthe device-managers — so a row here decides them rather than restating them, and a field\nleft out keeps the operator's own default. The two `runtimeInjects*` fields are the\nexception, deployment facts no Go code holds, and they answer different questions:\n\n  `runtimeInjectsDriver` marks a manufacturer whose user-space driver reaches a container\n  only through its container runtime, so that manufacturer's device-manager runs under the\n  RuntimeClass too. Every other vendor's device-manager reads its management library from a\n  hostPath mount the DaemonSet already makes.\n\n  `runtimeInjectsDevices` marks a manufacturer whose allocator contributes no device node of\n  its own, so its container runtime is the only thing that turns an allocation into `/dev`\n  entries inside the container. This is the WORKLOAD's need, not the device-manager's: such a\n  device-manager still reads its library from a hostPath and does not run under the class.\n  Ascend and Iluvatar are the cases in point: their allocators emit `ASCEND_VISIBLE_DEVICES` and\n  `IX_VISIBLE_DEVICES` and no device node, so without their runtime the container starts with the\n  variable set and no accelerator behind it — and no error anywhere. AMD used to be a third and\n  is not any more: its allocator injects `/dev/kfd` and the accelerator's DRM nodes itself.\n\nEither of the two — never `runtimeName` — is what decides which RuntimeClasses this chart\ncreates (`deviceManager.createRuntimeClasses`), because either one means the runtime's\npresence can be inferred: a vendor missing what it names cannot work at all unless its\ncontainer toolkit registered the handler. `runtimeName` alone is only the class the operator\nwill USE for a vendor. A vendor with neither field injects its own device nodes and needs no\nRuntimeClass, so the handler may well be absent while its accelerators work — and creating\none there would break them: the operator attaches a RuntimeClass to a workload whenever one\nexists, so the kubelet would reject every Pod of that vendor for a runtime nothing\nconfigured. A class the vendor's own operator created is still used; this chart just never\nconjures one.\n\nThe optional `allocatorEnabled` override (`null` by default) controls whether GPUStack's\ndevice-manager registers accelerator device-plugin servers for that manufacturer (`null` or\nomitted inherits `deviceManager.allocator.accelerator.enabled`, `false` reuses an external\nvendor device plugin for whole-card scheduling, `true` forces GPUStack managed allocation).\n\nThe keys are the manufacturer list: they become the worker's `--manufacturer` flag (which\nis where the `gpustack-cpu-info` NodeFeatureRule's vendor IDs come from, since the worker\nrenders that rule itself), one device-manager DaemonSet each, and Kueue's credits mapping.\nEach DaemonSet only schedules on nodes NFD labelled with the matching PCI vendor, so\nadding a row is all it takes for a new vendor's devices to be labelled, detected and given\na device-manager, and a row no node in the cluster carries simply runs nothing.\n\nIt lives under `global` because the vendored Kueue subchart reads it too, and `global` is\nthe only channel Helm gives a subchart to this chart's values. The defaults are every\nmanufacturer `pkg/nodefeature` knows, which a Go test asserts. Narrow the list by setting a\nrow to `null` — an unwanted row is otherwise harmless (its DaemonSet schedules on no node),\nso this is about how much a release renders, not about what works.",
           "properties": {
             "amd": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pciVendorID": {
                   "default": "1002",
                   "title": "pciVendorID",
@@ -896,6 +938,15 @@
             },
             "ascend": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pciVendorID": {
                   "default": "19e5",
                   "title": "pciVendorID",
@@ -923,6 +974,15 @@
             },
             "cambricon": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pciVendorID": {
                   "default": "cabc",
                   "title": "pciVendorID",
@@ -945,6 +1005,15 @@
             },
             "denglin": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pciVendorID": {
                   "default": "1e27",
                   "title": "pciVendorID",
@@ -977,6 +1046,15 @@
             },
             "hygon": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "partitionKind": {
                   "default": "mig",
                   "title": "partitionKind",
@@ -999,6 +1077,15 @@
             },
             "iluvatar": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pciVendorID": {
                   "default": "1e3e",
                   "title": "pciVendorID",
@@ -1026,6 +1113,15 @@
             },
             "intel": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pciVendorID": {
                   "default": "8086",
                   "title": "pciVendorID",
@@ -1043,6 +1139,15 @@
             },
             "metax": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pciVendorID": {
                   "default": "9999",
                   "title": "pciVendorID",
@@ -1060,6 +1165,15 @@
             },
             "mthreads": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "pciVendorID": {
                   "default": "1ed5",
                   "title": "pciVendorID",
@@ -1087,6 +1201,15 @@
             },
             "nvidia": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "partitionKind": {
                   "default": "mig",
                   "title": "partitionKind",
@@ -1119,6 +1242,15 @@
             },
             "thead": {
               "properties": {
+                "allocatorEnabled": {
+                  "default": "null",
+                  "required": [],
+                  "title": "allocatorEnabled",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "partitionKind": {
                   "default": "mig",
                   "title": "partitionKind",
@@ -1582,7 +1714,7 @@
       "type": "object"
     },
     "modelTransfer": {
-      "description": "Remote weight delivery (model-transfer): the source runtime's identity,\nthe per-manufacturer broker+worker DaemonSets, their serving certificates and\nheadless Services. Remote delivery policy defaults to `Prefer` via the\nworker's built-in `model-artifact-remote-delivery-policy` Setting — a cluster\nwithout a prepared `ModelPrefetch` source keeps every Pod, condition and\nstatus field unchanged, and preparing a source enables remote delivery with\nlocal fallback.",
+      "description": "Remote weight delivery (model-transfer): opt-in source runtime's identity,\nper-manufacturer broker+worker DaemonSets, serving certificates, and headless\nServices. Disabled by default (`modelTransfer.enabled: false`), which declares\n`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker; enable\nwith `modelTransfer.enabled=true` when using remote weight delivery from prepared\n`ModelPrefetch` sources.",
       "properties": {
         "ascend": {
           "description": "Ascend-specific source DaemonSet settings.",
@@ -1644,8 +1776,8 @@
           "type": "object"
         },
         "enabled": {
-          "default": true,
-          "description": "Deploy the remote delivery source runtime: a ServiceAccount and the minimal RBAC\na source broker runs under, one broker+worker DaemonSet per manufacturer named in\n`images`, the session serving certificate each broker's TLS-only listener serves\nunder, and a headless Service per manufacturer an engine resolves exact source\nendpoints through. Nothing here grants a device, a cache path, or a tenant secret,\nand a disk-only warm-up Pod never uses this identity. With `images` empty the\nidentity ships and no source runtime does; with `enabled=false` none of it renders\nand the chart declares `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on\nthe worker.",
+          "default": false,
+          "description": "Deploy the opt-in remote delivery source runtime: a ServiceAccount and minimal\nRBAC a source broker runs under, one broker+worker DaemonSet per manufacturer named\nin `images`, the session serving certificate each broker's TLS-only listener serves\nunder, and a headless Service per manufacturer an engine resolves exact source\nendpoints through. Nothing here grants a device, a cache path, or a tenant secret,\nand a disk-only warm-up Pod never uses this identity. Disabled by default (`false`),\ndeclaring `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker;\nwith `enabled=true` and `images` empty the identity ships without source DaemonSets.",
           "title": "enabled",
           "type": "boolean"
         },
@@ -1711,6 +1843,17 @@
           "required": [],
           "title": "nodeSelector",
           "type": "object"
+        },
+        "policy": {
+          "default": "Prefer",
+          "description": "Remote weight delivery policy declared on the worker when `modelTransfer.enabled`\nis true: `\"Prefer\"` (default) uses remote delivery when a prepared source is\navailable with identity-preserving fallback; `\"Require\"` waits for a prepared source\nwithout falling back; `\"\"` omits `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` so\nthe runtime `Setting` remains administrator-owned. Ignored when `enabled` is false.",
+          "enum": [
+            "",
+            "Prefer",
+            "Require"
+          ],
+          "title": "policy",
+          "type": "string"
         },
         "serviceAccount": {
           "description": "The source workers' ServiceAccount name; an empty name derives\n`\u003cfullname\u003e-model-transfer`.",

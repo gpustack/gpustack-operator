@@ -470,14 +470,23 @@ func (r *AcceleratorTypeReconciler) computeDetail(
 	}
 	_, notes := systemmeta.DescribeResource(&rfList.Items[0])
 
+	if !hasObservedPoolDevices(devices, at.Spec.AcceleratorGroup) {
+		// Keep Manufacturer, SlicedDetail, RuntimeVersions, and AllocatorMode atomic:
+		// until at least one backing Devices group is observed, leave Detail unready.
+		return workercore.InstanceTypeDetail{}
+	}
+
 	detail := workercore.InstanceTypeDetail{
-		Manufacturer:    notes["manufacturer"],
-		Product:         notes["product"],
-		Family:          notes["family"],
-		Memory:          notes["memory"],
-		Cores:           notes["cores"],
-		SlicedDetail:    poolAcceleratorSlicedDetail(devices, at.Spec.AcceleratorGroup),
-		RuntimeVersions: poolAcceleratorRuntimeVersions(devices, at.Spec.AcceleratorGroup),
+		Manufacturer: notes["manufacturer"],
+		Product:      notes["product"],
+		Family:       notes["family"],
+		InstanceTypeAcceleratorDetail: workercore.InstanceTypeAcceleratorDetail{
+			Memory:          notes["memory"],
+			Cores:           notes["cores"],
+			SlicedDetail:    poolAcceleratorSlicedDetail(devices, at.Spec.AcceleratorGroup),
+			RuntimeVersions: poolAcceleratorRuntimeVersions(devices, at.Spec.AcceleratorGroup),
+			AllocatorMode:   poolAcceleratorAllocatorMode(devices, at.Spec.AcceleratorGroup),
+		},
 	}
 	if len(detail.RuntimeVersions) > 0 {
 		detail.RuntimeVersion = detail.RuntimeVersions[0]

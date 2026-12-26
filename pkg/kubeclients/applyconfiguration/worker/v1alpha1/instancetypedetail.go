@@ -2,6 +2,10 @@
 
 package v1alpha1
 
+import (
+	workerv1alpha1 "gpustack.ai/gpustack/api/worker/v1alpha1"
+)
+
 // InstanceTypeDetailApplyConfiguration represents a declarative configuration of the InstanceTypeDetail type for use
 // with apply.
 //
@@ -171,5 +175,13 @@ func (b *InstanceTypeDetailApplyConfiguration) WithSlicedDetail(value *Accelerat
 // If called multiple times, the CPU field is set to the value of the last call.
 func (b *InstanceTypeDetailApplyConfiguration) WithCPU(value *InstanceTypeAcceleratorCPUApplyConfiguration) *InstanceTypeDetailApplyConfiguration {
 	b.InstanceTypeAcceleratorDetailApplyConfiguration.CPU = value
+	return b
+}
+
+// WithAllocatorMode sets the AllocatorMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the AllocatorMode field is set to the value of the last call.
+func (b *InstanceTypeDetailApplyConfiguration) WithAllocatorMode(value workerv1alpha1.DeviceAllocatorMode) *InstanceTypeDetailApplyConfiguration {
+	b.InstanceTypeAcceleratorDetailApplyConfiguration.AllocatorMode = &value
 	return b
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,9 +48,12 @@ type Options struct {
 	ManagerOptions *manager.Options
 
 	// Control.
-	DisableAuths        bool
-	DisableApplications []string
-	CorsAllowedOrigins  []string
+	DisableAuths                bool
+	DisableApplications         []string
+	EnableApplications          []string
+	DisableAcceleratorAllocator bool
+	DisableRDMAAllocator        bool
+	CorsAllowedOrigins          []string
 
 	// Authentication.
 	AuthnTokenWebhookCacheTTL time.Duration
@@ -81,9 +85,12 @@ func NewOptions() *Options {
 		ManagerOptions: manager.NewOptions(),
 
 		// Control.
-		DisableAuths:        false,
-		DisableApplications: []string{},
-		CorsAllowedOrigins:  []string{},
+		DisableAuths:                false,
+		DisableApplications:         []string{},
+		EnableApplications:          []string{},
+		DisableAcceleratorAllocator: false,
+		DisableRDMAAllocator:        false,
+		CorsAllowedOrigins:          []string{},
 
 		// Authentication.
 		AuthnTokenWebhookCacheTTL: 10 * time.Second,
@@ -129,6 +136,13 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 		"comma separated list of applications to skip installing, "+
 			"or \"*\" for all of them. "+
 			"valid applications: "+strings.Join(kuberess.ApplicationNames(), ","))
+	fs.StringSliceVar(&o.EnableApplications, "enable-applications", o.EnableApplications,
+		"comma separated list of optional applications to enable. "+
+			"valid applications: "+strings.Join(kuberess.EnableApplicationNames(), ","))
+	fs.BoolVar(&o.DisableAcceleratorAllocator, "disable-accelerator-allocator", o.DisableAcceleratorAllocator,
+		"disable GPUStack's accelerator device-plugin allocator in image mode so nodes can reuse external vendor device plugins.")
+	fs.BoolVar(&o.DisableRDMAAllocator, "disable-rdma-allocator", o.DisableRDMAAllocator,
+		"disable GPUStack's RDMA device-plugin allocator in image mode.")
 	fs.StringSliceVar(&o.CorsAllowedOrigins, "cors-allowed-origins", o.CorsAllowedOrigins,
 		"the list of origins a cross-domain request can be executed from, comma separated. "+
 			"an allowed origin can be a regular expression to support subdomain matching. "+
@@ -202,6 +216,23 @@ func (o *Options) Validate(ctx context.Context) error {
 				"valid applications: " + strings.Join(applicationNames, ","))
 		}
 	}
+	if len(o.EnableApplications) != 0 {
+		enableApplicationNames := kuberess.EnableApplicationNames()
+		if !sets.New[string](enableApplicationNames...).HasAll(o.EnableApplications...) {
+			return errors.New("--enable-applications: should be a comma separated list of valid applications, " +
+				"valid applications: " + strings.Join(enableApplicationNames, ","))
+		}
+		if len(o.DisableApplications) != 0 {
+			disabled := sets.New[string](o.DisableApplications...)
+			disabled.Delete("*")
+			if overlap := disabled.Intersection(sets.New[string](o.EnableApplications...)); overlap.Len() > 0 {
+				conflict := overlap.UnsortedList()
+				slices.Sort(conflict)
+				return fmt.Errorf("--enable-applications: conflicts with --disable-applications for: %s",
+					strings.Join(conflict, ","))
+			}
+		}
+	}
 
 	// Authentication and Authorization.
 	if !o.DisableAuths {
@@ -265,7 +296,11 @@ func (o *Options) Complete(ctx context.Context) (*Config, error) {
 		"",
 		o.DisableAuths,
 		o.DisableApplications,
+		o.EnableApplications,
+		o.DisableAcceleratorAllocator,
+		o.DisableRDMAAllocator,
 	)
+	settings.ApplyImageModeDefaults(system.DisableApplications.Get(), system.EnableApplications.Get())
 	system.ModelManagerServiceAccount.Configure(o.ModelManagerServiceAccount)
 
 	mgrConfig, err := o.ManagerOptions.Complete(ctx)

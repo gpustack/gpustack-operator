@@ -8,9 +8,10 @@
 #     sha256 checksum differs from the source;
 #   - stage into a sibling temporary file and atomically rename over <dst> so
 #     running containers reading or mmap-ing mounted files never see a partial write;
-#   - prune stale regular files and __pycache__/*.pyc under <dst>/engine-sentinel
-#     that no longer exist under <src>/engine-sentinel, leaving sibling trees
-#     such as <dst>/model-transfer untouched.
+#   - under the same flock, prune stale regular files and empty subdirectories
+#     under <dst>/engine-sentinel and <dst>/model-transfer whenever the matching
+#     <src>/<subpath> directory exists, leaving sibling trees (such as vendor
+#     slicing libraries or an omitted subtree) untouched.
 #
 set -euo pipefail
 
@@ -30,6 +31,13 @@ sha256_file() {
     fi
 }
 
+file_mode() {
+    if stat -c '%a' "$1" 2>/dev/null; then
+        return 0
+    fi
+    stat -f '%Lp' "$1"
+}
+
 copy_file() {
     local err_out
     if err_out="$(cp --preserve=mode,timestamps "$1" "$2" 2>&1)"; then
@@ -44,7 +52,7 @@ copy_file() {
 mkdir -p "${dst}"
 
 if command -v flock >/dev/null 2>&1; then
-    exec 9>"${dst}/.copy-dir.lock"
+    exec 9>>"${dst}/.copy-dir.lock"
     flock 9
 fi
 
@@ -59,7 +67,9 @@ while IFS= read -r -d '' rel; do
     if [[ -f "${d}" ]]; then
         s_sum="$(sha256_file "${s}")"
         d_sum="$(sha256_file "${d}")"
-        if [[ "${s_sum}" == "${d_sum}" ]]; then
+        s_mode="$(file_mode "${s}")"
+        d_mode="$(file_mode "${d}")"
+        if [[ "${s_sum}" == "${d_sum}" && "${s_mode}" == "${d_mode}" ]]; then
             continue
         fi
     fi
@@ -74,26 +84,53 @@ while IFS= read -r -d '' rel; do
     fi
 done < <(cd "${src}" && find . -type f -print0)
 
-# Prune stale regular files and bytecode caches under <dst>/engine-sentinel that
-# no longer exist in <src>/engine-sentinel (for example prior .dist-info metadata,
-# removed modules, or runtime-generated __pycache__/*.pyc). Gated on <src>/engine-sentinel
-# being present so staging a different tree into <dst> never removes sibling trees
-# (such as <dst>/model-transfer or an independently staged engine-sentinel).
-if [[ -d "${src}/engine-sentinel" && -d "${dst}/engine-sentinel" ]]; then
+# Prune stale regular files and empty subdirectories under <dst>/<subpath>
+# that no longer exist in <src>/<subpath> (for example prior .dist-info
+# metadata, removed modules, runtime-generated __pycache__/*.pyc, or prior
+# wheel versions). Gated on <src>/<subpath> being present so staging a
+# partial tree into <dst> never removes sibling trees.
+prune_tree() {
+    local subpath="$1"
+    local src_sub="${src}/${subpath}"
+    local dst_sub="${dst}/${subpath}"
+    local rel d_file s_file rel_dir
+
+    if [[ ! -d "${src_sub}" || ! -d "${dst_sub}" ]]; then
+        return 0
+    fi
+
     while IFS= read -r -d '' rel; do
         rel="${rel#./}"
-        d_file="${dst}/engine-sentinel/${rel}"
-        s_file="${src}/engine-sentinel/${rel}"
+        # Never unlink the active flock file when pruning <dst> directly.
+        if [[ "${rel}" == ".copy-dir.lock" ]]; then
+            continue
+        fi
+        d_file="${dst_sub}/${rel}"
+        s_file="${src_sub}/${rel}"
         if [[ ! -e "${s_file}" && ! -L "${s_file}" ]]; then
             rm -f "${d_file}"
         fi
-    done < <(cd "${dst}/engine-sentinel" && find . -type f -print0)
+    done < <(cd "${dst_sub}" && find . -type f -print0)
 
     while IFS= read -r -d '' rel_dir; do
         rel_dir="${rel_dir#./}"
         [[ -z "${rel_dir}" || "${rel_dir}" == "." ]] && continue
-        if [[ ! -d "${src}/engine-sentinel/${rel_dir}" ]]; then
-            rmdir "${dst}/engine-sentinel/${rel_dir}" 2>/dev/null || true
+        if [[ ! -d "${src_sub}/${rel_dir}" ]]; then
+            rmdir "${dst_sub}/${rel_dir}" 2>/dev/null || true
         fi
-    done < <(cd "${dst}/engine-sentinel" && find . -depth -type d -print0)
-fi
+    done < <(cd "${dst_sub}" && find . -depth -type d -print0)
+}
+
+src_base="$(basename "${src%/}")"
+case "${src_base}" in
+    engine-sentinel | model-transfer)
+        prune_tree "."
+        ;;
+    *)
+        if [[ -d "${src}/engine-sentinel" && ! -d "${src}/model-transfer" ]]; then
+            echo "copy-dir.sh: warning: ${src}/model-transfer is absent; ModelExpress and remote weight delivery require the gpustack_model_transfer wheel from an up-to-date stageLibs image" >&2
+        fi
+        prune_tree "engine-sentinel"
+        prune_tree "model-transfer"
+        ;;
+esac

@@ -31,6 +31,7 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/controller"
 	"gpustack.ai/gpustack/pkg/device"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/slicex"
@@ -539,6 +540,9 @@ type cardLedger struct {
 	// below is keyed by that manufacturer's spelling of a profile name while a demand names
 	// the published one.
 	manufacturer string
+	// external reports whether an external vendor device plugin owns allocation for this card's
+	// group. External cards serve whole-card exclusive demands only.
+	external bool
 	// flavors are the assigned ResourceFlavors that cover this card — those whose selector
 	// matched its node AND whose nodeLabels pin its own accelerator key. A card a mixed-model
 	// node contributes appears once with the flavors that actually cover it, so the per-card
@@ -595,6 +599,14 @@ type scopedDevices struct {
 	scopes  []flavorScope
 	// hostname is the node's kubernetes.io/hostname label, empty when the Node could not be read.
 	hostname string
+	// nodeCapacity is the node's observed external capacity (Allocatable preferred, Capacity fallback),
+	// passed to deviceplugin.BuildDesiredStatus for External-mode whole-card accounting.
+	nodeCapacity core.ResourceList
+}
+
+type ledgerGroupKey struct {
+	manufacturer string
+	id           string
 }
 
 // collectCards flattens every accelerator across the candidate nodes into one list, joining each
@@ -609,15 +621,20 @@ func collectCards(pool []scopedDevices) []cardLedger {
 	for i := range pool {
 		d := &pool[i].devices
 		capByID := make(map[string]workercore.AcceleratorStatus)
+		externalByGroup := make(map[ledgerGroupKey]bool)
 		for gi := range d.Spec.Groups {
-			accs := d.Spec.Groups[gi].Accelerators
-			for ai := range accs {
-				capByID[accs[ai].ID] = accs[ai].Status
+			sg := &d.Spec.Groups[gi]
+			if sg.IsExternalAllocator() {
+				externalByGroup[ledgerGroupKey{manufacturer: sg.Manufacturer, id: sg.ID}] = true
+			}
+			for ai := range sg.Accelerators {
+				capByID[sg.Accelerators[ai].ID] = sg.Accelerators[ai].Status
 			}
 		}
 		for gi := range d.Status.Groups {
 			g := &d.Status.Groups[gi]
 			aKey := acceleratorKeyOf(g.Manufacturer, g.ID)
+			external := externalByGroup[ledgerGroupKey{manufacturer: g.Manufacturer, id: g.ID}]
 			// The flavors covering every card of this group: those that matched the node, whose
 			// own accelerator key is this group's model, AND whose pinned node batch is this
 			// group's card count — the three together are what the flavor's identity means.
@@ -632,6 +649,7 @@ func collectCards(pool []scopedDevices) []cardLedger {
 				acc := &g.Accelerators[ai]
 				cards = append(cards, cardLedger{
 					manufacturer:      g.Manufacturer,
+					external:          external,
 					flavors:           covering,
 					hostname:          pool[i].hostname,
 					capability:        capByID[acc.ID],
@@ -692,6 +710,9 @@ func acceleratorKeyOf(manufacturer, groupID string) string {
 // token pool. Without it an exclusive tenant's Pod would be judged feasible against a
 // partitioned card, admitted, and left Pending forever.
 func (c cardLedger) servesFamily(family nodefeature.ResourceFamily) bool {
+	if c.external {
+		return family == nodefeature.ResourceFamilyExclusive && device.IsWholeAcceleratorCapable(c.capability)
+	}
 	switch family {
 	case nodefeature.ResourceFamilyPartitioned:
 		return device.IsPartitioned(c.capability)
@@ -1353,29 +1374,31 @@ func (r *NodeDevicesAdmissionReconciler) candidateDevices(ctx context.Context, w
 	pool := make([]scopedDevices, 0, len(order))
 	for _, name := range order {
 		sd := byName[name]
-		hostname, err := r.nodeHostname(ctx, name)
+		hostname, capacity, err := r.nodeInfo(ctx, name)
 		if err != nil {
 			return nil, err
 		}
 		sd.hostname = hostname
+		sd.nodeCapacity = capacity
 		pool = append(pool, *sd)
 	}
 	return pool, nil
 }
 
-// nodeHostname reads the kubernetes.io/hostname label of the named Node — a Devices object is named
-// after its Node, while a topology assignment names the node by that label, and the two need not
-// agree. A Node that is gone yields no hostname rather than an error: its cards then serve no
-// node-scoped demand, which holds such a demand instead of admitting it onto a node that has left.
-func (r *NodeDevicesAdmissionReconciler) nodeHostname(ctx context.Context, name string) (string, error) {
+// nodeInfo reads the kubernetes.io/hostname label and external accelerator capacity of the named
+// Node — a Devices object is named after its Node, while a topology assignment names the node by
+// that label, and the two need not agree. A Node that is gone yields an empty hostname and nil
+// capacity rather than an error: its cards then serve no node-scoped demand and external groups
+// fail closed with zero capacity.
+func (r *NodeDevicesAdmissionReconciler) nodeInfo(ctx context.Context, name string) (string, core.ResourceList, error) {
 	nd := new(core.Node)
 	if err := r.Client.Get(ctx, ctrlcli.ObjectKey{Name: name}, nd); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", nil
+			return "", nil, nil
 		}
-		return "", err
+		return "", nil, err
 	}
-	return nd.Labels[core.LabelHostname], nil
+	return nd.Labels[core.LabelHostname], deviceplugin.NodeExternalCapacity(nd), nil
 }
 
 // flavorAcceleratorKey reads the accelerator device key a ResourceFlavor pins in its

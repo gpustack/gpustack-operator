@@ -28,9 +28,11 @@ import (
 	kueuetas "sigs.k8s.io/kueue/pkg/util/tas"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
 // devicesWithRemaining builds one Devices ledger whose single group lists a card per value
@@ -3133,4 +3135,198 @@ func TestFitDemand_ExcludesUnhealthyCards(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCardLedger_ServesFamilyExternal(t *testing.T) {
+	logicalCap := workercore.AcceleratorStatus{
+		LogicalSliced: workercore.AcceleratorLogicalSliced{Count: 10},
+	}
+	partCap := workercore.AcceleratorStatus{
+		PhysicalSliced: workercore.AcceleratorPhysicalSliced{
+			Count:    7,
+			Profiles: []workercore.AcceleratorPhysicalSlicedProfile{{Name: "1g.10gb", Count: 7}},
+		},
+	}
+
+	extLogical := cardLedger{external: true, capability: logicalCap}
+	assert.True(t, extLogical.servesFamily(nodefeature.ResourceFamilyExclusive))
+	assert.False(t, extLogical.servesFamily(nodefeature.ResourceFamilyShared))
+	assert.False(t, extLogical.servesFamily(nodefeature.ResourceFamilySliced))
+	assert.False(t, extLogical.servesFamily(nodefeature.ResourceFamilyPartitioned))
+
+	extPartitioned := cardLedger{external: true, capability: partCap}
+	assert.False(t, extPartitioned.servesFamily(nodefeature.ResourceFamilyExclusive))
+	assert.False(t, extPartitioned.servesFamily(nodefeature.ResourceFamilyPartitioned))
+}
+
+func TestNodeDevicesFeasibility_MixedModeExternalGuard(t *testing.T) {
+	whole := int32(nodefeature.ResourceMaxUnits)
+	half := whole / 2
+
+	extDevs := devicesWithRemaining(whole, whole)
+	extDevs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+
+	managedDevs := devicesWithRemaining(whole)
+	managedDevs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
+
+	cases := []struct {
+		name    string
+		devices []workercore.Devices
+		demand  familyDemand
+		want    kueue.CheckState
+	}{
+		{
+			name:    "exclusive demand succeeds on External cards",
+			devices: []workercore.Devices{extDevs},
+			demand:  familyDemand{family: nodefeature.ResourceFamilyExclusive, cards: 2},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name:    "sliced demand cannot consume External cards",
+			devices: []workercore.Devices{extDevs},
+			demand:  familyDemand{family: nodefeature.ResourceFamilySliced, cards: 1, unitsPerCard: half},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name:    "shared demand cannot consume External cards",
+			devices: []workercore.Devices{extDevs},
+			demand: familyDemand{
+				family:      nodefeature.ResourceFamilyShared,
+				cards:       1,
+				sharedNeeds: []sharedNeed{{cards: 1, containers: 1}},
+			},
+			want: kueue.CheckStateRetry,
+		},
+		{
+			name:    "Mixed pool: shared demand of 2 cards cannot borrow External card",
+			devices: []workercore.Devices{extDevs, managedDevs},
+			demand: familyDemand{
+				family:      nodefeature.ResourceFamilyShared,
+				cards:       2,
+				sharedNeeds: []sharedNeed{{cards: 2, containers: 1}},
+			},
+			want: kueue.CheckStateRetry,
+		},
+		{
+			name:    "Mixed pool: exclusive demand spans Managed and External cards",
+			devices: []workercore.Devices{extDevs, managedDevs},
+			demand:  familyDemand{family: nodefeature.ResourceFamilyExclusive, cards: 3},
+			want:    kueue.CheckStateReady,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, _ := feasibilityOfOnePool(c.devices, []familyDemand{c.demand})
+			assert.Equal(t, c.want, got)
+		})
+	}
+}
+
+func TestNodeDevicesAdmission_ExternalNodeCapacityAndForeignPod(t *testing.T) {
+	f := newInflightFixture()
+	whole := int32(nodefeature.ResourceMaxUnits)
+
+	mkExtNode := func(allocGPU, capGPU string) (*workercore.Devices, *core.Node) {
+		devs, nd := f.node("ext", devicesWithRemaining(whole, whole))
+		devs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+		if capGPU != "" {
+			nd.Status.Capacity = core.ResourceList{f.base: resource.MustParse(capGPU)}
+		}
+		if allocGPU != "" {
+			nd.Status.Allocatable = core.ResourceList{f.base: resource.MustParse(allocGPU)}
+		}
+		return devs, nd
+	}
+
+	t.Run("foreign non-Kueue Pod occupancy withholds over-admission with Retry", func(t *testing.T) {
+		devs, nd := mkExtNode("2", "2")
+		foreignPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{Namespace: "foreign", Name: "non-kueue-gpu"},
+			Spec: core.PodSpec{
+				NodeName: nd.Name,
+				Containers: []core.Container{{
+					Name: "worker",
+					Resources: core.ResourceRequirements{
+						Limits: core.ResourceList{f.base: resource.MustParse("1")},
+					},
+				}},
+			},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		wl2 := f.workload("ask-2", "host-ext", 1, core.ResourceList{f.base: resource.MustParse("2")}, kueue.CheckStatePending)
+		wl1 := f.workload("ask-1", "host-ext", 1, core.ResourceList{f.base: resource.MustParse("1")}, kueue.CheckStatePending)
+		cli := f.client(devs, nd, foreignPod, wl2, wl1)
+		r := &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}
+
+		state2, _ := judge(t, r, cli, "ask-2")
+		assert.Equal(t, kueue.CheckStateRetry, state2, "only 1 card free after foreign Pod occupies 1 of 2")
+
+		state1, _ := judge(t, r, cli, "ask-1")
+		assert.Equal(t, kueue.CheckStateReady, state1, "1 remaining free card satisfies ask-1")
+	})
+
+	t.Run("node Allocatable drop to 0 fails closed with Retry even when Capacity still shows 2", func(t *testing.T) {
+		devs, nd := mkExtNode("0", "2")
+		wl1 := f.workload("ask-1", "host-ext", 1, core.ResourceList{f.base: resource.MustParse("1")}, kueue.CheckStatePending)
+		cli := f.client(devs, nd, wl1)
+		r := &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}
+
+		state, _ := judge(t, r, cli, "ask-1")
+		assert.Equal(t, kueue.CheckStateRetry, state)
+	})
+
+	t.Run("partial node Allocatable=1 limits admission to 1 card", func(t *testing.T) {
+		devs, nd := mkExtNode("1", "2")
+		wl2 := f.workload("ask-2", "host-ext", 1, core.ResourceList{f.base: resource.MustParse("2")}, kueue.CheckStatePending)
+		wl1 := f.workload("ask-1", "host-ext", 1, core.ResourceList{f.base: resource.MustParse("1")}, kueue.CheckStatePending)
+		cli := f.client(devs, nd, wl2, wl1)
+		r := &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}
+
+		state2, _ := judge(t, r, cli, "ask-2")
+		assert.Equal(t, kueue.CheckStateRetry, state2)
+
+		state1, _ := judge(t, r, cli, "ask-1")
+		assert.Equal(t, kueue.CheckStateReady, state1)
+	})
+
+	t.Run("undrained GPUStack sliced Pod after Managed to External switch fails Gate 3 closed with Retry", func(t *testing.T) {
+		devs, nd := mkExtNode("2", "2")
+		managedClaim := map[string]deviceplugin.ContainerAllocation{
+			"main": {
+				DeviceIDs: []string{"nvidia-gpu:gpu-0:0000"},
+				Devices: workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{{
+						ID:           devs.Spec.Groups[0].ID,
+						Manufacturer: devs.Spec.Groups[0].Manufacturer,
+						Accelerators: []workercore.AcceleratorAllocation{{
+							ID:        devs.Spec.Groups[0].Accelerators[0].ID,
+							Index:     0,
+							Mode:      workercore.DeviceAllocationModeSliced,
+							Allocated: 400000,
+							Remaining: 1200000,
+						}},
+					}},
+				},
+			},
+		}
+		raw, err := json.Marshal(managedClaim)
+		require.NoError(t, err)
+		undrainedSliced := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace:   "team-a",
+				Name:        "undrained-sliced",
+				Annotations: map[string]string{deviceplugin.AllocatedAcceleratorAnnoKey: string(raw)},
+			},
+			Spec:   core.PodSpec{NodeName: nd.Name},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		wl1 := f.workload("ask-1", "host-ext", 1, core.ResourceList{f.base: resource.MustParse("1")}, kueue.CheckStatePending)
+		cli := f.client(devs, nd, undrainedSliced, wl1)
+		r := &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}
+
+		state, _ := judge(t, r, cli, "ask-1")
+		assert.Equal(t, kueue.CheckStateRetry, state,
+			"Gate 3 must fail closed on an External node holding an undrained GPUStack sliced Pod")
+	})
 }

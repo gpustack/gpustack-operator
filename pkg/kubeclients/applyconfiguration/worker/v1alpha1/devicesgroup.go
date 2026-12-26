@@ -2,6 +2,10 @@
 
 package v1alpha1
 
+import (
+	workerv1alpha1 "gpustack.ai/gpustack/api/worker/v1alpha1"
+)
+
 // DevicesGroupApplyConfiguration represents a declarative configuration of the DevicesGroup type for use
 // with apply.
 //
@@ -31,6 +35,11 @@ type DevicesGroupApplyConfiguration struct {
 	// AcceleratorSlicedDetail is the group's slicing capability, aggregated from its
 	// accelerators' per-accelerator slicing status.
 	AcceleratorSlicedDetail *AcceleratorSlicedDetailApplyConfiguration `json:"acceleratorSlicedDetail,omitempty"`
+	// AllocatorMode identifies whether GPUStack's managed device plugin or an external vendor
+	// device plugin allocates the accelerators in this group. Absent means Managed for
+	// backward compatibility with records written before this field existed.
+	//
+	AllocatorMode *workerv1alpha1.DeviceAllocatorMode `json:"allocatorMode,omitempty"`
 }
 
 // DevicesGroupApplyConfiguration constructs a declarative configuration of the DevicesGroup type for use with
@@ -129,5 +138,13 @@ func (b *DevicesGroupApplyConfiguration) WithAccelerators(values ...*Accelerator
 // If called multiple times, the AcceleratorSlicedDetail field is set to the value of the last call.
 func (b *DevicesGroupApplyConfiguration) WithAcceleratorSlicedDetail(value *AcceleratorSlicedDetailApplyConfiguration) *DevicesGroupApplyConfiguration {
 	b.AcceleratorSlicedDetail = value
+	return b
+}
+
+// WithAllocatorMode sets the AllocatorMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the AllocatorMode field is set to the value of the last call.
+func (b *DevicesGroupApplyConfiguration) WithAllocatorMode(value workerv1alpha1.DeviceAllocatorMode) *DevicesGroupApplyConfiguration {
+	b.AllocatorMode = &value
 	return b
 }

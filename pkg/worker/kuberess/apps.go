@@ -38,6 +38,12 @@ var applicationValuesKeys = map[string]string{
 	"model-transfer":         "modelTransfer",
 }
 
+// optInApplications is the subset of applicationValuesKeys that are disabled by default
+// in image mode and require explicit opt-in via --enable-applications.
+var optInApplications = sets.New(
+	"model-transfer",
+)
+
 // ApplicationNames returns every name --disable-applications accepts, sorted: the
 // wildcard plus one name per installable component.
 func ApplicationNames() []string {
@@ -51,11 +57,25 @@ func ApplicationNames() []string {
 	return names
 }
 
+// EnableApplicationNames returns every name --enable-applications accepts, sorted.
+func EnableApplicationNames() []string {
+	names := optInApplications.UnsortedList()
+	slices.Sort(names)
+
+	return names
+}
+
 // componentSwitches maps each component's chart values key to whether it stays enabled
-// under the given disable set.
-func componentSwitches(disable sets.Set[string]) map[string]bool {
+// under the given disable and enable sets. Opt-in applications stay disabled unless
+// present in enable (and not in disable); all other applications stay enabled unless
+// present in disable.
+func componentSwitches(disable, enable sets.Set[string]) map[string]bool {
 	switches := make(map[string]bool, len(applicationValuesKeys))
 	for name, key := range applicationValuesKeys {
+		if optInApplications.Has(name) {
+			switches[key] = enable.Has(name) && !disable.Has(name)
+			continue
+		}
 		switches[key] = !disable.Has(name)
 	}
 

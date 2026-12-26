@@ -48,7 +48,14 @@ In image mode, the worker generates its values overlay (`worker.enabled=false`,
 settings, so subchart fields such as `kueue.controllerManager.replicas` cannot be customized there.
 
 `--disable-applications` accepts `*`, `kueue`, `node-feature-discovery`, `csi-driver-nfs`,
-`csi-driver-s3`, `device-manager`, `model-manager`, and `model-transfer`.
+`csi-driver-s3`, `device-manager`, `model-manager`, and `model-transfer`. Opt-in applications such as
+`model-transfer` stay disabled by default in image mode; pass `--enable-applications=model-transfer`
+to deploy them. Listing the same application in both flags fails validation unless
+`--disable-applications=*` is used.
+
+Image mode also accepts `--disable-accelerator-allocator` and `--disable-rdma-allocator` to render
+`deviceManager.allocator.accelerator.enabled: false` and `deviceManager.allocator.rdma.enabled: false`
+into the runtime overlay.
 
 Two components sit outside `--disable-applications`:
 
@@ -74,12 +81,19 @@ Use these chart switches to scope what chart mode deploys:
 
 - **`deviceManager.enabled=false`**: omits Device Manager `DaemonSet`s (for control-plane-only
   installs). With `worker.disableApplications: ["*"]`, the worker does not install them at runtime.
+- **`deviceManager.allocator.accelerator.enabled=false`**: disables GPUStack's accelerator device
+  plugins cluster-wide to reuse external vendor plugins (or set
+  `global.manufacturers.<mfr>.allocatorEnabled` per vendor; see
+  [External plugin reuse](../getting-started/vendor-prerequisites.md#external-plugin-reuse)).
+- **`deviceManager.allocator.rdma.enabled=false`**: disables GPUStack's *RDMA* device plugins
+  independently of accelerator allocation.
 - **`modelManager.enabled=false`**: omits the Model Manager `DaemonSet`, `CSIDriver`, and `Node`
   delivery defaults ([Model Store Operations](../modules/model-delivery/operations.md#prerequisites)).
-- **`modelTransfer.enabled=false`**: omits remote-delivery `DaemonSet`s, `Service`s, RBAC, TLS
-  `Secret`s, and source-ledger mounts, and sets
-  `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker
-  ([Remote Weight Delivery](../modules/model-delivery/remote.md#configuration)).
+- **`modelTransfer.enabled=false`**: default opt-in gate; omits remote-delivery `DaemonSet`s,
+  `Service`s, RBAC, TLS `Secret`s, and source-ledger mounts, and sets
+  `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker. Set
+  `modelTransfer.enabled=true` with `modelTransfer.policy` (`Prefer`, `Require`, or `""` for
+  admin-owned; see [Remote Weight Delivery](../modules/model-delivery/remote.md#configuration)).
 - **`worker.enabled=false`**: deploys only node and subchart components (used by image mode's runtime
   overlay).
 
@@ -88,14 +102,20 @@ Use these chart switches to scope what chart mode deploys:
 Runtime `Setting` objects (`gpustack.ai/v1`, short name `set`, backed by `Secret/gpustack-settings` in
 `gpustack-system`) can be patched live with
 `kubectl -n gpustack-system patch setting <name> --type merge -p '{"spec":{"value":"..."}}'`. On every
-worker start, restart, or upgrade, the worker reconciles each `Setting` in four ordered rules:
+worker start, restart, or upgrade, the worker reconciles each `Setting` in five ordered rules:
 
 | Rule | Precedence | Behavior |
 |---|---|---|
 | 1. `Backfill` | Missing key only | Seeds an absent `Setting` from `GPUSTACK_<UPPER_SNAKE_NAME>` if set, else the built-in default. |
-| 2. `env-declared` | Wins on every start | Any non-blank `GPUSTACK_*` variable on the worker `Deployment` (from `global.imageRegistry`, `global.imagePullPolicy`, `modelManager.enabled`, `modelTransfer.enabled`, or `worker.env`) overwrites the stored `Setting`. |
-| 3. `default-tracked` | Wins if unclaimed by env | If `settings-default-tracking` lists the `Setting` (built-in image `Setting`s are tracked by default), the built-in default overwrites the stored value on start. |
-| 4. Administrator-owned | Preserved | Every other `Setting` keeps its stored value across restarts and upgrades. |
+| 2. `env-declared` | Wins on every start | Any non-blank `GPUSTACK_*` variable on the worker `Deployment` (from `global.imageRegistry`, `global.imagePullPolicy`, `modelManager.enabled`, `modelTransfer.enabled`, `modelTransfer.policy`, or `worker.env`) overwrites the stored `Setting`. |
+| 3. `default-forced` | Wins if unclaimed by env | Image-mode opt-in application switches assert their built-in default on every start (`model-artifact-remote-delivery-policy` is `Disabled` by default, or `Prefer` with `--enable-applications=model-transfer`) unless the setting's `GPUSTACK_*` env variable is declared. |
+| 4. `default-tracked` | Wins if unclaimed above | If `settings-default-tracking` lists the `Setting` (built-in image `Setting`s are tracked by default), the built-in default overwrites the stored value on start. |
+| 5. Administrator-owned | Preserved | Every other `Setting` keeps its stored value across restarts and upgrades. |
+
+In image mode, the worker uses `default-forced` for `model-artifact-remote-delivery-policy` on every
+start. To pin another value such as `Require` across restarts, set
+`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` explicitly in the worker environment so rule 2
+(`env-declared`) takes precedence.
 
 ### Reverted setting after restart
 
@@ -103,7 +123,7 @@ If a patched `Setting` reverts after a worker restart or upgrade, inspect which 
 it:
 
 ```bash
-# 1. Read worker startup override logs (prints rule="env-declared" or rule="default-tracked" and envName):
+# 1. Read worker startup override logs (prints rule="env-declared", rule="default-forced", or rule="default-tracked"):
 kubectl -n gpustack-system logs deploy/gpustack-operator-worker | grep 'setting overridden on start'
 
 # 2. Inspect non-blank GPUSTACK_* variables on the worker Deployment:
@@ -115,6 +135,9 @@ kubectl -n gpustack-system get setting settings-default-tracking -o yaml
 
 - **`rule="env-declared"`**: update or clear the owning Helm value (an empty string `""` releases env
   ownership) or `worker.env` entry, then run `helm upgrade`.
+- **`rule="default-forced"`**: pass or omit `--enable-applications=model-transfer` in image mode, or
+  set `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` explicitly in the worker environment to pin a
+  custom value such as `Require` under `env-declared`.
 - **`rule="default-tracked"`**: remove that `Setting` name from `settings-default-tracking` with
   `kubectl -n gpustack-system patch setting settings-default-tracking --type merge -p '{"spec":{"value":"<remaining-comma-separated-names>"}}'`,
   then re-apply your `Setting` value.

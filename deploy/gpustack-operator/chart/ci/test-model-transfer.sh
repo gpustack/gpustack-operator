@@ -86,31 +86,58 @@ function assert_vendor_documents() {
 
 enabled=(--set modelTransfer.images.amd=null --set modelTransfer.enabled=true --set "modelTransfer.source.maxMemoryBytes=${budget_bytes}" --set "modelTransfer.images.nvidia=${image_nvidia}" --set "modelTransfer.images.ascend=${image_ascend}")
 
-# Enabled by default with the built-in Prefer policy (no worker policy env var
-# rendered while enabled so the Setting stays editable at runtime); setting
-# modelTransfer.enabled=false turns the whole source runtime and model-manager
-# handoff off and declares GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled
-# on the worker.
-disabled="$(render --set modelTransfer.enabled=false)"
+# Opt-in by default (`modelTransfer.enabled: false`): default render omits all
+# model-transfer resources, omits --model-transfer-state-root / /var/lib/gpustack/model-transfer
+# from model-manager, omits requiresRepublish/tokenRequests from CSIDriver, and
+# declares GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled on the worker.
+disabled="$(render)"
 if grep -q 'model-transfer' <<<"${disabled}"; then
-  echo 'disabled: model-transfer resources rendered' >&2
+  echo 'default: model-transfer resources rendered when disabled by default' >&2
   exit 1
 fi
-worker_module_disabled="$(render --set modelTransfer.enabled=false --show-only templates/worker/deployment.yaml)"
-if ! grep -Fq 'name: GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY' <<<"${worker_module_disabled}" \
-  || ! grep -Fq 'value: "Disabled"' <<<"${worker_module_disabled}"; then
-  echo 'enabled=false: must render GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled on the worker' >&2
+csi_default="$(render --show-only templates/model-manager/csidriver.yaml)"
+if grep -qE 'requiresRepublish|tokenRequests|gpustack-model-transfer' <<<"${csi_default}"; then
+  echo 'default: CSIDriver must omit requiresRepublish and tokenRequests when modelTransfer.enabled=false' >&2
   exit 1
 fi
-
 worker_default="$(render --show-only templates/worker/deployment.yaml)"
-if grep -q 'GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY' <<<"${worker_default}"; then
-  echo 'defaults: enabled module must not render GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY on the worker' >&2
+if ! grep -Fq 'name: GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY' <<<"${worker_default}" \
+  || ! grep -Fq 'value: "Disabled"' <<<"${worker_default}"; then
+  echo 'default: must render GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled on the worker' >&2
+  exit 1
+fi
+worker_disabled_with_policy="$(render --set modelTransfer.enabled=false --set modelTransfer.policy=Require --show-only templates/worker/deployment.yaml)"
+if ! grep -Fq 'name: GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY' <<<"${worker_disabled_with_policy}" \
+  || ! grep -Fq 'value: "Disabled"' <<<"${worker_disabled_with_policy}"; then
+  echo 'enabled=false: must render GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled even when policy=Require' >&2
   exit 1
 fi
 
-# The published defaults render all three source fleets out of the box.
-default_fleets="$(render --show-only templates/model-transfer/daemonset.yaml)"
+# modelTransfer.policy matrix when modelTransfer.enabled=true:
+# default -> Prefer, Require -> Require, "" -> omitted (admin-owned Setting).
+worker_enabled_default_policy="$(render --set modelTransfer.enabled=true --show-only templates/worker/deployment.yaml)"
+if ! grep -Fq 'name: GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY' <<<"${worker_enabled_default_policy}" \
+  || ! grep -Fq 'value: "Prefer"' <<<"${worker_enabled_default_policy}"; then
+  echo 'enabled=true default policy: must render GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Prefer on the worker' >&2
+  exit 1
+fi
+worker_enabled_require_policy="$(render --set modelTransfer.enabled=true --set modelTransfer.policy=Require --show-only templates/worker/deployment.yaml)"
+if ! grep -Fq 'name: GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY' <<<"${worker_enabled_require_policy}" \
+  || ! grep -Fq 'value: "Require"' <<<"${worker_enabled_require_policy}"; then
+  echo 'enabled=true policy=Require: must render GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Require on the worker' >&2
+  exit 1
+fi
+worker_enabled_empty_policy="$(render --set modelTransfer.enabled=true --set modelTransfer.policy= --show-only templates/worker/deployment.yaml)"
+if grep -q 'GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY' <<<"${worker_enabled_empty_policy}"; then
+  echo 'enabled=true policy="": must omit GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY on the worker' >&2
+  exit 1
+fi
+expect_failure invalid-policy-enum \
+  'value must be one of' \
+  --set modelTransfer.enabled=true --set modelTransfer.policy=Disabled
+
+# When enabled with defaults, all three source fleets render.
+default_fleets="$(render --set modelTransfer.enabled=true --show-only templates/model-transfer/daemonset.yaml)"
 if [[ "$(grep -c '^kind: DaemonSet$' <<<"${default_fleets}")" -ne 3 ]]; then
   echo 'defaults: expected AMD, Ascend and NVIDIA source DaemonSets' >&2
   exit 1
@@ -150,12 +177,31 @@ if [[ "$(grep -c '^kind: DaemonSet$' <<<"${daemonsets}")" -ne 2 ]]; then
   echo "enabled: expected 2 source DaemonSets" >&2
   exit 1
 fi
-if [[ "$(grep -c '^        - name: stage-libs$' <<<"${daemonsets}")" -ne 2 ]] \
-  || [[ "$(grep -c '^            - /etc/gpustack/lib/model-transfer$' <<<"${daemonsets}")" -ne 2 ]] \
-  || [[ "$(grep -c '^            path: /var/lib/gpustack/operator/lib/model-transfer$' <<<"${daemonsets}")" -ne 2 ]]; then
-  echo 'enabled: each source DaemonSet must stage the model-transfer wheel onto the host' >&2
+# When deviceManager.enabled=true (default), device-manager's stage-libs is the sole host
+# writer under .copy-dir.lock, so model-transfer omits stage-libs and gpustack-lib-dir.
+if grep -q 'stage-libs' <<<"${daemonsets}" \
+  || grep -q 'gpustack-lib-dir' <<<"${daemonsets}"; then
+  echo 'enabled with deviceManager: model-transfer must omit stage-libs and gpustack-lib-dir' >&2
   exit 1
 fi
+# When deviceManager.enabled=false, model-transfer falls back to staging the wheel from
+# $brokerImage (operator image), never the vendor source image.
+fallback_daemonsets="$(render "${enabled[@]}" --set deviceManager.enabled=false --show-only templates/model-transfer/daemonset.yaml)"
+if [[ "$(grep -c '^        - name: stage-libs$' <<<"${fallback_daemonsets}")" -ne 2 ]] \
+  || [[ "$(grep -c '^            - /etc/gpustack/lib/model-transfer$' <<<"${fallback_daemonsets}")" -ne 2 ]] \
+  || [[ "$(grep -c '^            path: /var/lib/gpustack/operator/lib/model-transfer$' <<<"${fallback_daemonsets}")" -ne 2 ]]; then
+  echo 'fallback stage-libs: when deviceManager.enabled=false, each source DaemonSet must stage the model-transfer wheel' >&2
+  exit 1
+fi
+for fallback_vendor in nvidia ascend; do
+  fallback_doc="$(awk -v name="gpustack-operator-model-transfer-${fallback_vendor}" '$0 ~ ("^  name: " name "$"){on=1} /^---$/{on=0} on' <<<"${fallback_daemonsets}")"
+  fallback_init="$(sed -n '/^      initContainers:/,/^      containers:/p' <<<"${fallback_doc}")"
+  if ! grep -q 'image: "gpustack/gpustack-operator:' <<<"${fallback_init}" \
+    || grep -Fq 'registry.example/model-transfer' <<<"${fallback_init}"; then
+    echo "fallback stage-libs (${fallback_vendor}): must use operator broker image, not vendor source image" >&2
+    exit 1
+  fi
+done
 if [[ "$(grep -c '^        - name: broker$' <<<"${daemonsets}")" -ne 2 ]] \
   || [[ "$(grep -c '^        - name: worker$' <<<"${daemonsets}")" -ne 2 ]]; then
   echo 'enabled: each source DaemonSet must carry exactly a broker and a worker container' >&2
@@ -390,25 +436,37 @@ if ! grep -Eq '^          image: "reg\.local/mirror/gpustack-operator:' <<<"${ov
   echo 'overrides: the broker image must follow the global image settings' >&2
   exit 1
 fi
-if [[ "$(grep -cF 'image: "reg.local/mirror/model-transfer:v1-cuda12"' <<<"${overridden}")" -ne 2 ]] \
-  || [[ "$(grep -cF 'image: "reg.local/mirror/model-transfer:v1-cann9"' <<<"${overridden}")" -ne 2 ]]; then
-  echo 'overrides: vendor image references must follow the global registry and namespace settings on stage-libs and worker' >&2
+if [[ "$(grep -cF 'image: "reg.local/mirror/model-transfer:v1-cuda12"' <<<"${overridden}")" -ne 1 ]] \
+  || [[ "$(grep -cF 'image: "reg.local/mirror/model-transfer:v1-cann9"' <<<"${overridden}")" -ne 1 ]]; then
+  echo 'overrides: vendor image references must follow the global registry and namespace settings on worker' >&2
   exit 1
 fi
-if [[ "$(grep -c '^          imagePullPolicy: Always$' <<<"${overridden}")" -ne 6 ]]; then
-  echo 'overrides: the global pull policy reaches every initContainer and container' >&2
+if [[ "$(grep -c '^          imagePullPolicy: Always$' <<<"${overridden}")" -ne 4 ]]; then
+  echo 'overrides: the global pull policy reaches every broker and worker container' >&2
+  exit 1
+fi
+
+overridden_fallback="$(render --namespace ops-ns --set namespaceOverride=real-ops \
+  "${enabled[@]}" \
+  --set deviceManager.enabled=false \
+  --set global.imageRegistry=reg.local --set global.imageNamespace=mirror --set global.imagePullPolicy=Always \
+  --show-only templates/model-transfer/daemonset.yaml)"
+if [[ "$(grep -cE '^          image: "reg\.local/mirror/gpustack-operator:' <<<"${overridden_fallback}")" -ne 4 ]] \
+  || [[ "$(grep -c '^          imagePullPolicy: Always$' <<<"${overridden_fallback}")" -ne 6 ]]; then
+  echo 'overrides (fallback stage-libs): broker image and pull policy must reach stage-libs, broker, and worker' >&2
   exit 1
 fi
 
 digest_ref="registry.example:5000/custom/model-transfer@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 overridden_digest="$(render \
+  --set modelTransfer.enabled=true \
   --set modelTransfer.images.amd=null \
   --set modelTransfer.images.ascend=null \
   --set "modelTransfer.images.nvidia=${digest_ref}" \
   --set global.imageRegistry=reg.local:5000 \
   --set global.imageNamespace=mirror \
   --show-only templates/model-transfer/daemonset.yaml)"
-if [[ "$(grep -cF 'image: "reg.local:5000/mirror/model-transfer@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"' <<<"${overridden_digest}")" -ne 2 ]]; then
+if [[ "$(grep -cF 'image: "reg.local:5000/mirror/model-transfer@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"' <<<"${overridden_digest}")" -ne 1 ]]; then
   echo 'overrides: digest-pinned vendor image with registry port must rewrite registry and namespace while keeping digest' >&2
   exit 1
 fi
@@ -553,6 +611,12 @@ if ! grep -q -- '--model-transfer-state-root=/var/lib/gpustack/model-transfer' <
   echo 'handoff: the model-manager must read the ledger parent read-only' >&2
   exit 1
 fi
+csi_on="$(render "${enabled[@]}" --show-only templates/model-manager/csidriver.yaml)"
+if ! grep -q 'requiresRepublish: true' <<<"${csi_on}" \
+  || ! grep -q 'audience: gpustack-model-transfer' <<<"${csi_on}"; then
+  echo 'handoff: CSIDriver must enable requiresRepublish and tokenRequests when modelTransfer.enabled=true' >&2
+  exit 1
+fi
 manager_off="$(render --set modelTransfer.enabled=false --show-only templates/model-manager/daemonset.yaml)"
 if grep -q 'model-transfer' <<<"${manager_off}"; then
   echo 'handoff: with the feature off, the model-manager renders untouched' >&2
@@ -583,7 +647,7 @@ if grep -qE 'hostNetwork|host-root-dir|/host|ascend-hixlep|/etc/hixlep|ASCEND_GL
   exit 1
 fi
 
-host_roce_on="$(render --set modelTransfer.ascend.hostRoCE.enabled=true --show-only templates/model-transfer/daemonset.yaml)"
+host_roce_on="$(render --set modelTransfer.enabled=true --set modelTransfer.ascend.hostRoCE.enabled=true --show-only templates/model-transfer/daemonset.yaml)"
 roce_amd_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-amd$/{on=1} on' <<<"${host_roce_on}")"
 roce_ascend_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${host_roce_on}")"
 roce_nvidia_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-nvidia$/{on=1} on' <<<"${host_roce_on}")"
@@ -621,14 +685,9 @@ if grep -qE 'ascend-hixlep|/etc/hixlep' <<<"${roce_ascend_doc}"; then
   exit 1
 fi
 
-roce_ascend_init="$(sed -n '/^      initContainers:/,/^      containers:/p' <<<"${roce_ascend_doc}")"
 roce_ascend_broker="$(sed -n '/^        - name: broker$/,/^        - name: worker$/p' <<<"${roce_ascend_doc}")"
 roce_ascend_worker="$(sed -n '/^        - name: worker$/,/^      volumes:/p' <<<"${roce_ascend_doc}")"
 roce_ascend_volumes="$(sed -n '/^      volumes:/,$p' <<<"${roce_ascend_doc}")"
-if grep -qE 'host-root-dir|/host' <<<"${roce_ascend_init}"; then
-  echo 'hostRoCE enabled: stage-libs initContainer must not receive /host mount' >&2
-  exit 1
-fi
 if grep -qE 'host-root-dir|/host|ascend-hixlep|/etc/hixlep|ASCEND_GLOBAL_RESOURCE_CONFIG' <<<"${roce_ascend_broker}"; then
   echo 'hostRoCE enabled: broker must not receive /host mount or default ASCEND_GLOBAL_RESOURCE_CONFIG' >&2
   exit 1
@@ -685,7 +744,7 @@ if [[ "$(grep -c '^            - name: ASCEND_GLOBAL_RESOURCE_CONFIG$' <<<"${roc
 fi
 
 # Disabling hostRootMount omits /host on ascend worker while keeping CANN 9.3 auto-generation env and updates config-hash.
-host_roce_no_host_root="$(render --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.hostRootMount.enabled=false --show-only templates/model-transfer/daemonset.yaml)"
+host_roce_no_host_root="$(render --set modelTransfer.enabled=true --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.hostRootMount.enabled=false --show-only templates/model-transfer/daemonset.yaml)"
 no_host_root_amd_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-amd$/{on=1} on' <<<"${host_roce_no_host_root}")"
 no_host_root_ascend_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${host_roce_no_host_root}")"
 no_host_root_nvidia_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-nvidia$/{on=1} on' <<<"${host_roce_no_host_root}")"
@@ -713,7 +772,7 @@ if [[ "$(extract_config_hash "${no_host_root_amd_doc}")" != "${default_amd_hash}
 fi
 
 # A null/omitted hostRootMount.enabled under --skip-schema-validation must still default to true.
-null_host_root="$(render --skip-schema-validation --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.hostRootMount.enabled=null --show-only templates/model-transfer/daemonset.yaml)"
+null_host_root="$(render --skip-schema-validation --set modelTransfer.enabled=true --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.hostRootMount.enabled=null --show-only templates/model-transfer/daemonset.yaml)"
 null_host_root_ascend_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${null_host_root}")"
 if [[ "$(extract_config_hash "${null_host_root_ascend_doc}")" != "${roce_ascend_hash}" ]]; then
   echo 'hostRoCE hostRootMount=null: must default to true and match default hostRoCE config-hash' >&2
@@ -723,6 +782,7 @@ fi
 # User override of ASCEND_GLOBAL_RESOURCE_CONFIG must suppress the default and never duplicate.
 host_roce_override="$(render --values - --show-only templates/model-transfer/daemonset.yaml <<'EOF'
 modelTransfer:
+  enabled: true
   ascend:
     hostRoCE:
       enabled: true
@@ -748,6 +808,7 @@ fi
 # GPUSTACK_MODEL_TRANSFER_WORKER_ADDRESS (in Host RoCE mode) and config-hash stays on effective env.
 host_roce_worker_addr_shadow="$(render --values - --show-only templates/model-transfer/daemonset.yaml <<'EOF'
 modelTransfer:
+  enabled: true
   ascend:
     hostRoCE:
       enabled: true
@@ -775,27 +836,27 @@ fi
 
 # Changing broker session policy (source.maxSessions) or container resource requirements must move
 # config-hash so OnDelete rolls the Pod.
-low_sessions="$(render --set modelTransfer.source.maxSessions=3 --show-only templates/model-transfer/daemonset.yaml)"
+low_sessions="$(render --set modelTransfer.enabled=true --set modelTransfer.source.maxSessions=3 --show-only templates/model-transfer/daemonset.yaml)"
 low_sessions_ascend="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${low_sessions}")"
 if [[ "$(extract_config_hash "${low_sessions_ascend}")" == "${default_ascend_hash}" ]]; then
   echo 'config-hash: changing modelTransfer.source.maxSessions must change config-hash' >&2
   exit 1
 fi
-worker_res_2g="$(render --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.workerResources.limits.memory=2Gi --show-only templates/model-transfer/daemonset.yaml)"
-worker_res_4g="$(render --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.workerResources.limits.memory=4Gi --show-only templates/model-transfer/daemonset.yaml)"
+worker_res_2g="$(render --set modelTransfer.enabled=true --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.workerResources.limits.memory=2Gi --show-only templates/model-transfer/daemonset.yaml)"
+worker_res_4g="$(render --set modelTransfer.enabled=true --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.workerResources.limits.memory=4Gi --show-only templates/model-transfer/daemonset.yaml)"
 worker_res_2g_ascend="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${worker_res_2g}")"
 worker_res_4g_ascend="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${worker_res_4g}")"
 if [[ "$(extract_config_hash "${worker_res_2g_ascend}")" == "$(extract_config_hash "${worker_res_4g_ascend}")" ]]; then
   echo 'config-hash: changing modelTransfer.workerResources must change config-hash' >&2
   exit 1
 fi
-alt_cache_root="$(render --set modelManager.rootPath=/var/lib/gpustack/models-alt --show-only templates/model-transfer/daemonset.yaml)"
+alt_cache_root="$(render --set modelTransfer.enabled=true --set modelManager.rootPath=/var/lib/gpustack/models-alt --show-only templates/model-transfer/daemonset.yaml)"
 alt_cache_ascend="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${alt_cache_root}")"
 if [[ "$(extract_config_hash "${alt_cache_ascend}")" == "${default_ascend_hash}" ]]; then
   echo 'config-hash: changing modelManager.rootPath must change config-hash' >&2
   exit 1
 fi
-alt_runtime="$(render --set global.manufacturers.nvidia.runtimeName=nvidia-alt --show-only templates/model-transfer/daemonset.yaml)"
+alt_runtime="$(render --set modelTransfer.enabled=true --set global.manufacturers.nvidia.runtimeName=nvidia-alt --show-only templates/model-transfer/daemonset.yaml)"
 alt_runtime_nvidia="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-nvidia$/{on=1} on' <<<"${alt_runtime}")"
 if [[ "$(extract_config_hash "${alt_runtime_nvidia}")" == "${default_nvidia_hash}" ]]; then
   echo 'config-hash: changing manufacturer runtimeName must change config-hash' >&2
@@ -809,5 +870,83 @@ expect_failure invalid-host-roce-type \
 expect_failure invalid-host-root-mount-type \
   'got string, want boolean' \
   --set-string modelTransfer.hostRootMount.enabled=yes
+
+# Device Manager allocator controls, mixed per-manufacturer overrides, mock stage-libs,
+# and multi-vendor manufacturer.env propagation.
+dm_default="$(render --show-only templates/device-manager/daemonset.yaml)"
+if grep -qE -- '--no-accelerator-allocator|--no-rdma-allocator' <<<"${dm_default}"; then
+  echo 'device-manager default: must not emit --no-accelerator-allocator or --no-rdma-allocator' >&2
+  exit 1
+fi
+dm_nvidia_default="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-nvidia$/{on=1} on' <<<"${dm_default}")"
+if ! grep -q '^            - name: GPUSTACK_ASCEND_ACCELERATABLE_RESOURCE_NAME$' <<<"${dm_nvidia_default}"; then
+  echo 'device-manager multi-vendor env: every DaemonSet must carry all enabled manufacturers env' >&2
+  exit 1
+fi
+
+dm_acc_off="$(render --set deviceManager.allocator.accelerator.enabled=false --show-only templates/device-manager/daemonset.yaml)"
+dm_count="$(grep -c '^kind: DaemonSet$' <<<"${dm_acc_off}")"
+if [[ "$(grep -c '^            - --no-accelerator-allocator$' <<<"${dm_acc_off}")" -ne "${dm_count}" ]] \
+  || grep -q -- '--no-rdma-allocator' <<<"${dm_acc_off}"; then
+  echo 'device-manager accelerator=false: every DaemonSet must emit --no-accelerator-allocator without --no-rdma-allocator' >&2
+  exit 1
+fi
+if [[ "$(grep -c '^        - name: stage-libs$' <<<"${dm_acc_off}")" -ne "${dm_count}" ]] \
+  || [[ "$(grep -c '^            - name: kubelet-pod-resources-dir$' <<<"${dm_acc_off}")" -ne "${dm_count}" ]]; then
+  echo 'device-manager accelerator=false: stage-libs and pod-resources mount must stay active' >&2
+  exit 1
+fi
+
+dm_rdma_off="$(render --set deviceManager.allocator.rdma.enabled=false --show-only templates/device-manager/daemonset.yaml)"
+if [[ "$(grep -c '^            - --no-rdma-allocator$' <<<"${dm_rdma_off}")" -ne "${dm_count}" ]] \
+  || grep -q -- '--no-accelerator-allocator' <<<"${dm_rdma_off}"; then
+  echo 'device-manager rdma=false: every DaemonSet must emit --no-rdma-allocator without --no-accelerator-allocator' >&2
+  exit 1
+fi
+
+dm_mixed="$(render \
+  --set deviceManager.allocator.accelerator.enabled=true \
+  --set global.manufacturers.nvidia.allocatorEnabled=false \
+  --set global.manufacturers.hygon.allocatorEnabled=true \
+  --set global.manufacturers.amd.allocatorEnabled=null \
+  --show-only templates/device-manager/daemonset.yaml)"
+dm_mixed_nvidia="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-nvidia$/{on=1} on' <<<"${dm_mixed}")"
+dm_mixed_hygon="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-hygon$/{on=1} on' <<<"${dm_mixed}")"
+dm_mixed_amd="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-amd$/{on=1} on' <<<"${dm_mixed}")"
+if ! grep -q '^            - --manufacturer=nvidia$' <<<"${dm_mixed_nvidia}" \
+  || ! grep -q '^            - --manufacturer=hygon$' <<<"${dm_mixed_hygon}" \
+  || ! grep -q '^            - --manufacturer=amd$' <<<"${dm_mixed_amd}" \
+  || ! grep -q '^            - --no-accelerator-allocator$' <<<"${dm_mixed_nvidia}" \
+  || grep -q -- '--no-accelerator-allocator' <<<"${dm_mixed_hygon}" \
+  || grep -q -- '--no-accelerator-allocator' <<<"${dm_mixed_amd}"; then
+  echo 'device-manager mixed matrix: per-manufacturer allocatorEnabled override mismatch' >&2
+  exit 1
+fi
+
+if render --set-string global.manufacturers.nvidia.allocatorEnabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string allocatorEnabled must fail render' >&2
+  exit 1
+fi
+if render --set-string deviceManager.allocator.accelerator.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string allocator.accelerator.enabled must fail render' >&2
+  exit 1
+fi
+if render --set-string deviceManager.allocator.rdma.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string allocator.rdma.enabled must fail render' >&2
+  exit 1
+fi
+
+dm_mock="$(render --set deviceManager.mock.enabled=true --set deviceManager.mock.configMapName=mock-devices \
+  --set deviceManager.allocator.accelerator.enabled=false \
+  --set deviceManager.allocator.rdma.enabled=false \
+  --show-only templates/device-manager/daemonset.yaml)"
+if ! grep -q '^        - name: stage-libs$' <<<"${dm_mock}" \
+  || ! grep -q '^            - /etc/gpustack/lib$' <<<"${dm_mock}" \
+  || ! grep -q '^            path: /var/lib/gpustack/operator/lib$' <<<"${dm_mock}" \
+  || ! grep -q '^            - --no-accelerator-allocator$' <<<"${dm_mock}" \
+  || ! grep -q '^            - --no-rdma-allocator$' <<<"${dm_mock}"; then
+  echo 'device-manager mock: must carry stage-libs and honor cluster-wide allocator flags' >&2
+  exit 1
+fi
 
 echo 'model-transfer: all static renders pass'

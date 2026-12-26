@@ -31,7 +31,7 @@ func operatorChartValuesContext(overrides map[string]any) map[string]any {
 		"ImageRepository":        "",
 		"ImageTag":               "",
 		"ManufacturerIdentities": manufacturerIdentities,
-		"ComponentSwitches":      componentSwitches(sets.New[string]()),
+		"ComponentSwitches":      componentSwitches(sets.New[string](), sets.New[string]()),
 		"Namespace":              SystemNamespaceName,
 		"Release":                gpustackOperatorReleaseName,
 	}
@@ -169,51 +169,154 @@ func Test_getGPUStackOperatorChartTemplateValues(t *testing.T) {
 
 // Test_gpustackOperatorChartTemplateSwitchesEveryApplication guards the overlay against the
 // name table drifting away from it: every application name --disable-applications accepts
-// must render a switch that follows the disable set.
+// must render a switch that follows the disable and enable sets.
 func Test_gpustackOperatorChartTemplateSwitchesEveryApplication(t *testing.T) {
 	for name, key := range applicationValuesKeys {
 		t.Run(name, func(t *testing.T) {
-			enabled := renderOperatorChartValues(t, operatorChartValuesContext(nil))
-			disabled := renderOperatorChartValues(t, operatorChartValuesContext(map[string]any{
-				"ComponentSwitches": componentSwitches(sets.New(name)),
+			defaultValues := renderOperatorChartValues(t, operatorChartValuesContext(nil))
+			enabledValues := renderOperatorChartValues(t, operatorChartValuesContext(map[string]any{
+				"ComponentSwitches": componentSwitches(sets.New[string](), sets.New(name)),
+			}))
+			disabledValues := renderOperatorChartValues(t, operatorChartValuesContext(map[string]any{
+				"ComponentSwitches": componentSwitches(sets.New(name), sets.New[string]()),
 			}))
 
+			wantDefault := !optInApplications.Has(name)
 			for _, tc := range []struct {
+				label  string
 				values map[string]any
 				want   bool
-			}{{enabled, true}, {disabled, false}} {
+			}{
+				{label: "default", values: defaultValues, want: wantDefault},
+				{label: "enabled", values: enabledValues, want: true},
+				{label: "disabled", values: disabledValues, want: false},
+			} {
 				block, ok := tc.values[key].(map[string]any)
-				assert.True(t, ok, "the overlay renders a %q block", key)
-				assert.Equal(t, tc.want, block["enabled"], "%q switch", key)
+				assert.True(t, ok, "the overlay renders a %q block (%s)", key, tc.label)
+				assert.Equal(t, tc.want, block["enabled"], "%q switch (%s)", key, tc.label)
+			}
+		})
+	}
+}
+
+func Test_gpustackOperatorChartTemplateAllocatorSwitches(t *testing.T) {
+	testCases := []struct {
+		name               string
+		disableAccelerator bool
+		disableRDMA        bool
+		wantAllocatorBlock bool
+		wantAccelerator    *bool
+		wantRDMA           *bool
+	}{
+		{
+			name:               "default omits allocator block",
+			wantAllocatorBlock: false,
+		},
+		{
+			name:               "disable accelerator allocator only",
+			disableAccelerator: true,
+			wantAllocatorBlock: true,
+			wantAccelerator:    new(false),
+		},
+		{
+			name:               "disable RDMA allocator only",
+			disableRDMA:        true,
+			wantAllocatorBlock: true,
+			wantRDMA:           new(false),
+		},
+		{
+			name:               "disable both allocators",
+			disableAccelerator: true,
+			disableRDMA:        true,
+			wantAllocatorBlock: true,
+			wantAccelerator:    new(false),
+			wantRDMA:           new(false),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			values := renderOperatorChartValues(t, operatorChartValuesContext(map[string]any{
+				"DisableAcceleratorAllocator": tc.disableAccelerator,
+				"DisableRDMAAllocator":        tc.disableRDMA,
+			}))
+
+			dm, ok := values["deviceManager"].(map[string]any)
+			require.True(t, ok, "deviceManager block rendered")
+			assert.Equal(t, true, dm["enabled"])
+
+			if !tc.wantAllocatorBlock {
+				assert.NotContains(t, dm, "allocator")
+				return
+			}
+
+			alloc, ok := dm["allocator"].(map[string]any)
+			require.True(t, ok, "deviceManager.allocator block rendered")
+			if tc.wantAccelerator != nil {
+				acc, ok := alloc["accelerator"].(map[string]any)
+				require.True(t, ok, "deviceManager.allocator.accelerator block rendered")
+				assert.Equal(t, *tc.wantAccelerator, acc["enabled"])
+			} else {
+				assert.NotContains(t, alloc, "accelerator")
+			}
+			if tc.wantRDMA != nil {
+				rdma, ok := alloc["rdma"].(map[string]any)
+				require.True(t, ok, "deviceManager.allocator.rdma block rendered")
+				assert.Equal(t, *tc.wantRDMA, rdma["enabled"])
+			} else {
+				assert.NotContains(t, alloc, "rdma")
 			}
 		})
 	}
 }
 
 func Test_componentSwitches(t *testing.T) {
-	allEnabled := map[string]bool{
+	defaultSwitches := map[string]bool{
 		"kueue":                  true,
 		"node-feature-discovery": true,
 		"csi-driver-nfs":         true,
 		"csi-driver-s3":          true,
 		"deviceManager":          true,
 		"modelManager":           true,
-		"modelTransfer":          true,
+		"modelTransfer":          false,
 	}
 
 	testCases := []struct {
 		name    string
 		disable sets.Set[string]
+		enable  sets.Set[string]
 		want    map[string]bool
 	}{
 		{
-			name:    "nothing disabled",
+			name:    "default disables opt-in model-transfer",
 			disable: sets.New[string](),
-			want:    allEnabled,
+			enable:  sets.New[string](),
+			want:    defaultSwitches,
+		},
+		{
+			name:    "opt-in model-transfer enabled explicitly",
+			disable: sets.New[string](),
+			enable:  sets.New("model-transfer"),
+			want: map[string]bool{
+				"kueue":                  true,
+				"node-feature-discovery": true,
+				"csi-driver-nfs":         true,
+				"csi-driver-s3":          true,
+				"deviceManager":          true,
+				"modelManager":           true,
+				"modelTransfer":          true,
+			},
+		},
+		{
+			name:    "disable wins over enable for opt-in application",
+			disable: sets.New("model-transfer"),
+			enable:  sets.New("model-transfer"),
+			want:    defaultSwitches,
 		},
 		{
 			name:    "both CSI drivers disabled",
 			disable: sets.New("csi-driver-nfs", "csi-driver-s3"),
+			enable:  sets.New[string](),
 			want: map[string]bool{
 				"kueue":                  true,
 				"node-feature-discovery": true,
@@ -221,7 +324,7 @@ func Test_componentSwitches(t *testing.T) {
 				"csi-driver-s3":          false,
 				"deviceManager":          true,
 				"modelManager":           true,
-				"modelTransfer":          true,
+				"modelTransfer":          false,
 			},
 		},
 		{
@@ -229,13 +332,14 @@ func Test_componentSwitches(t *testing.T) {
 			// never runs and never renders these switches.
 			name:    "the wildcard is not a component and switches nothing off",
 			disable: sets.New(applicationWildcard),
-			want:    allEnabled,
+			enable:  sets.New[string](),
+			want:    defaultSwitches,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, componentSwitches(tc.disable))
+			assert.Equal(t, tc.want, componentSwitches(tc.disable, tc.enable))
 		})
 	}
 }

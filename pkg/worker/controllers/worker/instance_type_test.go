@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
@@ -13,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	clitesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -21,6 +23,9 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/device"
+	"gpustack.ai/gpustack/pkg/devicemanager/detector"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting/settingtest"
@@ -82,6 +87,12 @@ func concatCards(groups ...[]workercore.AcceleratorAllocation) []workercore.Acce
 func nodeDevices(name string, labels map[string]string, cards ...workercore.AcceleratorAllocation) workercore.Devices {
 	return workercore.Devices{
 		ObjectMeta: meta.ObjectMeta{Name: name, Labels: labels},
+		Spec: workercore.DevicesSpec{
+			Groups: []workercore.DevicesGroup{{
+				ID:           "a10g",
+				Manufacturer: nodefeature.ManufacturerNVIDIA,
+			}},
+		},
 		Status: workercore.DevicesStatus{
 			Groups: []workercore.DevicesAllocationGroup{{
 				ID:           "a10g",
@@ -920,6 +931,7 @@ func TestInstanceTypeReconciler_PublishesEntranceOutsideBothBranches(t *testing.
 func buildInstanceTypeClient(objs ...ctrlcli.Object) ctrlcli.Client {
 	return ctrlfake.NewClientBuilder().
 		WithScheme(scheme.Scheme).
+		WithObjectTracker(clitesting.NewObjectTracker(scheme.Scheme, scheme.Codecs.UniversalDecoder())).
 		WithObjects(objs...).
 		WithStatusSubresource(&workercore.InstanceType{}, &workercore.AcceleratorType{}).
 		Build()
@@ -2407,4 +2419,465 @@ func TestCPUManufacturerAwarenessToggleReapsDisplacedQueueAndRefreshesLabels(t *
 		_, err = getClusterQueue(t, cli, collapsedCQ)
 		require.NoError(t, err, "collapsed ClusterQueue must remain alive while collapsedDerived still fronts it")
 	})
+}
+
+func externalNodeDevices(
+	name string,
+	labels map[string]string,
+	mode workercore.DeviceAllocatorMode,
+	cards ...nodeCard,
+) workercore.Devices {
+	dev := nodeDevicesWithCapability(name, cards...)
+	dev.Labels = labels
+	for i := range dev.Spec.Groups {
+		dev.Spec.Groups[i].AllocatorMode = mode
+	}
+	return dev
+}
+
+func TestPoolAcceleratorAllocatorMode(t *testing.T) {
+	managed := externalNodeDevices("n-managed", nil, workercore.DeviceAllocatorModeManaged, unpartitionedCard(cardFree()))
+	legacy := externalNodeDevices("n-legacy", nil, "", unpartitionedCard(cardFree()))
+	ext := externalNodeDevices("n-ext", nil, workercore.DeviceAllocatorModeExternal, unpartitionedCard(cardFree()))
+	otherGroup := externalNodeDevices("n-other", nil, workercore.DeviceAllocatorModeExternal, unpartitionedCard(cardFree()))
+	otherGroup.Spec.Groups[0].ID = "h100"
+	otherGroup.Status.Groups[0].ID = "h100"
+
+	cases := []struct {
+		name    string
+		devices []workercore.Devices
+		want    workercore.DeviceAllocatorMode
+	}{
+		{
+			name:    "no backing devices yields empty",
+			devices: nil,
+			want:    "",
+		},
+		{
+			name:    "only unrelated accelerator groups yields empty",
+			devices: []workercore.Devices{otherGroup},
+			want:    "",
+		},
+		{
+			name:    "all Managed groups yield Managed",
+			devices: []workercore.Devices{managed},
+			want:    workercore.DeviceAllocatorModeManaged,
+		},
+		{
+			name:    "legacy empty allocatorMode treated as Managed",
+			devices: []workercore.Devices{legacy},
+			want:    workercore.DeviceAllocatorModeManaged,
+		},
+		{
+			name:    "all External groups yield External",
+			devices: []workercore.Devices{ext},
+			want:    workercore.DeviceAllocatorModeExternal,
+		},
+		{
+			name:    "Managed and External groups yield Mixed",
+			devices: []workercore.Devices{managed, ext},
+			want:    workercore.DeviceAllocatorModeMixed,
+		},
+		{
+			name:    "legacy empty and External groups yield Mixed",
+			devices: []workercore.Devices{legacy, ext},
+			want:    workercore.DeviceAllocatorModeMixed,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, poolAcceleratorAllocatorMode(c.devices, testAcceleratorKey))
+		})
+	}
+}
+
+func TestGetAcceleratorResources_ExternalAndMixed(t *testing.T) {
+	cardUnavailable := workercore.AcceleratorAllocation{
+		Mode:      workercore.DeviceAllocationModeNone,
+		Remaining: 0,
+	}
+	partCard := catalogPartitionedCard(
+		[]workercore.AcceleratorPhysicalSlicedProfile{{Name: "1g.10gb", Count: 7, MemoryMib: 10240}},
+		cardPartitionedLedger(profileCount("1g.10gb", 7)),
+	)
+
+	t.Run("pure External pool populates EX and zeroes SH SL PT and SlicedDetail", func(t *testing.T) {
+		extDev := externalNodeDevices("node-ext", nil, workercore.DeviceAllocatorModeExternal,
+			unpartitionedCard(cardFree()),
+			unpartitionedCard(cardFree()),
+			unpartitionedCard(cardExclusive()),
+			unpartitionedCard(cardUnavailable),
+		)
+		excl, shared, sliced, part := getAcceleratorResources([]workercore.Devices{extDev}, testAcceleratorKey)
+
+		assert.Equal(t, int64(4), excl.Capacity.Value())
+		assert.Equal(t, int64(2), excl.Remaining.Value())
+		assert.Equal(t, int64(2), excl.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(0), shared.Capacity.Value())
+		assert.Equal(t, int64(0), shared.Remaining.Value())
+		assert.Equal(t, int64(0), shared.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(0), sliced.Capacity.Value())
+		assert.Equal(t, int64(0), sliced.Remaining.Value())
+		assert.Equal(t, int64(0), sliced.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(0), part.Capacity.Value())
+		assert.Equal(t, int64(0), part.Remaining.Value())
+		assert.Equal(t, int64(0), part.OnceMaxRequest.Value())
+		assert.Empty(t, part.AllocatedProfiles)
+		assert.Empty(t, part.RemainingProfiles)
+
+		slicedDetail := poolAcceleratorSlicedDetail([]workercore.Devices{extDev}, testAcceleratorKey)
+		assert.Equal(t, workercore.AcceleratorSlicedDetail{}, slicedDetail)
+	})
+
+	t.Run("External partitioned cards are excluded from PT and SlicedDetail", func(t *testing.T) {
+		extPart := externalNodeDevices("node-ext-mig", nil, workercore.DeviceAllocatorModeExternal, partCard)
+		excl, shared, sliced, part := getAcceleratorResources([]workercore.Devices{extPart}, testAcceleratorKey)
+
+		assert.Equal(t, int64(0), excl.Capacity.Value())
+		assert.Equal(t, int64(0), shared.Capacity.Value())
+		assert.Equal(t, int64(0), sliced.Capacity.Value())
+		assert.Equal(t, int64(0), part.Capacity.Value())
+		assert.Empty(t, part.RemainingProfiles)
+		assert.Equal(t, workercore.AcceleratorSlicedDetail{}, poolAcceleratorSlicedDetail([]workercore.Devices{extPart}, testAcceleratorKey))
+	})
+
+	t.Run("Mixed pool combines EX across Managed and External while SH SL PT and SlicedDetail reflect Managed only", func(t *testing.T) {
+		managedDev := externalNodeDevices("node-managed", nil, workercore.DeviceAllocatorModeManaged,
+			unpartitionedCard(cardFree()),
+			partCard,
+		)
+		extDev := externalNodeDevices("node-ext", nil, workercore.DeviceAllocatorModeExternal,
+			unpartitionedCard(cardFree()),
+			unpartitionedCard(cardFree()),
+			unpartitionedCard(cardExclusive()),
+		)
+		devs := []workercore.Devices{managedDev, extDev}
+		excl, shared, sliced, part := getAcceleratorResources(devs, testAcceleratorKey)
+
+		// EX: 1 managed unpartitioned (1 free) + 3 external unpartitioned (2 free) = 4 cap, 3 rem, 2 orm.
+		assert.Equal(t, int64(4), excl.Capacity.Value())
+		assert.Equal(t, int64(3), excl.Remaining.Value())
+		assert.Equal(t, int64(2), excl.OnceMaxRequest.Value())
+
+		// SH: only managed unpartitioned card (1 * 10 = 10 cap, 10 rem, 1 orm).
+		assert.Equal(t, int64(10), shared.Capacity.Value())
+		assert.Equal(t, int64(10), shared.Remaining.Value())
+		assert.Equal(t, int64(1), shared.OnceMaxRequest.Value())
+
+		// SL: only managed logical card (1 * 100 = 100 cap, 100 rem, 100 orm).
+		assert.Equal(t, int64(100), sliced.Capacity.Value())
+		assert.Equal(t, int64(100), sliced.Remaining.Value())
+		assert.Equal(t, int64(100), sliced.OnceMaxRequest.Value())
+
+		// PT: only managed partitioned card (7 cap, 7 rem, 1 orm).
+		assert.Equal(t, int64(7), part.Capacity.Value())
+		assert.Equal(t, int64(7), part.Remaining.Value())
+		assert.Equal(t, int64(1), part.OnceMaxRequest.Value())
+
+		slicedDetail := poolAcceleratorSlicedDetail(devs, testAcceleratorKey)
+		assert.Equal(t, int32(10), slicedDetail.Logical.Count)
+		assert.Equal(t, int32(7), slicedDetail.Physical.Count)
+	})
+}
+
+func TestInstanceTypeReconciler_ExternalAndMixedPoolStatus(t *testing.T) {
+	key := testAcceleratorKey
+	poolLabels := map[string]string{
+		systemname.ManagedLabelKey:                        "true",
+		nodefeature.AcceleratableFeatureLabelPrefix + key: "true",
+		core.LabelOSStable:                                "linux",
+		core.LabelArchStable:                              "amd64",
+	}
+
+	rf := &kueue.ResourceFlavor{
+		ObjectMeta: meta.ObjectMeta{
+			Name: "gpustack--generic--nvidia-a10g-linux-amd64-2d",
+			Labels: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey:             "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + key: "true",
+				core.LabelOSStable:                                "linux",
+				core.LabelArchStable:                              "amd64",
+			},
+		},
+	}
+	systemmeta.NoteResource(rf, _ResourceFlavorResType, map[string]string{
+		"manufacturer": nodefeature.ManufacturerNVIDIA,
+		"product":      "NVIDIA A10G",
+		"family":       "Ampere",
+		"memory":       "24Gi",
+		"cores":        "80",
+	})
+
+	t.Run("External pool publishes AllocatorMode=External and zeroes SH/SL/PT/SlicedDetail", func(t *testing.T) {
+		it := &workercore.InstanceType{
+			ObjectMeta: meta.ObjectMeta{Name: "it-ext"},
+			Spec: workercore.InstanceTypeSpec{
+				Acceleratable:    true,
+				GeneralGroup:     "generic",
+				AcceleratorGroup: key,
+				OS:               "linux",
+				Arch:             "amd64",
+			},
+		}
+		extDev := externalNodeDevices("node-ext", poolLabels, workercore.DeviceAllocatorModeExternal,
+			unpartitionedCard(cardFree()),
+			unpartitionedCard(cardExclusive()),
+		)
+		cli := buildInstanceTypeClient(it, rf, &extDev)
+		reconcileInstanceTypeN(t, cli, it.Name, 3)
+
+		got := getInstanceType(t, cli, it.Name)
+		assert.Equal(t, workercore.DeviceAllocatorModeExternal, got.Status.Detail.AllocatorMode)
+		assert.Equal(t, workercore.AcceleratorSlicedDetail{}, got.Status.Detail.SlicedDetail)
+		assert.Equal(t, int64(2), got.Status.Accelerator.Capacity.Value())
+		assert.Equal(t, int64(1), got.Status.Accelerator.Remaining.Value())
+		assert.Equal(t, int64(0), got.Status.AcceleratorShared.Capacity.Value())
+		assert.Equal(t, int64(0), got.Status.AcceleratorSliced.Capacity.Value())
+		assert.Equal(t, int64(0), got.Status.AcceleratorPartitioned.Capacity.Value())
+	})
+
+	t.Run("CPU-only InstanceType leaves AllocatorMode empty", func(t *testing.T) {
+		settingtest.MergeDelegatedSettings(t, map[string]string{"instance-type-aware-cpu-manufacturer": "true"})
+		t.Cleanup(func() {
+			settingtest.MergeDelegatedSettings(t, map[string]string{"instance-type-aware-cpu-manufacturer": "false"})
+		})
+		cpuRF := &kueue.ResourceFlavor{
+			ObjectMeta: meta.ObjectMeta{
+				Name: "gpustack--amd-epyc-linux-amd64-16c",
+				Labels: map[string]string{
+					nodefeature.NodeAcceleratableLabelKey:              "false",
+					nodefeature.GeneralFeatureLabelPrefix + "amd-epyc": "true",
+					core.LabelOSStable:                                 "linux",
+					core.LabelArchStable:                               "amd64",
+				},
+			},
+		}
+		systemmeta.NoteResource(cpuRF, _ResourceFlavorResType, map[string]string{
+			"manufacturer": "amd",
+			"product":      "EPYC",
+		})
+		it := &workercore.InstanceType{
+			ObjectMeta: meta.ObjectMeta{Name: "it-cpu"},
+			Spec: workercore.InstanceTypeSpec{
+				Acceleratable: false,
+				GeneralGroup:  "amd-epyc",
+				OS:            "linux",
+				Arch:          "amd64",
+			},
+		}
+		cli := buildInstanceTypeClient(it, cpuRF)
+		reconcileInstanceTypeN(t, cli, it.Name, 3)
+
+		got := getInstanceType(t, cli, it.Name)
+		assert.Equal(t, workercore.DeviceAllocatorMode(""), got.Status.Detail.AllocatorMode)
+	})
+
+	t.Run("Status-only Devices without matching Spec group keeps Detail unready", func(t *testing.T) {
+		it := &workercore.InstanceType{
+			ObjectMeta: meta.ObjectMeta{Name: "it-status-only"},
+			Spec: workercore.InstanceTypeSpec{
+				Acceleratable:    true,
+				GeneralGroup:     "generic",
+				AcceleratorGroup: key,
+				OS:               "linux",
+				Arch:             "amd64",
+			},
+		}
+		statusOnlyDev := workercore.Devices{
+			ObjectMeta: meta.ObjectMeta{
+				Name:   "node-status-only",
+				Labels: poolLabels,
+			},
+			Status: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID:           "a10g",
+					Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{cardFree()},
+				}},
+			},
+		}
+		cli := buildInstanceTypeClient(it, rf, &statusOnlyDev)
+		reconcileInstanceTypeN(t, cli, it.Name, 2)
+		got := getInstanceType(t, cli, it.Name)
+		assert.False(t, got.Status.Detail.AcceleratorReady(),
+			"Status.Groups without matching Spec.Groups must not mark Detail ready with empty AllocatorMode")
+		assert.Equal(t, workercore.DeviceAllocatorMode(""), got.Status.Detail.AllocatorMode)
+	})
+}
+
+// TestExternalTASConservation wires Detector source-side NodeFeature gating -> NodeFlavorReconciler
+// -> NodeQueueReconciler (validateTASFlavors) -> InstanceTypeReconciler on a 2-node External pool.
+// Phase 1: Node A advertises nvidia.com/gpu=4 and Node B advertises 0; Detector withholds Node B's
+// acceleratable key labels while keeping acceleratable=true, and ClusterQueue stays TopologyReady=True
+// with nominal quota 4*M (zero NonConservedQuota).
+// Phase 2: Node B advertises Capacity=4, Allocatable=4; Detector publishes its labels and quota
+// converges to 8*M with EX.Capacity=8.
+// Phase 3: Node B undergoes a transient vendor plugin restart (Capacity=4, Allocatable=0); Detector
+// retains Node B's labels so ClusterQueue quota stays steady at 8*M (zero HoldAndDrain churn),
+// while BuildDesiredStatus drops Node B's live Remaining to 0 (EX.Remaining=4 across the pool).
+func TestExternalTASConservation(t *testing.T) {
+	ctx := context.Background()
+	settingtest.MergeDelegatedSettings(t, map[string]string{
+		"instance-type-aware-cpu-manufacturer": "false",
+		"instance-type-derived-from-node":      "true",
+	})
+
+	nvRes := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive)
+	profile := topologyProfile([]string{core.LabelHostname})
+	topo := &kueue.Topology{
+		ObjectMeta: meta.ObjectMeta{Name: topologyName(profile)},
+		Spec: kueue.TopologySpec{
+			Levels: []kueue.TopologyLevel{{NodeLabel: core.LabelHostname}},
+		},
+	}
+
+	extGroup := device.DevicesGroupList{{
+		ID:            "a10g",
+		Manufacturer:  nodefeature.ManufacturerNVIDIA,
+		Name:          "NVIDIA A10G",
+		AllocatorMode: workercore.DeviceAllocatorModeExternal,
+		Accelerators: []workercore.Accelerator{
+			{ID: "GPU-0", Index: 0},
+			{ID: "GPU-1", Index: 1},
+			{ID: "GPU-2", Index: 2},
+			{ID: "GPU-3", Index: 3},
+		},
+	}}
+
+	buildExternalNodeAndDevices := func(name, capGPU, allocGPU string) (*core.Node, *workercore.Devices) {
+		nd := newManagedCPUNode(name, 48, 192, 100)
+		nd.Labels[core.LabelHostname] = name
+		delete(nd.Labels, nodefeature.NodeCPUOnlyLabelKey)
+		if capGPU != "" {
+			nd.Status.Capacity[nvRes] = resource.MustParse(capGPU)
+		}
+		nd.Status.Allocatable = nd.Status.Capacity.DeepCopy()
+		if allocGPU != "" {
+			nd.Status.Allocatable[nvRes] = resource.MustParse(allocGPU)
+		}
+		// Wire Detector's source-side NodeFeature gating directly using NodeExternalAdvertisedCapacity.
+		nfLabels := detector.ExternalNodeFeatureLabels(
+			extGroup, extGroup, true, deviceplugin.NodeExternalAdvertisedCapacity(nd),
+		)
+		for k, v := range nfLabels {
+			nd.Labels[k] = v
+		}
+		devsLabels := map[string]string{
+			systemname.ManagedLabelKey: "true",
+			core.LabelOSStable:         "linux",
+			core.LabelArchStable:       "amd64",
+		}
+		if v, ok := nfLabels[nodefeature.AcceleratableFeatureLabelPrefix+testAcceleratorKey]; ok {
+			devsLabels[nodefeature.AcceleratableFeatureLabelPrefix+testAcceleratorKey] = v
+		}
+		devs := &workercore.Devices{
+			ObjectMeta: meta.ObjectMeta{
+				Name:   name,
+				Labels: devsLabels,
+			},
+			Spec: workercore.DevicesSpec{Groups: []workercore.DevicesGroup{*extGroup[0].DeepCopy()}},
+		}
+		status, _ := deviceplugin.BuildDesiredStatus(
+			logr.Discard(), devs, &core.PodList{},
+			deviceplugin.WithNodeCapacity(deviceplugin.NodeExternalCapacity(nd)),
+		)
+		devs.Status = status
+		return nd, devs
+	}
+
+	nodeA, devA := buildExternalNodeAndDevices("node-a", "4", "4")
+	nodeB, devB := buildExternalNodeAndDevices("node-b", "0", "0")
+	// Verify Detector kept acceleratable=true on Node B while withholding nvidia-a10g labels.
+	assert.Equal(t, "true", nodeB.Labels[nodefeature.NodeAcceleratableLabelKey])
+	assert.NotContains(t, nodeB.Labels, nodefeature.AcceleratableFeatureLabelPrefix+testAcceleratorKey)
+	assert.NotContains(t, devB.Labels, nodefeature.AcceleratableFeatureLabelPrefix+testAcceleratorKey)
+
+	cli := ctrlfake.NewClientBuilder().
+		WithScheme(scheme.Scheme).
+		WithObjectTracker(clitesting.NewObjectTracker(scheme.Scheme, scheme.Codecs.UniversalDecoder())).
+		WithStatusSubresource(
+			&workercore.InstanceType{},
+			&workercore.AcceleratorType{},
+			&kueue.ClusterQueue{},
+		).
+		WithIndex(&core.Node{}, IndexingNodeByScheduleFlavor, indexNodeByScheduleFlavor).
+		WithObjects(topo, nodeA, nodeB, devA, devB).
+		Build()
+
+	flavorName := deviceFlavorName(nodeA)
+	require.NotEmpty(t, flavorName)
+
+	reconcileChain := func(itName string) (*kueue.ClusterQueue, *workercore.InstanceType) {
+		reconcileNodeFlavor(t, cli, flavorName)
+		reconcileInstanceTypeN(t, cli, itName, 2)
+		nq := &NodeQueueReconciler{Client: cli}
+		_, err := nq.Reconcile(ctx, ctrlreconcile.Request{NamespacedName: ctrlcli.ObjectKey{Name: itName}})
+		require.NoError(t, err)
+		reconcileInstanceTypeN(t, cli, itName, 2)
+
+		cq := new(kueue.ClusterQueue)
+		require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: itName}, cq))
+		it := getInstanceType(t, cli, itName)
+		return cq, it
+	}
+
+	// Phase 1: only Node A advertises external GPUs.
+	reconcileNodeFlavor(t, cli, flavorName)
+	itList := new(workercore.InstanceTypeList)
+	require.NoError(t, cli.List(ctx, itList))
+	require.Len(t, itList.Items, 1)
+	itName := itList.Items[0].Name
+
+	cq, it := reconcileChain(itName)
+	assert.True(t, nodeQueueConditionTopologyReady.IsTrue(cq), "ClusterQueue must stay TopologyReady=True")
+	assert.NotEqual(t, "NonConservedQuota", nodeQueueConditionTopologyReady.GetReason(cq))
+	require.Len(t, cq.Spec.ResourceGroups, 1)
+	require.Len(t, cq.Spec.ResourceGroups[0].Flavors, 1)
+	assert.Equal(t, int64(4)*nodefeature.CreditsPerAccelerator,
+		cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota.Value())
+	assert.Equal(t, workercore.DeviceAllocatorModeExternal, it.Status.Detail.AllocatorMode)
+	assert.Equal(t, int64(4), it.Status.Accelerator.Capacity.Value())
+	assert.Equal(t, int64(4), it.Status.Accelerator.Remaining.Value())
+	assert.Equal(t, int64(0), it.Status.AcceleratorShared.Capacity.Value())
+	assert.Equal(t, int64(0), it.Status.AcceleratorSliced.Capacity.Value())
+
+	// Phase 2: external vendor plugin starts on Node B; Detector publishes labels and ledger becomes active.
+	updatedNodeB, updatedDevB := buildExternalNodeAndDevices("node-b", "4", "4")
+	updatedNodeB.ResourceVersion = nodeB.ResourceVersion
+	require.NoError(t, cli.Update(ctx, updatedNodeB))
+	updatedDevB.ResourceVersion = devB.ResourceVersion
+	require.NoError(t, cli.Update(ctx, updatedDevB))
+
+	cq, it = reconcileChain(itName)
+	assert.True(t, nodeQueueConditionTopologyReady.IsTrue(cq), "ClusterQueue must remain TopologyReady=True after Node B joins")
+	require.Len(t, cq.Spec.ResourceGroups, 1)
+	require.Len(t, cq.Spec.ResourceGroups[0].Flavors, 1)
+	assert.Equal(t, int64(8)*nodefeature.CreditsPerAccelerator,
+		cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota.Value())
+	assert.Equal(t, workercore.DeviceAllocatorModeExternal, it.Status.Detail.AllocatorMode)
+	assert.Equal(t, int64(8), it.Status.Accelerator.Capacity.Value())
+	assert.Equal(t, int64(8), it.Status.Accelerator.Remaining.Value())
+	assert.Equal(t, int64(0), it.Status.AcceleratorShared.Capacity.Value())
+	assert.Equal(t, int64(0), it.Status.AcceleratorSliced.Capacity.Value())
+
+	// Phase 3: transient vendor plugin restart on Node B (Capacity=4, Allocatable=0).
+	// Detector retains Node B's labels so ClusterQueue quota does not flap, while Node B's
+	// live ledger drops Remaining to 0 immediately.
+	restartingNodeB, restartingDevB := buildExternalNodeAndDevices("node-b", "4", "0")
+	restartingNodeB.ResourceVersion = updatedNodeB.ResourceVersion
+	require.NoError(t, cli.Update(ctx, restartingNodeB))
+	restartingDevB.ResourceVersion = updatedDevB.ResourceVersion
+	require.NoError(t, cli.Update(ctx, restartingDevB))
+
+	cq, it = reconcileChain(itName)
+	assert.True(t, nodeQueueConditionTopologyReady.IsTrue(cq), "ClusterQueue must stay TopologyReady=True during plugin restart")
+	assert.Equal(t, int64(8)*nodefeature.CreditsPerAccelerator,
+		cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota.Value(),
+		"transient Allocatable=0 while Capacity=4 must not shrink ClusterQueue quota")
+	assert.Equal(t, int64(4), it.Status.Accelerator.Remaining.Value(),
+		"live Remaining must immediately exclude restarting Node B")
 }

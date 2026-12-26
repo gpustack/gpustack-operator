@@ -83,7 +83,9 @@ func installGPUStackOperator(
 	valuesContext["ImageRepository"] = imageRepository
 	valuesContext["ImageTag"] = imageTag
 	valuesContext["ManufacturerIdentities"] = manufacturerIdentities
-	valuesContext["ComponentSwitches"] = componentSwitches(disable)
+	valuesContext["ComponentSwitches"] = componentSwitches(disable, system.EnableApplications.Get())
+	valuesContext["DisableAcceleratorAllocator"] = system.DisableAcceleratorAllocator.Get()
+	valuesContext["DisableRDMAAllocator"] = system.DisableRDMAAllocator.Get()
 
 	values := getGPUStackOperatorChartTemplateValues(gpustackOperatorChartName, valuesContext)
 
@@ -227,8 +229,8 @@ func hasLegacyApplicationRelease(ctx context.Context, cli kubernetes.Interface, 
 
 // gpustackOperatorChartTemplate renders the operator chart's values for the worker's own
 // install: the worker is already running, so only the applications are deployed, each
-// switched by --disable-applications. fullnameOverride pins the resource names regardless
-// of the release name.
+// switched by --disable-applications and --enable-applications. fullnameOverride pins the
+// resource names regardless of the release name.
 //
 // The pull policy goes onto global.imagePullPolicy, which reaches the subcharts too; the
 // parent's own image.pullPolicy never does.
@@ -296,6 +298,17 @@ worker:
 
 deviceManager:
   enabled: {{ index $.ComponentSwitches "deviceManager" }}
+  {{- if or $.DisableAcceleratorAllocator $.DisableRDMAAllocator }}
+  allocator:
+    {{- if $.DisableAcceleratorAllocator }}
+    accelerator:
+      enabled: false
+    {{- end }}
+    {{- if $.DisableRDMAAllocator }}
+    rdma:
+      enabled: false
+    {{- end }}
+  {{- end }}
 
 modelManager:
   enabled: {{ index $.ComponentSwitches "modelManager" }}

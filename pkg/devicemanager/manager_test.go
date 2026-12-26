@@ -511,3 +511,127 @@ func TestManager_StartArmsRDMASelectionEventsBeforeDetectorRuns(t *testing.T) {
 		t.Fatal("Start did not return after its context was cancelled")
 	}
 }
+
+func TestManager_StartWiresExternalCapacityAndDisablesRDMAObserver(t *testing.T) {
+	obs := controllers.Get[*deviceplugin.RDMASelectionObserver]()
+	rec := controllers.Get[*deviceplugin.DevicesReconciler]()
+	priorInv := obs.RDMAInterfaceInventory
+	priorRec := obs.Reconciler
+	priorDisabled := obs.Disabled
+	priorRDMAInv := rec.RDMAInterfaceInventory
+	priorExtCap := rec.OnExternalCapacityChanged
+	t.Cleanup(func() {
+		obs.RDMAInterfaceInventory = priorInv
+		obs.Reconciler = priorRec
+		obs.Disabled = priorDisabled
+		rec.RDMAInterfaceInventory = priorRDMAInv
+		rec.OnExternalCapacityChanged = priorExtCap
+	})
+
+	t.Setenv("KUBERNETES_NODE_NAME", "")
+
+	cases := []struct {
+		name             string
+		noRDMAAllocator  bool
+		wantObsDisabled  bool
+		wantExtCapWakeup bool
+	}{
+		{
+			name:             "rdma enabled wires external capacity callback and keeps observer enabled",
+			noRDMAAllocator:  false,
+			wantObsDisabled:  false,
+			wantExtCapWakeup: true,
+		},
+		{
+			name:             "no-rdma-allocator disables RDMA observer while wiring external capacity callback",
+			noRDMAAllocator:  true,
+			wantObsDisabled:  true,
+			wantExtCapWakeup: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs.Disabled = !tc.wantObsDisabled
+			rec.OnExternalCapacityChanged = nil
+
+			det, _ := _noManufacturersDetector(t)
+			alc, err := allocator.New(&allocator.Config{
+				NoAcceleratorAllocator: true,
+				NoRDMAAllocator:        tc.noRDMAAllocator,
+			})
+			require.NoError(t, err)
+
+			var gotDisabled bool
+			var gotExtCapWired bool
+			fake := _FakeCtrlManager{onSetupStart: func() {
+				gotDisabled = obs.Disabled
+				gotExtCapWired = rec.OnExternalCapacityChanged != nil
+			}}
+
+			m := &Manager{
+				Manager: &manager.Manager{
+					CtrlManager: manager.CtrlManager{Manager: fake},
+				},
+				Detector:  det,
+				Allocator: alc,
+			}
+
+			err = m.Start(context.Background())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "setup controllers")
+			assert.Equal(t, tc.wantObsDisabled, gotDisabled)
+			assert.Equal(t, tc.wantExtCapWakeup, gotExtCapWired)
+		})
+	}
+
+	t.Run("no-rdma-allocator leaves RDMA observer disabled end-to-end when controller setup succeeds", func(t *testing.T) {
+		obs.Disabled = false
+		rec.OnExternalCapacityChanged = nil
+
+		det, detectorStartedCh := _noManufacturersDetector(t)
+		alc, err := allocator.New(&allocator.Config{
+			NoAcceleratorAllocator: true,
+			NoRDMAAllocator:        true,
+		})
+		require.NoError(t, err)
+
+		sink := new(_controllerLogSink)
+		rawMgr := _testManager(t, &_syncedCache{}, logr.New(sink), _idleWebhookServer{})
+
+		m := &Manager{
+			Manager: &manager.Manager{
+				CtrlManager: rawMgr,
+			},
+			Detector:  det,
+			Allocator: alc,
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- m.Start(ctx)
+		}()
+
+		select {
+		case <-detectorStartedCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("detector did not start")
+		}
+
+		assert.True(t, obs.Disabled)
+		assert.NotNil(t, rec.OnExternalCapacityChanged)
+		// Firing OnRDMAInterfacesChanged must be a safe no-op when observer is disabled.
+		m.Detector.OnRDMAInterfacesChanged()
+
+		cancel()
+		select {
+		case <-errCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Start did not return after cancel")
+		}
+		assert.False(t, sink.saw("fetch devices"), "disabled RDMA observer must not enqueue reconcile")
+	})
+}
