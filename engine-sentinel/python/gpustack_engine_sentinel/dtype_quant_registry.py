@@ -2556,6 +2556,13 @@ def _validate_parity_structure(cand: Any, eng: Any, path: str = "root") -> list[
             f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: path={path} scalar vs non-scalar "
             f"({type(cand).__name__} vs {type(eng).__name__})"
         ]
+    if (not isinstance(cand, list) and not _is_tensor_like_value(cand)) or (
+        not isinstance(eng, list) and not _is_tensor_like_value(eng)
+    ):
+        return [
+            f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: path={path} non-numeric leaf "
+            f"({type(cand).__name__} vs {type(eng).__name__})"
+        ]
     try:
         c_shape = _extract_array_shape(cand)
         e_shape = _extract_array_shape(eng)
@@ -2647,8 +2654,20 @@ def verify_direct_engine_anchor_parity(
             },
             struct_errors,
         )
-    c_vals = _flatten_numeric_floats(cand_values)
-    e_vals = _flatten_numeric_floats(engine_native_values)
+    try:
+        c_vals = _flatten_numeric_floats(cand_values)
+        e_vals = _flatten_numeric_floats(engine_native_values)
+    except (TypeError, ValueError) as exc:
+        return (
+            False,
+            {
+                "profile_id": eff_bounds.profile_id,
+                "rel_l2": float("inf"),
+                "cos": 0.0,
+                "matched_ratio": 0.0,
+            },
+            [f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: non-numeric leaf ({exc})"],
+        )
     if not e_vals:
         return (
             True,
@@ -2806,16 +2825,6 @@ def _unflatten_nested_list(flat: Sequence[Any], shape: tuple[int, ...]) -> list[
     return [_unflatten_nested_list(flat[i * stride : (i + 1) * stride], rest) for i in range(dim0)]
 
 
-def _nvfp4_sf_atom_flat_index(row: int, k_group: int, k_tiles: int) -> int:
-    m_tile = row // 128
-    row_in_128 = row % 128
-    outer_m_4 = row_in_128 // 32
-    inner_m_32 = row_in_128 % 32
-    k_tile = k_group // 4
-    inner_k_4 = k_group % 4
-    return ((((m_tile * k_tiles + k_tile) * 32 + inner_m_32) * 4 + outer_m_4) * 4) + inner_k_4
-
-
 def nvfp4_swizzled_128x4_shape(
     rows: int,
     k_groups: int,
@@ -2909,17 +2918,24 @@ def swizzle_nvfp4_scales_128x4(
         out_base = b_idx * tile_elems
         for r in range(rows):
             r_base = in_base + r * k_groups
+            m_tile, row_in_128 = divmod(r, 128)
+            outer_m_4, inner_m_32 = divmod(row_in_128, 32)
+            row_tile_base = out_base + m_tile * k_tiles * 512 + inner_m_32 * 16 + outer_m_4 * 4
             for k in range(k_groups):
-                dst_idx = out_base + _nvfp4_sf_atom_flat_index(r, k, k_tiles)
+                k_tile, inner_k_4 = divmod(k, 4)
+                dst_idx = row_tile_base + k_tile * 512 + inner_k_4
                 out_flat[dst_idx] = flat_in[r_base + k]
 
     if is_flat_container:
-        return type(linear_scales)(
-            out_flat,
-            out_shape,
-            dtype=linear_scales.dtype,
-            device=getattr(linear_scales, "device", "cpu"),
-        )
+        try:
+            return type(linear_scales)(
+                out_flat,
+                out_shape,
+                dtype=linear_scales.dtype,
+                device=getattr(linear_scales, "device", "cpu"),
+            )
+        except TypeError:
+            return _unflatten_nested_list(out_flat, out_shape)
     return _unflatten_nested_list(out_flat, out_shape)
 
 
@@ -3037,17 +3053,24 @@ def unswizzle_nvfp4_scales_128x4(
     for b_idx in range(batch_size):
         in_base = b_idx * tile_elems
         for row in range(r):
+            m_tile, row_in_128 = divmod(row, 128)
+            outer_m_4, inner_m_32 = divmod(row_in_128, 32)
+            row_tile_base = in_base + m_tile * k_tiles * 512 + inner_m_32 * 16 + outer_m_4 * 4
             for kg in range(k):
-                src_idx = in_base + _nvfp4_sf_atom_flat_index(row, kg, k_tiles)
+                k_tile, inner_k_4 = divmod(kg, 4)
+                src_idx = row_tile_base + k_tile * 512 + inner_k_4
                 out_flat.append(flat_in[src_idx])
 
     if is_flat_container:
-        return type(scales)(
-            out_flat,
-            out_shape,
-            dtype=scales.dtype,
-            device=getattr(scales, "device", "cpu"),
-        )
+        try:
+            return type(scales)(
+                out_flat,
+                out_shape,
+                dtype=scales.dtype,
+                device=getattr(scales, "device", "cpu"),
+            )
+        except TypeError:
+            return _unflatten_nested_list(out_flat, out_shape)
     return _unflatten_nested_list(out_flat, out_shape)
 
 

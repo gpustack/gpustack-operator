@@ -762,7 +762,7 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "be0ab7832aa4f5c711de429899e523168c9b5cea63ac67db9b327e39da45c8cc"
+        == "4b617434c8daee02009250599d1a21f21254991af28ea8e07b74a79a89b120e4"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
@@ -1762,3 +1762,41 @@ def test_probe_validate_capture_unit_accepts_legacy_moe_and_rope_roles() -> None
         ValueError, match="Unsupported CaptureUnit inputs\\[0\\]\\.role"
     ):
         validate_capture_unit(bad_cu)
+
+
+def test_dtype_quant_registry_non_numeric_leaf_and_numpy_like_swizzle_fallback() -> (
+    None
+):
+    from gpustack_engine_sentinel import dtype_quant_registry as reg
+
+    ok_str, _, errs_str = reg.verify_direct_engine_anchor_parity(
+        "tag_a", "tag_b", dtype="float32"
+    )
+    assert ok_str is False and any(
+        "EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH" in e for e in errs_str
+    )
+    ok_nest, _, errs_nest = reg.verify_direct_engine_anchor_parity(
+        [["a"]], [["b"]], dtype="float32"
+    )
+    assert ok_nest is False and any(
+        "EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH" in e for e in errs_nest
+    )
+
+    class _NumpyLikeContainer:
+        def __init__(self, vals: list[float], shp: tuple[int, ...]) -> None:
+            self._vals = vals
+            self.shape = shp
+            self.dtype = "float32"
+
+        def tolist(self) -> list[float]:
+            return list(self._vals)
+
+    np_like = _NumpyLikeContainer([float(i) for i in range(20)], (4, 5))
+    swiz = reg.swizzle_nvfp4_scales_128x4(np_like)
+    assert isinstance(swiz, list) and len(swiz) == 128 and len(swiz[0]) == 8
+    flat_swiz = [v for row in swiz for v in row]
+    unswiz = reg.unswizzle_nvfp4_scales_128x4(
+        _NumpyLikeContainer(flat_swiz, (128, 8)), 4, 5
+    )
+    assert isinstance(unswiz, list) and len(unswiz) == 4 and len(unswiz[0]) == 5
+    assert [v for row in unswiz for v in row] == [float(i) for i in range(20)]
