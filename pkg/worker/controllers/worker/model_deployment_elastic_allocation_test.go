@@ -1183,6 +1183,10 @@ func externalElasticMember(
 			Requests: core.ResourceList{baseRes: resource.MustParse(gpus)},
 			Limits:   core.ResourceList{baseRes: resource.MustParse(gpus)},
 		}
+		pod.Status.ContainerStatuses = []core.ContainerStatus{{
+			Name:  modelDeploymentMainContainerName,
+			State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+		}}
 		for _, m := range mutate {
 			m(pod)
 		}
@@ -1191,14 +1195,15 @@ func externalElasticMember(
 
 func TestObserveModelDeploymentElasticAllocation_ExternalMode(t *testing.T) {
 	cases := []struct {
-		name          string
-		devices       func() *workercore.Devices
-		node          func() *core.Node
-		member        func(*testing.T, *workercore.ModelDeployment) *core.Pod
-		published     workercore.DevicesStatus
-		midReadFlip   bool
-		wantAdmitted  elasticLayer
-		wantAllocated elasticLayer
+		name                string
+		devices             func() *workercore.Devices
+		node                func() *core.Node
+		member              func(*testing.T, *workercore.ModelDeployment) *core.Pod
+		published           workercore.DevicesStatus
+		midReadFlip         bool
+		midReadStatusChange bool
+		wantAdmitted        elasticLayer
+		wantAllocated       elasticLayer
 	}{
 		{
 			name:    "seated external member without annotation succeeds under UUID-vs-index divergence",
@@ -1374,6 +1379,26 @@ func TestObserveModelDeploymentElasticAllocation_ExternalMode(t *testing.T) {
 			wantAdmitted:  knownLayer(1),
 			wantAllocated: unknownLayer("inventory on node"),
 		},
+		{
+			name:    "mid-read Devices.Status.Groups republish fails closed",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+			},
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{
+						{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+						{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+					},
+				}},
+			},
+			midReadStatusChange: true,
+			wantAdmitted:        knownLayer(1),
+			wantAllocated:       unknownLayer("published ledger on node"),
+		},
 	}
 
 	for _, tc := range cases {
@@ -1389,8 +1414,8 @@ func TestObserveModelDeploymentElasticAllocation_ExternalMode(t *testing.T) {
 			}
 			cli := newModelDeploymentClient(objs...)
 			var reader ctrlcli.Reader = cli
-			if tc.midReadFlip {
-				flipped := false
+			if tc.midReadFlip || tc.midReadStatusChange {
+				mutated := false
 				podLists := 0
 				reader = &uncachedReadCounter{
 					Reader: cli,
@@ -1399,14 +1424,21 @@ func TestObserveModelDeploymentElasticAllocation_ExternalMode(t *testing.T) {
 							return
 						}
 						podLists++
-						if flipped || podLists != 2 {
+						if mutated || podLists != 2 {
 							return
 						}
-						flipped = true
+						mutated = true
 						d := new(workercore.Devices)
 						require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, d))
-						d.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
-						require.NoError(t, cli.Update(context.Background(), d))
+						if tc.midReadFlip {
+							d.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
+							require.NoError(t, cli.Update(context.Background(), d))
+						} else {
+							d.Status.Groups[0].Accelerators[0] = workercore.AcceleratorAllocation{
+								ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits,
+							}
+							require.NoError(t, cli.Status().Update(context.Background(), d))
+						}
 					},
 				}
 			}
@@ -1513,6 +1545,14 @@ func TestCaptureModelDeploymentElasticRelease_ExternalMode(t *testing.T) {
 					Name:  modelDeploymentMainContainerName,
 					State: core.ContainerState{Running: &core.ContainerStateRunning{}},
 				}}
+			},
+			want: "not running",
+		},
+		{
+			name: "Running phase with missing main container status refuses external capture",
+			mutate: func(p *core.Pod) {
+				p.Status.Phase = core.PodRunning
+				p.Status.ContainerStatuses = nil
 			},
 			want: "not running",
 		},

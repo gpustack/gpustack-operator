@@ -18,6 +18,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
+	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 )
 
@@ -217,7 +218,7 @@ func elasticExternalPodRunning(pod *core.Pod) bool {
 			return cs.State.Running != nil
 		}
 	}
-	return true
+	return false
 }
 
 // elasticExternalRequestOf validates an External-mode elastic member's main-container whole-card
@@ -281,7 +282,8 @@ func elasticExternalRequestOf(
 			continue
 		}
 		if extMfrs.Has(mfr) {
-			if family != nodefeature.ResourceFamilyExclusive {
+			baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
+			if family != nodefeature.ResourceFamilyExclusive || name != baseRes {
 				return modelDeploymentRetirementExternalRequest{}, true,
 					fmt.Sprintf("member %q requests non-exclusive accelerator resource %q on external manufacturer %q",
 						pod.Name, name, mfr)
@@ -290,7 +292,7 @@ func elasticExternalRequestOf(
 				seenMfr[mfr] = true
 				extReq = append(extReq, modelDeploymentRetirementExternalRequest{
 					Manufacturer: mfr,
-					Count:        int(val),
+					Count:        deviceplugin.PodExternalAcceleratorRequest(pod, baseRes),
 				})
 			}
 		} else if isCardKey(name, family) {
@@ -407,6 +409,9 @@ func (r *ModelDeploymentReconciler) elasticVerifyLoadedNodeLedger(
 	}
 	if got := devicesInventoryProjection(again); got != devicesInventoryProjection(devices) {
 		return hold("the inventory on node %q changed while it was being read", nodeName)
+	}
+	if !kubemeta.DeepEqual(again.Status.Groups, devices.Status.Groups) {
+		return hold("the published ledger on node %q changed while it was being read", nodeName)
 	}
 	if kubeNode != nil {
 		kubeNodeAfter := new(core.Node)
