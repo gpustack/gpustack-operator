@@ -927,6 +927,14 @@ if render --set-string global.manufacturers.nvidia.allocatorEnabled=false --show
   echo 'device-manager: non-boolean string allocatorEnabled must fail render' >&2
   exit 1
 fi
+if render --set-string deviceManager.allocator.accelerator.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string allocator.accelerator.enabled must fail render' >&2
+  exit 1
+fi
+if render --set-string deviceManager.allocator.rdma.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string allocator.rdma.enabled must fail render' >&2
+  exit 1
+fi
 
 dm_mock="$(render --set deviceManager.mock.enabled=true --set deviceManager.mock.configMapName=mock-devices \
   --set deviceManager.allocator.accelerator.enabled=false \
