@@ -1,7 +1,7 @@
 # Spec: Opt-In Model Transfer and Optional External Vendor Device-Plugin Reuse
 
-Status: Building
-Blocked on: Implementation (T1–T9) and post-implementation remote Linux build/cluster E2E verification.
+Status: Built
+Blocked on: Post-implementation remote Linux image packaging, chart test, and tri-profile E2E verification before PR/ship.
 Type: Feature
 
 ## Summary
@@ -386,7 +386,7 @@ Execution waves (all parallel tasks own strictly disjoint paths):
       Acceptance: `values.yaml` defaults `modelTransfer.enabled: false`, adds `modelTransfer.policy: "Prefer"` (with `""` releasing runtime `Setting` ownership), keeps `csi-driver-nfs`/`csi-driver-s3`/`modelManager` default `true`, adds `deviceManager.allocator.accelerator.enabled: true`, `deviceManager.allocator.rdma.enabled: true`, and nullable `global.manufacturers.<mfr>.allocatorEnabled`; `device-manager` (including `device-manager-mock`) stages `/var/lib/gpustack/operator/lib` via `stage-libs` and renders `--no-accelerator-allocator`/`--no-rdma-allocator`; `model-transfer/daemonset.yaml` runs `stage-libs` only when `not .Values.deviceManager.enabled` using `$brokerImage`; `NOTES.txt` documents opt-in `model-transfer` and `Managed <-> External` drain-and-switch; `make generate chart` updates `values.schema.json` and chart `README.md`; `test-model-transfer.sh`, `chart_render_test.go`, and `chart_test.go` cover default and opt-in/opt-out combinations.
       Verify: `make generate chart && make lint chart && go test -count=1 ./pkg/modelmanager/... ./pkg/worker/kuberess/...`
 
-- [ ] **T9 · Docs, module index, E2E skill alignment, and local verification checkpoint**
+- [x] **T9 · Docs, module index, E2E skill alignment, and local verification checkpoint**
       Blocked by: T6, T7, T8
       Owns: `docs/**`, `.agents/skills/gpustack-operator-chart-e2e/cases/case-6.sh`, `.agents/skills/gpustack-operator-code-review/SKILL.md`
       Acceptance: `docs/README.md` indexes `specs/2026-12-26-opt-in-model-transfer-and-external-device-plugin.md`; `vendor-prerequisites.md`, `installation-modes.md`, `remote.md`, and `settings.md` document opt-in `model-transfer`, opt-out external device-plugin reuse, Ascend/Intel single-resource-name override, and bidirectional `Managed <-> External` drain-and-switch migration; `chart-e2e/cases/case-6.sh` asserts default `model-transfer` absence and explicitly enables `--enable-applications=model-transfer` for the `model-transfer` leg; `gpustack-operator-code-review/SKILL.md` reflects `gpustack-operator` staging the `model-transfer` wheel; all local lint and unit test gates pass.

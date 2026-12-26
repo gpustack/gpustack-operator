@@ -97,9 +97,10 @@ scheduling chain.
   `applied_digest` across multi-rank apply and boot-keyed rollback, and keep `drain.py` fail-closed on missing or
   malformed base gauges.
 - `model-transfer/python` packaging contract: `gpustack_model_transfer` ships as a single universal pure-Python
-  wheel (`py3-none-any.whl`) staged from `/etc/gpustack/lib/model-transfer` to
-  `/var/lib/gpustack/operator/lib/model-transfer` by the `model-transfer` source DaemonSet's `stage-libs`
-  initContainer, and installed offline on demand when `gpustack_model_transfer` is not already present. Core
+  wheel (`py3-none-any.whl`) built into `gpustack-operator` and staged from `/etc/gpustack/lib/model-transfer` to
+  `/var/lib/gpustack/operator/lib/model-transfer` by `device-manager`'s `stage-libs` initContainer (with
+  `model-transfer`'s `stage-libs` running only as a fallback using the broker image when `deviceManager.enabled=false`),
+  and installed offline on demand when `gpustack_model_transfer` is not already present. Core
   `dependencies` in `model-transfer/python/pyproject.toml` must stay empty (`[]`); vendor and engine packages
   (`torch`, `torch_npu`, `nixl`, `hixl`, `vllm`, `sglang`) and C runtimes (`libascendcl.so`, `libcudart.so`) must
   be imported lazily at runtime or accessed via `ctypes` so one wheel works across CUDA 12/13 and CANN

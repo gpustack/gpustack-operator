@@ -29,13 +29,28 @@ across batches so successful remote loads write zero checkpoint shards to target
 
 ## Configuration
 
+Remote weight delivery is opt-in (`modelTransfer.enabled: false` in Helm, or
+`--enable-applications=model-transfer` omitted in image mode).
+
+With `modelTransfer.enabled: false`, the chart deploys zero `model-transfer` `DaemonSet`s,
+`Service`s, TLS objects, or RBAC rules, omits `--model-transfer-state-root` and
+`/var/lib/gpustack/model-transfer` from `model-manager` (keeping its `5m` idle report cadence),
+omits `requiresRepublish` and `tokenRequests` from `CSIDriver/model.csi.gpustack.ai`, and sets
+`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled`.
+
+Enable remote delivery on install or upgrade with `--set modelTransfer.enabled=true`.
+`modelTransfer.policy` sets the worker's declared policy when `modelTransfer.enabled` is `true`:
+`"Prefer"` (default, transitions `Setting/model-artifact-remote-delivery-policy` from `Disabled` on
+upgrade), `"Require"`, or `""` (releases env ownership so `kubectl patch setting` persists across
+worker restarts).
+
 The `model-artifact-remote-delivery-policy` `Setting` controls cluster-wide activation:
 
 | Value | Behavior | Requirements |
 |---|---|---|
-| **`Prefer`** (default) | Streams remotely when a prepared source is `SourceReady`; falls back to local delivery otherwise. | `model.csi.gpustack.ai` `CSIDriver` for metadata mounts. |
+| **`Disabled`** (default) | Disables remote delivery, leaving `Pod` specs and status fields unchanged. | Default when `modelTransfer.enabled: false`. |
+| `Prefer` | Streams remotely when a prepared source is `SourceReady`; falls back to local delivery otherwise. | Default when `modelTransfer.enabled: true`; needs `model.csi.gpustack.ai`. |
 | `Require` | Streams remotely and waits within startup limits; never downloads locally. | `model.csi.gpustack.ai` `CSIDriver` and an allowlisted role/backend. |
-| `Disabled` | Disables remote delivery, leaving `Pod` specs and status fields unchanged. | None (`modelTransfer.enabled: false` seeds `Disabled` on start). |
 
 `modelTransfer.images` configures per-vendor source `DaemonSet`s (`nvidia`, `amd`, `ascend`, matched
 by `pci-<vendor>.present` under `OnDelete`). Use cert-manager when rendering manifests offline
@@ -237,6 +252,12 @@ ModelExpress streams GPU tensors peer-to-peer over NIXL device-to-device (D2D) t
 `torch.compile` and Triton caches across NVIDIA `vLLM` and `SGLang` replicas (HIXL D2D is not
 supported).
 
+The pure-Python `gpustack_model_transfer` wheel (`py3-none-any.whl`) ships inside
+`gpustack-operator` and is staged onto `/var/lib/gpustack/operator/lib/model-transfer` by
+`device-manager`'s `stage-libs` initContainer (`model-transfer`'s `stage-libs` runs only as a
+fallback when `deviceManager.enabled: false`). ModelExpress therefore works even when
+`modelTransfer.enabled: false`.
+
 ![ModelExpress peer and source delivery](../../assets/diagrams/model-delivery-modelexpress.svg)
 
 <!--
@@ -410,8 +431,10 @@ kubectl -n <ns> get modeldeployment <name> -o jsonpath='{.status.model.remote}' 
 
 ### Rollback
 
-Patch `model-artifact-remote-delivery-policy` to `Disabled` (or set `modelTransfer.enabled: false`
-in Helm values):
+Set `modelTransfer.enabled: false` in Helm values (or set `modelTransfer.policy: ""` before patching
+`model-artifact-remote-delivery-policy` to `Disabled` so worker restarts do not revert it). In image
+mode, omit `--enable-applications=model-transfer` or set
+`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled`:
 
 ```diff
  apiVersion: gpustack.ai/v1

@@ -48,7 +48,14 @@ In image mode, the worker generates its values overlay (`worker.enabled=false`,
 settings, so subchart fields such as `kueue.controllerManager.replicas` cannot be customized there.
 
 `--disable-applications` accepts `*`, `kueue`, `node-feature-discovery`, `csi-driver-nfs`,
-`csi-driver-s3`, `device-manager`, `model-manager`, and `model-transfer`.
+`csi-driver-s3`, `device-manager`, `model-manager`, and `model-transfer`. Opt-in applications such as
+`model-transfer` stay disabled by default in image mode; pass `--enable-applications=model-transfer`
+to deploy them. Listing the same application in both flags fails validation unless
+`--disable-applications=*` is used.
+
+Image mode also accepts `--disable-accelerator-allocator` and `--disable-rdma-allocator` to render
+`deviceManager.allocator.accelerator.enabled: false` and `deviceManager.allocator.rdma.enabled: false`
+into the runtime overlay.
 
 Two components sit outside `--disable-applications`:
 
@@ -74,12 +81,19 @@ Use these chart switches to scope what chart mode deploys:
 
 - **`deviceManager.enabled=false`**: omits Device Manager `DaemonSet`s (for control-plane-only
   installs). With `worker.disableApplications: ["*"]`, the worker does not install them at runtime.
+- **`deviceManager.allocator.accelerator.enabled=false`**: disables GPUStack's accelerator device
+  plugins cluster-wide to reuse external vendor plugins (or set
+  `global.manufacturers.<mfr>.allocatorEnabled` per vendor; see
+  [External plugin reuse](../getting-started/vendor-prerequisites.md#external-plugin-reuse)).
+- **`deviceManager.allocator.rdma.enabled=false`**: disables GPUStack's *RDMA* device plugins
+  independently of accelerator allocation.
 - **`modelManager.enabled=false`**: omits the Model Manager `DaemonSet`, `CSIDriver`, and `Node`
   delivery defaults ([Model Store Operations](../modules/model-delivery/operations.md#prerequisites)).
-- **`modelTransfer.enabled=false`**: omits remote-delivery `DaemonSet`s, `Service`s, RBAC, TLS
-  `Secret`s, and source-ledger mounts, and sets
-  `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker
-  ([Remote Weight Delivery](../modules/model-delivery/remote.md#configuration)).
+- **`modelTransfer.enabled=false`**: default opt-in gate; omits remote-delivery `DaemonSet`s,
+  `Service`s, RBAC, TLS `Secret`s, and source-ledger mounts, and sets
+  `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker. Set
+  `modelTransfer.enabled=true` with `modelTransfer.policy` (`Prefer`, `Require`, or `""` for
+  admin-owned; see [Remote Weight Delivery](../modules/model-delivery/remote.md#configuration)).
 - **`worker.enabled=false`**: deploys only node and subchart components (used by image mode's runtime
   overlay).
 
@@ -93,9 +107,13 @@ worker start, restart, or upgrade, the worker reconciles each `Setting` in four 
 | Rule | Precedence | Behavior |
 |---|---|---|
 | 1. `Backfill` | Missing key only | Seeds an absent `Setting` from `GPUSTACK_<UPPER_SNAKE_NAME>` if set, else the built-in default. |
-| 2. `env-declared` | Wins on every start | Any non-blank `GPUSTACK_*` variable on the worker `Deployment` (from `global.imageRegistry`, `global.imagePullPolicy`, `modelManager.enabled`, `modelTransfer.enabled`, or `worker.env`) overwrites the stored `Setting`. |
+| 2. `env-declared` | Wins on every start | Any non-blank `GPUSTACK_*` variable on the worker `Deployment` (from `global.imageRegistry`, `global.imagePullPolicy`, `modelManager.enabled`, `modelTransfer.enabled`, `modelTransfer.policy`, or `worker.env`) overwrites the stored `Setting`. |
 | 3. `default-tracked` | Wins if unclaimed by env | If `settings-default-tracking` lists the `Setting` (built-in image `Setting`s are tracked by default), the built-in default overwrites the stored value on start. |
 | 4. Administrator-owned | Preserved | Every other `Setting` keeps its stored value across restarts and upgrades. |
+
+In image mode, `model-artifact-remote-delivery-policy` defaults to `Disabled` when `model-transfer`
+is disabled and to `Prefer` when `--enable-applications=model-transfer` is passed, unless
+`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` is set explicitly in the worker environment.
 
 ### Reverted setting after restart
 
