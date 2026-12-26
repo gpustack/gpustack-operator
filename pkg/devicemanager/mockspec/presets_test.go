@@ -17,7 +17,7 @@ func TestBuiltInPresets(t *testing.T) {
 		name          string
 		manufacturer  string
 		wantProduct   string
-		wantMemory    uint64
+		wantMemory    int64
 		wantCount     int
 		wantMIG       bool
 		wantWholeOnly bool

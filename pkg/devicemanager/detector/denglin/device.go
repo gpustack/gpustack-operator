@@ -253,14 +253,14 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 
 	for logicalIdx, card := range cards {
 		grpIndex := slices.IndexFunc(grpList, func(grp device.DevicesGroup) bool {
-			return grp.Name == card.name && grp.Memory == card.memory
+			return grp.Name == card.name && grp.Memory == int64(card.memory)
 		})
 		if grpIndex == -1 {
 			grpList = append(grpList, device.DevicesGroup{
 				ID:            device.ConstructGroupID(Manufacturer, card.name, card.memory),
 				Manufacturer:  Manufacturer,
 				Name:          card.name,
-				Memory:        card.memory,
+				Memory:        int64(card.memory),
 				DriverVersion: drVer,
 			})
 			grpIndex = len(grpList) - 1

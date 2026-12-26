@@ -1097,7 +1097,7 @@ func TestUnlistedBoardNameFallbackAndHSAPrecedence(t *testing.T) {
 		require.Len(t, grp.Accelerators, 2)
 		assert.Equal(t, "GPU-1", grp.Accelerators[0].ID)
 		assert.Equal(t, "GPU-2", grp.Accelerators[1].ID)
-		assert.Equal(t, uint64(65536), grp.Memory)
+		assert.Equal(t, int64(65536), grp.Memory)
 
 		switch scenario {
 		case "non_mig_rsmi_not_found_no_hsa":

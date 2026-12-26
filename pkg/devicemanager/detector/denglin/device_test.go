@@ -313,7 +313,7 @@ func TestDenglinDetector_Subprocess(t *testing.T) {
 		grp := groups[0]
 		assert.Equal(t, Manufacturer, grp.Manufacturer)
 		assert.Equal(t, "KS38", grp.Name)
-		assert.Equal(t, uint64(32768), grp.Memory)
+		assert.Equal(t, int64(32768), grp.Memory)
 		assert.Equal(t, "2.5.47", grp.DriverVersion)
 		assert.Equal(t, device.ConstructGroupID(Manufacturer, "KS38", 32768), grp.ID)
 

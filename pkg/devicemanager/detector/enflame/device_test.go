@@ -517,7 +517,7 @@ func TestDetectAndMonitorAccelerator_FixtureLibrary(t *testing.T) {
 		assert.Equal(t, Manufacturer, grp.Manufacturer)
 		assert.Equal(t, "S60", grp.Name)
 		assert.Equal(t, "s60", grp.ID)
-		assert.Equal(t, uint64(49152), grp.Memory)
+		assert.Equal(t, int64(49152), grp.Memory)
 		assert.Equal(t, "2.9.0", grp.DriverVersion)
 		require.Len(t, grp.Accelerators, 2)
 

@@ -405,14 +405,14 @@ func (m *ResolvedManufacturerSpec) BuildGroups() device.DevicesGroupList {
 	for i := range m.Slots {
 		slot := m.Slots[i]
 		idx := slices.IndexFunc(groups, func(g device.DevicesGroup) bool {
-			return g.ID == slot.Group.ID && g.Name == slot.Group.Name && g.Memory == slot.Group.Memory
+			return g.ID == slot.Group.ID && g.Name == slot.Group.Name && g.Memory == int64(slot.Group.Memory)
 		})
 		if idx < 0 {
 			groups = append(groups, device.DevicesGroup{
 				ID:                slot.Group.ID,
 				Manufacturer:      slot.Group.Manufacturer,
 				Name:              slot.Group.Name,
-				Memory:            slot.Group.Memory,
+				Memory:            int64(slot.Group.Memory),
 				Cores:             slot.Group.Cores,
 				DriverVersion:     slot.Group.DriverVersion,
 				RuntimeVersion:    slot.Group.RuntimeVersion,

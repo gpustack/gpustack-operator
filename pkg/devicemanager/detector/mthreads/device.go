@@ -184,7 +184,7 @@ func (in *mthreads) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 			}
 
 			grpIndex := slices.IndexFunc(grpList, func(grp device.DevicesGroup) bool {
-				return grp.Name == name && grp.Memory == memory
+				return grp.Name == name && grp.Memory == int64(memory)
 			})
 			if grpIndex == -1 {
 				// New group.
@@ -193,7 +193,7 @@ func (in *mthreads) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 					ID:            device.ConstructGroupID(Manufacturer, name, memory),
 					Manufacturer:  Manufacturer,
 					Name:          name,
-					Memory:        memory,
+					Memory:        int64(memory),
 					Cores:         cores,
 					DriverVersion: drVer,
 				})

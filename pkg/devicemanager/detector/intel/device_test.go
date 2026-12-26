@@ -355,7 +355,7 @@ func TestDetectAccelerator_FilteringSortingOrdinalsAndNormalization(t *testing.T
 	assert.Equal(t, Manufacturer, grp.Manufacturer)
 	assert.Equal(t, "Intel Arc Pro B60 Graphics", grp.Name)
 	assert.Equal(t, "arc-pro-b60-graphics", grp.ID)
-	assert.Equal(t, uint64(24576), grp.Memory)
+	assert.Equal(t, int64(24576), grp.Memory)
 	assert.Equal(t, uint32(160), grp.Cores)
 	assert.Equal(t, "26.40.40196.8", grp.DriverVersion)
 	assert.Zero(t, grp.AcceleratorSlicedDetail)

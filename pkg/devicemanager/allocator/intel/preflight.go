@@ -201,16 +201,17 @@ func (p *preflighter) checkSRIOVVFs(accel *workercore.Accelerator) device.Prefli
 	return c
 }
 
-func checkMemoryCapacity(accel *workercore.Accelerator, memoryMiB uint64) device.PreflightCheck {
+func checkMemoryCapacity(accel *workercore.Accelerator, memoryMiB int64) device.PreflightCheck {
 	c := device.PreflightCheck{
 		Accelerator: accel.ID,
 		Capability:  capMemoryCapacity,
 		Mode:        device.PreflightModeOf(workercore.DeviceAllocationModeExclusive),
 		Depth:       device.PreflightDepthDeclared,
 	}
-	if memoryMiB == 0 {
+	if memoryMiB <= 0 {
 		c.State = device.PreflightStateUnavailable
-		c.Reason = "discrete Intel accelerator reports 0 MiB VRAM (Sysman memory modules missing or unsupported)"
+		c.Reason = fmt.Sprintf(
+			"discrete Intel accelerator reports %d MiB VRAM (Sysman memory modules missing or unsupported)", memoryMiB)
 		return c
 	}
 	c.State = device.PreflightStateOK

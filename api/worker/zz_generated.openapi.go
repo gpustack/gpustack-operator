@@ -7732,6 +7732,7 @@ func schema_gpustack_api_worker_v1alpha1_DevicesGroup(ref common.ReferenceCallba
 						SchemaProps: spec.SchemaProps{
 							Description: "Memory is the memory size of the device in MiB.",
 							Default:     0,
+							Minimum:     ptr.To[float64](0),
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},

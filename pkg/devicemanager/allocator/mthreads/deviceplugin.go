@@ -157,7 +157,7 @@ func (s *server) getSlicedContainerAllocateResponse(
 	// A sliced allocation is single-accelerator, and every accelerator in a DevicesGroup shares
 	// the same VRAM (Memory is a group property), so the allocated accelerator's group VRAM is the
 	// cap basis.
-	memMib, err := deviceplugin.SlicedMemoryMib(ctr, memPctRes, memMibRes, int64(accels[0].Group.Memory))
+	memMib, err := deviceplugin.SlicedMemoryMib(ctr, memPctRes, memMibRes, accels[0].Group.Memory)
 	if err != nil {
 		return nil, fmt.Errorf("derive sliced memory limit: %w", err)
 	}

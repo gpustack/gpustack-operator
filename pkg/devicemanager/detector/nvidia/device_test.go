@@ -53,7 +53,7 @@ func TestDetectAcceleratorMemory(t *testing.T) {
 		groups, err := New(device.DetectorOptions{}).DetectAccelerator(true)
 		require.NoError(t, err)
 		require.Len(t, groups, 1)
-		want, err := strconv.ParseUint(os.Getenv("GPUSTACK_TEST_NVML_WANT_MIB"), 10, 64)
+		want, err := strconv.ParseInt(os.Getenv("GPUSTACK_TEST_NVML_WANT_MIB"), 10, 64)
 		require.NoError(t, err)
 		assert.Equal(t, want, groups[0].Memory)
 		require.Len(t, groups[0].Accelerators, 1)
@@ -68,7 +68,7 @@ func TestDetectAcceleratorMemory(t *testing.T) {
 	cases := []struct {
 		name     string
 		memory   uint64 // fixture's MemoryInfo total, in MiB
-		want     uint64 // expected DevicesGroup.Memory after the ECC rule, in MiB
+		want     int64  // expected DevicesGroup.Memory after the ECC rule, in MiB
 		display  string // expected Node memory label
 		busWidth uint32
 		busErr   bool
@@ -145,7 +145,7 @@ func TestDetectAcceleratorMemory(t *testing.T) {
 			cmd.Env = append(os.Environ(),
 				"GPUSTACK_TEST_NVML_MEMORY=true",
 				"GPUSTACK_TEST_NVML_TOTAL_MIB="+strconv.FormatUint(tc.memory, 10),
-				"GPUSTACK_TEST_NVML_WANT_MIB="+strconv.FormatUint(tc.want, 10),
+				"GPUSTACK_TEST_NVML_WANT_MIB="+strconv.FormatInt(tc.want, 10),
 				"GPUSTACK_TEST_NVML_DISPLAY_MEMORY="+tc.display,
 				"GPUSTACK_TEST_NVML_BUS_WIDTH="+strconv.FormatUint(uint64(tc.busWidth), 10),
 				"GPUSTACK_TEST_NVML_BUS_WIDTH_ERROR="+strconv.FormatBool(tc.busErr),

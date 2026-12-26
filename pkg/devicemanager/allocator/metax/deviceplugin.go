@@ -287,13 +287,13 @@ func (s *server) getSlicedContainerAllocateResponse(
 	memMib, err := deviceplugin.SlicedMemoryMib(ctr,
 		nodefeature.GetAcceleratableSlicedMemoryPercentageResourceName(Manufacturer),
 		nodefeature.GetAcceleratableSlicedMemoryMibResourceName(Manufacturer),
-		int64(group.Memory))
+		group.Memory)
 	if err != nil {
 		return nil, fmt.Errorf("derive sliced memory limit: %w", err)
 	}
 
 	bdf := accel.Topology.PciBusID
-	wholeCard := coresPct >= 100 && memMib >= int64(group.Memory)
+	wholeCard := coresPct >= 100 && memMib >= group.Memory
 	slotName := deviceplugin.CanonicalSlotContainerName(pod, ctr)
 	res, err := reserveSlice(s.sgpu, string(pod.UID), slotName, bdf, coresPct, memMib, wholeCard)
 	if err != nil {

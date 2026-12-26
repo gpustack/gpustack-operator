@@ -175,7 +175,7 @@ func (in *cambricon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLi
 		}
 
 		grpIndex := slices.IndexFunc(grpList, func(grp device.DevicesGroup) bool {
-			return grp.Name == name && grp.Memory == memory
+			return grp.Name == name && grp.Memory == int64(memory)
 		})
 		if grpIndex == -1 {
 			var drVer string
@@ -188,7 +188,7 @@ func (in *cambricon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLi
 				ID:             device.ConstructGroupID(Manufacturer, name, memory),
 				Manufacturer:   Manufacturer,
 				Name:           name,
-				Memory:         memory,
+				Memory:         int64(memory),
 				DriverVersion:  drVer,
 				RuntimeVersion: device.NormalizeVersion(rtVer),
 			})

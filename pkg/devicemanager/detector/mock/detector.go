@@ -294,14 +294,14 @@ func appendToGroup(
 	grpList *device.DevicesGroupList, meta mockspec.GroupMeta, accel device.Accelerator,
 ) {
 	grpIndex := slices.IndexFunc(*grpList, func(g device.DevicesGroup) bool {
-		return g.ID == meta.ID && g.Name == meta.Name && g.Memory == meta.Memory
+		return g.ID == meta.ID && g.Name == meta.Name && g.Memory == int64(meta.Memory)
 	})
 	if grpIndex < 0 {
 		*grpList = append(*grpList, device.DevicesGroup{
 			ID:                meta.ID,
 			Manufacturer:      meta.Manufacturer,
 			Name:              meta.Name,
-			Memory:            meta.Memory,
+			Memory:            int64(meta.Memory),
 			Cores:             meta.Cores,
 			DriverVersion:     meta.DriverVersion,
 			RuntimeVersion:    meta.RuntimeVersion,

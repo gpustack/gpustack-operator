@@ -476,7 +476,7 @@ func TestBirenDetector_Subprocess(t *testing.T) {
 		assert.Equal(t, Manufacturer, grp.Manufacturer)
 		assert.Equal(t, "BR104", grp.Name)
 		assert.Equal(t, "br104", grp.ID)
-		assert.Equal(t, uint64(32768), grp.Memory)
+		assert.Equal(t, int64(32768), grp.Memory)
 		assert.Equal(t, "1.2.3", grp.DriverVersion)
 		assert.Zero(t, grp.AcceleratorSlicedDetail.Logical.Count)
 		assert.Zero(t, grp.AcceleratorSlicedDetail.Physical.Count)

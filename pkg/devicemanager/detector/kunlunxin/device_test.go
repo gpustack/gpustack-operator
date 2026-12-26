@@ -545,7 +545,7 @@ func TestDetector_DetectMonitorAndClose(t *testing.T) {
 		assert.Equal(t, Manufacturer, g.Manufacturer)
 		assert.Equal(t, "P800", g.Name)
 		assert.Equal(t, "p800", g.ID)
-		assert.Equal(t, uint64(98304), g.Memory)
+		assert.Equal(t, int64(98304), g.Memory)
 		assert.Equal(t, "5.0.21.47", g.DriverVersion)
 		require.Len(t, g.Accelerators, 2)
 
