@@ -762,7 +762,7 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "4b617434c8daee02009250599d1a21f21254991af28ea8e07b74a79a89b120e4"
+        == "985167d98c4eda9bae8d693bc9e708ca350a2bae82f11432832c726b94ea8162"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
@@ -1767,8 +1767,14 @@ def test_probe_validate_capture_unit_accepts_legacy_moe_and_rope_roles() -> None
 def test_dtype_quant_registry_non_numeric_leaf_and_numpy_like_swizzle_fallback() -> (
     None
 ):
+    from decimal import Decimal
+
     from gpustack_engine_sentinel import dtype_quant_registry as reg
 
+    ok_dec, _, errs_dec = reg.verify_direct_engine_anchor_parity(
+        Decimal("1.5"), 1.5, dtype="float32"
+    )
+    assert ok_dec is True and errs_dec == []
     ok_str, _, errs_str = reg.verify_direct_engine_anchor_parity(
         "tag_a", "tag_b", dtype="float32"
     )

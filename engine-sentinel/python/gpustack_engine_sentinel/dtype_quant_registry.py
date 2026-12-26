@@ -2507,6 +2507,18 @@ def _extract_array_shape(val: Any) -> tuple[int, ...]:
     return shape
 
 
+def _is_numeric_scalar_leaf(val: Any) -> bool:
+    if isinstance(val, (int, float)):
+        return True
+    if isinstance(val, (str, bytes, list, tuple)) or _is_tensor_like_value(val):
+        return False
+    try:
+        float(val)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _validate_parity_structure(cand: Any, eng: Any, path: str = "root") -> list[str]:
     if cand is None and eng is None:
         return []
@@ -2547,8 +2559,8 @@ def _validate_parity_structure(cand: Any, eng: Any, path: str = "root") -> list[
             if sub_errs:
                 return sub_errs
         return []
-    c_is_scalar = isinstance(cand, (int, float))
-    e_is_scalar = isinstance(eng, (int, float))
+    c_is_scalar = _is_numeric_scalar_leaf(cand)
+    e_is_scalar = _is_numeric_scalar_leaf(eng)
     if c_is_scalar and e_is_scalar:
         return []
     if c_is_scalar or e_is_scalar:
