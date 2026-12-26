@@ -31,6 +31,13 @@ sha256_file() {
     fi
 }
 
+file_mode() {
+    if stat -c '%a' "$1" 2>/dev/null; then
+        return 0
+    fi
+    stat -f '%Lp' "$1"
+}
+
 copy_file() {
     local err_out
     if err_out="$(cp --preserve=mode,timestamps "$1" "$2" 2>&1)"; then
@@ -60,7 +67,9 @@ while IFS= read -r -d '' rel; do
     if [[ -f "${d}" ]]; then
         s_sum="$(sha256_file "${s}")"
         d_sum="$(sha256_file "${d}")"
-        if [[ "${s_sum}" == "${d_sum}" ]]; then
+        s_mode="$(file_mode "${s}")"
+        d_mode="$(file_mode "${d}")"
+        if [[ "${s_sum}" == "${d_sum}" && "${s_mode}" == "${d_mode}" ]]; then
             continue
         fi
     fi

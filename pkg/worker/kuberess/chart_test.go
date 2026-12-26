@@ -1981,6 +1981,28 @@ func TestCopyDirScriptPrunesStaleModelTransferWheels(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, os.SameFile(lockBefore, lockAfterV1), ".copy-dir.lock must survive rollback un-unlinked")
 	})
+
+	t.Run("identical-content file with stricter mode is atomically updated to source mode", func(t *testing.T) {
+		t.Parallel()
+
+		tmp := t.TempDir()
+		src := filepath.Join(tmp, "src")
+		dst := filepath.Join(tmp, "dst")
+
+		srcWheel := filepath.Join(src, "model-transfer", "gpustack_model_transfer-0.0.0-py3-none-any.whl")
+		dstWheel := filepath.Join(dst, "model-transfer", "gpustack_model_transfer-0.0.0-py3-none-any.whl")
+		write(t, srcWheel, "same-wheel-bytes")
+		require.NoError(t, os.Chmod(srcWheel, 0o644))
+		write(t, dstWheel, "same-wheel-bytes")
+		require.NoError(t, os.Chmod(dstWheel, 0o600))
+
+		out, err := exec.Command("bash", scriptPath, src, dst).CombinedOutput()
+		require.NoError(t, err, "copy-dir.sh mode sync failed: %s", string(out))
+
+		info, err := os.Stat(dstWheel)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "wheel mode must be upgraded from 0600 to 0644")
+	})
 }
 
 // TestChartModelTransferPolicyAndStageLibs verifies default opt-out model-transfer behavior,

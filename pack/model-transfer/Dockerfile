@@ -103,6 +103,7 @@ except InvalidVersion:
     export PIP_BREAK_SYSTEM_PACKAGES=1
     python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir /out/wheels .
     test -n "$(ls /out/wheels/gpustack_model_transfer-*-py3-none-any.whl 2>/dev/null)"
+    chmod 0644 /out/wheels/*.whl
     ls -la /out/wheels/
 EOF
 

@@ -578,7 +578,9 @@ global:
 
 - **Per-manufacturer override**: `global.manufacturers.<mfr>.allocatorEnabled` accepts `true`,
   `false`, or `null` (default, inherits `deviceManager.allocator.accelerator.enabled`), letting mixed
-  clusters run one vendor in external mode and another in managed mode.
+  clusters run one vendor in external mode and another in managed mode. To clear a prior override
+  back to `null` in Helm 3, pass `--reset-then-reuse-values --set global.manufacturers.<mfr>.allocatorEnabled=null`
+  (plain `--reuse-values --set ...=null` preserves the stored boolean override).
 - **Independent *RDMA* allocation**: `deviceManager.allocator.rdma.enabled` controls
   `device.gpustack.ai/rdma*` plugins separately from accelerator allocation.
 - **Ascend and Intel resource names**: Override `global.manufacturers.<mfr>.resourceName` for a
@@ -621,6 +623,11 @@ between device plugins, and un-drained `Pod`s fail `Devices` reconciliation clos
    `global.manufacturers.<mfr>.allocatorEnabled`) and start or stop the external vendor plugin, then
    wait until `Node.status.allocatable` reflects the target plugin.
 4. Uncordon the `Node`: `kubectl uncordon <node>`.
+
+Because `device-manager` uses `RollingUpdate` (`maxUnavailable: 1`), drain every node of that
+manufacturer before `helm upgrade`, or temporarily set `OnDelete` for node-by-node migration. On
+clusters with pre-installed NVIDIA drivers, verify nodes omit `nvidia.com/gpu.deploy.operands=false`
+when reusing NVIDIA GPU Operator's device plugin.
 
 ## Shared cluster requirements
 
