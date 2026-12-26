@@ -104,8 +104,10 @@ func TestReconcilers_FetchingADeletedObjectIsQuiet(t *testing.T) {
 		},
 		{
 			name: "node fit label",
-			new:  func(c ctrlcli.Client) ctrlreconcile.Reconciler { return &NodeFitLabelReconciler{Client: c} },
-			key:  ctrlcli.ObjectKey{Name: "node"},
+			new: func(c ctrlcli.Client) ctrlreconcile.Reconciler {
+				return &NodeFitLabelReconciler{Client: c, APIReader: c}
+			},
+			key: ctrlcli.ObjectKey{Name: "node"},
 		},
 		{
 			name: "node capacity",

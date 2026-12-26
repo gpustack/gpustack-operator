@@ -414,5 +414,9 @@ kubectl get nodes \
       # shellcheck disable=SC2086 # keys is a space-separated list of "<key>-" removal arguments
       kubectl label node "${node}" ${keys} >/dev/null 2>&1 || true
     done
+#    The worker also keeps one annotation, the copy of the node's resource-pool record that a
+#    Devices object is created again from. Left behind, it would bring a stale record into the
+#    next install. Removing a key a Node does not carry changes nothing.
+kubectl annotate nodes --all device.gpustack.ai/accelerator.pools-last-known- >/dev/null 2>&1 || true
 
 echo "[cleanup] done"
