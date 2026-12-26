@@ -517,7 +517,7 @@ cardOverrides:
 					require.Len(t, metrics[0].Accelerators, 3)
 					assert.False(t, metrics[0].Accelerators[0].Unhealthy)
 					assert.Equal(t, card1ID, metrics[0].Accelerators[1].ID)
-					assert.Equal(t, card1Mem, metrics[0].Accelerators[1].Memory)
+					assert.Equal(t, uint64(card1Mem), metrics[0].Accelerators[1].Memory)
 					assert.Equal(t, uint64(0), metrics[0].Accelerators[1].MemoryUsage)
 					assert.True(t, metrics[0].Accelerators[1].Unhealthy)
 					assert.False(t, metrics[0].Accelerators[2].Unhealthy)

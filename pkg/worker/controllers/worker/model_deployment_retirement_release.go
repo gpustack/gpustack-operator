@@ -1158,7 +1158,7 @@ func devicesInventoryProjection(devices *workercore.Devices) string {
 		slices.Sort(profiles)
 		groupLine := strings.Join([]string{
 			group.ID, group.Manufacturer, group.Name,
-			strconv.FormatUint(group.Memory, 10),
+			strconv.FormatInt(group.Memory, 10),
 			strconv.FormatUint(uint64(group.Cores), 10),
 			group.ComputeCapability, group.Family, group.DriverVersion, group.RuntimeVersion,
 			strconv.FormatBool(group.AcceleratorSlicedDetail.Logical.CoresPercentageOvercommit),

@@ -192,3 +192,36 @@ func conditionByType(conditions []gpustack.Condition, conditionType string) (gpu
 	}
 	return gpustack.Condition{}, false
 }
+
+// TestDevicesPublicProxyCarriesSpecMemoryAndPoolAnnotation checks v1 <-> v1alpha1 conversion for
+// accelerator inventory memory and pool annotations.
+func TestDevicesPublicProxyCarriesSpecMemoryAndPoolAnnotation(t *testing.T) {
+	spec := workercore.DevicesSpec{
+		Groups: []workercore.DevicesGroup{
+			{
+				ID:           "h100",
+				Manufacturer: "nvidia",
+				Name:         "NVIDIA H100 80GB HBM3",
+				Memory:       81559,
+				Cores:        132,
+				Accelerators: []workercore.Accelerator{{ID: "gpu-0", Index: 0}},
+			},
+		},
+	}
+	ann := map[string]string{"device.gpustack.ai/accelerator.pools": `{"gpu-0":"pool-a"}`}
+
+	t.Run("public to internal", func(t *testing.T) {
+		public := &Devices{ObjectMeta: meta.ObjectMeta{Name: "node-a", Annotations: ann}, Spec: spec}
+		internal := &workercore.Devices{}
+		require.NoError(t, Convert_v1_Devices_To_v1alpha1_Devices(public, internal, nil))
+		assert.Equal(t, spec, internal.Spec)
+		assert.Equal(t, ann, internal.Annotations)
+	})
+	t.Run("internal to public", func(t *testing.T) {
+		internal := &workercore.Devices{ObjectMeta: meta.ObjectMeta{Name: "node-a", Annotations: ann}, Spec: spec}
+		public := &Devices{}
+		require.NoError(t, Convert_v1alpha1_Devices_To_v1_Devices(internal, public, nil))
+		assert.Equal(t, spec, public.Spec)
+		assert.Equal(t, ann, public.Annotations)
+	})
+}

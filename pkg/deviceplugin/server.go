@@ -1367,7 +1367,7 @@ func (s *ResourceServer) choosePartitionCards(
 func (s *ResourceServer) partitionProfileUnits(devs *workercore.Devices, profile string) int64 {
 	for i := range devs.Spec.Groups {
 		grp := &devs.Spec.Groups[i]
-		if grp.Manufacturer != s.Manufacturer || grp.Memory == 0 {
+		if grp.Manufacturer != s.Manufacturer || grp.Memory <= 0 {
 			continue
 		}
 		for j := range grp.Accelerators {
@@ -1378,7 +1378,7 @@ func (s *ResourceServer) partitionProfileUnits(devs *workercore.Devices, profile
 			for k := range acc.Status.PhysicalSliced.Profiles {
 				prof := &acc.Status.PhysicalSliced.Profiles[k]
 				if prof.Name == profile && prof.MemoryMib > 0 {
-					return nodefeature.MemoryMibToUnits(prof.MemoryMib, int64(grp.Memory))
+					return nodefeature.MemoryMibToUnits(prof.MemoryMib, grp.Memory)
 				}
 			}
 		}

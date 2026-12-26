@@ -443,7 +443,7 @@ func (s *server) GetLogicalSlicedResponse(
 
 		// The MiB figure carries no unit suffix, unlike the NVIDIA branch's "…m": HAMi-core parses
 		// a suffix, this shim parses a bare MiB integer.
-		memMib, err := deviceplugin.SlicedMemoryMib(ctr, memPctRes, memMibRes, int64(accels[i].Group.Memory))
+		memMib, err := deviceplugin.SlicedMemoryMib(ctr, memPctRes, memMibRes, accels[i].Group.Memory)
 		if err != nil {
 			return nil, fmt.Errorf("derive sliced memory limit: %w", err)
 		}

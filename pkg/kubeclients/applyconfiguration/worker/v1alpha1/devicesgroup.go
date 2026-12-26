@@ -14,7 +14,8 @@ type DevicesGroupApplyConfiguration struct {
 	// Name is the name of the device product.
 	Name *string `json:"name,omitempty"`
 	// Memory is the memory size of the device in MiB.
-	Memory *uint64 `json:"memory,omitempty"`
+	//
+	Memory *int64 `json:"memory,omitempty"`
 	// Cores is the number of cores of the device.
 	Cores *uint32 `json:"cores,omitempty"`
 	// DriverVersion is the version of the driver used by the device.
@@ -66,7 +67,7 @@ func (b *DevicesGroupApplyConfiguration) WithName(value string) *DevicesGroupApp
 // WithMemory sets the Memory field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Memory field is set to the value of the last call.
-func (b *DevicesGroupApplyConfiguration) WithMemory(value uint64) *DevicesGroupApplyConfiguration {
+func (b *DevicesGroupApplyConfiguration) WithMemory(value int64) *DevicesGroupApplyConfiguration {
 	b.Memory = &value
 	return b
 }

@@ -47,7 +47,7 @@ func NormalizeVersion(ver string) string {
 
 // ConstructGroupID constructs a group ID from the given name,
 // removes the manufacturer prefix and formats the memory size if enabled.
-func ConstructGroupID(manufacturer, name string, memory uint64) string {
+func ConstructGroupID[T typex.Integer](manufacturer, name string, memory T) string {
 	// ${manufacturer}-${name}[-${memory}], limit to 63 characters in total.
 	budget := 63 - len(manufacturer) - 1
 	if constructGroupIDWithMemory {
@@ -180,11 +180,11 @@ func CalculateUtilization[U, T typex.Integer](usage U, total T) uint32 {
 }
 
 // formatMemory formats the given memory size in MiB to a string.
-func formatMemory(mib uint64) string {
+func formatMemory[T typex.Integer](mib T) string {
 	switch {
-	case mib == 0:
+	case mib <= 0:
 		return "0g"
-	case mib < 1024:
+	case uint64(mib) < 1024:
 		return "1g"
 	}
 	r := strings.ToLower(quantityx.Format(resource.MustParse(strconvx.Itoa(mib) + "Mi")))

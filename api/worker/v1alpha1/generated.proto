@@ -796,7 +796,9 @@ message DevicesGroup {
   optional string name = 3;
 
   // Memory is the memory size of the device in MiB.
-  optional uint64 memory = 4;
+  //
+  // +k8s:validation:minimum=0
+  optional int64 memory = 4;
 
   // Cores is the number of cores of the device.
   optional uint32 cores = 5;

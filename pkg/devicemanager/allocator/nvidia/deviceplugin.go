@@ -312,7 +312,7 @@ func (s *server) getSlicedContainerAllocateResponse(
 		"CUDA_DEVICE_MEMORY_SHARED_CACHE": ctrVgpuSharedCache,
 	}
 	for i := range accels {
-		limit, err := deviceplugin.SlicedMemoryMib(ctr, memPctRes, memMibRes, int64(accels[i].Group.Memory))
+		limit, err := deviceplugin.SlicedMemoryMib(ctr, memPctRes, memMibRes, accels[i].Group.Memory)
 		if err != nil {
 			return nil, fmt.Errorf("derive sliced memory limit: %w", err)
 		}

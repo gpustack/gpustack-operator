@@ -45,7 +45,7 @@ func redirectLogicalSliceDirs(t *testing.T) string {
 
 // nvidiaDevices builds a fixture with one group (runtimeVersion drives the cuda dir,
 // memory drives the VRAM limit) holding the given GPU UUIDs.
-func nvidiaDevices(runtimeVersion string, memoryMiB uint64, uuids ...string) *workercore.Devices {
+func nvidiaDevices(runtimeVersion string, memoryMiB int64, uuids ...string) *workercore.Devices {
 	accels := make([]workercore.Accelerator, len(uuids))
 	for i, u := range uuids {
 		accels[i] = workercore.Accelerator{ID: u, Index: uint32(i)}
