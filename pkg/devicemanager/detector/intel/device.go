@@ -444,14 +444,14 @@ func (in *intel) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 		cores := card.props.Core.NumSlices * card.props.Core.NumSubslicesPerSlice * card.props.Core.NumEUsPerSubslice
 
 		grpIndex := slices.IndexFunc(grpList, func(grp device.DevicesGroup) bool {
-			return grp.Name == name && grp.Memory == memory
+			return grp.Name == name && grp.Memory == int64(memory)
 		})
 		if grpIndex == -1 {
 			grpList = append(grpList, device.DevicesGroup{
 				ID:            device.ConstructGroupID(Manufacturer, name, memory),
 				Manufacturer:  Manufacturer,
 				Name:          name,
-				Memory:        memory,
+				Memory:        int64(memory),
 				Cores:         cores,
 				DriverVersion: drVer,
 			})

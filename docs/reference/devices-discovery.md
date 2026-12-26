@@ -839,6 +839,35 @@ enforces the final room check. See
 [Preferred accelerator placement](../modules/devices/requests.md#preferred-accelerator-placement) for
 the operator example.
 
+### Accelerator claim annotations
+
+Three annotations decide which accelerators a `Pod` may take at all. The device plugin and
+[Gate 3](devices-admission.md#gate-3-per-accelerator-admissioncheck) apply the same rule to them:
+
+| Annotation | Object | Value |
+|---|---|---|
+| `device.gpustack.ai/accelerator.pools` | `Devices` | JSON object from accelerator ID to pool name |
+| `device.gpustack.ai/accelerator.pool` | `Pod` | the one pool whose accelerators the `Pod` may take |
+| `device.gpustack.ai/accelerator.required-id` | `Pod` | comma-separated accelerator IDs, the only ones the `Pod` may take |
+
+- An accelerator is allowed when its pool equals the `Pod`'s pool, both absent for an ordinary `Pod`,
+  and it is listed in `required-id` when that key is present.
+- A present but empty `Pod` annotation allows no accelerator. A `pools` value that is not a JSON object
+  of non-empty names withholds every accelerator of the node.
+- `GetPreferredAllocation` hints only allowed accelerators; preferred annotations rank within them.
+- `Allocate` refuses any other accelerator with `FailedPrecondition`, in all four allocation modes. The
+  `Partitioned` family chooses among allowed accelerators only.
+- An accelerator the `Pod` already holds passes, so a repeated `Allocate` survives a later pool change.
+- The detector never changes the `pools` annotation of an existing `Devices` object.
+- The worker copies the annotation to `device.gpustack.ai/accelerator.pools-last-known` on the `Node`,
+  and drops the copy when the annotation is removed or `{}`. While `Devices` is missing, the copy stays.
+  An annotation without a value is copied as `null`, which withholds every accelerator just the same.
+- The detector creates a `Devices` object with that copy as its `pools` annotation. If it cannot read
+  the `Node`, it creates none.
+
+A refused `Allocate` fails the `Pod`; only Gate 3 keeps it pending. The operator examples are under
+[Required accelerator placement](../modules/devices/requests.md#required-accelerator-placement).
+
 ### Fungible partition tokens
 
 The `Partitioned` family is the one exception to accelerator-bound tokens. Its allocation treats the

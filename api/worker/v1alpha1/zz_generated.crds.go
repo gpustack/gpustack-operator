@@ -1112,6 +1112,8 @@ func crd_gpustack_api_worker_v1alpha1_Devices() *v1.CustomResourceDefinition {
 														"memory": {
 															Description: "Memory is the memory size of the device in MiB.",
 															Type:        "integer",
+															Format:      "int64",
+															Minimum:     ptr.To[float64](0),
 														},
 														"name": {
 															Description: "Name is the name of the device product.",

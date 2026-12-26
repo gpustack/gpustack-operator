@@ -90,7 +90,7 @@ func newManagedAccelNodeOf(name string, count int64, aKey, product string) *core
 // newDetectedAccelNode builds a managed Node whose accelerator labels are produced by the real
 // label constructor from a detector-shaped DevicesGroup, rather than hand-written. That is what
 // makes it exercise the sanitize-and-length-cap step a live node's product label goes through.
-func newDetectedAccelNode(name, manufacturer, product string, memoryMib uint64, count int) *core.Node {
+func newDetectedAccelNode(name, manufacturer, product string, memoryMib int64, count int) *core.Node {
 	nd := newManagedCPUNode(name, 48, 192, 100)
 	delete(nd.Labels, nodefeature.NodeCPUOnlyLabelKey)
 	nd.Labels[nodefeature.NodeAcceleratableLabelKey] = "true"
@@ -719,7 +719,7 @@ func TestNodeFlavorReconciler_PresetPipeline(t *testing.T) {
 		name         string
 		manufacturer string
 		product      string
-		memoryMib    uint64
+		memoryMib    int64
 		cpu          string
 		ram          string
 	}{

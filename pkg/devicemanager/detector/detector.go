@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -27,6 +28,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/kuberess"
 	"gpustack.ai/gpustack/pkg/devicemanager/mockspec"
 	"gpustack.ai/gpustack/pkg/devicemanager/procattr"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclientset"
 	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
@@ -108,6 +110,11 @@ type Detector struct {
 	// change in the host verbs snapshot since the last outer pass, waking the RDMA selection
 	// observer without coupling the detector to policy.
 	OnRDMAInterfacesChanged func()
+
+	// devicesDeletedCh carries coalesced wake-ups from NotifyDevicesDeleted when this node's
+	// Devices object is deleted while hardware stays unchanged.
+	devicesDeletedOnce sync.Once
+	devicesDeletedCh   chan struct{}
 
 	// podLister and procResolver are the two node-local reads the slice section needs: which Pods
 	// this node runs, and which of them a host process belongs to. They are fields rather than
@@ -415,6 +422,36 @@ func (d *Detector) NoTopology() bool {
 	return d.noTopology
 }
 
+func (d *Detector) devicesDeletedSignal() chan struct{} {
+	d.devicesDeletedOnce.Do(func() {
+		d.devicesDeletedCh = make(chan struct{}, 1)
+	})
+	return d.devicesDeletedCh
+}
+
+// NotifyDevicesDeleted wakes the monitor loop so the next detect pass recreates a deleted
+// Devices object instead of waiting for detectEveryNMonitorRounds (~10 min). Non-blocking and
+// coalescing: repeated calls before the loop runs collapse to one wake-up.
+func (d *Detector) NotifyDevicesDeleted() {
+	if d == nil {
+		return
+	}
+	ch := d.devicesDeletedSignal()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Detector) consumeDevicesDeleted() bool {
+	select {
+	case <-d.devicesDeletedSignal():
+		return true
+	default:
+		return false
+	}
+}
+
 // _DeviceKey represents the comparable unique identifier of a device.
 //
 // This is used to compare the devices detected in different loops,
@@ -577,7 +614,9 @@ func (d *Detector) Start(ctx context.Context) error {
 			d.refreshTopologySnapshot(ctx)
 		}
 
-		// Report devices.
+		// Report devices. Drain any delete signal that predates this pass so recreating the object
+		// here does not immediately trigger a redundant second pass.
+		d.consumeDevicesDeleted()
 		logger.V(2).Info("reporting")
 		err := d.reportDevices(ctx, devicesGrpList)
 		reportFailed := err != nil
@@ -695,6 +734,14 @@ func (d *Detector) Start(ctx context.Context) error {
 				return waitx.ErrStopRetrying
 			}
 
+			// If this node's Devices object was deleted while hardware stayed unchanged, exit the
+			// monitor loop so the next detect pass recreates it promptly instead of waiting for
+			// detectEveryNMonitorRounds.
+			if d.consumeDevicesDeleted() {
+				logger.Info("devices object deleted, going to detect again")
+				return waitx.ErrStopRetrying
+			}
+
 			// The comparisons above are edge-triggered: accelerator keys, network interfaces and
 			// RDMA inventory. None carries the
 			// scale-up fabric -- a node joining or leaving a super pod changes no accelerator id and
@@ -808,10 +855,9 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 	if lpCli == nil {
 		return errors.New("loopback kube client is not configured")
 	}
-	nd, err := lpCli.CoreV1().Nodes().Get(ctx, ndName,
-		meta.GetOptions{
-			ResourceVersion: "0",
-		})
+	// Read the latest Node, not a cached one: a Devices object created below starts from the pool
+	// record on it. A failed read ends the pass, so no object is created without that record.
+	nd, err := lpCli.CoreV1().Nodes().Get(ctx, ndName, meta.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -958,11 +1004,20 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 			MockDevicesAnnotationKey: "true",
 		}
 	}
+	// A created object starts with the last pool record, in the same write, so no reader sees it
+	// without one. The alignment below leaves the record out: on an existing object it belongs to the
+	// control plane, and a missing one means there are no pools.
+	createAnnotations := devsAnnotations
+	if raw := nd.Annotations[deviceplugin.LastKnownAcceleratorPoolsAnnoKey]; raw != "" {
+		createAnnotations = mapx.Merge(devsAnnotations, map[string]string{
+			deviceplugin.AcceleratorPoolsAnnoKey: raw,
+		})
+	}
 	eDevs := &workercore.Devices{
 		ObjectMeta: meta.ObjectMeta{
 			Name:        ndName,
 			Labels:      devsLabels,
-			Annotations: devsAnnotations,
+			Annotations: createAnnotations,
 		},
 		Spec: workercore.DevicesSpec{
 			Groups:     eGroups,

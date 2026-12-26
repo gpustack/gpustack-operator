@@ -97,6 +97,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	obs.RDMAInterfaceInventory = m.Detector.RDMAInterfaceSnapshot
 	obs.Reconciler = rec
 	rec.RDMAInterfaceInventory = m.Detector.RDMAInterfaceSnapshot
+	rec.OnDevicesDeleted = m.Detector.NotifyDevicesDeleted
 	m.Detector.OnRDMAInterfacesChanged = obs.Notify
 	err := controllers.Setup(ctx, cm)
 	if err != nil {

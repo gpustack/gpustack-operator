@@ -32993,7 +32993,7 @@ func (m *DevicesGroup) Unmarshal(dAtA []byte) error {
 				}
 				b := dAtA[iNdEx]
 				iNdEx++
-				m.Memory |= uint64(b&0x7F) << shift
+				m.Memory |= int64(b&0x7F) << shift
 				if b < 0x80 {
 					break
 				}

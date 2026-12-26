@@ -156,6 +156,11 @@ type (
 		// externally owned ones.
 		RDMAInterfaceInventory func() *device.RDMASnapshot
 
+		// OnDevicesDeleted is called when this node's Devices object is deleted, waking the
+		// detector so it recreates the object promptly instead of waiting for the periodic detect
+		// floor.
+		OnDevicesDeleted func()
+
 		// rdmaSelectionMutex guards rdmaSelection.
 		rdmaSelectionMutex sync.RWMutex
 		// rdmaSelection is the selection the RDMA selection observer last applied. A nil
@@ -554,9 +559,7 @@ func (r *DevicesReconciler) SetupController(ctx context.Context, opts controller
 			&workercore.Devices{},
 			ctrlbuilder.WithPredicates(
 				// Interested in the Devices object corresponding to the current node.
-				ctrlpredicate.NewPredicateFuncs(func(object ctrlcli.Object) bool {
-					return object.GetName() == r.NodeName
-				}),
+				r.devicesPredicate(),
 			),
 		).
 		Watches(
@@ -592,6 +595,31 @@ func (r *DevicesReconciler) SetupController(ctx context.Context, opts controller
 			),
 		).
 		Complete(r)
+}
+
+// devicesPredicate filters Devices events to this node and notifies OnDevicesDeleted on delete so
+// the detector recreates a deleted Devices object promptly.
+func (r *DevicesReconciler) devicesPredicate() ctrlpredicate.Predicate {
+	return ctrlpredicate.Funcs{
+		CreateFunc: func(e ctrlevent.CreateEvent) bool {
+			return e.Object != nil && e.Object.GetName() == r.NodeName
+		},
+		UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
+			return e.ObjectNew != nil && e.ObjectNew.GetName() == r.NodeName
+		},
+		DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
+			if e.Object == nil || e.Object.GetName() != r.NodeName {
+				return false
+			}
+			if r.OnDevicesDeleted != nil {
+				r.OnDevicesDeleted()
+			}
+			return true
+		},
+		GenericFunc: func(e ctrlevent.GenericEvent) bool {
+			return e.Object != nil && e.Object.GetName() == r.NodeName
+		},
+	}
 }
 
 // enqueueDevicesForThisNode enqueues this node's Devices whatever the event carried. It serves the
@@ -1199,6 +1227,10 @@ type _AllocationMatch struct {
 	// the resource. It outranks every tier below: a candidate kubelet does not report as waiting
 	// is not the one being admitted. Nil when kubelet could not be asked.
 	Kubelet *_KubeletPending
+	// ClaimVerdict, when set, returns what the accelerator claim of a candidate's Pod makes of this
+	// call. Unclaimed candidates that differ in it cannot stand in for one another, so the call is
+	// refused rather than answered for whichever ranks first.
+	ClaimVerdict func(pod *core.Pod) string
 }
 
 func (r *DevicesReconciler) getAllocatingPodWithRetry(
@@ -1255,8 +1287,36 @@ func (r *DevicesReconciler) getAllocatingPod(
 	logger := ctrllog.FromContext(ctx)
 	feasible, infeasible, claimed := r.classifyAllocatingCandidates(podList.Items, match)
 	feasible, infeasible, claimed = narrowToKubeletPending(logger, match, feasible, infeasible, claimed)
+	if err = rejectMixedClaims(match, slices.Concat(feasible, infeasible)); err != nil {
+		return nil, nil, err
+	}
 
 	return rankAllocatingCandidate(logger, match, feasible, infeasible, claimed)
+}
+
+// rejectMixedClaims refuses a call whose unclaimed candidates disagree on what their accelerator
+// claims make of it. The heuristic may pick any of them, and picking wrong would give one Pod an
+// accelerator only the other may take. With kubelet's own record at hand one Pod is left, so this
+// fires only where that record is switched off or names several.
+//
+// Infeasible candidates count although a feasible one outranks them. Feasible tells which Pod could be
+// served, not which one kubelet is admitting: the call may well be the infeasible Pod's own, and
+// answering it for the feasible one would start the infeasible Pod on an accelerator its claim rules
+// out. The refusal does not last: kubelet asks once per Pod and fails the one refused, which takes it
+// out of the candidates.
+func rejectMixedClaims(match _AllocationMatch, unclaimed []_AllocatingCandidate) error {
+	if match.ClaimVerdict == nil || len(unclaimed) < 2 {
+		return nil
+	}
+	first := match.ClaimVerdict(unclaimed[0].pod)
+	for _, c := range unclaimed[1:] {
+		if match.ClaimVerdict(c.pod) != first {
+			return fmt.Errorf("pods %s and %s both wait for %s with different accelerator claims, and which one"+
+				" this call serves cannot be told",
+				kubemeta.GetNamespacedNameKey(unclaimed[0].pod), kubemeta.GetNamespacedNameKey(c.pod), match.ResourceName)
+		}
+	}
+	return nil
 }
 
 // narrowToKubeletPending keeps, in every tier, only the candidates kubelet reports as waiting for a
@@ -1958,17 +2018,7 @@ func preferredAcceleratorIDsOf(pod *core.Pod, devices *workercore.Devices) []str
 	}
 
 	if str, ok := pod.Annotations[_PreferredAcceleratorIDAnnoKey]; ok {
-		seen := sets.New[string]()
-		var ids []string
-		for _, raw := range strings.Split(str, ",") {
-			id := strings.TrimSpace(raw)
-			if id == "" || seen.Has(id) {
-				continue
-			}
-			seen.Insert(id)
-			ids = append(ids, id)
-		}
-		return ids
+		return splitAcceleratorIDs(str)
 	}
 
 	if str, ok := pod.Annotations[_PreferredAcceleratorIndexAnnoKey]; ok {

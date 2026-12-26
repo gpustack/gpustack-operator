@@ -372,7 +372,7 @@ func (s *server) getSlicedContainerAllocateResponse(
 	// once the pod is gone, so no rollback is attempted.
 	for i := range accels {
 		group, accel := accels[i].Group, accels[i].Accel
-		memMib, err := deviceplugin.SlicedMemoryMib(ctr, memPctRes, memMibRes, int64(group.Memory))
+		memMib, err := deviceplugin.SlicedMemoryMib(ctr, memPctRes, memMibRes, group.Memory)
 		if err != nil {
 			return nil, fmt.Errorf("derive sliced memory limit: %w", err)
 		}

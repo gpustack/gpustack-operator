@@ -44,7 +44,7 @@ func redirectLogicalSliceDirs(t *testing.T) string {
 // iluvatarDevices builds a fixture with one group (memory drives the per-accelerator VRAM limit)
 // holding the given GPU UUIDs. corex presents a single CUDA-compatible driver level, so no
 // runtime version is needed — the sliced path mounts one HAMi-core libvgpu regardless.
-func iluvatarDevices(memoryMiB uint64, uuids ...string) *workercore.Devices {
+func iluvatarDevices(memoryMiB int64, uuids ...string) *workercore.Devices {
 	accels := make([]workercore.Accelerator, len(uuids))
 	for i, u := range uuids {
 		accels[i] = workercore.Accelerator{ID: u, Index: uint32(i)}

@@ -6,20 +6,26 @@ import (
 	"maps"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	ctrlevent "sigs.k8s.io/controller-runtime/pkg/event"
+	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/systemname"
+	"gpustack.ai/gpustack/pkg/utils/ctrlhandlerx"
 )
 
 // fitCard is one card of a fit-label fixture: its remaining units, its allocation mode, and its
@@ -330,6 +336,12 @@ func TestNodeFitLabelNodeUpdated(t *testing.T) {
 			new:  fitNode("n", true, map[string]string{"zone": "b"}),
 			want: false,
 		},
+		{
+			name: "the copy of the pool record is removed by someone else",
+			old:  annotated(fitNode("n", true, nil), deviceplugin.LastKnownAcceleratorPoolsAnnoKey, _t4Pools),
+			new:  fitNode("n", true, nil),
+			want: true,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -345,7 +357,7 @@ func TestNodeFitLabelReconciler_Reconcile(t *testing.T) {
 	})
 	devs := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(640000), freeCard(1600000)}})
 	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(node, devs).Build()
-	r := &NodeFitLabelReconciler{Client: cli}
+	r := &NodeFitLabelReconciler{Client: cli, APIReader: cli}
 	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKey{Name: "n"}}
 
 	_, err := r.Reconcile(context.Background(), req)
@@ -402,10 +414,161 @@ func TestFitDevicesUpdated(t *testing.T) {
 			new:  fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000), freeCard(480000)}}),
 			want: false,
 		},
+		{
+			name: "a pool record changes without moving a fit value",
+			old:  annotated(fitDevices("n"), deviceplugin.AcceleratorPoolsAnnoKey, `{"a":"pool-a"}`),
+			new:  annotated(fitDevices("n"), deviceplugin.AcceleratorPoolsAnnoKey, `{"a":"pool-b"}`),
+			want: true,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			assert.Equal(t, c.want, fitDevicesUpdated(c.old, c.new))
 		})
 	}
+}
+
+// _t4Pools assigns the first of the two cards of the pool fixtures below.
+const _t4Pools = `{"n-t4-0":"pool-a"}`
+
+func annotated[T ctrlcli.Object](obj T, key, value string) T {
+	annotations := maps.Clone(obj.GetAnnotations())
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[key] = value
+	obj.SetAnnotations(annotations)
+	return obj
+}
+
+// TestNodeFitLabelReconciler_KeepsLastKnownPools covers the copy of the pool record that a deleted
+// Devices object is created again from.
+func TestNodeFitLabelReconciler_KeepsLastKnownPools(t *testing.T) {
+	const record, lastKnown = deviceplugin.AcceleratorPoolsAnnoKey, deviceplugin.LastKnownAcceleratorPoolsAnnoKey
+	plain := func() *workercore.Devices {
+		return fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000), freeCard(1600000)}})
+	}
+	recorded := annotated(plain(), record, _t4Pools)
+	cases := []struct {
+		name string
+		// copied is the copy on the Node before, want the one after. Empty is none.
+		copied, want string
+		// cached and live are the Devices the cache and the API server have, nil for none.
+		cached, live *workercore.Devices
+		// wantPooled is whether the Node steers ordinary requests by the cards left to them.
+		wantPooled bool
+	}{
+		{name: "a record is copied", cached: recorded, live: recorded, want: _t4Pools, wantPooled: true},
+		{name: "an unreadable record is copied", cached: annotated(plain(), record, "{"), want: "{", wantPooled: true},
+		{name: "a record without a value leaves an unreadable copy", copied: _t4Pools, cached: annotated(plain(), record, ""), live: annotated(plain(), record, ""), want: "null", wantPooled: true},
+		{name: "a record without a value is copied as unreadable", cached: annotated(plain(), record, ""), live: annotated(plain(), record, ""), want: "null", wantPooled: true},
+		{name: "a changed record replaces the copy", copied: `{"n-t4-1":"pool-b"}`, cached: recorded, live: recorded, want: _t4Pools, wantPooled: true},
+		{name: "the copy outlives the devices", copied: _t4Pools, want: _t4Pools},
+		{name: "a removed record removes the copy", copied: _t4Pools, cached: plain(), live: plain()},
+		{name: "an empty record removes the copy", copied: _t4Pools, cached: annotated(plain(), record, "{}"), live: annotated(plain(), record, "{}")},
+		{name: "a stale cache does not remove the copy of a record", copied: _t4Pools, cached: plain(), live: recorded, want: _t4Pools, wantPooled: true},
+		{name: "a stale cache does not remove the copy of deleted devices", copied: _t4Pools, cached: plain(), want: _t4Pools},
+		{name: "a node that never had a pool gets none", cached: plain(), live: plain()},
+	}
+	client := func(objs ...ctrlcli.Object) ctrlcli.Client {
+		return ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objs...).Build()
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			node := annotated(fitNode("n", true, nil), "zone", "a")
+			wantAnnotations := map[string]string{"zone": "a"}
+			if c.copied != "" {
+				annotated(node, lastKnown, c.copied)
+			}
+			if c.want != "" {
+				wantAnnotations[lastKnown] = c.want
+			}
+			cached, live := []ctrlcli.Object{node}, []ctrlcli.Object{}
+			if c.cached != nil {
+				cached = append(cached, c.cached.DeepCopy())
+			}
+			if c.live != nil {
+				live = append(live, c.live.DeepCopy())
+			}
+			cli := client(cached...)
+			r := &NodeFitLabelReconciler{Client: cli, APIReader: client(live...)}
+			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: ctrlcli.ObjectKey{Name: "n"}})
+			require.NoError(t, err)
+
+			got := new(core.Node)
+			require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "n"}, got))
+			assert.Equal(t, wantAnnotations, got.Annotations)
+			_, pooled := got.Labels[nodefeature.FitPooledNodeExclusiveFreeCardsLabelKey("nvidia-t4")]
+			assert.Equal(t, c.wantPooled, pooled)
+		})
+	}
+}
+
+// TestNodeFitLabelReconciler_ResyncsFromSurvivingDevicesOnNodeRecreate verifies that a freshly
+// recreated Node (even before the managed label is re-applied) immediately restores its
+// pools-last-known annotation when the node's Devices object still survives.
+func TestNodeFitLabelReconciler_ResyncsFromSurvivingDevicesOnNodeRecreate(t *testing.T) {
+	recreatedNode := fitNode("n", false, nil)
+	survivingDevs := annotated(
+		fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000), freeCard(1600000)}}),
+		deviceplugin.AcceleratorPoolsAnnoKey,
+		_t4Pools,
+	)
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(recreatedNode, survivingDevs).Build()
+	r := &NodeFitLabelReconciler{Client: cli, APIReader: cli}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: ctrlcli.ObjectKey{Name: "n"}})
+	require.NoError(t, err)
+
+	got := new(core.Node)
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "n"}, got))
+	assert.Equal(t, _t4Pools, got.Annotations[deviceplugin.LastKnownAcceleratorPoolsAnnoKey])
+}
+
+// TestDevicesFitEventHandler_PoolChangesBypassDedupWindow verifies that pool-record updates bypass
+// the 3s dedup window opened by a prior allocation event, while pure fit-label bursts remain
+// coalesced inside the window.
+func TestDevicesFitEventHandler_PoolChangesBypassDedupWindow(t *testing.T) {
+	r := &NodeFitLabelReconciler{}
+	window := ctrlhandlerx.NewDedupWindow[ctrlreconcile.Request]()
+	h := newDevicesFitEventHandler(5*time.Second, window, r.enqueueNodeWhenDevicesChanged)
+	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrlreconcile.Request]())
+	t.Cleanup(q.ShutDown)
+
+	base := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000)}})
+	afterAlloc1 := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(800000)}})
+	afterAlloc2 := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(400000)}})
+	afterPoolAdd := annotated(afterAlloc2.DeepCopy(), deviceplugin.AcceleratorPoolsAnnoKey, _t4Pools)
+	afterPoolRemove := afterAlloc2.DeepCopy()
+
+	// First ledger update opens the dedup window and enqueues immediately.
+	h.Update(context.Background(), ctrlevent.UpdateEvent{ObjectOld: base, ObjectNew: afterAlloc1}, q)
+	require.Equal(t, 1, q.Len(), "first ledger event enqueues immediately")
+	item, _ := q.Get()
+	q.Done(item)
+
+	// Second ledger update (no pool change) falls inside the 5s window and is deferred.
+	h.Update(context.Background(), ctrlevent.UpdateEvent{ObjectOld: afterAlloc1, ObjectNew: afterAlloc2}, q)
+	assert.Equal(t, 0, q.Len(), "allocation burst stays deferred inside the dedup window")
+
+	// Adding a pool annotation within the same dedup window enqueues immediately.
+	h.Update(context.Background(), ctrlevent.UpdateEvent{ObjectOld: afterAlloc2, ObjectNew: afterPoolAdd}, q)
+	require.Equal(t, 1, q.Len(), "pool add must bypass the dedup window")
+	item, _ = q.Get()
+	assert.Equal(t, "n", item.Name)
+	q.Done(item)
+
+	// Removing a pool annotation within the same dedup window also enqueues immediately.
+	h.Update(context.Background(), ctrlevent.UpdateEvent{ObjectOld: afterPoolAdd, ObjectNew: afterPoolRemove}, q)
+	require.Equal(t, 1, q.Len(), "pool removal must bypass the dedup window")
+	item, _ = q.Get()
+	assert.Equal(t, "n", item.Name)
+	q.Done(item)
+
+	// Creating Devices with a pool annotation inside an active window also enqueues immediately.
+	h.Create(context.Background(), ctrlevent.CreateEvent{Object: afterPoolAdd}, q)
+	require.Equal(t, 1, q.Len(), "create carrying a pool record must bypass the dedup window")
+	item, _ = q.Get()
+	assert.Equal(t, "n", item.Name)
+	q.Done(item)
 }

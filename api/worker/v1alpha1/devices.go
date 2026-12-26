@@ -108,7 +108,9 @@ type (
 		Name string `json:"name" yaml:"name" protobuf:"bytes,3,name=name"`
 
 		// Memory is the memory size of the device in MiB.
-		Memory uint64 `json:"memory" yaml:"memory" protobuf:"bytes,4,name=memory"`
+		//
+		// +k8s:validation:minimum=0
+		Memory int64 `json:"memory" yaml:"memory" protobuf:"varint,4,name=memory"`
 
 		// Cores is the number of cores of the device.
 		Cores uint32 `json:"cores,omitempty" yaml:"cores,omitempty" protobuf:"bytes,5,opt,name=cores"`

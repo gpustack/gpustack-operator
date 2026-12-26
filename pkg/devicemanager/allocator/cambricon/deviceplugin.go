@@ -347,7 +347,7 @@ func (s *server) getSlicedContainerAllocateResponse(
 	memMib, err := deviceplugin.SlicedMemoryMib(ctr,
 		nodefeature.GetAcceleratableSlicedMemoryPercentageResourceName(Manufacturer),
 		nodefeature.GetAcceleratableSlicedMemoryMibResourceName(Manufacturer),
-		int64(group.Memory))
+		group.Memory)
 	if err != nil {
 		return nil, fmt.Errorf("derive sliced memory limit: %w", err)
 	}

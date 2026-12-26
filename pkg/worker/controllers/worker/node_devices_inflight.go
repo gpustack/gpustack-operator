@@ -184,6 +184,7 @@ func (r *NodeDevicesAdmissionReconciler) inflightDemands(
 				}
 				for _, d := range podSetFamilyDemands(ps, left) {
 					d.flavor, d.node = flavor, n.hostname
+					d.podSets = []kueue.PodSetReference{ps.Name}
 					demands = append(demands, d)
 				}
 			}
@@ -195,9 +196,26 @@ func (r *NodeDevicesAdmissionReconciler) inflightDemands(
 		if err != nil {
 			return nil, "", err
 		}
-		if holds {
-			inflight = append(inflight, demands...)
+		if !holds {
+			continue
 		}
+		// Do not substitute an invalid "missing owners" claim for an already-admitted or Ready
+		// Workload whose Pods are momentarily recreating: an unsatisfiable claim fits no card and
+		// would release its inflight reservation so another Workload could take the same cards.
+		//
+		// Without its Pods such a Workload counts by its podset template, which for a plain Pod carries
+		// no claim. It then holds ordinary cards, and a pool card it was promised reads as free until a
+		// Pod is back. That is accepted over holding every Workload on the node for as long as the Pods
+		// are missing: a card is still never given out twice, since the device plugin checks each
+		// allocation, and the Pod that comes second fails there.
+		claims, err := podSetAcceleratorClaims(ctx, r.Client, r.APIReader, wl, false)
+		if err != nil {
+			return nil, "", err
+		}
+		for i := range demands {
+			demands[i].claim = claims[demands[i].podSets[0]]
+		}
+		inflight = append(inflight, demands...)
 	}
 	sortDemands(inflight)
 

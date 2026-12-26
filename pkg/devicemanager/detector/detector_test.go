@@ -20,9 +20,11 @@ import (
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	nfd "sigs.k8s.io/node-feature-discovery/api/nfd/v1alpha1"
 
@@ -31,6 +33,7 @@ import (
 	allocatormock "gpustack.ai/gpustack/pkg/devicemanager/allocator/mock"
 	"gpustack.ai/gpustack/pkg/devicemanager/kuberess"
 	"gpustack.ai/gpustack/pkg/devicemanager/mockspec"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes"
 	kubefake "gpustack.ai/gpustack/pkg/kubeclients/kubernetes/fake"
 	"gpustack.ai/gpustack/pkg/kubemeta"
@@ -2989,4 +2992,122 @@ func TestDetectorStart_NoTopologySkipsVendorQueries(t *testing.T) {
 	assert.Empty(t, direct.RDMAAffinities)
 	assert.Zero(t, spy.topologyCalls.Load())
 	assert.Zero(t, spy.affinityCalls.Load())
+}
+
+// TestReportDevices_RestoresAcceleratorPools covers a Devices object that is created again: it has the
+// pool record from its first moment, and nothing else ever brings a record back.
+func TestReportDevices_RestoresAcceleratorPools(t *testing.T) {
+	const nodeName, record = "node-pools", `{"gpu-0":"pool-a"}`
+	copied := map[string]string{deviceplugin.LastKnownAcceleratorPoolsAnnoKey: record}
+	cases := []struct {
+		name            string
+		nodeAnnotations map[string]string
+		// existing are the annotations of the stored object, nil for none stored.
+		existing map[string]string
+		want     map[string]string
+	}{
+		{name: "a created object starts with the copied record", nodeAnnotations: copied, want: map[string]string{deviceplugin.AcceleratorPoolsAnnoKey: record}},
+		{name: "a node that never had a pool creates a plain object", nodeAnnotations: map[string]string{"zone": "a"}},
+		{name: "a record removed from an existing object stays removed", nodeAnnotations: copied, existing: map[string]string{"zone": "a"}, want: map[string]string{"zone": "a"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+			node := &core.Node{ObjectMeta: meta.ObjectMeta{Name: nodeName, UID: "uid", Annotations: c.nodeAnnotations}}
+			var existing []workercore.Devices
+			if c.existing != nil {
+				existing = append(existing, workercore.Devices{ObjectMeta: meta.ObjectMeta{Name: nodeName, Annotations: c.existing}})
+			}
+			cli := configureFakeLoopbackClient(t, node, existing...)
+			d := &Detector{manufacturers: sets.New("nvidia"), reportedInterfacesKnown: true}
+			require.NoError(t, d.reportDevices(context.Background(), groupsFixture("nvidia", "gpu-0")))
+
+			stored, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, c.want, stored.Annotations)
+		})
+	}
+}
+
+// TestReportDevices_UnreadableNodeCreatesNothing pins that an object is never created without knowing
+// the record it should start with.
+func TestReportDevices_UnreadableNodeCreatesNothing(t *testing.T) {
+	const nodeName = "node-unreadable"
+	t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+	cli := configureFakeLoopbackClient(t, &core.Node{ObjectMeta: meta.ObjectMeta{Name: nodeName, UID: "uid"}})
+	cli.PrependReactor("get", "nodes", func(clienttesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, errors.New("unavailable")
+	})
+	d := &Detector{manufacturers: sets.New("nvidia"), reportedInterfacesKnown: true}
+	require.Error(t, d.reportDevices(context.Background(), groupsFixture("nvidia", "gpu-0")))
+
+	_, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
+	assert.True(t, kerrors.IsNotFound(err), "%v", err)
+}
+
+// TestStartRecreatesDeletedDevicesOnNotify verifies that NotifyDevicesDeleted wakes a healthy
+// monitor loop to recreate a deleted Devices CR (preserving pools-last-known) well before the
+// periodic detectEveryNMonitorRounds floor, and coalesces repeated notifications safely.
+func TestStartRecreatesDeletedDevicesOnNotify(t *testing.T) {
+	const (
+		nodeName     = "node-recreate"
+		manufacturer = "alpha"
+		record       = `{"dev-0":"pool-a"}`
+	)
+
+	t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+	node := &core.Node{ObjectMeta: meta.ObjectMeta{
+		Name:        nodeName,
+		UID:         "uid-recreate",
+		Annotations: map[string]string{deviceplugin.LastKnownAcceleratorPoolsAnnoKey: record},
+	}}
+	cli := configureFakeLoopbackClient(t, node)
+
+	// Scripted hardware stays identical across every detect and monitor pass so only
+	// NotifyDevicesDeleted (or the 40-round floor) can trigger a second detect pass.
+	publishedCh := make(chan sets.Set[string], 8)
+	d := &Detector{
+		manufacturers: sets.New(manufacturer),
+		detectors: []device.Detector{newScriptedDetector(manufacturer,
+			[]scriptedPass{{groups: groupsFixture(manufacturer, "dev-0")}},
+			[]scriptedPass{{groups: groupsFixture(manufacturer, "dev-0")}},
+		)},
+		monitorPeriod:           50 * time.Millisecond,
+		detectedManufacturersCh: publishedCh,
+		rdmaInterfaceReader:     func() ([]device.RDMADevice, error) { return nil, nil },
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = d.Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// Wait for the initial detect pass to create Devices.
+	select {
+	case <-publishedCh:
+	case <-time.After(detectorTimeout):
+		t.Fatal("initial detect pass never ran")
+	}
+	require.Eventually(t, func() bool {
+		_, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
+		return err == nil
+	}, detectorTimeout, 10*time.Millisecond)
+
+	// Delete Devices and burst-notify; repeated calls must coalesce and never block.
+	require.NoError(t, cli.WorkerV1alpha1().Devices().Delete(context.Background(), nodeName, meta.DeleteOptions{}))
+	for range 5 {
+		d.NotifyDevicesDeleted()
+	}
+
+	// Recreation must happen within a few monitor periods (well under 40 * 50ms = 2s).
+	require.Eventually(t, func() bool {
+		got, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
+		return err == nil && got.Annotations[deviceplugin.AcceleratorPoolsAnnoKey] == record
+	}, 750*time.Millisecond, 10*time.Millisecond, "deleted Devices was not recreated promptly with its pool record")
 }

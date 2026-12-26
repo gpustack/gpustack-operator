@@ -227,7 +227,7 @@ func slicedPod(uid string, coresPercent, memPercent, memMib int64) (*core.Pod, *
 // slicedDevices is the sliced fixture: the same accelerators the whole-accelerator fixture addresses —
 // each carrying the card ordinal that names its device node and the kernel minor that node holds — in
 // one group whose VRAM every per-accelerator memory budget is derived against.
-func slicedDevices(memoryMib uint64, uuids ...string) *workercore.Devices {
+func slicedDevices(memoryMib int64, uuids ...string) *workercore.Devices {
 	devs := partitionDevices(uuids...)
 	devs.Spec.Groups[0].Memory = memoryMib
 	return devs

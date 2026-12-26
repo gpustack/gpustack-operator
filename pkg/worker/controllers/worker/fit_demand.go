@@ -15,7 +15,8 @@ import (
 //   - sharedCards is the largest count of distinct cards any one container of the Pod needs, one
 //     ownership share on each, zero when the podset asks for no share. The largest and not the sum,
 //     because the check lets two containers of one Pod hold shares on the same card.
-func PodSetFitDemand(ps *kueue.PodSet) (slicedUnits, sharedCards int32) {
+//   - exclusiveCards is the count of whole cards the Pod needs, zero when the podset asks for none.
+func PodSetFitDemand(ps *kueue.PodSet) (slicedUnits, sharedCards, exclusiveCards int32) {
 	for _, d := range podSetFamilyDemands(ps, 1) {
 		switch d.family {
 		case nodefeature.ResourceFamilySliced:
@@ -24,7 +25,9 @@ func PodSetFitDemand(ps *kueue.PodSet) (slicedUnits, sharedCards int32) {
 			for _, need := range d.sharedNeeds {
 				sharedCards = max(sharedCards, need.cards)
 			}
+		case nodefeature.ResourceFamilyExclusive:
+			exclusiveCards = d.cards
 		}
 	}
-	return slicedUnits, sharedCards
+	return slicedUnits, sharedCards, exclusiveCards
 }

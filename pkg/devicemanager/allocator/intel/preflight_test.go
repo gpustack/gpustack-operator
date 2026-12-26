@@ -62,7 +62,7 @@ func TestPreflightAccelerator_HostPreconditionsAndInjection(t *testing.T) {
 		bdf            string
 		driver         string
 		numVFs         *string
-		memoryMiB      uint64
+		memoryMiB      int64
 		createDRMNodes bool
 		statFn         func(string) (fs.FileInfo, error)
 		wantDriver     device.PreflightState
@@ -217,6 +217,22 @@ func TestPreflightAccelerator_HostPreconditionsAndInjection(t *testing.T) {
 			wantShared:     device.PreflightStateOK,
 			wantVisibility: device.PreflightStateOK,
 			wantReasonSubs: []string{"0 MiB"},
+		},
+		{
+			name:           "negative MiB VRAM fails memory-capacity",
+			bdf:            bdf,
+			driver:         "i915",
+			numVFs:         strPtr("0\n"),
+			memoryMiB:      -1,
+			createDRMNodes: true,
+			statFn:         charStat,
+			wantDriver:     device.PreflightStateOK,
+			wantSRIOV:      device.PreflightStateOK,
+			wantMemory:     device.PreflightStateUnavailable,
+			wantExclusive:  device.PreflightStateOK,
+			wantShared:     device.PreflightStateOK,
+			wantVisibility: device.PreflightStateOK,
+			wantReasonSubs: []string{"-1 MiB"},
 		},
 		{
 			name:           "missing PCI bus ID fails driver and sriov checks",
