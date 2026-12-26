@@ -4004,20 +4004,26 @@ def test_quantized_input_parity_and_zero_cpu_copy_across_verifier_paths(
         def cpu(self) -> _SimpleTensor:
             return self
 
-    # 1. Quantized-input precision tier detection covers FP8, FP4, and INT8 without touching .cpu(),
-    #    while keeping unpaired int32/uint8/bfloat16/float16/float32 at strict non-quantized tiers.
+    # 1. Quantized-input precision tier detection covers FP8, FP4, and scaled INT8 without touching .cpu(),
+    #    while keeping unpaired int8/int32/uint8/bfloat16/float16/float32 at strict non-quantized tiers.
     for q_dt, want_tier in (
         ("float8_e4m3fn", "quant_8bit"),
         ("float8_e4m3fnuz", "quant_8bit"),
         ("float4_e2m1fn_x2", "quant_4bit_weight_only"),
-        ("int8", "quant_8bit"),
-        ("qint8", "quant_8bit"),
     ):
         assert (
             fv.resolve_verifier_precision_tier([_NoCpuCopyWeight((4, 4), q_dt)]).tier_id
             == want_tier
         )
-    for non_q_dt in ("bfloat16", "float16", "float32", "int32", "int64", "uint8"):
+    for non_q_dt in (
+        "bfloat16",
+        "float16",
+        "float32",
+        "int8",
+        "int32",
+        "int64",
+        "uint8",
+    ):
         assert fv.resolve_verifier_precision_tier(
             [_NoCpuCopyWeight((4, 4), non_q_dt)]
         ).tier_id in ("exact_fp32", "standard_half")

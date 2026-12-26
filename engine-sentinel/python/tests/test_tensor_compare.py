@@ -762,7 +762,7 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "9a1528d9c86e53cd99ab5624389fbfb8bbd624e71c034c010c1e02b5dd28e711"
+        == "985167d98c4eda9bae8d693bc9e708ca350a2bae82f11432832c726b94ea8162"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
@@ -1328,7 +1328,31 @@ def test_dual_reference_and_registry_coverage_edges(
         reg.resolve_precision_tier(input_dtypes=["float6_e3m2fn"]).tier_id
         == "quant_mid_low_bit"
     )
-    assert reg.resolve_precision_tier(input_dtypes=["int8"]).tier_id == "quant_8bit"
+    assert (
+        reg.resolve_precision_tier(
+            inputs=[
+                {"name": "w", "dtype": "int8", "role": "weight"},
+                {"name": "w_scale", "dtype": "float32", "role": "scale"},
+            ],
+        ).tier_id
+        == "quant_8bit"
+    )
+    assert reg.resolve_precision_tier(input_dtypes=["int8"]).tier_id == "exact_fp32"
+
+    # Direct engine-anchor gate rejects triangle-inequality loophole where dist(cand, fp32) <= dist(stock, fp32)
+    # while cand diverges from stock beyond the direct engine-anchor envelope (e.g. W8A16 vs W8A8).
+    fp32_tri = _FakeTensor([1.0, 1.0, 1.0, 1.0], (4,), dtype="float32")
+    stock_tri = _FakeTensor([1.03, 0.97, 1.03, 0.97], (4,), dtype="bfloat16")
+    cand_tri = _FakeTensor([0.97, 1.03, 0.97, 1.03], (4,), dtype="bfloat16")
+    ok_tri, _, _, errs_tri = compare_outputs_dual_reference(
+        cand_tri,
+        stock_tri,
+        fp32_tri,
+        precision_tier="quant_8bit",
+        output_dtype="bfloat16",
+    )
+    assert ok_tri is False
+    assert any("EVAL_ENGINE_ANCHOR_" in e for e in errs_tri)
 
 
 def test_vectorized_torch_discrete_nonfinite_and_error_branches(
@@ -1738,3 +1762,47 @@ def test_probe_validate_capture_unit_accepts_legacy_moe_and_rope_roles() -> None
         ValueError, match="Unsupported CaptureUnit inputs\\[0\\]\\.role"
     ):
         validate_capture_unit(bad_cu)
+
+
+def test_dtype_quant_registry_non_numeric_leaf_and_numpy_like_swizzle_fallback() -> (
+    None
+):
+    from decimal import Decimal
+
+    from gpustack_engine_sentinel import dtype_quant_registry as reg
+
+    ok_dec, _, errs_dec = reg.verify_direct_engine_anchor_parity(
+        Decimal("1.5"), 1.5, dtype="float32"
+    )
+    assert ok_dec is True and errs_dec == []
+    ok_str, _, errs_str = reg.verify_direct_engine_anchor_parity(
+        "tag_a", "tag_b", dtype="float32"
+    )
+    assert ok_str is False and any(
+        "EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH" in e for e in errs_str
+    )
+    ok_nest, _, errs_nest = reg.verify_direct_engine_anchor_parity(
+        [["a"]], [["b"]], dtype="float32"
+    )
+    assert ok_nest is False and any(
+        "EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH" in e for e in errs_nest
+    )
+
+    class _NumpyLikeContainer:
+        def __init__(self, vals: list[float], shp: tuple[int, ...]) -> None:
+            self._vals = vals
+            self.shape = shp
+            self.dtype = "float32"
+
+        def tolist(self) -> list[float]:
+            return list(self._vals)
+
+    np_like = _NumpyLikeContainer([float(i) for i in range(20)], (4, 5))
+    swiz = reg.swizzle_nvfp4_scales_128x4(np_like)
+    assert isinstance(swiz, list) and len(swiz) == 128 and len(swiz[0]) == 8
+    flat_swiz = [v for row in swiz for v in row]
+    unswiz = reg.unswizzle_nvfp4_scales_128x4(
+        _NumpyLikeContainer(flat_swiz, (128, 8)), 4, 5
+    )
+    assert isinstance(unswiz, list) and len(unswiz) == 4 and len(unswiz[0]) == 5
+    assert [v for row in unswiz for v in row] == [float(i) for i in range(20)]
