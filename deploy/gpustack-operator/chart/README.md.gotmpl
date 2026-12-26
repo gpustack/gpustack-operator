@@ -106,40 +106,40 @@ fetches nothing beyond the chart itself. Each is pinned at the version shown and
 
 ## Remote weight delivery
 
-By default, a `ModelDeployment`'s weights reach the engine the way they always
-have — the node's model-manager plugin materializes them on the node's cache
-(`modelManager`, Node delivery) or the engine downloads them itself (Engine
-delivery) — unless a `ModelPrefetch` in the same namespace prepares a host-memory
-source. The source runtime (`modelTransfer.enabled=true`) is deployed by default
-on accelerator nodes, and the worker's built-in
-`model-artifact-remote-delivery-policy` `Setting` defaults to `Prefer` (editable
-at runtime to `Disabled`, `Require`, or `Prefer`):
+By default, a `ModelDeployment`'s weights reach the engine through the node's
+model-manager plugin (`modelManager`, Node delivery) or direct engine download
+(Engine delivery). The remote weight source runtime is **opt-in**
+(`modelTransfer.enabled=false` by default) so default installations do not
+deploy privileged source DaemonSets, pull vendor transfer images, or run
+10-second `model-manager` transfer reporting loops:
 
-1. `modelTransfer.enabled=true` (default) ships the source runtime's identity: a
-   ServiceAccount whose RBAC is what a source broker runs under (TokenReview to
-   admit a session's bearer token, the read side of the prefetch, artifact,
-   binding, store, instance-type, pool and settings surface the shared
-   eligibility check resolves against, the Binding's initial annotation, and a
-   Role scoped to the operator namespace's ConfigMaps where the Binding-wide
-   reservation authority lives — no devices, no cache paths, no tenant secrets).
-   While enabled, no `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` variable
-   is rendered on the worker, so the `Setting` remains editable at runtime.
-   Setting `modelTransfer.enabled=false` omits the source runtime and declares
-   `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker.
-2. `modelTransfer.images` turns the source runtime on, one DaemonSet per named
-   manufacturer, each Pod carrying two containers: the operator image runs the
-   `model-transfer` broker (its engine session listener on :9251 is TLS only,
-   its worker control wire stays on the Pod's loopback at 127.0.0.1:9250), and
-   the named vendor image runs the `gpustack_model_transfer.source` module. The
-   broker keeps its durable ledger per vendor under `/var/lib/gpustack/model-transfer`,
-   which the model-manager plugin mounts read-only when remote delivery is on to
-   report the ModelTransfer status; both containers see the node's model cache,
-   writable for the broker, read-only for the worker; the two share the Pod-local
-   bootstrap credential and nothing else. The universal
-   `gpustack_model_transfer` wheel a remote replica's engine installs is staged
-   on every node by the source DaemonSet
-   (`pack/model-transfer/Dockerfile` stages it under `/etc/gpustack/lib/model-transfer`;
-   the `stage-libs` initContainer copies it to `/var/lib/gpustack/operator/lib/model-transfer`).
+1. `modelTransfer.enabled=false` (default) omits the source runtime, TLS
+   certificates, CSI `tokenRequests`, and `model-manager` transfer reporting,
+   and declares `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on
+   the worker. Upgrading with `--set modelTransfer.enabled=true` deploys the
+   source runtime identity (a ServiceAccount with TokenReview, read access on
+   prefetch/artifact/binding/store/pool/settings objects, and a namespace-scoped
+   ConfigMap Role for reservation authority) and sets
+   `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` from `modelTransfer.policy`
+   (default `"Prefer"`, accepted values `""`, `"Prefer"`, `"Require"`). Set
+   `modelTransfer.policy=""` with `modelTransfer.enabled=true` to omit the
+   variable and leave the runtime `Setting` administrator-owned.
+2. `modelTransfer.images` selects the source runtime image per manufacturer,
+   one DaemonSet per named manufacturer, each Pod carrying two containers: the
+   operator image runs the `model-transfer` broker (its engine session listener
+   on :9251 is TLS only, its worker control wire stays on the Pod's loopback at
+   127.0.0.1:9250), and the named vendor image runs the
+   `gpustack_model_transfer.source` module. The broker keeps its durable ledger
+   per vendor under `/var/lib/gpustack/model-transfer`, which the model-manager
+   plugin mounts read-only when `modelTransfer.enabled=true` to report
+   ModelTransfer status; both containers see the node's model cache, writable
+   for the broker and read-only for the worker. The zero-dependency pure-Python
+   `gpustack_model_transfer` wheel used by remote delivery and `ModelExpress`
+   is bundled into `gpustack-operator` under `/etc/gpustack/lib/model-transfer`
+   and staged onto `/var/lib/gpustack/operator/lib/model-transfer` by
+   `device-manager`'s `stage-libs` initContainer (or by `model-transfer`'s
+   fallback `stage-libs` initContainer using the operator image when
+   `deviceManager.enabled=false`).
 
 The default `modelTransfer.images` references cover NVIDIA, AMD and Ascend A5.
 Override the full references when selecting a different qualified runtime:
@@ -253,11 +253,15 @@ Removing a manufacturer entry or disabling the source runtime lets Helm delete t
 corresponding DaemonSet directly, without waiting for that drain acknowledgement.
 Perform this maintenance when the affected workload is stable.
 
-Rolling back is turning the policy back: patch the
-`model-artifact-remote-delivery-policy` `Setting` to `Disabled` (or set
-`modelTransfer.enabled=false` in values). Replicas already loaded keep serving;
-new replicas are admitted on the base delivery mode, and no destination
-checkpoint a Require deployment refused to materialize was ever written.
+Rolling back is setting `modelTransfer.enabled=false` in chart values (which
+removes the source DaemonSets and asserts
+`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker). To
+leave source DaemonSets deployed while editing the runtime `Setting` manually,
+set `modelTransfer.policy=""` so worker restarts do not re-assert `Prefer`, then
+patch `model-artifact-remote-delivery-policy` to `Disabled`. Replicas already
+loaded keep serving; new replicas are admitted on the base delivery mode, and no
+destination checkpoint a Require deployment refused to materialize was ever
+written.
 
 {{ template "chart.valuesSection" . }}
 

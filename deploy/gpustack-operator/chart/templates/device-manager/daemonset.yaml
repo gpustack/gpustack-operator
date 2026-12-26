@@ -7,6 +7,17 @@
 {{- $stageLibsPullPolicy := include "gpustack-operator.imagePullPolicy" (dict "root" $root "overrides" $stageLibsOverrides) }}
 {{- $name := include "gpustack-operator.deviceManager.fullname" . }}
 {{- $securePort := .Values.deviceManager.securePort }}
+{{- $allocatorCfg := $root.Values.deviceManager.allocator | default dict }}
+{{- $accAllocatorCfg := $allocatorCfg.accelerator | default dict }}
+{{- $rdmaAllocatorCfg := $allocatorCfg.rdma | default dict }}
+{{- $globalAccAllocator := true }}
+{{- if and (hasKey $accAllocatorCfg "enabled") (not (kindIs "invalid" $accAllocatorCfg.enabled)) }}
+{{-   $globalAccAllocator = eq $accAllocatorCfg.enabled true }}
+{{- end }}
+{{- $rdmaAllocator := true }}
+{{- if and (hasKey $rdmaAllocatorCfg "enabled") (not (kindIs "invalid" $rdmaAllocatorCfg.enabled)) }}
+{{-   $rdmaAllocator = eq $rdmaAllocatorCfg.enabled true }}
+{{- end }}
 {{- if .Values.deviceManager.mock.enabled }}
 {{- $mock := $root.Values.deviceManager.mock }}
 {{- $mockConfigMap := required "deviceManager.mock.configMapName is required when deviceManager.mock.enabled is true" $mock.configMapName }}
@@ -58,6 +69,19 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      initContainers:
+        # Stage /etc/gpustack/lib (including engine-sentinel and the gpustack_model_transfer
+        # wheel) onto the host so CPU-only mock clusters also carry offline wheel staging.
+        - name: stage-libs
+          image: {{ $stageLibsImage | quote }}
+          imagePullPolicy: {{ $stageLibsPullPolicy }}
+          command:
+            - copy-dir.sh
+            - /etc/gpustack/lib
+            - /var/lib/gpustack/operator/lib
+          volumeMounts:
+            - name: gpustack-lib-dir
+              mountPath: /var/lib/gpustack/operator/lib
       containers:
         - name: main
           image: {{ $image | quote }}
@@ -71,6 +95,12 @@ spec:
             - --mock-devices-file=/etc/gpustack/mock/{{ $mockKey }}
             {{- if $mockManufacturers }}
             - --manufacturer={{ join "," $mockManufacturers }}
+            {{- end }}
+            {{- if not $globalAccAllocator }}
+            - --no-accelerator-allocator
+            {{- end }}
+            {{- if not $rdmaAllocator }}
+            - --no-rdma-allocator
             {{- end }}
             {{- if eq $root.Values.deviceManager.metrics.accelerator.enabled false }}
             - --no-accelerator-metrics
@@ -183,6 +213,10 @@ spec:
           hostPath:
             path: /var/lib/gpustack
             type: DirectoryOrCreate
+        - name: gpustack-lib-dir
+          hostPath:
+            path: /var/lib/gpustack/operator/lib
+            type: DirectoryOrCreate
         - name: kubelet-device-plugins-dir
           hostPath:
             path: /var/lib/kubelet/device-plugins
@@ -194,6 +228,10 @@ spec:
 {{- else }}
 {{- range $manu := (keys .Values.global.manufacturers | sortAlpha) }}
 {{- $identity := index $root.Values.global.manufacturers $manu }}
+{{- $accAllocator := $globalAccAllocator }}
+{{- if and (hasKey $identity "allocatorEnabled") (not (kindIs "invalid" (index $identity "allocatorEnabled"))) }}
+{{-   $accAllocator = eq (index $identity "allocatorEnabled") true }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -261,9 +299,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
-        # Stage the logical-slicing library tree (preload libs + ld.so.preload) baked
-        # into the image at /etc/gpustack/lib onto the host, idempotently (checksum
-        # guarded), so the allocator can mount it into sliced workload containers.
+        # Stage the host library tree (logical-slicing preload libs + ld.so.preload,
+        # engine-sentinel, and the gpustack_model_transfer wheel) baked into the image at
+        # /etc/gpustack/lib onto the host, idempotently (checksum guarded).
         - name: stage-libs
           image: {{ $stageLibsImage | quote }}
           imagePullPolicy: {{ $stageLibsPullPolicy }}
@@ -285,6 +323,12 @@ spec:
             - -v=2
             - --secure-port={{ $securePort }}
             - --manufacturer={{ $manu }}
+            {{- if not $accAllocator }}
+            - --no-accelerator-allocator
+            {{- end }}
+            {{- if not $rdmaAllocator }}
+            - --no-rdma-allocator
+            {{- end }}
             {{- if eq $root.Values.deviceManager.metrics.accelerator.enabled false }}
             - --no-accelerator-metrics
             {{- end }}
@@ -364,8 +408,12 @@ spec:
             - name: GPUSTACK_CONTAINERD_CONFIG_DIR
               value: {{ . | quote }}
             {{- end }}
-            {{- include "gpustack-operator.manufacturer.env"
-                  (dict "name" $manu "identity" $identity) | trim | nindent 12 }}
+            {{- range $envManu := (keys $root.Values.global.manufacturers | sortAlpha) }}
+            {{- with (include "gpustack-operator.manufacturer.env"
+                  (dict "name" $envManu "identity" (index $root.Values.global.manufacturers $envManu)) | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- end }}
           ports:
             - name: https
               containerPort: {{ $securePort }}

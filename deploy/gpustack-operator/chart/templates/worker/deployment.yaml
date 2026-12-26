@@ -151,6 +151,15 @@ spec:
             # worker overrides its built-in Prefer default on every start.
             - name: GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY
               value: "Disabled"
+            {{- else }}
+            {{- $remoteDeliveryPolicy := .Values.modelTransfer.policy | default "" }}
+            {{- if ne $remoteDeliveryPolicy "" }}
+            # Remote weight delivery is enabled with a chart-managed policy: declare it so
+            # upgrading from modelTransfer.enabled=false converges the runtime Setting without
+            # manual patching. Set modelTransfer.policy="" to leave the Setting admin-owned.
+            - name: GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY
+              value: {{ $remoteDeliveryPolicy | quote }}
+            {{- end }}
             {{- end }}
             # Propagate each manufacturer's identity, so the worker reads the same facts the
             # chart states: its NodeFeatureRule, its resource accounting and the RuntimeClass

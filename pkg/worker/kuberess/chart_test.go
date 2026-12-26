@@ -404,6 +404,9 @@ func TestChartCertManagerPathsAgree(t *testing.T) {
 				"global": map[string]any{
 					"certmanager": map[string]any{"enabled": tc.enabled},
 				},
+				"modelTransfer": map[string]any{
+					"enabled": true,
+				},
 			}
 
 			objects := renderChart(t, values)
@@ -641,6 +644,7 @@ func TestChartNodeSelectorRequirementsOutrankTheGlobalOne(t *testing.T) {
 			present:            "false",
 			intelPresent:       "false",
 		}},
+		"modelTransfer": map[string]any{"enabled": true},
 	})
 
 	for _, name := range []string{"csi-nfs-controller", "csi-s3-controller"} {
@@ -1403,7 +1407,9 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 		return ds
 	}
 
-	defaultObjects := renderChart(t, nil)
+	defaultObjects := renderChart(t, map[string]any{
+		"modelTransfer": map[string]any{"enabled": true},
+	})
 	defaultHashes := map[string]string{}
 	for _, vendor := range []string{"amd", "ascend", "nvidia"} {
 		ds := parseVendorDS(t, defaultObjects, vendor)
@@ -1421,8 +1427,10 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 		wantAscendEnv          *string
 	}{
 		{
-			name:                   "default disables ascend hostRoCE",
-			values:                 nil,
+			name: "default disables ascend hostRoCE",
+			values: map[string]any{
+				"modelTransfer": map[string]any{"enabled": true},
+			},
 			wantAscendHostRoCE:     false,
 			wantHostRootMount:      false,
 			wantDefaultHashForRest: true,
@@ -1431,6 +1439,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 			name: "explicitly disabled matches default",
 			values: map[string]any{
 				"modelTransfer": map[string]any{
+					"enabled": true,
 					"ascend": map[string]any{
 						"hostRoCE": map[string]any{"enabled": false},
 					},
@@ -1444,6 +1453,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 			name: "enabled wires ascend hostRoCE, /host RO mount, and default env",
 			values: map[string]any{
 				"modelTransfer": map[string]any{
+					"enabled": true,
 					"ascend": map[string]any{
 						"hostRoCE": map[string]any{"enabled": true},
 					},
@@ -1458,6 +1468,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 			name: "enabled with hostRootMount disabled omits /host mount and updates config-hash",
 			values: map[string]any{
 				"modelTransfer": map[string]any{
+					"enabled":       true,
 					"hostRootMount": map[string]any{"enabled": false},
 					"ascend": map[string]any{
 						"hostRoCE": map[string]any{"enabled": true},
@@ -1473,6 +1484,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 			name: "enabled respects custom ASCEND_GLOBAL_RESOURCE_CONFIG without duplicates",
 			values: map[string]any{
 				"modelTransfer": map[string]any{
+					"enabled": true,
 					"ascend": map[string]any{
 						"hostRoCE": map[string]any{"enabled": true},
 					},
@@ -1489,6 +1501,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 			name: "enabled respects empty ASCEND_GLOBAL_RESOURCE_CONFIG without duplicates",
 			values: map[string]any{
 				"modelTransfer": map[string]any{
+					"enabled": true,
 					"ascend": map[string]any{
 						"hostRoCE": map[string]any{"enabled": true},
 					},
@@ -1876,4 +1889,464 @@ func TestCopyDirScriptPrunesStaleEngineSentinelFiles(t *testing.T) {
 	gotTransferPyc, err := os.ReadFile(filepath.Join(dst, "model-transfer", "gpustack_model_transfer", "__pycache__", "broker.cpython-312.pyc"))
 	require.NoError(t, err)
 	assert.Equal(t, "keep-pyc", string(gotTransferPyc))
+}
+
+// TestCopyDirScriptPrunesStaleModelTransferWheels verifies that copy-dir.sh stages updated
+// gpustack_model_transfer wheels atomically and prunes prior wheel versions across both
+// parent-dir (/etc/gpustack/lib -> /var/lib/gpustack/operator/lib) and direct-dir fallback
+// (/etc/gpustack/lib/model-transfer -> /var/lib/gpustack/operator/lib/model-transfer) calls,
+// while preserving .copy-dir.lock and sibling trees.
+func TestCopyDirScriptPrunesStaleModelTransferWheels(t *testing.T) {
+	t.Parallel()
+
+	scriptPath, err := filepath.Abs("../../../pack/gpustack-operator/rootfs/usr/bin/copy-dir.sh")
+	require.NoError(t, err)
+
+	write := func(t *testing.T, path, content string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	}
+
+	t.Run("parent-dir staging prunes stale wheels while preserving siblings", func(t *testing.T) {
+		t.Parallel()
+
+		tmp := t.TempDir()
+		src := filepath.Join(tmp, "src")
+		dst := filepath.Join(tmp, "dst")
+
+		write(t, filepath.Join(src, "model-transfer", "gpustack_model_transfer-0.2.0-py3-none-any.whl"), "wheel-0.2.0")
+		write(t, filepath.Join(src, "engine-sentinel", "sitecustomize.py"), "# sentinel v1\n")
+		write(t, filepath.Join(src, "nvidia", "cuda-12", "libvgpu.so"), "elf-v1")
+
+		write(t, filepath.Join(dst, "model-transfer", "gpustack_model_transfer-0.1.0-py3-none-any.whl"), "wheel-0.1.0")
+		write(t, filepath.Join(dst, "model-transfer", "stale-dir", "old.whl"), "stale")
+		write(t, filepath.Join(dst, "engine-sentinel", "sitecustomize.py"), "# sentinel v1\n")
+		write(t, filepath.Join(dst, "nvidia", "cuda-12", "libvgpu.so"), "elf-v1")
+
+		out, err := exec.Command("bash", scriptPath, src, dst).CombinedOutput()
+		require.NoError(t, err, "copy-dir.sh failed: %s", string(out))
+
+		gotNew, err := os.ReadFile(filepath.Join(dst, "model-transfer", "gpustack_model_transfer-0.2.0-py3-none-any.whl"))
+		require.NoError(t, err)
+		assert.Equal(t, "wheel-0.2.0", string(gotNew))
+
+		_, err = os.Stat(filepath.Join(dst, "model-transfer", "gpustack_model_transfer-0.1.0-py3-none-any.whl"))
+		assert.True(t, os.IsNotExist(err), "stale wheel under model-transfer must be pruned")
+		_, err = os.Stat(filepath.Join(dst, "model-transfer", "stale-dir"))
+		assert.True(t, os.IsNotExist(err), "stale nested dir under model-transfer must be pruned")
+
+		gotSentinel, err := os.ReadFile(filepath.Join(dst, "engine-sentinel", "sitecustomize.py"))
+		require.NoError(t, err)
+		assert.Equal(t, "# sentinel v1\n", string(gotSentinel))
+		gotShim, err := os.ReadFile(filepath.Join(dst, "nvidia", "cuda-12", "libvgpu.so"))
+		require.NoError(t, err)
+		assert.Equal(t, "elf-v1", string(gotShim))
+	})
+
+	t.Run("direct-dir fallback staging prunes stale wheels and preserves lockfile", func(t *testing.T) {
+		t.Parallel()
+
+		tmp := t.TempDir()
+		srcV2 := filepath.Join(tmp, "v2", "model-transfer")
+		srcV1 := filepath.Join(tmp, "v1", "model-transfer")
+		dst := filepath.Join(tmp, "dst", "model-transfer")
+
+		write(t, filepath.Join(srcV2, "gpustack_model_transfer-0.2.0-py3-none-any.whl"), "wheel-0.2.0")
+		write(t, filepath.Join(srcV1, "gpustack_model_transfer-0.1.0-py3-none-any.whl"), "wheel-0.1.0")
+		write(t, filepath.Join(dst, ".copy-dir.lock"), "lock")
+
+		out, err := exec.Command("bash", scriptPath, srcV2, dst).CombinedOutput()
+		require.NoError(t, err, "copy-dir.sh v2 failed: %s", string(out))
+
+		gotV2, err := os.ReadFile(filepath.Join(dst, "gpustack_model_transfer-0.2.0-py3-none-any.whl"))
+		require.NoError(t, err)
+		assert.Equal(t, "wheel-0.2.0", string(gotV2))
+		gotLock, err := os.ReadFile(filepath.Join(dst, ".copy-dir.lock"))
+		require.NoError(t, err)
+		assert.Equal(t, "lock", string(gotLock))
+
+		out, err = exec.Command("bash", scriptPath, srcV1, dst).CombinedOutput()
+		require.NoError(t, err, "copy-dir.sh v1 rollback failed: %s", string(out))
+
+		gotV1, err := os.ReadFile(filepath.Join(dst, "gpustack_model_transfer-0.1.0-py3-none-any.whl"))
+		require.NoError(t, err)
+		assert.Equal(t, "wheel-0.1.0", string(gotV1))
+		_, err = os.Stat(filepath.Join(dst, "gpustack_model_transfer-0.2.0-py3-none-any.whl"))
+		assert.True(t, os.IsNotExist(err), "stale v2 wheel must be pruned on rollback")
+		gotLock, err = os.ReadFile(filepath.Join(dst, ".copy-dir.lock"))
+		require.NoError(t, err)
+		assert.Equal(t, "lock", string(gotLock))
+	})
+}
+
+// TestChartModelTransferPolicyAndStageLibs verifies default opt-out model-transfer behavior,
+// policy env rendering on the worker across enabled/policy combinations, and stage-libs ownership
+// between device-manager and model-transfer.
+func TestChartModelTransferPolicyAndStageLibs(t *testing.T) {
+	t.Parallel()
+
+	type envVarSpec struct {
+		Name  string `yaml:"name"`
+		Value string `yaml:"value"`
+	}
+	type containerSpec struct {
+		Name  string       `yaml:"name"`
+		Image string       `yaml:"image"`
+		Args  []string     `yaml:"args"`
+		Env   []envVarSpec `yaml:"env"`
+	}
+	type dsOrDepSpec struct {
+		Spec struct {
+			Template struct {
+				Metadata struct {
+					Annotations map[string]string `yaml:"annotations"`
+				} `yaml:"metadata"`
+				Spec struct {
+					InitContainers []struct {
+						Name    string   `yaml:"name"`
+						Image   string   `yaml:"image"`
+						Command []string `yaml:"command"`
+					} `yaml:"initContainers"`
+					Containers []containerSpec `yaml:"containers"`
+					Volumes    []struct {
+						Name string `yaml:"name"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+
+	workerPolicyEnv := func(t *testing.T, objects map[string]renderedObject) (string, bool) {
+		t.Helper()
+		obj, ok := objects["Deployment/"+SystemNamespaceName+"/gpustack-operator-worker"]
+		require.True(t, ok, "worker Deployment must render")
+		var dep dsOrDepSpec
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &dep))
+		require.NotEmpty(t, dep.Spec.Template.Spec.Containers)
+		for _, env := range dep.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == "GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY" {
+				return env.Value, true
+			}
+		}
+		return "", false
+	}
+
+	t.Run("default render omits model-transfer and sets Disabled policy", func(t *testing.T) {
+		t.Parallel()
+
+		objects := renderChart(t, nil)
+		for key := range objects {
+			assert.NotContains(t, key, "model-transfer", "default render must omit %s", key)
+		}
+		val, found := workerPolicyEnv(t, objects)
+		assert.True(t, found)
+		assert.Equal(t, "Disabled", val)
+	})
+
+	t.Run("policy matrix on worker Deployment", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name      string
+			values    map[string]any
+			wantFound bool
+			wantVal   string
+		}{
+			{
+				name: "disabled with policy Require still emits Disabled",
+				values: map[string]any{
+					"modelTransfer": map[string]any{
+						"enabled": false,
+						"policy":  "Require",
+					},
+				},
+				wantFound: true,
+				wantVal:   "Disabled",
+			},
+			{
+				name: "enabled with default policy emits Prefer",
+				values: map[string]any{
+					"modelTransfer": map[string]any{
+						"enabled": true,
+					},
+				},
+				wantFound: true,
+				wantVal:   "Prefer",
+			},
+			{
+				name: "enabled with policy Require emits Require",
+				values: map[string]any{
+					"modelTransfer": map[string]any{
+						"enabled": true,
+						"policy":  "Require",
+					},
+				},
+				wantFound: true,
+				wantVal:   "Require",
+			},
+			{
+				name: "enabled with empty policy omits env var for admin ownership",
+				values: map[string]any{
+					"modelTransfer": map[string]any{
+						"enabled": true,
+						"policy":  "",
+					},
+				},
+				wantFound: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				val, found := workerPolicyEnv(t, renderChart(t, tc.values))
+				assert.Equal(t, tc.wantFound, found)
+				if tc.wantFound {
+					assert.Equal(t, tc.wantVal, val)
+				}
+			})
+		}
+	})
+
+	t.Run("model-transfer stage-libs renders only when deviceManager is disabled using broker image", func(t *testing.T) {
+		t.Parallel()
+
+		withDM := renderChart(t, map[string]any{
+			"modelTransfer": map[string]any{"enabled": true},
+			"image": map[string]any{
+				"repository": "reg.example/op",
+				"tag":        "v9.9.9",
+			},
+		})
+		withDMHashes := make(map[string]string, 3)
+		for _, vendor := range []string{"amd", "ascend", "nvidia"} {
+			obj, ok := withDM["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-model-transfer-"+vendor]
+			require.True(t, ok)
+			var ds dsOrDepSpec
+			require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &ds))
+			assert.Empty(t, ds.Spec.Template.Spec.InitContainers, "%s must omit stage-libs when deviceManager is enabled", vendor)
+			for _, vol := range ds.Spec.Template.Spec.Volumes {
+				assert.NotEqual(t, "gpustack-lib-dir", vol.Name, "%s must omit gpustack-lib-dir when deviceManager is enabled", vendor)
+			}
+			hash := ds.Spec.Template.Metadata.Annotations["model-transfer.gpustack.ai/config-hash"]
+			require.NotEmpty(t, hash, "%s must carry config-hash", vendor)
+			withDMHashes[vendor] = hash
+		}
+
+		withoutDM := renderChart(t, map[string]any{
+			"deviceManager": map[string]any{"enabled": false},
+			"modelTransfer": map[string]any{"enabled": true},
+			"image": map[string]any{
+				"repository": "reg.example/op",
+				"tag":        "v9.9.9",
+			},
+		})
+		for _, vendor := range []string{"amd", "ascend", "nvidia"} {
+			obj, ok := withoutDM["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-model-transfer-"+vendor]
+			require.True(t, ok)
+			var ds dsOrDepSpec
+			require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &ds))
+			assert.NotEqual(
+				t,
+				withDMHashes[vendor],
+				ds.Spec.Template.Metadata.Annotations["model-transfer.gpustack.ai/config-hash"],
+				"%s config-hash must move when deviceManager.enabled toggles fallback stage-libs",
+				vendor,
+			)
+			require.Len(t, ds.Spec.Template.Spec.InitContainers, 1)
+			initC := ds.Spec.Template.Spec.InitContainers[0]
+			assert.Equal(t, "stage-libs", initC.Name)
+			assert.Equal(t, "reg.example/op:v9.9.9", initC.Image)
+			assert.Equal(t, []string{
+				"copy-dir.sh",
+				"/etc/gpustack/lib/model-transfer",
+				"/var/lib/gpustack/operator/lib/model-transfer",
+			}, initC.Command)
+			var hasLibVol bool
+			for _, vol := range ds.Spec.Template.Spec.Volumes {
+				if vol.Name == "gpustack-lib-dir" {
+					hasLibVol = true
+				}
+			}
+			assert.True(t, hasLibVol, "%s fallback must define gpustack-lib-dir volume", vendor)
+		}
+	})
+}
+
+// TestChartDeviceManagerAllocatorAndMultiVendorEnv verifies cluster-wide and per-manufacturer
+// allocator opt-out flags, multi-vendor manufacturer env injection across real DaemonSets, and
+// device-manager-mock stage-libs + cluster-wide allocator flag wiring.
+func TestChartDeviceManagerAllocatorAndMultiVendorEnv(t *testing.T) {
+	t.Parallel()
+
+	type dsSpec struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					InitContainers []struct {
+						Name    string   `yaml:"name"`
+						Command []string `yaml:"command"`
+					} `yaml:"initContainers"`
+					Containers []struct {
+						Name         string   `yaml:"name"`
+						Args         []string `yaml:"args"`
+						VolumeMounts []struct {
+							Name      string `yaml:"name"`
+							MountPath string `yaml:"mountPath"`
+						} `yaml:"volumeMounts"`
+						Env []struct {
+							Name  string `yaml:"name"`
+							Value string `yaml:"value"`
+						} `yaml:"env"`
+					} `yaml:"containers"`
+					Volumes []struct {
+						Name     string `yaml:"name"`
+						HostPath *struct {
+							Path string `yaml:"path"`
+							Type string `yaml:"type"`
+						} `yaml:"hostPath"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+
+	parseDM := func(t *testing.T, objects map[string]renderedObject, suffix string) dsSpec {
+		t.Helper()
+		key := "DaemonSet/" + SystemNamespaceName + "/gpustack-operator-device-manager-" + suffix
+		obj, ok := objects[key]
+		require.True(t, ok, "expected %s", key)
+		var ds dsSpec
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &ds))
+		return ds
+	}
+
+	t.Run("real device-manager carries all manufacturers env and honors allocator overrides", func(t *testing.T) {
+		t.Parallel()
+
+		rendered := renderChart(t, map[string]any{
+			"global": map[string]any{
+				"manufacturers": map[string]any{
+					"ascend": map[string]any{"resourceName": "huawei.com/Ascend910"},
+					"intel":  map[string]any{"resourceName": "gpu.intel.com/i915"},
+					"nvidia": map[string]any{"allocatorEnabled": false},
+					"hygon":  map[string]any{"allocatorEnabled": true},
+				},
+			},
+			"deviceManager": map[string]any{
+				"allocator": map[string]any{
+					"accelerator": map[string]any{"enabled": true},
+					"rdma":        map[string]any{"enabled": false},
+				},
+			},
+		})
+
+		nvidiaDS := parseDM(t, rendered, "nvidia")
+		require.Len(t, nvidiaDS.Spec.Template.Spec.InitContainers, 1)
+		assert.Equal(t, "stage-libs", nvidiaDS.Spec.Template.Spec.InitContainers[0].Name)
+
+		mainC := nvidiaDS.Spec.Template.Spec.Containers[0]
+		assert.Contains(t, mainC.Args, "--no-accelerator-allocator")
+		assert.Contains(t, mainC.Args, "--no-rdma-allocator")
+
+		var hasPodResources bool
+		for _, vm := range mainC.VolumeMounts {
+			if vm.MountPath == "/var/lib/kubelet/pod-resources" {
+				hasPodResources = true
+			}
+		}
+		assert.True(t, hasPodResources, "pod-resources mount stays active with --no-accelerator-allocator")
+		for _, v := range nvidiaDS.Spec.Template.Spec.Volumes {
+			assert.NotEqual(t, "gpustack-lib-dir", v.Name,
+				"hardware device-manager mounts /var/lib/gpustack via gpustack-data-dir and must not carry an unmounted gpustack-lib-dir volume")
+		}
+
+		envMap := make(map[string]string, len(mainC.Env))
+		for _, e := range mainC.Env {
+			envMap[e.Name] = e.Value
+		}
+		assert.Equal(t, "huawei.com/Ascend910", envMap["GPUSTACK_ASCEND_ACCELERATABLE_RESOURCE_NAME"])
+		assert.Equal(t, "gpu.intel.com/i915", envMap["GPUSTACK_INTEL_ACCELERATABLE_RESOURCE_NAME"])
+		assert.Equal(t, "nvidia.com/gpu", envMap["GPUSTACK_NVIDIA_ACCELERATABLE_RESOURCE_NAME"])
+
+		hygonDS := parseDM(t, rendered, "hygon")
+		assert.NotContains(t, hygonDS.Spec.Template.Spec.Containers[0].Args, "--no-accelerator-allocator")
+		assert.Contains(t, hygonDS.Spec.Template.Spec.Containers[0].Args, "--no-rdma-allocator")
+
+		amdDS := parseDM(t, rendered, "amd")
+		assert.NotContains(t, amdDS.Spec.Template.Spec.Containers[0].Args, "--no-accelerator-allocator")
+		assert.Contains(t, amdDS.Spec.Template.Spec.Containers[0].Args, "--no-rdma-allocator")
+
+		// Cluster-wide false with per-manufacturer true override.
+		inverted := renderChart(t, map[string]any{
+			"global": map[string]any{
+				"manufacturers": map[string]any{
+					"hygon": map[string]any{"allocatorEnabled": true},
+				},
+			},
+			"deviceManager": map[string]any{
+				"allocator": map[string]any{
+					"accelerator": map[string]any{"enabled": false},
+					"rdma":        map[string]any{"enabled": true},
+				},
+			},
+		})
+		assert.Contains(t, parseDM(t, inverted, "nvidia").Spec.Template.Spec.Containers[0].Args, "--no-accelerator-allocator")
+		assert.NotContains(t, parseDM(t, inverted, "nvidia").Spec.Template.Spec.Containers[0].Args, "--no-rdma-allocator")
+		assert.NotContains(t, parseDM(t, inverted, "hygon").Spec.Template.Spec.Containers[0].Args, "--no-accelerator-allocator")
+	})
+
+	t.Run("mock device-manager stages libs and uses cluster-wide allocator flags", func(t *testing.T) {
+		t.Parallel()
+
+		mockBase := renderChart(t, map[string]any{
+			"global": map[string]any{
+				"manufacturers": map[string]any{
+					"nvidia": map[string]any{"allocatorEnabled": false},
+				},
+			},
+			"deviceManager": map[string]any{
+				"mock": map[string]any{
+					"enabled":       true,
+					"configMapName": "mock-devices",
+				},
+			},
+		})
+		mockDS := parseDM(t, mockBase, "mock")
+		require.Len(t, mockDS.Spec.Template.Spec.InitContainers, 1)
+		assert.Equal(t, "stage-libs", mockDS.Spec.Template.Spec.InitContainers[0].Name)
+		assert.Equal(t, []string{
+			"copy-dir.sh",
+			"/etc/gpustack/lib",
+			"/var/lib/gpustack/operator/lib",
+		}, mockDS.Spec.Template.Spec.InitContainers[0].Command)
+
+		var hasLibVol bool
+		for _, v := range mockDS.Spec.Template.Spec.Volumes {
+			if v.Name == "gpustack-lib-dir" && v.HostPath != nil {
+				hasLibVol = v.HostPath.Path == "/var/lib/gpustack/operator/lib"
+			}
+		}
+		assert.True(t, hasLibVol, "mock DaemonSet must mount gpustack-lib-dir at /var/lib/gpustack/operator/lib")
+		assert.NotContains(t, mockDS.Spec.Template.Spec.Containers[0].Args, "--no-accelerator-allocator",
+			"mock DaemonSet ignores per-manufacturer allocatorEnabled")
+		assert.NotContains(t, mockDS.Spec.Template.Spec.Containers[0].Args, "--no-rdma-allocator")
+
+		mockDisabled := renderChart(t, map[string]any{
+			"deviceManager": map[string]any{
+				"allocator": map[string]any{
+					"accelerator": map[string]any{"enabled": false},
+					"rdma":        map[string]any{"enabled": false},
+				},
+				"mock": map[string]any{
+					"enabled":       true,
+					"configMapName": "mock-devices",
+				},
+			},
+		})
+		mockDisabledDS := parseDM(t, mockDisabled, "mock")
+		assert.Contains(t, mockDisabledDS.Spec.Template.Spec.Containers[0].Args, "--no-accelerator-allocator")
+		assert.Contains(t, mockDisabledDS.Spec.Template.Spec.Containers[0].Args, "--no-rdma-allocator")
+	})
 }

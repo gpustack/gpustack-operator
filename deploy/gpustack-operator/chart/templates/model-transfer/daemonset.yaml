@@ -101,6 +101,7 @@
       "workerResources" $workerResources
       "env" $workerEnvHash
       "hostRootMount" $workerHostRootMount
+      "stageLibs" (not $root.Values.deviceManager.enabled)
     | toJson | sha256sum }}
 ---
 apiVersion: apps/v1
@@ -168,14 +169,15 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if not $root.Values.deviceManager.enabled }}
       initContainers:
-        # Stage the universal gpustack_model_transfer wheel baked into the vendor
-        # image at /etc/gpustack/lib/model-transfer onto the host, idempotently
-        # (checksum guarded), so remote-delivery engine containers can install it
-        # offline from /var/lib/gpustack/operator/lib/model-transfer.
+        # Fallback staging when device-manager is disabled: stage the universal
+        # gpustack_model_transfer wheel from the operator image onto the host so
+        # remote-delivery engine containers can install it offline. When
+        # deviceManager.enabled is true, device-manager's stage-libs is the sole writer.
         - name: stage-libs
-          image: {{ $image | quote }}
-          imagePullPolicy: {{ $sourcePullPolicy }}
+          image: {{ $brokerImage | quote }}
+          imagePullPolicy: {{ $brokerPullPolicy }}
           command:
             - copy-dir.sh
             - /etc/gpustack/lib/model-transfer
@@ -183,6 +185,7 @@ spec:
           volumeMounts:
             - name: gpustack-lib-dir
               mountPath: /var/lib/gpustack/operator/lib/model-transfer
+      {{- end }}
       containers:
         {{- /*
           The broker: the operator binary's model-transfer command, in a process of its own so
@@ -408,10 +411,12 @@ spec:
             {{- end }}
             {{- end }}
       volumes:
+        {{- if not $root.Values.deviceManager.enabled }}
         - name: gpustack-lib-dir
           hostPath:
             path: /var/lib/gpustack/operator/lib/model-transfer
             type: DirectoryOrCreate
+        {{- end }}
         - name: cache
           hostPath:
             path: {{ $cacheRoot }}
