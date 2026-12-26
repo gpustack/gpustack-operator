@@ -263,6 +263,24 @@ func (r *DevicesReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				ObservedGeneration: devs.Generation,
 			},
 		}
+		if external {
+			desiredConditions = append(desiredConditions,
+				apiv1.Condition{
+					Type:               workercore.DevicesConditionExternalCapacityDegraded,
+					Status:             meta.ConditionUnknown,
+					Reason:             "DrainRequired",
+					Message:            drainErr.Error(),
+					ObservedGeneration: devs.Generation,
+				},
+				apiv1.Condition{
+					Type:               workercore.DevicesConditionExternalCapacityWarning,
+					Status:             meta.ConditionUnknown,
+					Reason:             "DrainRequired",
+					Message:            drainErr.Error(),
+					ObservedGeneration: devs.Generation,
+				},
+			)
+		}
 	case external:
 		desiredConditions = desiredExternalConditions(devs, node, nodeErr)
 	}

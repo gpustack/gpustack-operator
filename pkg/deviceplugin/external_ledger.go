@@ -714,67 +714,49 @@ func desiredExternalConditions(
 
 // mergeExternalConditions merges owned External* conditions into existing by type, preserving
 // LastTransitionTime when Status is unchanged and leaving non-owned conditions (such as
-// RDMASelectionResolved) verbatim. When desired is empty, any stale External* conditions are
-// pruned. The returned boolean reports whether any owned condition changed.
+// RDMASelectionResolved) verbatim. Any owned External* condition absent from desired is pruned.
+// The returned boolean reports whether any owned condition changed.
 func mergeExternalConditions(
 	existing, desired []apiv1.Condition, now meta.Time,
 ) ([]apiv1.Condition, bool) {
-	if len(desired) == 0 {
-		hasOwned := false
-		for i := range existing {
-			if ownedExternalConditionTypes.Has(existing[i].Type) {
-				hasOwned = true
-				break
-			}
-		}
-		if !hasOwned {
-			return existing, false
-		}
-		pruned := make([]apiv1.Condition, 0, len(existing))
-		for i := range existing {
-			if ownedExternalConditionTypes.Has(existing[i].Type) {
-				continue
-			}
-			pruned = append(pruned, existing[i])
-		}
-		if len(pruned) == 0 {
-			return nil, true
-		}
-		return pruned, true
-	}
-
 	desiredByType := make(map[string]apiv1.Condition, len(desired))
 	for i := range desired {
 		desiredByType[desired[i].Type] = desired[i]
 	}
 
 	stamp := now.Rfc3339Copy()
-	out := slices.Clone(existing)
+	out := make([]apiv1.Condition, 0, len(existing)+len(desired))
 	seen := sets.New[string]()
 	changed := false
 
-	for i := range out {
-		want, isOwned := desiredByType[out[i].Type]
-		if !isOwned {
+	for i := range existing {
+		cur := existing[i]
+		if !ownedExternalConditionTypes.Has(cur.Type) {
+			out = append(out, cur)
 			continue
 		}
-		seen.Insert(out[i].Type)
-		have := out[i]
-		if have.Status == want.Status &&
-			have.Reason == want.Reason &&
-			have.Message == want.Message &&
-			have.ObservedGeneration == want.ObservedGeneration {
+		want, keep := desiredByType[cur.Type]
+		if !keep {
+			changed = true
 			continue
 		}
-		transitioned := have.Status != want.Status
-		have.Status = want.Status
-		have.Reason = want.Reason
-		have.Message = want.Message
-		have.ObservedGeneration = want.ObservedGeneration
-		if transitioned || have.LastTransitionTime.IsZero() {
-			have.LastTransitionTime = stamp
+		seen.Insert(cur.Type)
+		if cur.Status == want.Status &&
+			cur.Reason == want.Reason &&
+			cur.Message == want.Message &&
+			cur.ObservedGeneration == want.ObservedGeneration {
+			out = append(out, cur)
+			continue
 		}
-		out[i] = have
+		transitioned := cur.Status != want.Status
+		cur.Status = want.Status
+		cur.Reason = want.Reason
+		cur.Message = want.Message
+		cur.ObservedGeneration = want.ObservedGeneration
+		if transitioned || cur.LastTransitionTime.IsZero() {
+			cur.LastTransitionTime = stamp
+		}
+		out = append(out, cur)
 		changed = true
 	}
 
@@ -788,5 +770,8 @@ func mergeExternalConditions(
 		changed = true
 	}
 
+	if len(out) == 0 {
+		return nil, changed
+	}
 	return out, changed
 }

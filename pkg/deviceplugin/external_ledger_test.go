@@ -1392,16 +1392,26 @@ func TestVerifyKubeletAllocations_UnDrainedManagedToExternalAndEmptySpec(t *test
 		assert.Nil(t, NodeExternalAdvertisedCapacity(nil))
 	})
 
-	t.Run("Reconcile publishes DrainRequired condition without overwriting Status.Groups and prunes after drain", func(t *testing.T) {
+	t.Run("Reconcile publishes DrainRequired condition without overwriting Status.Groups and clears stale External* conditions", func(t *testing.T) {
 		rdmaCond := apiv1.Condition{
 			Type:    RDMASelectionResolvedConditionType,
 			Status:  meta.ConditionTrue,
 			Reason:  "Resolved",
 			Message: "rdma intact",
 		}
+		staleDegraded := apiv1.Condition{
+			Type:   workercore.DevicesConditionExternalCapacityDegraded,
+			Status: meta.ConditionTrue,
+			Reason: "PartialExternalCapacity",
+		}
+		staleWarning := apiv1.Condition{
+			Type:   workercore.DevicesConditionExternalCapacityWarning,
+			Status: meta.ConditionTrue,
+			Reason: "ExternalCapacityOverAdvertised",
+		}
 		managedDevs := externalNvidiaDevices(node, "GPU-0")
 		managedDevs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
-		managedDevs.Status.Conditions = []apiv1.Condition{rdmaCond}
+		managedDevs.Status.Conditions = []apiv1.Condition{rdmaCond, staleDegraded, staleWarning}
 		managedDevs.Status.Groups = []workercore.DevicesAllocationGroup{{
 			ID:           managedDevs.Spec.Groups[0].ID,
 			Manufacturer: nodefeature.ManufacturerNVIDIA,
@@ -1447,7 +1457,7 @@ func TestVerifyKubeletAllocations_UnDrainedManagedToExternalAndEmptySpec(t *test
 		// Status.Groups must remain untouched when verification fails.
 		require.Len(t, got.Status.Groups, 1)
 		assert.Equal(t, workercore.DeviceAllocationModeExclusive, got.Status.Groups[0].Accelerators[0].Mode)
-		// DrainRequired condition is surfaced while RDMASelectionResolved is preserved.
+		// DrainRequired condition is surfaced while stale Degraded/Warning are pruned and RDMASelectionResolved survives.
 		var sawRDMA, sawDrain bool
 		for _, c := range got.Status.Conditions {
 			if c.Type == RDMASelectionResolvedConditionType && c.Status == meta.ConditionTrue {
@@ -1457,6 +1467,10 @@ func TestVerifyKubeletAllocations_UnDrainedManagedToExternalAndEmptySpec(t *test
 				sawDrain = c.Status == meta.ConditionFalse && c.Reason == "DrainRequired" &&
 					strings.Contains(c.Message, "foreign/ext-leftover")
 			}
+			assert.NotEqual(t, workercore.DevicesConditionExternalCapacityDegraded, c.Type,
+				"stale Degraded condition must be pruned when entering Managed with DrainRequired")
+			assert.NotEqual(t, workercore.DevicesConditionExternalCapacityWarning, c.Type,
+				"stale Warning condition must be pruned when entering Managed with DrainRequired")
 		}
 		assert.True(t, sawRDMA, "RDMASelectionResolved must be preserved")
 		assert.True(t, sawDrain, "DrainRequired condition must name un-drained Pod")
@@ -1472,5 +1486,68 @@ func TestVerifyKubeletAllocations_UnDrainedManagedToExternalAndEmptySpec(t *test
 			assert.NotEqual(t, workercore.DevicesConditionExternalResourceReady, c.Type,
 				"stale DrainRequired condition must be pruned after Managed recovery")
 		}
+
+		// Managed -> External with undrained sliced Pod sets Degraded/Warning to Unknown (DrainRequired).
+		extDevs := externalNvidiaDevices(node, "GPU-0")
+		extDevs.Status.Conditions = []apiv1.Condition{rdmaCond, staleDegraded, staleWarning}
+		managedClaim := map[string]ContainerAllocation{
+			"main": {
+				DeviceIDs: []string{"nvidia-a100:GPU-0:0000"},
+				Devices: workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{{
+						ID:           extDevs.Spec.Groups[0].ID,
+						Manufacturer: nodefeature.ManufacturerNVIDIA,
+						Accelerators: []workercore.AcceleratorAllocation{{
+							ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeSliced, Allocated: 400000, Remaining: 1200000,
+						}},
+					}},
+				},
+			},
+		}
+		raw, err := json.Marshal(managedClaim)
+		require.NoError(t, err)
+		slicedPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace:   "team-a",
+				Name:        "undrained-sliced",
+				Annotations: map[string]string{AllocatedAcceleratorAnnoKey: string(raw)},
+			},
+			Spec:   core.PodSpec{NodeName: node},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		extTracker := k8stesting.NewObjectTracker(
+			scheme.Scheme, serializer.NewCodecFactory(scheme.Scheme).UniversalDecoder(),
+		)
+		extCli := ctrlfake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithObjectTracker(extTracker).
+			WithStatusSubresource(&workercore.Devices{}).
+			WithIndex(&core.Pod{}, IndexingPodsByNodeName, func(obj ctrlcli.Object) []string {
+				return []string{obj.(*core.Pod).Spec.NodeName}
+			}).
+			WithObjects(extDevs, &core.Node{ObjectMeta: meta.ObjectMeta{Name: node}}, slicedPod).
+			Build()
+		extRec := &DevicesReconciler{NodeName: node, Client: extCli}
+		_, err = extRec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: node}})
+		require.Error(t, err)
+
+		gotExt := new(workercore.Devices)
+		require.NoError(t, extCli.Get(context.Background(), ctrlcli.ObjectKey{Name: node}, gotExt))
+		requireCond := func(condType string) apiv1.Condition {
+			for _, c := range gotExt.Status.Conditions {
+				if c.Type == condType {
+					return c
+				}
+			}
+			t.Fatalf("condition %q missing from %+v", condType, gotExt.Status.Conditions)
+			return apiv1.Condition{}
+		}
+		assert.Equal(t, meta.ConditionFalse, requireCond(workercore.DevicesConditionExternalResourceReady).Status)
+		assert.Equal(t, "DrainRequired", requireCond(workercore.DevicesConditionExternalResourceReady).Reason)
+		assert.Equal(t, meta.ConditionUnknown, requireCond(workercore.DevicesConditionExternalCapacityDegraded).Status)
+		assert.Equal(t, "DrainRequired", requireCond(workercore.DevicesConditionExternalCapacityDegraded).Reason)
+		assert.Equal(t, meta.ConditionUnknown, requireCond(workercore.DevicesConditionExternalCapacityWarning).Status)
+		assert.Equal(t, "DrainRequired", requireCond(workercore.DevicesConditionExternalCapacityWarning).Reason)
+		assert.Equal(t, meta.ConditionTrue, requireCond(RDMASelectionResolvedConditionType).Status)
 	})
 }
