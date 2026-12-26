@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -27,6 +28,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/kuberess"
 	"gpustack.ai/gpustack/pkg/devicemanager/mockspec"
 	"gpustack.ai/gpustack/pkg/devicemanager/procattr"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclientset"
 	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
@@ -37,7 +39,6 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/osx"
 	"gpustack.ai/gpustack/pkg/utils/slicex"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
-	"gpustack.ai/gpustack/pkg/utils/waitx"
 )
 
 // MockDevicesAnnotationKey marks a node's Devices object as populated by CPU-only mock mode.
@@ -46,19 +47,22 @@ const MockDevicesAnnotationKey = "device.gpustack.ai/mock"
 var logger = klog.Background().WithName("detector")
 
 type Detector struct {
-	noPCICheck              bool
-	manufacturers           sets.Set[string]
-	noFastFailed            bool
-	noAcceleratorMetrics    bool
-	noInterfaceMetrics      bool
-	noTopology              bool
-	detectors               []device.Detector
-	monitorPeriod           time.Duration
-	monitorSnapshot         datax.Snapshot[MonitorSnapshot]
-	topologySnapshot        datax.Snapshot[TopologySnapshot]
-	detectedManufacturersCh chan<- sets.Set[string]
-	mockSpecStore           *mockspec.Store
-	mockNodeName            string
+	noPCICheck                   bool
+	manufacturers                sets.Set[string]
+	noFastFailed                 bool
+	noAcceleratorMetrics         bool
+	noInterfaceMetrics           bool
+	noTopology                   bool
+	externalAcceleratorAllocator bool
+	detectors                    []device.Detector
+	monitorPeriod                time.Duration
+	monitorSnapshot              datax.Snapshot[MonitorSnapshot]
+	topologySnapshot             datax.Snapshot[TopologySnapshot]
+	detectedManufacturersCh      chan<- sets.Set[string]
+	externalCapacityChOnce       sync.Once
+	externalCapacityCh           chan struct{}
+	mockSpecStore                *mockspec.Store
+	mockNodeName                 string
 
 	// lastDetected is the newest groups each manufacturer's detect pass reported, kept so a pass that
 	// FAILS can report what was last detected instead of nothing, and read by MonitorAccelerator to
@@ -189,17 +193,19 @@ func New(c *Config) (*Detector, error) {
 	}
 
 	d := &Detector{
-		noPCICheck:              noPCICheck,
-		manufacturers:           manufacturers,
-		noFastFailed:            c.NoFastFailed,
-		noAcceleratorMetrics:    c.NoAcceleratorMetrics,
-		noInterfaceMetrics:      c.NoInterfaceMetrics,
-		noTopology:              c.NoTopology,
-		detectors:               detectors,
-		monitorPeriod:           c.MonitorPeriod,
-		detectedManufacturersCh: c.DetectedManufacturersCh,
-		mockSpecStore:           specStore,
-		mockNodeName:            mockNodeName,
+		noPCICheck:                   noPCICheck,
+		manufacturers:                manufacturers,
+		noFastFailed:                 c.NoFastFailed,
+		noAcceleratorMetrics:         c.NoAcceleratorMetrics,
+		noInterfaceMetrics:           c.NoInterfaceMetrics,
+		noTopology:                   c.NoTopology,
+		externalAcceleratorAllocator: c.ExternalAcceleratorAllocator,
+		detectors:                    detectors,
+		monitorPeriod:                c.MonitorPeriod,
+		detectedManufacturersCh:      c.DetectedManufacturersCh,
+		externalCapacityCh:           make(chan struct{}, 1),
+		mockSpecStore:                specStore,
+		mockNodeName:                 mockNodeName,
 	}
 	d.podLister = d.listNodePods
 	// The device manager runs with hostPID, so its own /proc lists the host's processes — the
@@ -415,6 +421,34 @@ func (d *Detector) NoTopology() bool {
 	return d.noTopology
 }
 
+// ExternalAcceleratorAllocator reports whether vendor accelerator allocation is delegated
+// to an external device plugin rather than GPUStack's managed allocator.
+func (d *Detector) ExternalAcceleratorAllocator() bool {
+	return d.externalAcceleratorAllocator
+}
+
+func (d *Detector) externalCapacityWakeCh() chan struct{} {
+	d.externalCapacityChOnce.Do(func() {
+		if d.externalCapacityCh == nil {
+			d.externalCapacityCh = make(chan struct{}, 1)
+		}
+	})
+	return d.externalCapacityCh
+}
+
+// NotifyExternalCapacityChanged wakes the detect loop without blocking so source-side
+// NodeFeature gating re-evaluates immediately after a local Node external capacity change.
+func (d *Detector) NotifyExternalCapacityChanged() {
+	if d == nil {
+		return
+	}
+	ch := d.externalCapacityWakeCh()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
 // _DeviceKey represents the comparable unique identifier of a device.
 //
 // This is used to compare the devices detected in different loops,
@@ -516,209 +550,267 @@ func (d *Detector) Start(ctx context.Context) error {
 	}()
 
 	holdUntilFirstDetected := !d.noFastFailed && d.manufacturers.Len() == 1
+	wakeCh := d.externalCapacityWakeCh()
 
-	return waitx.RepeatUntilContextCancel(ctx, d.monitorPeriod, true, func(ctx context.Context) error {
-		logger.V(2).Info("detecting")
-		d.DetectRDMAInterfaces(ctx)
-
-		devicesGrpList, unmeasuredByDetect := d.DetectAccelerator(ctx)
-
-		// Get detected device keys and manufacturers from the detect result.
-		deviceKeys := sets.New[_DeviceKey]()
-		manufacturers := sets.New[string]()
-		if len(devicesGrpList) != 0 {
-			for i := range devicesGrpList {
-				manufacturers.Insert(devicesGrpList[i].Manufacturer)
-				for j := range devicesGrpList[i].Accelerators {
-					deviceKeys.Insert(_DeviceKey{
-						devicesGrpList[i].Manufacturer,
-						devicesGrpList[i].Accelerators[j].ID,
-						devicesGrpList[i].Accelerators[j].Status.Unhealthy,
-					})
-				}
+	var lastErr error
+	for {
+		err, wokeEarly := d.runDetectRound(ctx, &holdUntilFirstDetected, wakeCh)
+		if !holdUntilFirstDetected {
+			lastErr = nil
+		}
+		if ctx.Err() != nil {
+			if err != nil && !errors.Is(err, ctx.Err()) {
+				return err
 			}
+			if lastErr != nil {
+				return lastErr
+			}
+			return ctx.Err()
+		}
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = nil
+		}
+		if wokeEarly {
+			continue
 		}
 
-		// A device manager asked for exactly one manufacturer runs on a node its DaemonSet was
-		// scheduled to by that manufacturer's PCI vendor label, so a first round that detected
-		// nothing is a node whose hardware is there and whose software has not answered yet. Hold
-		// the round back rather than publish and report a node with no accelerators, and say so
-		// again on every round for as long as it lasts: the driver appearing is what ends it.
-		//
-		// Returning an error ends this round and no more. The poll this runs under keeps polling on
-		// one, by contract and by the other three callers' design, and remembers it as the reason
-		// should the process go down still waiting. --no-fast-failed is what publishes and reports
-		// an empty first result instead of holding it.
-		if holdUntilFirstDetected {
-			if manufacturers.Len() == 0 {
-				if d.isConfirmedEmpty(unmeasuredByDetect) {
-					holdUntilFirstDetected = false
-				} else {
-					err := fmt.Errorf("manufacturer %s is expected but not detected", d.manufacturers.UnsortedList()[0])
-					logger.Error(err, "not reporting a node with no accelerators, detecting again")
-					return err
-				}
+		timer := time.NewTimer(d.monitorPeriod)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if lastErr != nil {
+				return lastErr
+			}
+			return ctx.Err()
+		case <-wakeCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+func (d *Detector) runDetectRound(
+	ctx context.Context, holdUntilFirstDetected *bool, wakeCh <-chan struct{},
+) (roundErr error, wokeEarly bool) {
+	logger.V(2).Info("detecting")
+	d.DetectRDMAInterfaces(ctx)
+
+	devicesGrpList, unmeasuredByDetect := d.DetectAccelerator(ctx)
+
+	// Get detected device keys and manufacturers from the detect result.
+	deviceKeys := sets.New[_DeviceKey]()
+	manufacturers := sets.New[string]()
+	if len(devicesGrpList) != 0 {
+		for i := range devicesGrpList {
+			manufacturers.Insert(devicesGrpList[i].Manufacturer)
+			for j := range devicesGrpList[i].Accelerators {
+				deviceKeys.Insert(_DeviceKey{
+					devicesGrpList[i].Manufacturer,
+					devicesGrpList[i].Accelerators[j].ID,
+					devicesGrpList[i].Accelerators[j].Status.Unhealthy,
+				})
+			}
+		}
+	}
+
+	// A device manager asked for exactly one manufacturer runs on a node its DaemonSet was
+	// scheduled to by that manufacturer's PCI vendor label, so a first round that detected
+	// nothing is a node whose hardware is there and whose software has not answered yet. Hold
+	// the round back rather than publish and report a node with no accelerators, and say so
+	// again on every round for as long as it lasts: the driver appearing is what ends it.
+	//
+	// Returning an error ends this round and no more. The outer loop keeps polling on one and
+	// remembers it as the reason should the process go down still waiting. --no-fast-failed is
+	// what publishes and reports an empty first result instead of holding it.
+	if *holdUntilFirstDetected {
+		if manufacturers.Len() == 0 {
+			if d.isConfirmedEmpty(unmeasuredByDetect) {
+				*holdUntilFirstDetected = false
 			} else {
-				holdUntilFirstDetected = false
+				err := fmt.Errorf("manufacturer %s is expected but not detected", d.manufacturers.UnsortedList()[0])
+				logger.Error(err, "not reporting a node with no accelerators, detecting again")
+				return err, false
 			}
+		} else {
+			*holdUntilFirstDetected = false
+		}
+	}
+
+	// Publish detected devices groups.
+	if d.detectedManufacturersCh != nil {
+		select {
+		case d.detectedManufacturersCh <- manufacturers:
+		default:
+			logger.Info("skipping publishing detected manufacturers, channel is full")
+		}
+	}
+
+	// Refresh single-node topology snapshot on outer detect passes only.
+	if !d.noTopology {
+		d.refreshTopologySnapshot(ctx)
+	}
+
+	// Report devices.
+	logger.V(2).Info("reporting")
+	reportFailed := false
+	if reportErr := d.reportDevices(ctx, devicesGrpList); reportErr != nil {
+		reportFailed = true
+		logger.Error(reportErr, "reporting")
+		deviceKeys.Clear() // Clear device keys to trigger re-detection in the next loop.
+	}
+
+	// Monitor devices and update the monitor snapshot.
+	//
+	// rounds counts this monitor stretch, and is reset by construction: leaving the loop means
+	// detecting again, so the floor below measures time since the last detect rather than since
+	// the process started.
+	rounds := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err(), false
+		case <-wakeCh:
+			logger.Info("external capacity changed, going to detect again")
+			return nil, true
+		default:
 		}
 
-		// Publish detected devices groups.
-		if d.detectedManufacturersCh != nil {
-			select {
-			case d.detectedManufacturersCh <- manufacturers:
-			default:
-				logger.Info("skipping publishing detected manufacturers, channel is full")
+		logger.V(3).Info("monitoring")
+		rdmaChanged := d.MonitorRDMAInterfaces(ctx)
+
+		if d.noAcceleratorMetrics {
+			// Skip MonitorAccelerator, collectSlices, and curDeviceKeys comparison when
+			// accelerator metrics are opted out. Break out immediately on an unmeasured
+			// detect pass or a failed reportDevices so retries happen on the next tick
+			// without triggering a detect storm when healthy.
+			if unmeasuredByDetect.Len() != 0 {
+				logger.Info("a detect pass could not measure, going to detect again",
+					"manufacturers", unmeasuredByDetect.UnsortedList())
+				return nil, false
 			}
-		}
+			if reportFailed {
+				logger.Info("device reporting failed, going to detect again")
+				return nil, false
+			}
+		} else {
+			metricsGrpList, unmeasuredByMonitor := d.MonitorAccelerator(ctx)
+			if len(metricsGrpList) != 0 {
+				// The per-process pass runs beside the card pass and is stamped with the same
+				// store time. It is a second enumeration of the same devices, so the card and
+				// process readings are milliseconds apart rather than interleaved — which costs
+				// a consumer nothing, since neither figure is derived from the other, and buys
+				// that the raw rows cannot reach the snapshot by construction.
+				d.monitorSnapshot.Store(&MonitorSnapshot{
+					Timestamp: time.Now(),
+					// Round up: truncating a sub-second remainder would understate the period
+					// and make consumers drop healthy samples as stale.
+					PeriodSeconds: int64((d.monitorPeriod + time.Second - 1) / time.Second),
+					Groups:        metricsGrpList,
+					Slices:        d.collectSlices(ctx, metricsGrpList),
+				})
+			}
 
-		// Refresh single-node topology snapshot on outer detect passes only.
-		if !d.noTopology {
-			d.refreshTopologySnapshot(ctx)
-		}
-
-		// Report devices.
-		logger.V(2).Info("reporting")
-		err := d.reportDevices(ctx, devicesGrpList)
-		reportFailed := err != nil
-		if reportFailed {
-			logger.Error(err, "reporting")
-			deviceKeys.Clear() // Clear device keys to trigger re-detection in the next loop.
-		}
-
-		// Monitor devices and update the monitor snapshot.
-		//
-		// rounds counts this monitor stretch, and is reset by construction: leaving the loop means
-		// detecting again, so the floor below measures time since the last detect rather than since
-		// the process started.
-		rounds := 0
-		_ = waitx.RepeatUntilContextCancel(ctx, d.monitorPeriod, true, func(ctx context.Context) error {
-			logger.V(3).Info("monitoring")
-			rdmaChanged := d.MonitorRDMAInterfaces(ctx)
-
-			if d.noAcceleratorMetrics {
-				// Skip MonitorAccelerator, collectSlices, and curDeviceKeys comparison when
-				// accelerator metrics are opted out. Break out immediately on an unmeasured
-				// detect pass or a failed reportDevices so retries happen on the next tick
-				// without triggering a detect storm when healthy.
-				if unmeasuredByDetect.Len() != 0 {
-					logger.Info("a detect pass could not measure, going to detect again",
-						"manufacturers", unmeasuredByDetect.UnsortedList())
-					return waitx.ErrStopRetrying
-				}
-				if reportFailed {
-					logger.Info("device reporting failed, going to detect again")
-					return waitx.ErrStopRetrying
-				}
-			} else {
-				metricsGrpList, unmeasuredByMonitor := d.MonitorAccelerator(ctx)
-				if len(metricsGrpList) != 0 {
-					// The per-process pass runs beside the card pass and is stamped with the same
-					// store time. It is a second enumeration of the same devices, so the card and
-					// process readings are milliseconds apart rather than interleaved — which costs
-					// a consumer nothing, since neither figure is derived from the other, and buys
-					// that the raw rows cannot reach the snapshot by construction.
-					d.monitorSnapshot.Store(&MonitorSnapshot{
-						Timestamp: time.Now(),
-						// Round up: truncating a sub-second remainder would understate the period
-						// and make consumers drop healthy samples as stale.
-						PeriodSeconds: int64((d.monitorPeriod + time.Second - 1) / time.Second),
-						Groups:        metricsGrpList,
-						Slices:        d.collectSlices(ctx, metricsGrpList),
-					})
-				}
-
-				// Get current devices ID from the monitor result.
-				curDeviceKeys := sets.New[_DeviceKey]()
-				if len(metricsGrpList) != 0 {
-					for i := range metricsGrpList {
-						for j := range metricsGrpList[i].Accelerators {
-							curDeviceKeys.Insert(_DeviceKey{
-								metricsGrpList[i].Manufacturer,
-								metricsGrpList[i].Accelerators[j].ID,
-								metricsGrpList[i].Accelerators[j].Unhealthy,
-							})
-						}
+			// Get current devices ID from the monitor result.
+			curDeviceKeys := sets.New[_DeviceKey]()
+			if len(metricsGrpList) != 0 {
+				for i := range metricsGrpList {
+					for j := range metricsGrpList[i].Accelerators {
+						curDeviceKeys.Insert(_DeviceKey{
+							metricsGrpList[i].Manufacturer,
+							metricsGrpList[i].Accelerators[j].ID,
+							metricsGrpList[i].Accelerators[j].Unhealthy,
+						})
 					}
 				}
-
-				// What this round reported for a manufacturer whose detect pass failed — the accelerators
-				// it last detected, or nothing when it has never detected any — stands in for an answer
-				// rather than being one, so ask again instead of settling on it. Monitoring on it would
-				// log the failure once and then look healthy for as long as it lasts.
-				if unmeasuredByDetect.Len() != 0 {
-					logger.Info("a detect pass could not measure, going to detect again",
-						"manufacturers", unmeasuredByDetect.UnsortedList())
-					return waitx.ErrStopRetrying
-				}
-
-				// Compare the current devices with the previous devices,
-				// if they are the same, continue to monitor,
-				// otherwise, detect again.
-				//
-				// A manufacturer this pass could not measure is left out of the comparison entirely: it
-				// has no devices here, and reading that as devices that went away would take the loop
-				// round again on no evidence. A manufacturer that answered and reported nothing is a
-				// device set that DID shrink, and still takes it round.
-				if !measuredDeviceKeys(deviceKeys, unmeasuredByMonitor).Equal(curDeviceKeys) {
-					logger.Info("changed, going to detect again")
-					return waitx.ErrStopRetrying
-				}
 			}
 
-			// The interface record is compared here too, on the MONITOR cadence, because
-			// _DeviceKey carries nothing about the network. A link going down changes no
-			// accelerator key, so this loop would keep spinning on unchanged keys while the
-			// recorded inventory went stale — and the label gate that withholds `rdma.capable` on
-			// a broken link could then only ever fire when an accelerator happened to change at
-			// the same moment. A gate that needs an unrelated event to fire is not a gate.
+			// What this round reported for a manufacturer whose detect pass failed — the accelerators
+			// it last detected, or nothing when it has never detected any — stands in for an answer
+			// rather than being one, so ask again instead of settling on it. Monitoring on it would
+			// log the failure once and then look healthy for as long as it lasts.
+			if unmeasuredByDetect.Len() != 0 {
+				logger.Info("a detect pass could not measure, going to detect again",
+					"manufacturers", unmeasuredByDetect.UnsortedList())
+				return nil, false
+			}
+
+			// Compare the current devices with the previous devices,
+			// if they are the same, continue to monitor,
+			// otherwise, detect again.
 			//
-			// What is compared is the subset that can affect that gate, not the whole record: see
-			// interfacesChanged. Taking the round on any change at all made every Pod start rerun
-			// the driver detection below, because a Pod brings a `veth` with it.
-			detected, detectedErr := d.readInterfaces()
-			if interfacesChanged(d.reportedInterfaces, d.reportedInterfacesKnown, detected, detectedErr) {
-				logger.Info("network interfaces changed, going to detect again")
-				return waitx.ErrStopRetrying
+			// A manufacturer this pass could not measure is left out of the comparison entirely: it
+			// has no devices here, and reading that as devices that went away would take the loop
+			// round again on no evidence. A manufacturer that answered and reported nothing is a
+			// device set that DID shrink, and still takes it round.
+			if !measuredDeviceKeys(deviceKeys, unmeasuredByMonitor).Equal(curDeviceKeys) {
+				logger.Info("changed, going to detect again")
+				return nil, false
 			}
+		}
 
-			// The RDMA class is compared on this cadence for the same reason the interface record
-			// is, and because neither of the two comparisons above can see it: the class carries
-			// verbs devices the netdev walk never enumerates, and its changes — a device or port
-			// appearing, an external owner arriving — belong to this loop's business even when no
-			// accelerator key and no interface moves. The change itself fires no callback here:
-			// taking the round ends this monitor stretch, and the detect pass that follows
-			// reports the change through OnRDMAInterfacesChanged. See rdmaInterfacesChanged
-			// for what counts.
-			if rdmaChanged {
-				logger.Info("rdma interfaces changed, going to detect again")
-				return waitx.ErrStopRetrying
-			}
+		// The interface record is compared here too, on the MONITOR cadence, because
+		// _DeviceKey carries nothing about the network. A link going down changes no
+		// accelerator key, so this loop would keep spinning on unchanged keys while the
+		// recorded inventory went stale — and the label gate that withholds `rdma.capable` on
+		// a broken link could then only ever fire when an accelerator happened to change at
+		// the same moment. A gate that needs an unrelated event to fire is not a gate.
+		//
+		// What is compared is the subset that can affect that gate, not the whole record: see
+		// interfacesChanged. Taking the round on any change at all made every Pod start rerun
+		// the driver detection below, because a Pod brings a `veth` with it.
+		detected, detectedErr := d.readInterfaces()
+		if interfacesChanged(d.reportedInterfaces, d.reportedInterfacesKnown, detected, detectedErr) {
+			logger.Info("network interfaces changed, going to detect again")
+			return nil, false
+		}
 
-			// The comparisons above are edge-triggered: accelerator keys, network interfaces and
-			// RDMA inventory. None carries the
-			// scale-up fabric -- a node joining or leaving a super pod changes no accelerator id and
-			// no link -- and the monitor result has no fabric in it to compare, so a purely
-			// event-driven loop publishes `fabric.domain` on the round that detected it and then
-			// never revisits it. The withholding rule that takes the label back when a node leaves
-			// its domain would fire only if an accelerator happened to change at the same moment,
-			// which is the same defect the interface comparison above exists to fix.
-			//
-			// So the loop is given a floor: detect again on a period regardless of what was seen.
-			// This is the level-based half of an otherwise edge-triggered loop, and it covers every
-			// fact only a detect pass reads -- driver version and product shape as much as fabric --
-			// rather than just the one that prompted it. Counted in monitor rounds rather than held
-			// as a deadline so that it scales with monitorPeriod instead of drifting from it.
-			rounds++
-			if rounds >= detectEveryNMonitorRounds {
-				logger.V(1).Info("detect period elapsed, going to detect again")
-				return waitx.ErrStopRetrying
-			}
-			return nil
-		})
+		// The RDMA class is compared on this cadence for the same reason the interface record
+		// is, and because neither of the two comparisons above can see it: the class carries
+		// verbs devices the netdev walk never enumerates, and its changes — a device or port
+		// appearing, an external owner arriving — belong to this loop's business even when no
+		// accelerator key and no interface moves. The change itself fires no callback here:
+		// taking the round ends this monitor stretch, and the detect pass that follows
+		// reports the change through OnRDMAInterfacesChanged. See rdmaInterfacesChanged
+		// for what counts.
+		if rdmaChanged {
+			logger.Info("rdma interfaces changed, going to detect again")
+			return nil, false
+		}
 
-		return nil
-	})
+		// The comparisons above are edge-triggered: accelerator keys, network interfaces and
+		// RDMA inventory. None carries the
+		// scale-up fabric -- a node joining or leaving a super pod changes no accelerator id and
+		// no link -- and the monitor result has no fabric in it to compare, so a purely
+		// event-driven loop publishes `fabric.domain` on the round that detected it and then
+		// never revisits it. The withholding rule that takes the label back when a node leaves
+		// its domain would fire only if an accelerator happened to change at the same moment,
+		// which is the same defect the interface comparison above exists to fix.
+		//
+		// So the loop is given a floor: detect again on a period regardless of what was seen.
+		// This is the level-based half of an otherwise edge-triggered loop, and it covers every
+		// fact only a detect pass reads -- driver version and product shape as much as fabric --
+		// rather than just the one that prompted it. Counted in monitor rounds rather than held
+		// as a deadline so that it scales with monitorPeriod instead of drifting from it.
+		rounds++
+		if rounds >= detectEveryNMonitorRounds {
+			logger.V(1).Info("detect period elapsed, going to detect again")
+			return nil, false
+		}
+
+		timer := time.NewTimer(d.monitorPeriod)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err(), false
+		case <-wakeCh:
+			timer.Stop()
+			logger.Info("external capacity changed, going to detect again")
+			return nil, true
+		case <-timer.C:
+		}
+	}
 }
 
 // nodeWideDeviceGroups returns the accelerators of the WHOLE NODE: the ones this pass detected, plus
@@ -821,6 +913,12 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 		return errors.New("skip deleted node")
 	}
 
+	stampedGroups := stampAllocatorMode(eGroups, d.externalAcceleratorAllocator)
+	var externalCapacity core.ResourceList
+	if d.externalAcceleratorAllocator {
+		externalCapacity = deviceplugin.NodeExternalCapacity(nd)
+	}
+
 	// The network interfaces are read here rather than inside the per-manufacturer loop, because a
 	// NIC belongs to the machine and not to a manufacturer's accelerators. It happens before the
 	// NodeFeature below because the RDMA feature labels are derived from it.
@@ -870,12 +968,12 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 	// direction, the same asymmetry device.BusDistance is built on — an overclaim is what nothing
 	// downstream can catch.
 	devsCli := lpCli.WorkerV1alpha1().Devices()
-	nodeGroups := eGroups
+	nodeGroups := stampedGroups
 	aDevs, derr := devsCli.Get(ctx, ndName, meta.GetOptions{ResourceVersion: "0"})
 	syncNodeWide := nodeWideReadSynced(derr)
 	switch {
 	case derr == nil:
-		nodeGroups = nodeWideDeviceGroups(eGroups, aDevs.Spec.Groups, d.manufacturers)
+		nodeGroups = nodeWideDeviceGroups(stampedGroups, aDevs.Spec.Groups, d.manufacturers)
 	case kerrors.IsNotFound(derr):
 		// Not a failure, so not logged as one -- but not the whole node either. See
 		// nodeWideReadSynced.
@@ -918,8 +1016,9 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 		},
 		Spec: func() nfd.NodeFeatureSpec {
 			nfs := nfd.NewNodeFeatureSpec()
-			nfs.Labels = nodeFeatureLabels(eGroups, nodeGroups, eInterfaces, rdmaDevices,
-				eInterfacesErr == nil, syncNodeWide, nodeWideEmptyAllowed(derr))
+			nfs.Labels = nodeFeatureLabelsForMode(stampedGroups, nodeGroups, eInterfaces, rdmaDevices,
+				eInterfacesErr == nil, syncNodeWide, nodeWideEmptyAllowed(derr),
+				d.externalAcceleratorAllocator, externalCapacity)
 			if preserveRDMACount {
 				// An incomplete verbs read cannot tell whether netdev-free, external, or
 				// SR-IOV-partitioned HCAs changed; withhold the partial count here so
@@ -930,12 +1029,17 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 		}(),
 	}
 	kubemeta.ControlOnWithoutBlock(eNf, nd, core.SchemeGroupVersion.WithKind("Node"))
+	var pruneAcceleratableManufacturers sets.Set[string]
+	if d.externalAcceleratorAllocator {
+		pruneAcceleratableManufacturers = d.manufacturers
+	}
 	nfAlignment := nodeFeatureAlignment{
-		expected:          eNf,
-		node:              nd,
-		syncInterfaces:    eInterfacesErr == nil,
-		preserveRDMACount: preserveRDMACount,
-		syncFabric:        syncNodeWide,
+		expected:                        eNf,
+		node:                            nd,
+		syncInterfaces:                  eInterfacesErr == nil,
+		preserveRDMACount:               preserveRDMACount,
+		syncFabric:                      syncNodeWide,
+		pruneAcceleratableManufacturers: pruneAcceleratableManufacturers,
 	}
 
 	aNf, err := kubeclientset.Create(ctx, nfCli, eNf,
@@ -965,7 +1069,7 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 			Annotations: devsAnnotations,
 		},
 		Spec: workercore.DevicesSpec{
-			Groups:     eGroups,
+			Groups:     stampedGroups,
 			Interfaces: eInterfaces,
 		},
 	}
@@ -976,13 +1080,14 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 	// keeps reporting that node's accelerators to every consumer that lists them.
 	kubemeta.ControlOnWithoutBlock(eDevs, nd, core.SchemeGroupVersion.WithKind("Node"))
 	devsAlignment := devicesAlignment{
-		expected:       eDevs,
-		node:           nd,
-		labels:         devsLabels,
-		annotations:    devsAnnotations,
-		manufacturers:  d.manufacturers,
-		syncInterfaces: eInterfacesErr == nil,
-		now:            now,
+		expected:                 eDevs,
+		node:                     nd,
+		labels:                   devsLabels,
+		annotations:              devsAnnotations,
+		manufacturers:            d.manufacturers,
+		syncInterfaces:           eInterfacesErr == nil,
+		pruneAcceleratableLabels: d.externalAcceleratorAllocator,
+		now:                      now,
 	}
 
 	_, err = kubeclientset.Create(ctx, devsCli, eDevs,
@@ -1055,14 +1160,77 @@ func nodeWideEmptyAllowed(err error) bool {
 // it publishes no external-owner key rather than one a failed pass could not support. syncInterfaces
 // and syncNodeWide report whether the read behind each node-wide set actually happened, and a label
 // withheld here is removed from the object by nodeFeatureAlignment.
+// nolint:unparam
 func nodeFeatureLabels(
 	ownGroups, nodeGroups device.DevicesGroupList, interfaces []device.Interface,
 	rdmaDevices []device.RDMADevice,
 	syncInterfaces, syncNodeWide, allowEmptyAcceleratable bool,
 ) map[string]string {
+	return nodeFeatureLabelsForMode(
+		ownGroups, nodeGroups, interfaces, rdmaDevices,
+		syncInterfaces, syncNodeWide, allowEmptyAcceleratable,
+		false, nil,
+	)
+}
+
+func stampAllocatorMode(groups device.DevicesGroupList, external bool) device.DevicesGroupList {
+	if len(groups) == 0 {
+		return groups
+	}
+	mode := workercore.DeviceAllocatorModeManaged
+	if external {
+		mode = workercore.DeviceAllocatorModeExternal
+	}
+	out := cloneDeviceGroups(groups)
+	for i := range out {
+		out[i].AllocatorMode = mode
+	}
+	return out
+}
+
+func filterExternalPublishableGroups(
+	ownGroups device.DevicesGroupList, externalMode bool, externalCapacity core.ResourceList,
+) (publishable device.DevicesGroupList, hasPhysical bool) {
+	for i := range ownGroups {
+		if len(ownGroups[i].Accelerators) > 0 {
+			hasPhysical = true
+		}
+		if !externalMode {
+			continue
+		}
+		baseRes := nodefeature.GetAcceleratableResourceName(
+			ownGroups[i].Manufacturer, workercore.DeviceAllocationModeExclusive,
+		)
+		if baseRes == "" {
+			continue
+		}
+		if q, ok := externalCapacity[baseRes]; ok && q.Value() > 0 {
+			publishable = append(publishable, ownGroups[i])
+		}
+	}
+	if !externalMode {
+		return ownGroups, hasPhysical
+	}
+	return publishable, hasPhysical
+}
+
+func nodeFeatureLabelsForMode(
+	ownGroups, nodeGroups device.DevicesGroupList, interfaces []device.Interface,
+	rdmaDevices []device.RDMADevice,
+	syncInterfaces, syncNodeWide, allowEmptyAcceleratable bool,
+	externalMode bool, externalCapacity core.ResourceList,
+) map[string]string {
+	publishableGroups, hasPhysical := filterExternalPublishableGroups(ownGroups, externalMode, externalCapacity)
+
 	// Accelerator labels describe what this pass detected, and each manufacturer's pass contributes
-	// its own keys, so they are reduced over this pass's groups alone.
-	labels := nodefeature.ConstructAcceleratableNodeLabels(ownGroups)
+	// its own keys, so they are reduced over this pass's publishable groups alone. When external
+	// allocation is active and external capacity for a manufacturer is <= 0, per-manufacturer and
+	// per-group acceleratable.feature.gpustack.ai/* labels are withheld while keeping
+	// feature.gpustack.ai/acceleratable=true so the node is never classified as cpu-only.
+	labels := nodefeature.ConstructAcceleratableNodeLabels(publishableGroups)
+	if hasPhysical {
+		labels[nodefeature.NodeAcceleratableLabelKey] = "true"
+	}
 
 	// When no manufacturer on the node reports any device group and the node-wide Devices lookup
 	// did not fail transiently, publish acceleratable="false" so a node whose display-class PCI
@@ -1126,6 +1294,11 @@ type nodeFeatureAlignment struct {
 	// previously published fabric labels are then left untouched, for the same reason: the domain
 	// they name may still be true, and this pass cannot see enough of the node to say otherwise.
 	syncFabric bool
+	// pruneAcceleratableManufacturers names the manufacturers whose unreported
+	// acceleratable.feature.gpustack.ai/* keys should be pruned on this pass (used in External
+	// allocator mode so dropping external capacity actively removes stale labels without touching
+	// sibling vendors on a mixed-vendor node).
+	pruneAcceleratableManufacturers sets.Set[string]
 }
 
 func (a nodeFeatureAlignment) apply(aNf *nfd.NodeFeature) (_ *nfd.NodeFeature, skip bool, err error) {
@@ -1181,6 +1354,11 @@ func (a nodeFeatureAlignment) apply(aNf *nfd.NodeFeature) (_ *nfd.NodeFeature, s
 		removeUnreported(aNf.Spec.Labels, a.expected.Spec.Labels, nodefeature.FabricFeatureLabelPrefix) {
 		skip = false
 	}
+	if removeUnreportedOwnedAcceleratable(
+		aNf.Spec.Labels, a.expected.Spec.Labels, a.pruneAcceleratableManufacturers,
+	) {
+		skip = false
+	}
 	// Update owner reference.
 	if !kubemeta.IsControlledBy(aNf, a.node) {
 		controlOnNodeWithoutBlock(aNf, a.node)
@@ -1206,6 +1384,39 @@ func removeUnreported(stored, reported map[string]string, prefix string) (remove
 func removeUnreportedExcept(stored, reported map[string]string, prefix, preserveKey string) (removed bool) {
 	for k := range stored {
 		if !strings.HasPrefix(k, prefix) || (preserveKey != "" && k == preserveKey) {
+			continue
+		}
+		if _, ok := reported[k]; !ok {
+			delete(stored, k)
+			removed = true
+		}
+	}
+	return removed
+}
+
+func ownedAcceleratableLabelKey(labelKey string, owned sets.Set[string]) bool {
+	if owned.Len() == 0 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(labelKey, nodefeature.AcceleratableFeatureLabelPrefix)
+	if !ok || rest == "" {
+		return false
+	}
+	mfr := rest
+	if idx := strings.IndexAny(rest, "-."); idx >= 0 {
+		mfr = rest[:idx]
+	}
+	return owned.Has(mfr)
+}
+
+func removeUnreportedOwnedAcceleratable(
+	stored, reported map[string]string, owned sets.Set[string],
+) (removed bool) {
+	if owned.Len() == 0 {
+		return false
+	}
+	for k := range stored {
+		if !ownedAcceleratableLabelKey(k, owned) {
 			continue
 		}
 		if _, ok := reported[k]; !ok {
@@ -1266,6 +1477,9 @@ type devicesAlignment struct {
 	// claim. A pass that enumerated successfully and found none is a different case, and does
 	// write the empty list.
 	syncInterfaces bool
+	// pruneAcceleratableLabels enables pruning unreported acceleratable.feature.gpustack.ai/*
+	// selector labels owned by manufacturers on Devices.Labels (used in External mode).
+	pruneAcceleratableLabels bool
 	// now is the instant this detect pass observed, used as the first-seen time of a link failure
 	// this pass is the first to see. It is one value for the whole pass rather than a clock read
 	// per interface, so two interfaces that failed together record the same instant.
@@ -1308,6 +1522,10 @@ func (a devicesAlignment) apply(actual *workercore.Devices) (*workercore.Devices
 			actual.Labels[k] = v
 			skip = false
 		}
+	}
+	if a.pruneAcceleratableLabels &&
+		removeUnreportedOwnedAcceleratable(actual.Labels, a.labels, a.manufacturers) {
+		skip = false
 	}
 
 	// Update detector-owned annotations while preserving any unrelated annotations.

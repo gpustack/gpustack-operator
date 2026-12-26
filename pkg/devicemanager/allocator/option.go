@@ -25,10 +25,12 @@ type Options struct {
 	HostRoot   string
 
 	// Control.
-	NoShared        bool
-	NoSliced        bool
-	NoPartitioned   bool
-	MockDevicesFile string
+	NoAcceleratorAllocator bool
+	NoRDMAAllocator        bool
+	NoShared               bool
+	NoSliced               bool
+	NoPartitioned          bool
+	MockDevicesFile        string
 }
 
 func NewOptions() *Options {
@@ -38,10 +40,12 @@ func NewOptions() *Options {
 		HostRoot:   hostfs.DefaultHostRoot,
 
 		// Control.
-		NoShared:        false,
-		NoSliced:        false,
-		NoPartitioned:   false,
-		MockDevicesFile: osx.Getenv(MockDevicesFileEnv),
+		NoAcceleratorAllocator: false,
+		NoRDMAAllocator:        false,
+		NoShared:               false,
+		NoSliced:               false,
+		NoPartitioned:          false,
+		MockDevicesFile:        osx.Getenv(MockDevicesFileEnv),
 	}
 }
 
@@ -73,6 +77,10 @@ func (o *Options) AddFlags(fs *pflag.FlagSet, opts ...FlagOption) {
 		"the mount path of the host root filesystem used for read-only inspection.")
 
 	// Control.
+	fs.BoolVar(&o.NoAcceleratorAllocator, "no-accelerator-allocator", o.NoAcceleratorAllocator,
+		"whether to disable creating vendor accelerator device-plugin allocators so nodes can reuse external vendor device plugins.")
+	fs.BoolVar(&o.NoRDMAAllocator, "no-rdma-allocator", o.NoRDMAAllocator,
+		"whether to disable creating RDMA device-plugin allocators.")
 	fs.BoolVar(&o.NoShared, "no-shared", o.NoShared,
 		"whether to disable creating shared devices.")
 	fs.BoolVar(&o.NoSliced, "no-sliced", o.NoSliced,
@@ -88,11 +96,13 @@ func (o *Options) AddFlags(fs *pflag.FlagSet, opts ...FlagOption) {
 
 func (o *Options) Validate(_ context.Context) error {
 	// Connect.
-	if o.KubeSocket == "" {
-		return errors.New("--kube-socket: empty")
-	}
-	if !osx.ExistsSocket(o.KubeSocket) {
-		return errors.New("--kube-socket: not existed or not a socket")
+	if !o.NoAcceleratorAllocator || !o.NoRDMAAllocator {
+		if o.KubeSocket == "" {
+			return errors.New("--kube-socket: empty")
+		}
+		if !osx.ExistsSocket(o.KubeSocket) {
+			return errors.New("--kube-socket: not existed or not a socket")
+		}
 	}
 	if !o.noMockDevicesOptions && o.MockDevicesFile != "" {
 		if _, err := mockspec.NewStore(o.MockDevicesFile); err != nil {
@@ -105,11 +115,13 @@ func (o *Options) Validate(_ context.Context) error {
 
 func (o *Options) Complete(_ context.Context) (*Config, error) {
 	cfg := &Config{
-		KubeSocket:    o.KubeSocket,
-		HostRoot:      o.HostRoot,
-		NoShared:      o.NoShared,
-		NoSliced:      o.NoSliced,
-		NoPartitioned: o.NoPartitioned,
+		KubeSocket:             o.KubeSocket,
+		HostRoot:               o.HostRoot,
+		NoAcceleratorAllocator: o.NoAcceleratorAllocator,
+		NoRDMAAllocator:        o.NoRDMAAllocator,
+		NoShared:               o.NoShared,
+		NoSliced:               o.NoSliced,
+		NoPartitioned:          o.NoPartitioned,
 	}
 	if !o.noMockDevicesOptions && o.MockDevicesFile != "" {
 		specStore, err := mockspec.NewStore(o.MockDevicesFile, mockspec.WithLogger(logger.WithName("mockspec")))

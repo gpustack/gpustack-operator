@@ -358,7 +358,7 @@ Execution waves (all parallel tasks own strictly disjoint paths):
       Acceptance: `BuildDesiredStatus` and `BuildDesiredStatusStrict` accept optional `Node.status.capacity` and kubelet `PodResources` inputs so `External` groups synthesize whole-card `Exclusive` occupancy for all bound non-terminal `<base>` Pods (UUID-matched when available, deterministic index-order fallback otherwise; honoring `GPUSTACK_LEDGER_RELEASE_TERMINATED_PODS`), mark cards unavailable when `capacity[<base>] == 0` or partially reduced (`0 < capacity < physicalCards`), and cap at `physicalCards` when over-advertised; `verifyKubeletAllocations` skips `External` manufacturers, falls back on kubelet errors in pure `External` mode, and names un-drained external Pods when entering `Managed` mode; `DevicesReconciler` watches local `core.Node` `Status.Capacity` (firing `OnExternalCapacityChanged`), widens Pod predicates for bound `<base>` Pods, and merges `External*` conditions by `type` under optimistic lock without clobbering `RDMASelectionResolved`; `RDMASelectionObserver` supports a disabled no-op mode; `Managed` behavior and strict-vs-ordinary lockstep tests stay green.
       Verify: `go test -count=1 ./pkg/deviceplugin/...`
 
-- [ ] **T4 · Split device-manager allocator flags, source-side NodeFeature gating, and capacity wake**
+- [x] **T4 · Split device-manager allocator flags, source-side NodeFeature gating, and capacity wake**
       Blocked by: T1, T5
       Owns: `pkg/devicemanager/**`
       Gate: review
