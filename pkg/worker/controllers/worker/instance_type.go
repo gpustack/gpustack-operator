@@ -824,19 +824,14 @@ func poolAcceleratorSlicedDetail(
 	return device.AggregateAcceleratorSlicedDetail(cards)
 }
 
-// hasObservedPoolDevices reports whether at least one backing Devices object carries a group
-// matching acceleratorKey in Spec.Groups (or Status.Groups for minimal fixtures).
+// hasObservedPoolDevices reports whether at least one backing Devices object carries a Spec group
+// matching acceleratorKey, aligning readiness with poolAcceleratorAllocatorMode and
+// poolAcceleratorSlicedDetail so Detail never becomes ready with an empty AllocatorMode.
 func hasObservedPoolDevices(devices []workercore.Devices, acceleratorKey string) bool {
 	for i := range devices {
 		specGroups := devices[i].Spec.Groups
 		for j := range specGroups {
 			if acceleratorGroupMatches(specGroups[j].Manufacturer, specGroups[j].ID, acceleratorKey) {
-				return true
-			}
-		}
-		statusGroups := devices[i].Status.Groups
-		for j := range statusGroups {
-			if acceleratorGroupMatches(statusGroups[j].Manufacturer, statusGroups[j].ID, acceleratorKey) {
 				return true
 			}
 		}

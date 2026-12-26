@@ -87,6 +87,12 @@ func concatCards(groups ...[]workercore.AcceleratorAllocation) []workercore.Acce
 func nodeDevices(name string, labels map[string]string, cards ...workercore.AcceleratorAllocation) workercore.Devices {
 	return workercore.Devices{
 		ObjectMeta: meta.ObjectMeta{Name: name, Labels: labels},
+		Spec: workercore.DevicesSpec{
+			Groups: []workercore.DevicesGroup{{
+				ID:           "a10g",
+				Manufacturer: nodefeature.ManufacturerNVIDIA,
+			}},
+		},
 		Status: workercore.DevicesStatus{
 			Groups: []workercore.DevicesAllocationGroup{{
 				ID:           "a10g",
@@ -925,6 +931,7 @@ func TestInstanceTypeReconciler_PublishesEntranceOutsideBothBranches(t *testing.
 func buildInstanceTypeClient(objs ...ctrlcli.Object) ctrlcli.Client {
 	return ctrlfake.NewClientBuilder().
 		WithScheme(scheme.Scheme).
+		WithObjectTracker(clitesting.NewObjectTracker(scheme.Scheme, scheme.Codecs.UniversalDecoder())).
 		WithObjects(objs...).
 		WithStatusSubresource(&workercore.InstanceType{}, &workercore.AcceleratorType{}).
 		Build()
@@ -2666,6 +2673,38 @@ func TestInstanceTypeReconciler_ExternalAndMixedPoolStatus(t *testing.T) {
 		reconcileInstanceTypeN(t, cli, it.Name, 3)
 
 		got := getInstanceType(t, cli, it.Name)
+		assert.Equal(t, workercore.DeviceAllocatorMode(""), got.Status.Detail.AllocatorMode)
+	})
+
+	t.Run("Status-only Devices without matching Spec group keeps Detail unready", func(t *testing.T) {
+		it := &workercore.InstanceType{
+			ObjectMeta: meta.ObjectMeta{Name: "it-status-only"},
+			Spec: workercore.InstanceTypeSpec{
+				Acceleratable:    true,
+				GeneralGroup:     "generic",
+				AcceleratorGroup: key,
+				OS:               "linux",
+				Arch:             "amd64",
+			},
+		}
+		statusOnlyDev := workercore.Devices{
+			ObjectMeta: meta.ObjectMeta{
+				Name:   "node-status-only",
+				Labels: poolLabels,
+			},
+			Status: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID:           "a10g",
+					Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{cardFree()},
+				}},
+			},
+		}
+		cli := buildInstanceTypeClient(it, rf, &statusOnlyDev)
+		reconcileInstanceTypeN(t, cli, it.Name, 2)
+		got := getInstanceType(t, cli, it.Name)
+		assert.False(t, got.Status.Detail.AcceleratorReady(),
+			"Status.Groups without matching Spec.Groups must not mark Detail ready with empty AllocatorMode")
 		assert.Equal(t, workercore.DeviceAllocatorMode(""), got.Status.Detail.AllocatorMode)
 	})
 }
