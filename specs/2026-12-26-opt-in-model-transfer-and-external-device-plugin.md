@@ -372,7 +372,7 @@ Execution waves (all parallel tasks own strictly disjoint paths):
       Acceptance: `InstanceType` and `AcceleratorType` populate `Status.Detail.AllocatorMode` (`Managed`/`External`/`Mixed`) and exclude `External` groups from `SH`/`SL`/`PT` and `SlicedDetail`; Gate 3 passes `Node.status.capacity` into `BuildDesiredStatus`, guards `cardLedger.servesFamily` on `!c.external` for non-exclusive families (also excluding `External` groups from `NodeFitLabelReconciler`), and evaluates `podCharged` per container/manufacturer while keeping bound terminated `External` Pods charged; `PodWebhook` (including `.shared: 1` and `.sliced.memory-percentage`), `ModelDeploymentWebhook`, and `ModelDeploymentForgerWebhook` reject non-exclusive modes on `External` pools with actionable opt-in errors while keeping not-ready retryable; `InstanceWebhook` rejects Create and Start-from-Stopped for accelerated `Instance`s with `accelerator > 0` (or `nil`) and `sshPublicKey` on `External` and `Mixed` pools while allowing CPU-only SSH, `accelerator: 0` SSH, non-SSH accelerated, and Stop/Delete.
       Verify: `go test -count=1 ./pkg/worker/controllers/worker/... ./pkg/worker/webhooks/worker/...`
 
-- [ ] **T7 · ModelDeployment graceful retirement and Elastic EP external-mode aggregate verification**
+- [x] **T7 · ModelDeployment graceful retirement and Elastic EP external-mode aggregate verification**
       Blocked by: T1, T5
       Owns: `pkg/worker/controllers/worker/{model_deployment_retirement_release,model_deployment_retirement_release_test,model_deployment_elastic_allocation,model_deployment_elastic_allocation_test,model_deployment_elastic_reconcile,model_deployment_elastic_reconcile_test}.go`
       Gate: review

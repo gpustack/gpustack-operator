@@ -27,6 +27,7 @@ import (
 	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeapistatus"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/json"
 	"gpustack.ai/gpustack/pkg/worker/elasticengine"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
@@ -1953,4 +1954,250 @@ func TestElasticConvergenceHeldWhileRolePaused(t *testing.T) {
 	require.NoError(t, f.reconciler.reconcileModelDeploymentElasticResize(ctx, f.md))
 	require.Zero(t, f.scaleCalls.Load(), "desired pause must serialize and hold /scale_elastic_ep")
 	require.Contains(t, f.observation(t).Reason, "pause")
+}
+
+func (f *elasticConvergenceFixture) admitExternalMembers(t *testing.T) {
+	t.Helper()
+	cli := f.reconciler.Client
+	baseRes := nodefeature.GetAcceleratableResourceName(
+		nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+	)
+	pods := new(core.PodList)
+	require.NoError(t, cli.List(context.Background(), pods, ctrlcli.InNamespace(f.md.Namespace)))
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if modelDeploymentPodRole(pod) != "server" || pod.Spec.NodeName != "" {
+			continue
+		}
+		ordinal, valid := modelDeploymentPodOrdinal(pod)
+		require.True(t, valid)
+		nodeName := fmt.Sprintf("ext-node-%d", ordinal)
+		pod.Spec.NodeName = nodeName
+		delete(pod.Annotations, deviceplugin.AllocatedAcceleratorAnnoKey)
+		pod.Spec.Containers[0].Resources.Requests[baseRes] = resource.MustParse("1")
+		pod.Spec.Containers[0].Resources.Limits[baseRes] = resource.MustParse("1")
+		require.NoError(t, cli.Update(context.Background(), pod))
+
+		node := externalReleaseNode(nodeName, "2")
+		require.NoError(t, cli.Create(context.Background(), node))
+
+		devices := &workercore.Devices{
+			ObjectMeta: ctrlmeta.ObjectMeta{Name: nodeName, UID: types.UID("devices-" + nodeName)},
+			Spec: workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{{
+					ID:            "gpu-0",
+					Manufacturer:  nodefeature.ManufacturerNVIDIA,
+					Name:          "H20",
+					AllocatorMode: workercore.DeviceAllocatorModeExternal,
+					Accelerators: []workercore.Accelerator{
+						{ID: "GPU-0-" + nodeName, Index: 0},
+						{ID: "GPU-1-" + nodeName, Index: 1},
+					},
+				}},
+			},
+		}
+		// Publish with UUID-vs-index divergence (GPU-1 occupied instead of GPU-0).
+		devices.Status = workercore.DevicesStatus{
+			Groups: []workercore.DevicesAllocationGroup{{
+				ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+				Accelerators: []workercore.AcceleratorAllocation{
+					{ID: "GPU-0-" + nodeName, Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+					{ID: "GPU-1-" + nodeName, Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+				},
+			}},
+		}
+		require.NoError(t, cli.Create(context.Background(), devices))
+
+		workload := allocationWorkload("wl-"+pod.Name, "wl-"+string(pod.UID), pod.Name, string(pod.UID))
+		workload.Spec.PodSets = []kueue.PodSet{{
+			Name: "server", Count: 1,
+			Template: core.PodTemplateSpec{ObjectMeta: ctrlmeta.ObjectMeta{Labels: pod.Labels}, Spec: *pod.Spec.DeepCopy()},
+		}}
+		workload.Status.Admission.ClusterQueue = "gpu-queue"
+		workload.Status.Admission.PodSetAssignments[0].Count = &[]int32{1}[0]
+		workload.Status.Admission.PodSetAssignments[0].ResourceUsage = pod.Spec.Containers[0].Resources.Requests.DeepCopy()
+		require.NoError(t, cli.Create(context.Background(), workload))
+	}
+}
+
+func (f *elasticConvergenceFixture) publishExternalLedgers(t *testing.T) {
+	t.Helper()
+	devices := new(workercore.DevicesList)
+	require.NoError(t, f.reconciler.Client.List(context.Background(), devices))
+	for i := range devices.Items {
+		dev := &devices.Items[i]
+		node := new(core.Node)
+		require.NoError(t, f.reconciler.Client.Get(context.Background(), ctrlcli.ObjectKey{Name: dev.Name}, node))
+		pods := new(core.PodList)
+		require.NoError(t, f.reconciler.Client.List(context.Background(), pods, ctrlcli.MatchingFields{"spec.nodeName": dev.Name}))
+		status, _, err := deviceplugin.BuildDesiredStatusStrict(
+			ctrllogDiscard(), dev, pods, deviceplugin.WithNodeCapacity(deviceplugin.NodeExternalCapacity(node)),
+		)
+		require.NoError(t, err)
+		dev.Status = status
+		require.NoError(t, f.reconciler.Client.Status().Update(context.Background(), dev))
+	}
+}
+
+func TestElasticSameRuntime_ExternalMode(t *testing.T) {
+	baseRes := nodefeature.GetAcceleratableResourceName(
+		nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+	)
+	makePod := func(nodeName, gpus, anno string) core.Pod {
+		p := core.Pod{
+			ObjectMeta: ctrlmeta.ObjectMeta{Name: "m1", Namespace: "team-a", UID: "uid-1"},
+			Spec: core.PodSpec{
+				NodeName: nodeName,
+				Containers: []core.Container{{
+					Name: modelDeploymentMainContainerName,
+					Resources: core.ResourceRequirements{
+						Requests: core.ResourceList{baseRes: resource.MustParse(gpus)},
+					},
+				}},
+			},
+			Status: core.PodStatus{Phase: core.PodRunning, PodIP: "10.0.0.1"},
+		}
+		if anno != "" {
+			p.Annotations = map[string]string{deviceplugin.AllocatedAcceleratorAnnoKey: anno}
+		}
+		return p
+	}
+	cases := []struct {
+		name   string
+		before core.Pod
+		after  core.Pod
+		want   bool
+	}{
+		{
+			name:   "identical external pods match without annotation",
+			before: makePod("node-a", "1", ""),
+			after:  makePod("node-a", "1", ""),
+			want:   true,
+		},
+		{
+			name:   "changed base request count mismatches",
+			before: makePod("node-a", "1", ""),
+			after:  makePod("node-a", "2", ""),
+			want:   false,
+		},
+		{
+			name:   "changed node mismatches",
+			before: makePod("node-a", "1", ""),
+			after:  makePod("node-b", "1", ""),
+			want:   false,
+		},
+		{
+			name:   "unexpected annotation appearance mismatches",
+			before: makePod("node-a", "1", ""),
+			after:  makePod("node-a", "1", "{}"),
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, elasticSameRuntime([]core.Pod{tc.before}, []core.Pod{tc.after}))
+		})
+	}
+}
+
+func TestElasticConvergenceExternalMode_TwoFourTwoAndDeletion(t *testing.T) {
+	ctx := context.Background()
+	f := newElasticConvergenceFixture(t)
+	f.scaleStatus.Store(200)
+	f.admitExternalMembers(t)
+
+	f.md.Spec.Router = &workercore.ModelDeploymentRouter{Name: "llm-d-router"}
+	runtimecontrol.SetElasticWidth(&f.md.Spec.Roles[0], 4)
+	f.md.Generation++
+	require.NoError(t, f.reconciler.Client.Update(ctx, f.md))
+	_, err := f.reconciler.convergeModelDeployment(ctx, f.md)
+	require.NoError(t, err)
+	f.startMembers(t)
+	f.admitExternalMembers(t)
+	for range 2 {
+		_, err = f.reconciler.convergeModelDeployment(ctx, f.md)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 4, f.observation(t).StableWidth, f.observation(t).Reason)
+	require.Equal(t, int32(1), f.scaleCalls.Load())
+
+	for _, obj := range ownedRouterObjects(f.md) {
+		if wanted, ok := obj.(*apps.Deployment); ok {
+			actual := new(apps.Deployment)
+			require.NoError(t, f.reconciler.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(wanted), actual))
+			actual.UID = wanted.UID
+			require.NoError(t, f.reconciler.Client.Update(ctx, actual))
+			continue
+		}
+		require.NoError(t, f.reconciler.Client.Create(ctx, obj))
+	}
+	f.reconciler.servingViewFetch = func(context.Context, string) ([]byte, error) { return retirementRouterView(nil, nil), nil }
+	collector := newModelDeploymentDrainCollector(f.reconciler.Client, f.reconciler.APIReader, nil, nil)
+	collector.exec = func(context.Context, *core.Pod, string, []string) (string, error) { return vllmZero(), nil }
+	f.reconciler.drainReader = collector
+
+	runtimecontrol.SetElasticWidth(&f.md.Spec.Roles[0], 2)
+	f.md.Generation++
+	require.NoError(t, f.reconciler.Client.Update(ctx, f.md))
+	for range 2 {
+		_, err = f.reconciler.convergeModelDeployment(ctx, f.md)
+		require.NoError(t, err)
+	}
+	require.Equal(t, int32(2), f.scaleCalls.Load(), f.observation(t).Reason)
+	current, err := f.reconciler.elasticLiveMembers(ctx, f.md)
+	require.NoError(t, err)
+	require.Len(t, current, 3, "external actor-free captured workers must be deleted")
+
+	f.publishExternalLedgers(t)
+	_, err = f.reconciler.convergeModelDeployment(ctx, f.md)
+	require.NoError(t, err)
+	require.Equal(t, 2, f.observation(t).StableWidth, f.observation(t).Reason)
+	require.Equal(t, elasticStateCompleted, f.observation(t).State)
+}
+
+func TestElasticDeleteCaptured_ExternalModeRefusesChangedRequest(t *testing.T) {
+	baseRes := nodefeature.GetAcceleratableResourceName(
+		nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+	)
+	for _, mutation := range []string{"request changed", "node changed", "annotation added"} {
+		t.Run(mutation, func(t *testing.T) {
+			ctx := context.Background()
+			f := newElasticConvergenceFixture(t)
+			f.admitExternalMembers(t)
+			pods, err := f.reconciler.elasticLiveMembers(ctx, f.md)
+			require.NoError(t, err)
+			var target *core.Pod
+			for i := range pods {
+				if modelDeploymentPodRole(&pods[i]) == "server" && modelDeploymentOrdinalOrFloor(&pods[i]) == 1 {
+					target = &pods[i]
+				}
+			}
+			require.NotNil(t, target)
+			release, err := f.reconciler.captureModelDeploymentElasticRelease(ctx, f.md, []core.Pod{*target})
+			require.NoError(t, err)
+			op := &elasticOperation{
+				DeploymentUID: f.md.UID, Generation: f.md.Generation,
+				Workers: []elasticCapturedIdentity{{Name: target.Name, UID: target.UID}}, Release: release,
+			}
+			ray := modelDeploymentElasticObservation{ActorFree: map[types.UID]modelDeploymentElasticActorFreeFact{
+				target.UID: {ActorFree: true},
+			}}
+			switch mutation {
+			case "request changed":
+				target.Spec.Containers[0].Resources.Requests[baseRes] = resource.MustParse("2")
+				target.Spec.Containers[0].Resources.Limits[baseRes] = resource.MustParse("2")
+			case "node changed":
+				target.Spec.NodeName = "other-node"
+			case "annotation added":
+				if target.Annotations == nil {
+					target.Annotations = map[string]string{}
+				}
+				target.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] = "{}"
+			}
+			require.NoError(t, f.reconciler.Client.Update(ctx, target))
+			err = f.reconciler.elasticDeleteCaptured(ctx, f.md, op, ray)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "captured allocation changed")
+		})
+	}
 }

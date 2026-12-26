@@ -201,16 +201,138 @@ func elasticMemberAdmitted(wl *kueue.Workload, groupOfOne bool) (bool, string) {
 // answers each member separately returns no refusal and records the per-member verdicts on its
 // own values, so a member that disagrees never drags a node's other members down with it.
 type elasticNodeLedgerVerify func(
-	rebuilt, published workercore.DevicesStatus,
+	devices *workercore.Devices, rebuilt, published workercore.DevicesStatus,
 ) (string, bool)
 
-// elasticNodeLedgerAgrees verifies the claimed cards against the node's own ledger: the
-// cards are in the current inventory, the node's records rebuild strictly, and the PUBLISHED
-// accounting agrees with that rebuild, card for card, as verify judges them. The node's pods
-// and the ledger are bookended around the reads, so an input that moved while it was being
-// judged holds rather than answers. The Devices object the verification read is returned,
-// because a capture freezes its identity and inventory beside the cards. It is an accounting
-// assertion, not a physical measurement, the same way it is for the retirement release.
+// elasticExternalPodRunning reports whether a bound External-mode member Pod has started running
+// its main container. Pending or terminal Pods return false so they count as known pending zero
+// rather than verified allocations.
+func elasticExternalPodRunning(pod *core.Pod) bool {
+	if pod == nil || pod.Spec.NodeName == "" {
+		return false
+	}
+	switch pod.Status.Phase {
+	case core.PodSucceeded, core.PodFailed, core.PodPending:
+		return false
+	}
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name == modelDeploymentMainContainerName {
+			return cs.State.Running != nil
+		}
+	}
+	return pod.Status.Phase == core.PodRunning
+}
+
+// elasticExternalRequestOf validates an External-mode elastic member's main-container whole-card
+// <base> request against devices and the expected TP count. It returns isExternal=false when the
+// member targets only Managed groups on devices.
+func elasticExternalRequestOf(
+	pod *core.Pod, devices *workercore.Devices, expected int,
+) (modelDeploymentRetirementExternalRequest, bool, string) {
+	extMfrs := devicesExternalManufacturers(devices)
+	if extMfrs.Len() == 0 {
+		return modelDeploymentRetirementExternalRequest{}, false, ""
+	}
+	for i := range pod.Spec.InitContainers {
+		ic := &pod.Spec.InitContainers[i]
+		for name, qty := range mergedContainerResources(ic) {
+			if qty.Value() <= 0 {
+				continue
+			}
+			mfr, family := acceleratorResourceManufacturer(name)
+			if family != nodefeature.ResourceFamilyNone && extMfrs.Has(mfr) {
+				return modelDeploymentRetirementExternalRequest{}, true,
+					fmt.Sprintf("member %q requests external accelerators in sibling container %q", pod.Name, ic.Name)
+			}
+		}
+	}
+	var mainCtr *core.Container
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name == modelDeploymentMainContainerName {
+			mainCtr = c
+			continue
+		}
+		for name, qty := range mergedContainerResources(c) {
+			if qty.Value() <= 0 {
+				continue
+			}
+			mfr, family := acceleratorResourceManufacturer(name)
+			if family != nodefeature.ResourceFamilyNone && extMfrs.Has(mfr) {
+				return modelDeploymentRetirementExternalRequest{}, true,
+					fmt.Sprintf("member %q requests external accelerators in sibling container %q", pod.Name, c.Name)
+			}
+		}
+	}
+	if mainCtr == nil {
+		return modelDeploymentRetirementExternalRequest{}, true,
+			fmt.Sprintf("member %q declares no %q container", pod.Name, modelDeploymentMainContainerName)
+	}
+
+	var (
+		extReq     []modelDeploymentRetirementExternalRequest
+		hasManaged bool
+	)
+	seenMfr := make(map[string]bool)
+	for name, qty := range mergedContainerResources(mainCtr) {
+		val := qty.Value()
+		if val <= 0 {
+			continue
+		}
+		mfr, family := acceleratorResourceManufacturer(name)
+		if family == nodefeature.ResourceFamilyNone {
+			continue
+		}
+		if extMfrs.Has(mfr) {
+			if family != nodefeature.ResourceFamilyExclusive {
+				return modelDeploymentRetirementExternalRequest{}, true,
+					fmt.Sprintf("member %q requests non-exclusive accelerator resource %q on external manufacturer %q",
+						pod.Name, name, mfr)
+			}
+			if !seenMfr[mfr] {
+				seenMfr[mfr] = true
+				extReq = append(extReq, modelDeploymentRetirementExternalRequest{
+					Manufacturer: mfr,
+					Count:        int(val),
+				})
+			}
+		} else if isCardKey(name, family) {
+			hasManaged = true
+		}
+	}
+	if len(extReq) == 0 {
+		if hasManaged {
+			return modelDeploymentRetirementExternalRequest{}, false, ""
+		}
+		return modelDeploymentRetirementExternalRequest{}, true,
+			fmt.Sprintf("member %q requests 0 external accelerators where its TP group requires exactly %d",
+				pod.Name, expected)
+	}
+	if hasManaged {
+		return modelDeploymentRetirementExternalRequest{}, true,
+			fmt.Sprintf("member %q mixes managed and external accelerator requests", pod.Name)
+	}
+	if len(extReq) > 1 {
+		return modelDeploymentRetirementExternalRequest{}, true,
+			fmt.Sprintf("member %q requests external accelerators from multiple manufacturers", pod.Name)
+	}
+	if extReq[0].Count != expected {
+		return modelDeploymentRetirementExternalRequest{}, true,
+			fmt.Sprintf("member %q requests %d external %s accelerators where its TP group requires exactly %d",
+				pod.Name, extReq[0].Count, extReq[0].Manufacturer, expected)
+	}
+	return extReq[0], true, ""
+}
+
+// elasticNodeLedgerAgrees verifies the claimed cards (and any External manufacturers) against the
+// node's own ledger: the cards are in the current inventory, the node's records rebuild strictly,
+// and the PUBLISHED accounting agrees with that rebuild as verify judges them. The node's pods,
+// ledger, and (for External nodes) core.Node external capacity are bookended around the reads, so
+// an input that moved while it was being judged holds rather than answers. The Devices object the
+// verification read is returned, because a capture freezes its identity and inventory beside the
+// cards. It is an accounting assertion, not a physical measurement, the same way it is for the
+// retirement release.
 //
 // ONE CALL IS ONE READ OF ONE NODE. A caller with members seated on many nodes, or several
 // members on one node, reads the node once and judges every one of its cards against that one
@@ -218,6 +340,7 @@ type elasticNodeLedgerVerify func(
 func (r *ModelDeploymentReconciler) elasticNodeLedgerAgrees(
 	ctx context.Context, nodeName string,
 	cards []modelDeploymentRetirementReleaseCard,
+	externalMfrs []string,
 	verify elasticNodeLedgerVerify,
 ) (devices *workercore.Devices, reason string, ok bool) {
 	hold := func(format string, args ...any) (*workercore.Devices, string, bool) {
@@ -230,22 +353,44 @@ func (r *ModelDeploymentReconciler) elasticNodeLedgerAgrees(
 	if devices.UID == "" {
 		return hold("the node's ledger carries no identity")
 	}
+	return r.elasticVerifyLoadedNodeLedger(ctx, nodeName, devices, cards, externalMfrs, verify)
+}
+
+func (r *ModelDeploymentReconciler) elasticVerifyLoadedNodeLedger(
+	ctx context.Context, nodeName string, devices *workercore.Devices,
+	cards []modelDeploymentRetirementReleaseCard,
+	externalMfrs []string,
+	verify elasticNodeLedgerVerify,
+) (*workercore.Devices, string, bool) {
+	hold := func(format string, args ...any) (*workercore.Devices, string, bool) {
+		return nil, fmt.Sprintf(format, args...), false
+	}
 	for _, card := range cards {
 		if !cardInInventory(devices, card) {
 			return hold("accelerator %q of group %q is not in the node's current inventory",
 				card.DeviceID, card.GroupID)
 		}
 	}
+	extSet := devicesExternalManufacturers(devices)
+	for _, mfr := range externalMfrs {
+		if !extSet.Has(mfr) {
+			return hold("external manufacturer %q is not in node %q's external inventory", mfr, nodeName)
+		}
+	}
+	kubeNode, opts, err := r.releaseBuildStatusOptions(ctx, devices, nodeName)
+	if err != nil {
+		return hold("%v", err)
+	}
 	onNode := new(core.PodList)
 	if err := r.APIReader.List(ctx, onNode, ctrlcli.MatchingFields{"spec.nodeName": nodeName}); err != nil {
 		return hold("list the node's pods: %v", err)
 	}
-	rebuilt, _, err := deviceplugin.BuildDesiredStatusStrict(ctrllog.FromContext(ctx), devices, onNode)
+	rebuilt, _, err := deviceplugin.BuildDesiredStatusStrict(ctrllog.FromContext(ctx), devices, onNode, opts...)
 	if err != nil {
 		return hold("the node's allocation cannot be read strictly: %v", err)
 	}
 	if verify != nil {
-		if reason, ok := verify(rebuilt, devices.Status); !ok {
+		if reason, ok := verify(devices, rebuilt, devices.Status); !ok {
 			return nil, reason, false
 		}
 	}
@@ -267,6 +412,15 @@ func (r *ModelDeploymentReconciler) elasticNodeLedgerAgrees(
 	if got := devicesInventoryProjection(again); got != devicesInventoryProjection(devices) {
 		return hold("the inventory on node %q changed while it was being read", nodeName)
 	}
+	if kubeNode != nil {
+		kubeNodeAfter := new(core.Node)
+		if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: nodeName}, kubeNodeAfter); err != nil {
+			return hold("re-read node %q capacity: %v", nodeName, err)
+		}
+		if !sameNodeExternalCapacity(devices, kubeNode, kubeNodeAfter) {
+			return hold("external accelerator capacity on node %q changed while its ledger was being read", nodeName)
+		}
+	}
 
 	return devices, "", true
 }
@@ -275,9 +429,14 @@ func (r *ModelDeploymentReconciler) elasticNodeLedgerAgrees(
 // be read. It carries the member's OWN answer: refusal is empty while the node is unjudged,
 // and holds this member's reason once the node's one read has answered it.
 type elasticMemberClaim struct {
-	node    string
-	cards   []modelDeploymentRetirementReleaseCard
-	refusal string
+	node              string
+	cards             []modelDeploymentRetirementReleaseCard
+	pod               *core.Pod
+	candidateExternal bool
+	external          bool
+	extReq            modelDeploymentRetirementExternalRequest
+	pending           bool
+	refusal           string
 }
 
 // elasticMemberClaimsByNode groups the pass's claims by the node each member sits on and
@@ -397,46 +556,133 @@ func (r *ModelDeploymentReconciler) observeModelDeploymentElasticAllocation(
 			case reason != "":
 				allocatedUnknown = reason
 			case !held:
+				if actual.Spec.NodeName != "" {
+					claims = append(claims, &elasticMemberClaim{
+						node: actual.Spec.NodeName, pod: actual, candidateExternal: true,
+					})
+				}
 			default:
 				claims = append(claims, &elasticMemberClaim{node: actual.Spec.NodeName, cards: cards})
 			}
 		}
 	}
 
-	// GROUPED ACCOUNTING, ONE NODE READ AT A TIME. The members that stated a card are grouped
-	// by the node they sit on, and each distinct node's ledger is read exactly once for the
-	// whole pass. The node's inventory, its pods and its own published accounting are one
-	// state shared by every member seated on it, and the read's bookends prove that state did
-	// not move while it was being judged, so one read answers all of them.
-	//
-	// EACH MEMBER STILL RECEIVES ITS OWN VERDICT from that one snapshot. A member whose card
-	// the accounting disagrees with is that member's Unknown and no other member's, and a node
-	// that cannot be read holds exactly the members that sit on it. Nothing is averaged,
-	// merged or majority-voted: grouping changes how many times the ledger is read, never how
-	// a member is judged.
+	// GROUPED ACCOUNTING, ONE NODE READ AT A TIME. The members that stated a card (or bound
+	// members without a Managed annotation that may sit on an External node) are grouped by the
+	// node they sit on, and each distinct node's ledger is read once for the whole pass.
 	nodes, byNode := elasticMemberClaimsByNode(claims)
 	for _, node := range nodes {
 		seated := byNode[node]
-		cards := make([]modelDeploymentRetirementReleaseCard, 0, len(seated))
+		hasCandidates := false
 		for _, claim := range seated {
-			cards = append(cards, claim.cards...)
+			if claim.candidateExternal {
+				hasCandidates = true
+				break
+			}
 		}
-		_, reason, ok := r.elasticNodeLedgerAgrees(ctx, node, cards,
-			func(rebuilt, published workercore.DevicesStatus) (string, bool) {
+
+		var devices *workercore.Devices
+		if hasCandidates {
+			devices = new(workercore.Devices)
+			if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: node}, devices); err != nil {
+				reason := fmt.Sprintf("read the node's ledger: %v", err)
 				for _, claim := range seated {
-					cardReason, agreed := releaseCardsAgree(
-						claim.cards, rebuilt, published,
-					)
-					if !agreed {
-						claim.refusal = cardReason
+					if claim.refusal == "" {
+						claim.refusal = reason
 					}
 				}
+				continue
+			}
+			if devices.UID == "" {
+				for _, claim := range seated {
+					if claim.refusal == "" {
+						claim.refusal = "the node's ledger carries no identity"
+					}
+				}
+				continue
+			}
+			for _, claim := range seated {
+				if !claim.candidateExternal {
+					continue
+				}
+				req, isExt, reason := elasticExternalRequestOf(claim.pod, devices, tp)
+				switch {
+				case !isExt:
+					claim.pending = true
+				case reason != "":
+					claim.refusal = reason
+				case !elasticExternalPodRunning(claim.pod):
+					claim.pending = true
+				default:
+					claim.external = true
+					claim.extReq = req
+				}
+			}
+		}
 
-				return "", true
-			})
+		cards := make([]modelDeploymentRetirementReleaseCard, 0, len(seated))
+		claimedByMfr := make(map[string]int)
+		var externalMfrs []string
+		for _, claim := range seated {
+			if claim.pending || claim.refusal != "" {
+				continue
+			}
+			if claim.external {
+				if _, seen := claimedByMfr[claim.extReq.Manufacturer]; !seen {
+					externalMfrs = append(externalMfrs, claim.extReq.Manufacturer)
+				}
+				claimedByMfr[claim.extReq.Manufacturer] += claim.extReq.Count
+			} else {
+				cards = append(cards, claim.cards...)
+			}
+		}
+		if len(cards) == 0 && len(externalMfrs) == 0 {
+			continue
+		}
+		slices.Sort(externalMfrs)
+
+		verify := func(devs *workercore.Devices, rebuilt, published workercore.DevicesStatus) (string, bool) {
+			for _, claim := range seated {
+				if claim.pending || claim.refusal != "" {
+					continue
+				}
+				if claim.external {
+					if extReason, agreed := releaseExternalManufacturerAgrees(
+						devs, claim.extReq.Manufacturer, rebuilt, published,
+					); !agreed {
+						claim.refusal = extReason
+						continue
+					}
+					if occReason, covered := externalManufacturerOccupiedAtLeast(
+						devs, claim.extReq.Manufacturer, rebuilt, claimedByMfr[claim.extReq.Manufacturer],
+					); !covered {
+						claim.refusal = occReason
+					}
+					continue
+				}
+				cardReason, agreed := releaseCardsAgree(
+					claim.cards, rebuilt, published,
+				)
+				if !agreed {
+					claim.refusal = cardReason
+				}
+			}
+
+			return "", true
+		}
+
+		var (
+			reason string
+			ok     bool
+		)
+		if devices != nil {
+			_, reason, ok = r.elasticVerifyLoadedNodeLedger(ctx, node, devices, cards, externalMfrs, verify)
+		} else {
+			_, reason, ok = r.elasticNodeLedgerAgrees(ctx, node, cards, externalMfrs, verify)
+		}
 		if !ok {
 			for _, claim := range seated {
-				if claim.refusal == "" {
+				if !claim.pending && claim.refusal == "" {
 					claim.refusal = reason
 				}
 			}
@@ -452,6 +698,7 @@ func (r *ModelDeploymentReconciler) observeModelDeploymentElasticAllocation(
 			if allocatedUnknown == "" {
 				allocatedUnknown = claim.refusal
 			}
+		case claim.pending:
 		default:
 			allocatedCount++
 		}
@@ -508,6 +755,7 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentElasticRelease(
 	}
 	claimKey := deviceplugin.AllocatedAcceleratorAnnoKey
 	fresh := map[types.UID]*core.Pod{}
+	devicesByNode := map[string]*workercore.Devices{}
 	seen := map[types.UID]struct{}{}
 	for i := range pods {
 		pod := &pods[i]
@@ -542,12 +790,56 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentElasticRelease(
 			return nil, fmt.Errorf("member %q now records a different allocation than the supplied member did",
 				pod.Name)
 		}
+		if actual.Spec.NodeName != pod.Spec.NodeName {
+			return nil, fmt.Errorf("member %q moved nodes since it was supplied", pod.Name)
+		}
+
 		heldCards, reason, held := elasticWholeCardsOf(actual, tp)
 		if !held {
-			if reason == "" {
-				reason = "it carries no allocation record"
+			if reason != "" {
+				return nil, fmt.Errorf("member %q holds no whole accelerator to capture: %s", pod.Name, reason)
 			}
-			return nil, fmt.Errorf("member %q holds no whole accelerator to capture: %s", pod.Name, reason)
+			if actual.Spec.NodeName == "" {
+				return nil, fmt.Errorf("member %q holds no whole accelerator to capture: it carries no allocation record", pod.Name)
+			}
+			devices, cached := devicesByNode[actual.Spec.NodeName]
+			if !cached {
+				devices = new(workercore.Devices)
+				if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: actual.Spec.NodeName}, devices); err != nil {
+					return nil, fmt.Errorf("read the node's ledger: %w", err)
+				}
+				devicesByNode[actual.Spec.NodeName] = devices
+			}
+			extReq, isExt, extReason := elasticExternalRequestOf(actual, devices, tp)
+			if !isExt {
+				return nil, fmt.Errorf("member %q holds no whole accelerator to capture: it carries no allocation record", pod.Name)
+			}
+			if extReason != "" {
+				return nil, fmt.Errorf("member %q holds no whole accelerator to capture: %s", pod.Name, extReason)
+			}
+			if !elasticExternalPodRunning(actual) {
+				return nil, fmt.Errorf("member %q holds no whole accelerator to capture: it is not running on node %q",
+					pod.Name, actual.Spec.NodeName)
+			}
+			suppliedReq, _, suppliedReason := elasticExternalRequestOf(pod, devices, tp)
+			if suppliedReason != "" || suppliedReq != extReq {
+				return nil, fmt.Errorf("member %q now records a different allocation than the supplied member did",
+					pod.Name)
+			}
+
+			fresh[actual.UID] = actual
+			record.TargetMemberUIDs = append(record.TargetMemberUIDs, string(actual.UID))
+			record.Members = append(record.Members, modelDeploymentRetirementReleaseMember{
+				PodUID:           actual.UID,
+				Namespace:        actual.Namespace,
+				Name:             actual.Name,
+				NodeName:         actual.Spec.NodeName,
+				AcceleratorClaim: modelDeploymentRetirementClaimCard,
+				AllocatorMode:    workercore.DeviceAllocatorModeExternal,
+				ExternalRequests: []modelDeploymentRetirementExternalRequest{extReq},
+				Claim:            actual.Annotations[claimKey],
+			})
+			continue
 		}
 		// The record's card set is read with the production reader the release comparisons
 		// use, so what is frozen here is what those comparisons will read back. A member
@@ -601,15 +893,37 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentElasticRelease(
 	}
 	slices.Sort(record.WorkloadUIDs)
 
+	claimedByNodeMfr := make(map[string]map[string]int)
+	for i := range record.Members {
+		member := &record.Members[i]
+		for _, req := range member.ExternalRequests {
+			if claimedByNodeMfr[member.NodeName] == nil {
+				claimedByNodeMfr[member.NodeName] = make(map[string]int)
+			}
+			claimedByNodeMfr[member.NodeName][req.Manufacturer] += req.Count
+		}
+	}
+
 	// The ledgers are read STRICTLY while the members are still attributed, the members are
 	// re-read against the record being built, and every node input is bookended, exactly as
 	// the retirement capture runs -- the same evidence, read under the same rules.
 	recheck := func() (string, bool) { return r.releaseMembersUnchanged(ctx, md, record) }
 	for _, node := range recordNodesOf(record) {
-		devices, reason, ok := r.elasticNodeLedgerAgrees(ctx, node.NodeName, node.Cards,
-			func(rebuilt, published workercore.DevicesStatus) (string, bool) {
-				if reason, ok := releaseCardsAgree(node.Cards, rebuilt, published); !ok {
-					return reason, false
+		nodeClaimed := claimedByNodeMfr[node.NodeName]
+		devices, reason, ok := r.elasticNodeLedgerAgrees(ctx, node.NodeName, node.Cards, node.ExternalManufacturers,
+			func(devs *workercore.Devices, rebuilt, published workercore.DevicesStatus) (string, bool) {
+				if len(node.Cards) > 0 {
+					if reason, ok := releaseCardsAgree(node.Cards, rebuilt, published); !ok {
+						return reason, false
+					}
+				}
+				for _, mfr := range node.ExternalManufacturers {
+					if reason, ok := releaseExternalManufacturerAgrees(devs, mfr, rebuilt, published); !ok {
+						return reason, false
+					}
+					if reason, ok := externalManufacturerOccupiedAtLeast(devs, mfr, rebuilt, nodeClaimed[mfr]); !ok {
+						return reason, false
+					}
 				}
 
 				return recheck()
@@ -619,7 +933,8 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentElasticRelease(
 		}
 		record.Nodes = append(record.Nodes, modelDeploymentRetirementReleaseNode{
 			NodeName: node.NodeName, DevicesName: node.NodeName, DevicesUID: devices.UID,
-			Cards: node.Cards, Inventory: devicesInventoryProjection(devices),
+			AllocatorMode: node.AllocatorMode, Cards: node.Cards,
+			ExternalManufacturers: node.ExternalManufacturers, Inventory: devicesInventoryProjection(devices),
 		})
 	}
 	slices.SortFunc(record.Nodes, func(a, b modelDeploymentRetirementReleaseNode) int {

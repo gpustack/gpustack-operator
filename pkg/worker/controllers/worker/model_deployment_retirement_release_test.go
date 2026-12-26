@@ -1200,3 +1200,782 @@ func TestModelDeploymentRetirementRelease_ReadErrorHolds(t *testing.T) {
 	assert.False(t, released, "a read that failed observed nothing")
 	assert.Contains(t, reason, "refused the read")
 }
+
+func externalReleaseNode(name, gpuCount string) *core.Node {
+	baseRes := nodefeature.GetAcceleratableResourceName(
+		nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+	)
+	qty := resource.MustParse(gpuCount)
+	return &core.Node{
+		ObjectMeta: meta.ObjectMeta{Name: name},
+		Status: core.NodeStatus{
+			Capacity:    core.ResourceList{baseRes: qty},
+			Allocatable: core.ResourceList{baseRes: qty},
+		},
+	}
+}
+
+func externalReleaseDevices(mutate ...func(*workercore.Devices)) *workercore.Devices {
+	devs := &workercore.Devices{
+		ObjectMeta: meta.ObjectMeta{Name: releaseNode, UID: "ext-devices-uid"},
+		Spec: workercore.DevicesSpec{
+			Groups: []workercore.DevicesGroup{{
+				ID:            "gpu-0",
+				Manufacturer:  nodefeature.ManufacturerNVIDIA,
+				Name:          "H20",
+				AllocatorMode: workercore.DeviceAllocatorModeExternal,
+				Accelerators: []workercore.Accelerator{
+					{ID: "GPU-0", Index: 0},
+					{ID: "GPU-1", Index: 1},
+				},
+			}},
+		},
+	}
+	for _, m := range mutate {
+		m(devs)
+	}
+	return devs
+}
+
+func externalReleaseHolder(name, uid, ip, gpus string, mutate ...func(*core.Pod)) *core.Pod {
+	baseRes := nodefeature.GetAcceleratableResourceName(
+		nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+	)
+	pod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{Name: name, Namespace: "team-a", UID: types.UID(uid)},
+		Spec: core.PodSpec{
+			NodeName: releaseNode,
+			Containers: []core.Container{{
+				Name:    modelDeploymentMainContainerName,
+				Image:   "vllm/vllm-openai:v0.25.1",
+				Command: shapePlainCommand,
+				Resources: core.ResourceRequirements{
+					Requests: core.ResourceList{baseRes: resource.MustParse(gpus)},
+					Limits:   core.ResourceList{baseRes: resource.MustParse(gpus)},
+				},
+			}},
+		},
+		Status: core.PodStatus{Phase: core.PodRunning, PodIP: ip},
+	}
+	for _, m := range mutate {
+		m(pod)
+	}
+	return pod
+}
+
+func TestDevicesInventoryProjection_AllocatorMode(t *testing.T) {
+	cases := []struct {
+		name      string
+		left      workercore.DeviceAllocatorMode
+		right     workercore.DeviceAllocatorMode
+		wantEqual bool
+	}{
+		{
+			name:      "empty equals Managed",
+			left:      "",
+			right:     workercore.DeviceAllocatorModeManaged,
+			wantEqual: true,
+		},
+		{
+			name:      "Managed differs from External",
+			left:      workercore.DeviceAllocatorModeManaged,
+			right:     workercore.DeviceAllocatorModeExternal,
+			wantEqual: false,
+		},
+		{
+			name:      "empty differs from External",
+			left:      "",
+			right:     workercore.DeviceAllocatorModeExternal,
+			wantEqual: false,
+		},
+		{
+			name:      "External equals External",
+			left:      workercore.DeviceAllocatorModeExternal,
+			right:     workercore.DeviceAllocatorModeExternal,
+			wantEqual: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := externalReleaseDevices(func(d *workercore.Devices) { d.Spec.Groups[0].AllocatorMode = tc.left })
+			b := externalReleaseDevices(func(d *workercore.Devices) { d.Spec.Groups[0].AllocatorMode = tc.right })
+			if tc.wantEqual {
+				assert.Equal(t, devicesInventoryProjection(a), devicesInventoryProjection(b))
+			} else {
+				assert.NotEqual(t, devicesInventoryProjection(a), devicesInventoryProjection(b))
+			}
+		})
+	}
+}
+
+func TestModelDeploymentRetirementRelease_ExternalModeLifecycle(t *testing.T) {
+	md, router := retirementRouterFixture(retirementDeployment())
+	md.Spec.Roles[0].Replicas = 2
+	target := externalReleaseHolder("qwen-server-one", "member-1", "10.0.8.1", "1")
+	keeper := externalReleaseHolder("qwen-server-zero", "keeper", "10.0.7.2", "1")
+	devs := externalReleaseDevices()
+	node := externalReleaseNode(releaseNode, "2")
+	workload := releaseWorkload("wl-uid-1", "member-1", "qwen-server-one")
+
+	cli := newModelDeploymentClient(md, newRenderAcceleratorType(), target, keeper, router, devs, node, workload)
+	md = reserve(md, retirementReservation(
+		workercore.ModelDeploymentRetirementStateDraining, "server", 1, []string{"member-1"},
+		func(res *workercore.ModelDeploymentRetirementStatus) {
+			started := time.Now()
+			res.StartedAt = meta.NewTime(started)
+			res.Deadline = meta.NewTime(started.Add(modelDeploymentRetirementOverallBudget))
+			res.PhaseStartedAt = meta.NewTime(started)
+			res.TargetWorkloadUID = "wl-uid-1"
+		},
+	))
+	require.NoError(t, cli.Status().Update(context.Background(), md))
+	key := ctrlcli.ObjectKeyFromObject(md)
+	md = new(workercore.ModelDeployment)
+	require.NoError(t, cli.Get(context.Background(), key, md))
+
+	reader := &scriptedDrainReader{answers: map[types.UID][]modelDeploymentDrainAnswer{
+		"member-1": {idleDrain(), idleDrain()},
+	}}
+	r := retirementRouterReconciler(cli, reader, time.Now(), []core.Pod{*target, *keeper}, "qwen-server-zero")
+
+	plan := r.planModelDeploymentRetirement(context.Background(), md, []core.Pod{*target, *keeper})
+	r.advanceModelDeploymentRetirementToDeleting(context.Background(), md, plan)
+	require.True(t, plan.DeletesAllowed, "external release should capture without AllocatedAcceleratorAnnoKey, reason=%s", plan.Reservation.Reason)
+	require.Equal(t, workercore.ModelDeploymentRetirementStateDeleting, plan.Reservation.State)
+	require.NoError(t, r.commitModelDeploymentRetirement(context.Background(), md, plan, []core.Pod{*target, *keeper}))
+
+	md.Status.Retirement = plan.Reservation
+	r.advanceModelDeploymentRetirementPastDeletion(context.Background(), md, plan)
+	require.Equal(t, workercore.ModelDeploymentRetirementStateSettling, plan.Reservation.State)
+	md.Status.Retirement = plan.Reservation
+	require.NoError(t, cli.Status().Update(context.Background(), md))
+	md = new(workercore.ModelDeployment)
+	require.NoError(t, cli.Get(context.Background(), key, md))
+
+	// Publish Devices.Status with UUID-vs-index divergence: surviving keeper is placed on GPU-1
+	// (on-node UUID match) while worker BuildDesiredStatusStrict will place it on GPU-0 (index).
+	published := new(workercore.Devices)
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, published))
+	published.Status = workercore.DevicesStatus{
+		Groups: []workercore.DevicesAllocationGroup{{
+			ID:           "gpu-0",
+			Manufacturer: nodefeature.ManufacturerNVIDIA,
+			Accelerators: []workercore.AcceleratorAllocation{
+				{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Allocated: 0, Remaining: nodefeature.ResourceMaxUnits},
+				{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits, Remaining: 0},
+			},
+		}},
+	}
+	require.NoError(t, cli.Status().Update(context.Background(), published))
+
+	plan.Hold = true
+	r.advanceModelDeploymentRetirementPastDeletion(context.Background(), md, plan)
+	assert.Equal(t, workercore.ModelDeploymentRetirementStateCompleted, plan.Reservation.State,
+		"aggregate external comparison must agree under UUID-vs-index divergence, reason=%s", plan.Reservation.Reason)
+	assert.True(t, plan.Clear)
+}
+
+func TestModelDeploymentRetirementRelease_ExternalModeSettlingCases(t *testing.T) {
+	cases := []struct {
+		name         string
+		devices      func() *workercore.Devices
+		nodeCap      string
+		published    func(*workercore.Devices) workercore.DevicesStatus
+		mutateBefore func(*testing.T, ctrlcli.Client)
+		wantComplete bool
+		wantReason   string
+	}{
+		{
+			name: "multi-group same-manufacturer node agrees under cross-group UUID-vs-index divergence",
+			devices: func() *workercore.Devices {
+				return &workercore.Devices{
+					ObjectMeta: meta.ObjectMeta{Name: releaseNode, UID: "ext-devices-uid"},
+					Spec: workercore.DevicesSpec{
+						Groups: []workercore.DevicesGroup{
+							{
+								ID: "grp-a", Manufacturer: nodefeature.ManufacturerNVIDIA, Name: "H20",
+								AllocatorMode: workercore.DeviceAllocatorModeExternal,
+								Accelerators:  []workercore.Accelerator{{ID: "GPU-0", Index: 0}},
+							},
+							{
+								ID: "grp-b", Manufacturer: nodefeature.ManufacturerNVIDIA, Name: "H20",
+								AllocatorMode: workercore.DeviceAllocatorModeExternal,
+								Accelerators:  []workercore.Accelerator{{ID: "GPU-1", Index: 1}},
+							},
+						},
+					},
+				}
+			},
+			nodeCap: "2",
+			published: func(*workercore.Devices) workercore.DevicesStatus {
+				// On-node UUID attributes surviving keeper to grp-b/GPU-1; worker index fallback puts it on grp-a/GPU-0.
+				return workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{
+						{
+							ID: "grp-a", Manufacturer: nodefeature.ManufacturerNVIDIA,
+							Accelerators: []workercore.AcceleratorAllocation{
+								{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+							},
+						},
+						{
+							ID: "grp-b", Manufacturer: nodefeature.ManufacturerNVIDIA,
+							Accelerators: []workercore.AcceleratorAllocation{
+								{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+							},
+						},
+					},
+				}
+			},
+			wantComplete: true,
+		},
+		{
+			name: "partial external capacity distinguishes Unavailable from Occupied and completes when counts match",
+			devices: func() *workercore.Devices {
+				return externalReleaseDevices(func(d *workercore.Devices) {
+					d.Spec.Groups[0].Accelerators = []workercore.Accelerator{
+						{ID: "GPU-0", Index: 0},
+						{ID: "GPU-1", Index: 1},
+						{ID: "GPU-2", Index: 2},
+						{ID: "GPU-3", Index: 3},
+					}
+				})
+			},
+			nodeCap: "2",
+			published: func(*workercore.Devices) workercore.DevicesStatus {
+				// 1 occupied (GPU-3), 1 free (GPU-1), 2 unavailable (GPU-0, GPU-2).
+				return workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{{
+						ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+						Accelerators: []workercore.AcceleratorAllocation{
+							{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Allocated: 0, Remaining: 0},
+							{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Allocated: 0, Remaining: nodefeature.ResourceMaxUnits},
+							{ID: "GPU-2", Index: 2, Mode: workercore.DeviceAllocationModeNone, Allocated: 0, Remaining: 0},
+							{ID: "GPU-3", Index: 3, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits, Remaining: 0},
+						},
+					}},
+				}
+			},
+			wantComplete: true,
+		},
+		{
+			name: "partial external capacity holds when Unavailable is confused with Occupied",
+			devices: func() *workercore.Devices {
+				return externalReleaseDevices(func(d *workercore.Devices) {
+					d.Spec.Groups[0].Accelerators = []workercore.Accelerator{
+						{ID: "GPU-0", Index: 0},
+						{ID: "GPU-1", Index: 1},
+						{ID: "GPU-2", Index: 2},
+						{ID: "GPU-3", Index: 3},
+					}
+				})
+			},
+			nodeCap: "2",
+			published: func(*workercore.Devices) workercore.DevicesStatus {
+				// Wrong: 2 occupied, 1 free, 1 unavailable instead of 1 occupied, 1 free, 2 unavailable.
+				return workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{{
+						ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+						Accelerators: []workercore.AcceleratorAllocation{
+							{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits, Remaining: 0},
+							{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits, Remaining: 0},
+							{ID: "GPU-2", Index: 2, Mode: workercore.DeviceAllocationModeNone, Allocated: 0, Remaining: nodefeature.ResourceMaxUnits},
+							{ID: "GPU-3", Index: 3, Mode: workercore.DeviceAllocationModeNone, Allocated: 0, Remaining: 0},
+						},
+					}},
+				}
+			},
+			wantComplete: false,
+			wantReason:   "has not settled",
+		},
+		{
+			name:    "stale published ledger still showing deleted pod occupied holds",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			nodeCap: "2",
+			published: func(*workercore.Devices) workercore.DevicesStatus {
+				return workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{{
+						ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+						Accelerators: []workercore.AcceleratorAllocation{
+							{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+							{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+						},
+					}},
+				}
+			},
+			wantComplete: false,
+			wantReason:   "has not settled",
+		},
+		{
+			name:    "mid-retirement AllocatorMode flip External to Managed holds",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			nodeCap: "2",
+			published: func(*workercore.Devices) workercore.DevicesStatus {
+				return workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{{
+						ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+						Accelerators: []workercore.AcceleratorAllocation{
+							{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+							{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+						},
+					}},
+				}
+			},
+			mutateBefore: func(t *testing.T, cli ctrlcli.Client) {
+				d := new(workercore.Devices)
+				require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, d))
+				d.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
+				require.NoError(t, cli.Update(context.Background(), d))
+			},
+			wantComplete: false,
+			wantReason:   "external",
+		},
+		{
+			name:    "missing Node during External settling fails closed",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			nodeCap: "2",
+			published: func(*workercore.Devices) workercore.DevicesStatus {
+				return workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{{
+						ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+						Accelerators: []workercore.AcceleratorAllocation{
+							{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+							{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+						},
+					}},
+				}
+			},
+			mutateBefore: func(t *testing.T, cli ctrlcli.Client) {
+				require.NoError(t, cli.Delete(context.Background(), externalReleaseNode(releaseNode, "2")))
+			},
+			wantComplete: false,
+			wantReason:   "node",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md, router := retirementRouterFixture(retirementDeployment())
+			md.Spec.Roles[0].Replicas = 2
+			target := externalReleaseHolder("qwen-server-one", "member-1", "10.0.8.1", "1")
+			keeper := externalReleaseHolder("qwen-server-zero", "keeper", "10.0.7.2", "1")
+			devs := tc.devices()
+			node := externalReleaseNode(releaseNode, tc.nodeCap)
+			workload := releaseWorkload("wl-uid-1", "member-1", "qwen-server-one")
+
+			cli := newModelDeploymentClient(md, newRenderAcceleratorType(), target, keeper, router, devs, node, workload)
+			r := retirementRouterReconciler(cli, &scriptedDrainReader{}, time.Now(), []core.Pod{*target, *keeper})
+			started := time.Now()
+			md = reserve(md, retirementReservation(
+				workercore.ModelDeploymentRetirementStateDraining, "server", 1, []string{"member-1"},
+				func(res *workercore.ModelDeploymentRetirementStatus) {
+					res.StartedAt = meta.NewTime(started)
+					res.Deadline = meta.NewTime(started.Add(modelDeploymentRetirementOverallBudget))
+					res.PhaseStartedAt = meta.NewTime(started)
+					res.TargetWorkloadUID = "wl-uid-1"
+				},
+			))
+			require.NoError(t, cli.Status().Update(context.Background(), md))
+			key := ctrlcli.ObjectKeyFromObject(md)
+			md = new(workercore.ModelDeployment)
+			require.NoError(t, cli.Get(context.Background(), key, md))
+
+			plan := &modelDeploymentRetirementPlan{Reservation: md.Status.Retirement, held: setsOf("member-1"), Hold: true}
+			record, err := r.captureModelDeploymentRetirementRelease(context.Background(), md, plan)
+			require.NoError(t, err)
+			require.NoError(t, r.persistModelDeploymentRetirementRelease(context.Background(), md, record))
+
+			// Delete target pod and workload; leave keeper surviving on the node.
+			require.NoError(t, cli.Delete(context.Background(), target))
+			require.NoError(t, cli.Delete(context.Background(), workload))
+			pub := new(workercore.Devices)
+			require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, pub))
+			pub.Status = tc.published(pub)
+			require.NoError(t, cli.Status().Update(context.Background(), pub))
+
+			if tc.mutateBefore != nil {
+				tc.mutateBefore(t, cli)
+			}
+
+			md = reserve(md, retirementReservation(
+				workercore.ModelDeploymentRetirementStateSettling, "server", 1, []string{"member-1"},
+				func(res *workercore.ModelDeploymentRetirementStatus) {
+					res.StartedAt = meta.NewTime(started)
+					res.Deadline = meta.NewTime(started.Add(modelDeploymentRetirementOverallBudget))
+					res.PhaseStartedAt = meta.NewTime(time.Now())
+					res.TargetWorkloadUID = "wl-uid-1"
+				},
+			))
+			require.NoError(t, cli.Status().Update(context.Background(), md))
+			md = new(workercore.ModelDeployment)
+			require.NoError(t, cli.Get(context.Background(), key, md))
+
+			settlePlan := &modelDeploymentRetirementPlan{Reservation: md.Status.Retirement, held: setsOf("member-1"), Hold: true}
+			r.advanceModelDeploymentRetirementToCompleted(context.Background(), md, settlePlan)
+			if tc.wantComplete {
+				assert.Equal(t, workercore.ModelDeploymentRetirementStateCompleted, settlePlan.Reservation.State,
+					"expected completion, reason=%s", settlePlan.Reservation.Reason)
+			} else {
+				assert.NotEqual(t, workercore.ModelDeploymentRetirementStateCompleted, settlePlan.Reservation.State)
+				if tc.wantReason != "" {
+					assert.Contains(t, settlePlan.Reservation.Reason, tc.wantReason)
+				}
+			}
+		})
+	}
+}
+
+func TestModelDeploymentRetirementRelease_ExternalCaptureRefusals(t *testing.T) {
+	t.Run("missing Node refuses capture on External node", func(t *testing.T) {
+		md, router := retirementRouterFixture(retirementDeployment())
+		target := externalReleaseHolder("qwen-server-one", "member-1", "10.0.8.1", "1")
+		devs := externalReleaseDevices()
+		workload := releaseWorkload("wl-uid-1", "member-1", "qwen-server-one")
+
+		cli := newModelDeploymentClient(md, newRenderAcceleratorType(), target, router, devs, workload)
+		r := retirementRouterReconciler(cli, &scriptedDrainReader{}, time.Now(), []core.Pod{*target})
+		started := time.Now()
+		md = reserve(md, retirementReservation(
+			workercore.ModelDeploymentRetirementStateDraining, "server", 1, []string{"member-1"},
+			func(res *workercore.ModelDeploymentRetirementStatus) {
+				res.StartedAt = meta.NewTime(started)
+				res.Deadline = meta.NewTime(started.Add(modelDeploymentRetirementOverallBudget))
+				res.PhaseStartedAt = meta.NewTime(started)
+				res.TargetWorkloadUID = "wl-uid-1"
+			},
+		))
+		plan := &modelDeploymentRetirementPlan{Reservation: md.Status.Retirement, held: setsOf("member-1"), Hold: true}
+		_, err := r.captureModelDeploymentRetirementRelease(context.Background(), md, plan)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "node")
+	})
+
+	t.Run("non-exclusive sliced request refuses capture on External node", func(t *testing.T) {
+		md, router := retirementRouterFixture(retirementDeployment())
+		slicedRes := nodefeature.GetAcceleratableResourceName(
+			nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeSliced,
+		)
+		target := externalReleaseHolder("qwen-server-one", "member-1", "10.0.8.1", "1", func(p *core.Pod) {
+			p.Spec.Containers[0].Resources.Requests = core.ResourceList{slicedRes: resource.MustParse("1")}
+			p.Spec.Containers[0].Resources.Limits = core.ResourceList{slicedRes: resource.MustParse("1")}
+		})
+		devs := externalReleaseDevices()
+		node := externalReleaseNode(releaseNode, "2")
+		workload := releaseWorkload("wl-uid-1", "member-1", "qwen-server-one")
+
+		cli := newModelDeploymentClient(md, newRenderAcceleratorType(), target, router, devs, node, workload)
+		r := retirementRouterReconciler(cli, &scriptedDrainReader{}, time.Now(), []core.Pod{*target})
+		started := time.Now()
+		md = reserve(md, retirementReservation(
+			workercore.ModelDeploymentRetirementStateDraining, "server", 1, []string{"member-1"},
+			func(res *workercore.ModelDeploymentRetirementStatus) {
+				res.StartedAt = meta.NewTime(started)
+				res.Deadline = meta.NewTime(started.Add(modelDeploymentRetirementOverallBudget))
+				res.PhaseStartedAt = meta.NewTime(started)
+				res.TargetWorkloadUID = "wl-uid-1"
+			},
+		))
+		plan := &modelDeploymentRetirementPlan{Reservation: md.Status.Retirement, held: setsOf("member-1"), Hold: true}
+		_, err := r.captureModelDeploymentRetirementRelease(context.Background(), md, plan)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "non-exclusive")
+	})
+
+	t.Run("mixed managed and external requests refuse capture", func(t *testing.T) {
+		md, router := retirementRouterFixture(retirementDeployment())
+		amdRes := nodefeature.GetAcceleratableResourceName(
+			nodefeature.ManufacturerAMD, workercore.DeviceAllocationModeExclusive,
+		)
+		target := externalReleaseHolder("qwen-server-one", "member-1", "10.0.8.1", "1", func(p *core.Pod) {
+			p.Spec.Containers[0].Resources.Requests[amdRes] = resource.MustParse("1")
+			p.Spec.Containers[0].Resources.Limits[amdRes] = resource.MustParse("1")
+		})
+		devs := externalReleaseDevices(func(d *workercore.Devices) {
+			d.Spec.Groups = append(d.Spec.Groups, workercore.DevicesGroup{
+				ID: "gpu-amd", Manufacturer: nodefeature.ManufacturerAMD, Name: "MI300X",
+				AllocatorMode: workercore.DeviceAllocatorModeManaged,
+				Accelerators:  []workercore.Accelerator{{ID: "AMD-0", Index: 0}},
+			})
+		})
+		node := externalReleaseNode(releaseNode, "2")
+		workload := releaseWorkload("wl-uid-1", "member-1", "qwen-server-one")
+
+		cli := newModelDeploymentClient(md, newRenderAcceleratorType(), target, router, devs, node, workload)
+		r := retirementRouterReconciler(cli, &scriptedDrainReader{}, time.Now(), []core.Pod{*target})
+		started := time.Now()
+		md = reserve(md, retirementReservation(
+			workercore.ModelDeploymentRetirementStateDraining, "server", 1, []string{"member-1"},
+			func(res *workercore.ModelDeploymentRetirementStatus) {
+				res.StartedAt = meta.NewTime(started)
+				res.Deadline = meta.NewTime(started.Add(modelDeploymentRetirementOverallBudget))
+				res.PhaseStartedAt = meta.NewTime(started)
+				res.TargetWorkloadUID = "wl-uid-1"
+			},
+		))
+		plan := &modelDeploymentRetirementPlan{Reservation: md.Status.Retirement, held: setsOf("member-1"), Hold: true}
+		_, err := r.captureModelDeploymentRetirementRelease(context.Background(), md, plan)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "mixes managed and external")
+	})
+
+	t.Run("mid-settling Node external capacity change holds", func(t *testing.T) {
+		md, router := retirementRouterFixture(retirementDeployment())
+		md.Spec.Roles[0].Replicas = 2
+		target := externalReleaseHolder("qwen-server-one", "member-1", "10.0.8.1", "1")
+		keeper := externalReleaseHolder("qwen-server-zero", "keeper", "10.0.7.2", "1")
+		devs := externalReleaseDevices()
+		node := externalReleaseNode(releaseNode, "2")
+		workload := releaseWorkload("wl-uid-1", "member-1", "qwen-server-one")
+
+		cli := newModelDeploymentClient(md, newRenderAcceleratorType(), target, keeper, router, devs, node, workload)
+		r := retirementRouterReconciler(cli, &scriptedDrainReader{}, time.Now(), []core.Pod{*target, *keeper})
+		started := time.Now()
+		md = reserve(md, retirementReservation(
+			workercore.ModelDeploymentRetirementStateDraining, "server", 1, []string{"member-1"},
+			func(res *workercore.ModelDeploymentRetirementStatus) {
+				res.StartedAt = meta.NewTime(started)
+				res.Deadline = meta.NewTime(started.Add(modelDeploymentRetirementOverallBudget))
+				res.PhaseStartedAt = meta.NewTime(started)
+				res.TargetWorkloadUID = "wl-uid-1"
+			},
+		))
+		require.NoError(t, cli.Status().Update(context.Background(), md))
+		key := ctrlcli.ObjectKeyFromObject(md)
+		md = new(workercore.ModelDeployment)
+		require.NoError(t, cli.Get(context.Background(), key, md))
+
+		plan := &modelDeploymentRetirementPlan{Reservation: md.Status.Retirement, held: setsOf("member-1"), Hold: true}
+		record, err := r.captureModelDeploymentRetirementRelease(context.Background(), md, plan)
+		require.NoError(t, err)
+		require.NoError(t, r.persistModelDeploymentRetirementRelease(context.Background(), md, record))
+
+		require.NoError(t, cli.Delete(context.Background(), target))
+		require.NoError(t, cli.Delete(context.Background(), workload))
+		pub := new(workercore.Devices)
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, pub))
+		pub.Status = workercore.DevicesStatus{
+			Groups: []workercore.DevicesAllocationGroup{{
+				ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+				Accelerators: []workercore.AcceleratorAllocation{
+					{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+					{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+				},
+			}},
+		}
+		require.NoError(t, cli.Status().Update(context.Background(), pub))
+
+		md = reserve(md, retirementReservation(
+			workercore.ModelDeploymentRetirementStateSettling, "server", 1, []string{"member-1"},
+			func(res *workercore.ModelDeploymentRetirementStatus) {
+				res.StartedAt = meta.NewTime(started)
+				res.Deadline = meta.NewTime(started.Add(modelDeploymentRetirementOverallBudget))
+				res.PhaseStartedAt = meta.NewTime(time.Now())
+				res.TargetWorkloadUID = "wl-uid-1"
+			},
+		))
+		require.NoError(t, cli.Status().Update(context.Background(), md))
+		md = new(workercore.ModelDeployment)
+		require.NoError(t, cli.Get(context.Background(), key, md))
+
+		baseRes := nodefeature.GetAcceleratableResourceName(
+			nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+		)
+		r.APIReader = &h411InterleavingReader{
+			Reader: cli,
+			apply: func() {
+				n := new(core.Node)
+				require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, n))
+				n.Status.Allocatable[baseRes] = resource.MustParse("1")
+				require.NoError(t, cli.Status().Update(context.Background(), n))
+			},
+		}
+		settlePlan := &modelDeploymentRetirementPlan{Reservation: md.Status.Retirement, held: setsOf("member-1"), Hold: true}
+		r.advanceModelDeploymentRetirementToCompleted(context.Background(), md, settlePlan)
+		assert.NotEqual(t, workercore.ModelDeploymentRetirementStateCompleted, settlePlan.Reservation.State)
+		assert.Contains(t, settlePlan.Reservation.Reason, "capacity on node")
+	})
+}
+
+func TestValidateReleaseFacts_ExternalContracts(t *testing.T) {
+	baseRecord := func() *modelDeploymentRetirementRelease {
+		return &modelDeploymentRetirementRelease{
+			TargetMemberUIDs: []string{"member-1"},
+			Members: []modelDeploymentRetirementReleaseMember{{
+				PodUID:           "member-1",
+				Namespace:        "team-a",
+				Name:             "p1",
+				NodeName:         releaseNode,
+				AcceleratorClaim: modelDeploymentRetirementClaimCard,
+				AllocatorMode:    workercore.DeviceAllocatorModeExternal,
+				ExternalRequests: []modelDeploymentRetirementExternalRequest{{
+					Manufacturer: nodefeature.ManufacturerNVIDIA, Count: 1,
+				}},
+			}},
+			Nodes: []modelDeploymentRetirementReleaseNode{{
+				NodeName:              releaseNode,
+				DevicesName:           releaseNode,
+				DevicesUID:            "ext-uid",
+				AllocatorMode:         workercore.DeviceAllocatorModeExternal,
+				ExternalManufacturers: []string{nodefeature.ManufacturerNVIDIA},
+				Inventory:             "inv",
+			}},
+		}
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(*modelDeploymentRetirementRelease)
+		wantErr string
+	}{
+		{name: "valid external record passes"},
+		{
+			name: "claim none with external allocator mode fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Members[0].AcceleratorClaim = modelDeploymentRetirementClaimNone
+			},
+			wantErr: "claims no accelerator",
+		},
+		{
+			name: "external member mixing managed cards fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Members[0].Cards = []modelDeploymentRetirementReleaseCard{{GroupID: "gpu-0", DeviceID: "GPU-0"}}
+			},
+			wantErr: "must not mix managed card",
+		},
+		{
+			name: "external member with empty requests fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Members[0].ExternalRequests = nil
+			},
+			wantErr: "records no external request",
+		},
+		{
+			name: "external member with zero count fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Members[0].ExternalRequests[0].Count = 0
+			},
+			wantErr: "invalid external request",
+		},
+		{
+			name: "external member with duplicate manufacturer fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Members[0].ExternalRequests = append(r.Members[0].ExternalRequests,
+					modelDeploymentRetirementExternalRequest{Manufacturer: nodefeature.ManufacturerNVIDIA, Count: 1})
+			},
+			wantErr: "twice",
+		},
+		{
+			name: "managed member carrying external requests fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Members[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
+				r.Members[0].Claim = "{}"
+				r.Members[0].Cards = []modelDeploymentRetirementReleaseCard{{GroupID: "gpu-0", DeviceID: "GPU-0"}}
+			},
+			wantErr: "must not record external requests",
+		},
+		{
+			name: "node with empty external manufacturer fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Nodes[0].ExternalManufacturers = []string{""}
+			},
+			wantErr: "empty external manufacturer",
+		},
+		{
+			name: "node with duplicate external manufacturer fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Nodes[0].ExternalManufacturers = []string{nodefeature.ManufacturerNVIDIA, nodefeature.ManufacturerNVIDIA}
+			},
+			wantErr: "twice",
+		},
+		{
+			name: "external member missing node ledger entry fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Nodes = nil
+			},
+			wantErr: "no ledger facts",
+		},
+		{
+			name: "external member manufacturer missing from node facts fails",
+			mutate: func(r *modelDeploymentRetirementRelease) {
+				r.Nodes[0].ExternalManufacturers = []string{nodefeature.ManufacturerAMD}
+			},
+			wantErr: "missing from node",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := baseRecord()
+			if tc.mutate != nil {
+				tc.mutate(rec)
+			}
+			err := validateReleaseFacts(rec)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestExternalManufacturerAggregate_InvalidPublishedRowsFailClosed(t *testing.T) {
+	devs := externalReleaseDevices()
+	rebuilt := workercore.DevicesStatus{
+		Groups: []workercore.DevicesAllocationGroup{{
+			ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+			Accelerators: []workercore.AcceleratorAllocation{
+				{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+				{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+			},
+		}},
+	}
+	cases := []struct {
+		name      string
+		published workercore.DevicesStatus
+		wantErr   string
+	}{
+		{
+			name:      "missing status group fails closed",
+			published: workercore.DevicesStatus{},
+			wantErr:   "incomplete or non-external",
+		},
+		{
+			name: "duplicate status group fails closed",
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{rebuilt.Groups[0], rebuilt.Groups[0]},
+			},
+			wantErr: "incomplete or non-external",
+		},
+		{
+			name: "mismatched card count fails closed",
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{rebuilt.Groups[0].Accelerators[0]},
+				}},
+			},
+			wantErr: "incomplete or non-external",
+		},
+		{
+			name: "non-external shared mode row fails closed",
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{
+						{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeShared, Allocated: 160_000, Remaining: 1_440_000},
+						{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+					},
+				}},
+			},
+			wantErr: "incomplete or non-external",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, ok := releaseExternalManufacturerAgrees(devs, nodefeature.ManufacturerNVIDIA, rebuilt, tc.published)
+			assert.False(t, ok)
+			assert.Contains(t, reason, tc.wantErr)
+		})
+	}
+}
