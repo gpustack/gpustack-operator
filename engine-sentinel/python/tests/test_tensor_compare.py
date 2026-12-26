@@ -762,7 +762,7 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "9a1528d9c86e53cd99ab5624389fbfb8bbd624e71c034c010c1e02b5dd28e711"
+        == "be0ab7832aa4f5c711de429899e523168c9b5cea63ac67db9b327e39da45c8cc"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
@@ -1328,7 +1328,31 @@ def test_dual_reference_and_registry_coverage_edges(
         reg.resolve_precision_tier(input_dtypes=["float6_e3m2fn"]).tier_id
         == "quant_mid_low_bit"
     )
-    assert reg.resolve_precision_tier(input_dtypes=["int8"]).tier_id == "quant_8bit"
+    assert (
+        reg.resolve_precision_tier(
+            inputs=[
+                {"name": "w", "dtype": "int8", "role": "weight"},
+                {"name": "w_scale", "dtype": "float32", "role": "scale"},
+            ],
+        ).tier_id
+        == "quant_8bit"
+    )
+    assert reg.resolve_precision_tier(input_dtypes=["int8"]).tier_id == "exact_fp32"
+
+    # Direct engine-anchor gate rejects triangle-inequality loophole where dist(cand, fp32) <= dist(stock, fp32)
+    # while cand diverges from stock beyond the direct engine-anchor envelope (e.g. W8A16 vs W8A8).
+    fp32_tri = _FakeTensor([1.0, 1.0, 1.0, 1.0], (4,), dtype="float32")
+    stock_tri = _FakeTensor([1.03, 0.97, 1.03, 0.97], (4,), dtype="bfloat16")
+    cand_tri = _FakeTensor([0.97, 1.03, 0.97, 1.03], (4,), dtype="bfloat16")
+    ok_tri, _, _, errs_tri = compare_outputs_dual_reference(
+        cand_tri,
+        stock_tri,
+        fp32_tri,
+        precision_tier="quant_8bit",
+        output_dtype="bfloat16",
+    )
+    assert ok_tri is False
+    assert any("EVAL_ENGINE_ANCHOR_" in e for e in errs_tri)
 
 
 def test_vectorized_torch_discrete_nonfinite_and_error_branches(

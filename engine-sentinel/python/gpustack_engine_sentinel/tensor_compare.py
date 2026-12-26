@@ -23,6 +23,7 @@ from gpustack_engine_sentinel.dtype_quant_registry import (
     get_precision_tier,
     is_discrete_dtype,
     is_low_bit_float_dtype,
+    verify_direct_engine_anchor_parity,
 )
 from gpustack_engine_sentinel.dtype_quant_registry import (
     canonical_dtype_name as _registry_canonical_dtype_name,
@@ -1098,6 +1099,22 @@ def compare_outputs_dual_reference(
                 f"limit={min_cand_cosine:.6f} (stock_cos={cos_stock:.6f}, "
                 f"stat_margin={stat_margin:.4f})"
             )
+
+    # Direct Engine-Native Anchor Gate (applies to ALL tiers, including FP8 quant_8bit:
+    # closes triangle-inequality loophole where a W8A16 candidate sits closer to FP32 than
+    # engine-native FP8 W8A8 while diverging sharply from the stock engine kernel itself).
+    anchor_ok, anchor_metrics, anchor_errors = verify_direct_engine_anchor_parity(
+        fin_c,
+        fin_s,
+        precision_tier=tier,
+        output_dtype=exp_dt_str or cand_dtype,
+    )
+    if not anchor_ok:
+        static_ok = False
+        anchor_rel_l2 = float(anchor_metrics.get("rel_l2", 0.0))
+        if math.isfinite(max_rel):
+            max_rel = max(max_rel, anchor_rel_l2)
+        errors.extend(anchor_errors)
 
     return static_ok, max_abs, max_rel, errors
 

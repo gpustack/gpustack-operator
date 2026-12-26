@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict
 
 TensorRole = Literal[
@@ -80,6 +80,18 @@ ScaleLayoutKind = Literal[
     "block_2d",
     "nvfp4_swizzled_128x4",
 ]
+
+ALLOWED_SCALE_LAYOUTS: frozenset[str] = frozenset(
+    {
+        "none",
+        "scalar",
+        "per_token",
+        "per_channel",
+        "group_1d",
+        "block_2d",
+        "nvfp4_swizzled_128x4",
+    }
+)
 
 PackedAxisKind = Literal["none", "k", "n"]
 
@@ -1333,6 +1345,114 @@ for _q_name, _q_spec in QUANT_FORMAT_REGISTRY.items():
     for _q_alias in _q_spec.aliases:
         _QUANT_FORMAT_ALIAS_MAP[_q_alias] = _q_name
 
+_SWIZZLED_QUANT_FORMAT_ALIASES: Mapping[str, tuple[str, ScaleLayoutKind]] = {
+    "nvfp4_w4a4_swizzled_128x4": ("nvfp4_w4a4", "nvfp4_swizzled_128x4"),
+    "nvfp4_swizzled_128x4": ("nvfp4_w4a4", "nvfp4_swizzled_128x4"),
+    "nvfp4_w4a16_swizzled_128x4": ("nvfp4_w4a16", "nvfp4_swizzled_128x4"),
+}
+
+
+@dataclass(frozen=True)
+class DirectEngineAnchorBounds:
+    """Direct pairwise ``Y_cand`` vs ``Y_engine_native`` tolerance envelope."""
+
+    profile_id: str
+    atol_rms: float
+    rtol: float
+    max_rel_l2: float
+    min_cos: float
+    min_matched_ratio: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profileId": self.profile_id,
+            "atolRms": self.atol_rms,
+            "rtol": self.rtol,
+            "maxRelL2": self.max_rel_l2,
+            "minCos": self.min_cos,
+            "minMatchedRatio": self.min_matched_ratio,
+        }
+
+
+ENGINE_ANCHOR_EXACT_FP32 = DirectEngineAnchorBounds(
+    profile_id="exact_fp32",
+    atol_rms=1e-4,
+    rtol=1e-4,
+    max_rel_l2=1e-3,
+    min_cos=0.99999,
+    min_matched_ratio=0.999,
+)
+ENGINE_ANCHOR_STANDARD_FP16 = DirectEngineAnchorBounds(
+    profile_id="standard_fp16",
+    atol_rms=2e-3,
+    rtol=3e-3,
+    max_rel_l2=0.01,
+    min_cos=0.9997,
+    min_matched_ratio=0.99,
+)
+ENGINE_ANCHOR_STANDARD_BF16 = DirectEngineAnchorBounds(
+    profile_id="standard_bf16",
+    atol_rms=3e-3,
+    rtol=5e-3,
+    max_rel_l2=0.015,
+    min_cos=0.9995,
+    min_matched_ratio=0.99,
+)
+ENGINE_ANCHOR_QUANT_8BIT_FP8 = DirectEngineAnchorBounds(
+    profile_id="quant_8bit_fp8",
+    atol_rms=2e-2,
+    rtol=2e-2,
+    max_rel_l2=0.025,
+    min_cos=0.999,
+    min_matched_ratio=0.98,
+)
+ENGINE_ANCHOR_QUANT_6BIT = DirectEngineAnchorBounds(
+    profile_id="quant_6bit",
+    atol_rms=3e-2,
+    rtol=3e-2,
+    max_rel_l2=0.035,
+    min_cos=0.9985,
+    min_matched_ratio=0.96,
+)
+ENGINE_ANCHOR_QUANT_4BIT_WEIGHT_ONLY = DirectEngineAnchorBounds(
+    profile_id="quant_4bit_weight_only",
+    atol_rms=1.5e-2,
+    rtol=1.5e-2,
+    max_rel_l2=0.02,
+    min_cos=0.999,
+    min_matched_ratio=0.98,
+)
+ENGINE_ANCHOR_QUANT_4BIT_NVFP4 = DirectEngineAnchorBounds(
+    profile_id="quant_4bit_nvfp4",
+    atol_rms=3e-2,
+    rtol=4e-2,
+    max_rel_l2=0.04,
+    min_cos=0.998,
+    min_matched_ratio=0.95,
+)
+ENGINE_ANCHOR_QUANT_4BIT_MXFP4 = DirectEngineAnchorBounds(
+    profile_id="quant_4bit_mxfp4",
+    atol_rms=4e-2,
+    rtol=5e-2,
+    max_rel_l2=0.05,
+    min_cos=0.997,
+    min_matched_ratio=0.95,
+)
+
+DIRECT_ENGINE_ANCHOR_BOUNDS_REGISTRY: dict[str, DirectEngineAnchorBounds] = {
+    b.profile_id: b
+    for b in (
+        ENGINE_ANCHOR_EXACT_FP32,
+        ENGINE_ANCHOR_STANDARD_FP16,
+        ENGINE_ANCHOR_STANDARD_BF16,
+        ENGINE_ANCHOR_QUANT_8BIT_FP8,
+        ENGINE_ANCHOR_QUANT_6BIT,
+        ENGINE_ANCHOR_QUANT_4BIT_WEIGHT_ONLY,
+        ENGINE_ANCHOR_QUANT_4BIT_NVFP4,
+        ENGINE_ANCHOR_QUANT_4BIT_MXFP4,
+    )
+}
+
 
 TIER_EXACT_FP32 = QuantPrecisionTier(
     tier_id="exact_fp32",
@@ -1468,18 +1588,63 @@ def require_dtype_profile(raw_dtype: Any) -> DtypeProfile:
     return prof
 
 
-def get_quant_format_spec(raw_format: Any) -> QuantFormatSpec | None:
+def _unswizzled_base_scale_layout(spec: QuantFormatSpec | None) -> ScaleLayoutKind:
+    if spec is None:
+        return "group_1d"
+    base = QUANT_FORMAT_REGISTRY.get(spec.name)
+    return base.scale_layout if base is not None else "group_1d"
+
+
+def _apply_scale_layout_override(
+    spec: QuantFormatSpec,
+    scale_layout: ScaleLayoutKind | str | None,
+) -> QuantFormatSpec:
+    if scale_layout is None:
+        return spec
+    norm = str(scale_layout).strip().lower()
+    if norm == "row_major":
+        norm = _unswizzled_base_scale_layout(spec)
+    if norm not in ALLOWED_SCALE_LAYOUTS:
+        raise ValueError(f"UNKNOWN_SCALE_LAYOUT: unsupported scale_layout {scale_layout!r}")
+    if norm == "nvfp4_swizzled_128x4" and not spec.name.startswith("nvfp4"):
+        raise ValueError(
+            f"INCOMPATIBLE_SCALE_LAYOUT: scale_layout='nvfp4_swizzled_128x4' "
+            f"is incompatible with quant_format={spec.name!r}"
+        )
+    if norm == spec.scale_layout:
+        return spec
+    return replace(spec, scale_layout=norm)  # type: ignore[arg-type]
+
+
+def get_quant_format_spec(
+    raw_format: Any,
+    *,
+    scale_layout: ScaleLayoutKind | str | None = None,
+) -> QuantFormatSpec | None:
     """Look up a declarative ``QuantFormatSpec`` by canonical name or alias."""
     if raw_format is None:
         return None
     text = str(raw_format).strip().lower()
-    canon = _QUANT_FORMAT_ALIAS_MAP.get(text, text)
-    return QUANT_FORMAT_REGISTRY.get(canon)
+    inferred_layout: ScaleLayoutKind | None = None
+    if text in _SWIZZLED_QUANT_FORMAT_ALIASES:
+        base_name, inferred_layout = _SWIZZLED_QUANT_FORMAT_ALIASES[text]
+        spec = QUANT_FORMAT_REGISTRY.get(base_name)
+    else:
+        canon = _QUANT_FORMAT_ALIAS_MAP.get(text, text)
+        spec = QUANT_FORMAT_REGISTRY.get(canon)
+    if spec is None:
+        return None
+    eff_layout = scale_layout if scale_layout is not None else inferred_layout
+    return _apply_scale_layout_override(spec, eff_layout)
 
 
-def require_quant_format_spec(raw_format: Any) -> QuantFormatSpec:
+def require_quant_format_spec(
+    raw_format: Any,
+    *,
+    scale_layout: ScaleLayoutKind | str | None = None,
+) -> QuantFormatSpec:
     """Return ``QuantFormatSpec`` for ``raw_format`` or raise ``ValueError``."""
-    spec = get_quant_format_spec(raw_format)
+    spec = get_quant_format_spec(raw_format, scale_layout=scale_layout)
     if spec is None:
         raise ValueError(f"UNKNOWN_QUANT_FORMAT: unsupported quant_format {raw_format!r}")
     return spec
@@ -1729,6 +1894,39 @@ def decode_e8m0_byte(u8: int) -> float:
     return math.ldexp(1.0, b - 127)
 
 
+def encode_e8m0_scale(
+    amax: float,
+    *,
+    max_representable: float = 6.0,
+    rounding: Literal["ceil", "rne"] = "ceil",
+) -> int:
+    """Encode a block ``amax`` into an OCP MX E8M0 byte using ``ceil`` or ``rne`` exponent rounding."""
+    if rounding not in ("ceil", "rne"):
+        raise ValueError(f"E8M0_INVALID_ROUNDING: expected 'ceil' or 'rne', got {rounding!r}")
+    val = float(amax)
+    denom = float(max_representable)
+    if not math.isfinite(denom) or denom <= 0.0:
+        raise ValueError(
+            f"E8M0_INVALID_MAX_REPRESENTABLE: expected finite positive max_representable, "
+            f"got {max_representable!r}"
+        )
+    if math.isnan(val) or math.isinf(val):
+        return 0xFF
+    if val <= 0.0:
+        return 0x00
+    ratio = val / denom
+    if ratio <= math.ldexp(1.0, -127):
+        return 0x00
+    log2_ratio = math.log2(ratio)
+    exp = math.ceil(log2_ratio) if rounding == "ceil" else round(log2_ratio)
+    biased = exp + 127
+    if biased < 0:
+        return 0x00
+    if biased > 254:
+        return 254
+    return int(biased)
+
+
 def _field_get(obj: Any, *keys: str, default: Any = None) -> Any:
     for k in keys:
         if isinstance(obj, Mapping) and k in obj and obj[k] is not None:
@@ -1913,6 +2111,13 @@ def resolve_tensor_role_and_quant_spec(
         else:
             roles[name] = "state"
 
+    if qspec is not None and qspec.name.startswith("nvfp4"):
+        for item in effective_specs:
+            raw_sl = _field_get(item, "scaleLayout", "scale_layout")
+            if isinstance(raw_sl, str) and raw_sl.strip().lower() == "nvfp4_swizzled_128x4":
+                qspec = _apply_scale_layout_override(qspec, "nvfp4_swizzled_128x4")
+                break
+
     return roles, qspec
 
 
@@ -1969,6 +2174,7 @@ def resolve_precision_tier(
     if not relevant_dts:
         relevant_dts = [canonical_dtype_name(dt) for dt in input_dtypes if dt]
 
+    has_scale_role = any(r in ("scale", "global_scale") for r in roles.values())
     has_mid_low = False
     has_8bit_quant = False
     has_half = False
@@ -1978,7 +2184,9 @@ def resolve_precision_tier(
             continue
         if prof.name in ("float6_e3m2fn", "float6_e2m3fn", "float8_e5m2", "float8_e5m2fnuz"):
             has_mid_low = True
-        elif (prof.is_floating and prof.bit_width == 8 and prof.is_signed) or prof.name == "int8":
+        elif (prof.is_floating and prof.bit_width == 8 and prof.is_signed) or (
+            prof.name == "int8" and has_scale_role
+        ):
             has_8bit_quant = True
         elif prof.name in ("float16", "bfloat16"):
             has_half = True
@@ -2021,15 +2229,860 @@ def compute_dual_reference_bounds(
     return stat_margin, out_ulp_floor, max_cand_rel_l2, min_cand_cosine
 
 
+def _resolve_input_list_scale_layout(
+    spec_list: Sequence[Any],
+    qspec: QuantFormatSpec | None,
+) -> ScaleLayoutKind | None:
+    saw_row_major = False
+    for item in spec_list:
+        raw_sl = _field_get(item, "scaleLayout", "scale_layout")
+        if isinstance(raw_sl, str):
+            sl_norm = raw_sl.strip().lower()
+            if sl_norm == "nvfp4_swizzled_128x4":
+                return "nvfp4_swizzled_128x4"
+            if sl_norm == "row_major":
+                saw_row_major = True
+    if saw_row_major:
+        return _unswizzled_base_scale_layout(qspec)
+    return None
+
+
+def _validate_resolved_scale_layout(
+    layout: ScaleLayoutKind,
+    qspec: QuantFormatSpec | None,
+) -> ScaleLayoutKind:
+    if (
+        layout == "nvfp4_swizzled_128x4"
+        and qspec is not None
+        and not qspec.name.startswith("nvfp4")
+    ):
+        raise ValueError(
+            f"INCOMPATIBLE_SCALE_LAYOUT: scale_layout='nvfp4_swizzled_128x4' "
+            f"is incompatible with quant_format={qspec.name!r}"
+        )
+    return layout
+
+
+def resolve_scale_layout(
+    *,
+    quant_format: str | QuantFormatSpec | None = None,
+    scale_layout: ScaleLayoutKind | str | None = None,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Mapping[str, Any] | Any | None = None,
+    inputs: Sequence[Mapping[str, Any] | Any] = (),
+) -> ScaleLayoutKind:
+    """Resolve the canonical ``ScaleLayoutKind`` across explicit overrides and contract metadata."""
+    qspec = (
+        quant_format
+        if isinstance(quant_format, QuantFormatSpec)
+        else get_quant_format_spec(quant_format)
+    )
+    if qspec is None and (capture_unit is not None or launch_table is not None or inputs):
+        _, qspec = resolve_tensor_role_and_quant_spec(
+            inputs, capture_unit=capture_unit, launch_table=launch_table
+        )
+    if scale_layout is not None:
+        norm = str(scale_layout).strip().lower()
+        if norm == "row_major":
+            return _unswizzled_base_scale_layout(qspec)
+        if norm in ALLOWED_SCALE_LAYOUTS:
+            return _validate_resolved_scale_layout(norm, qspec)  # type: ignore[arg-type]
+        raise ValueError(f"UNKNOWN_SCALE_LAYOUT: unsupported scale_layout {scale_layout!r}")
+
+    for container in (launch_table, capture_unit):
+        if container is None:
+            continue
+        abi = _field_get(container, "abiBinding", "abi_binding")
+        spec_list = (
+            _field_get(abi, "inputs") if abi is not None else _field_get(container, "inputs")
+        )
+        if isinstance(spec_list, Sequence) and not isinstance(spec_list, (str, bytes)):
+            found = _resolve_input_list_scale_layout(spec_list, qspec)
+            if found is not None:
+                return _validate_resolved_scale_layout(found, qspec)
+        raw_top = _field_get(container, "scaleLayout", "scale_layout")
+        if isinstance(raw_top, str):
+            sl_top = raw_top.strip().lower()
+            if sl_top == "row_major":
+                return _unswizzled_base_scale_layout(qspec)
+            if sl_top in ALLOWED_SCALE_LAYOUTS:
+                return _validate_resolved_scale_layout(sl_top, qspec)  # type: ignore[arg-type]
+
+    found_inputs = _resolve_input_list_scale_layout(inputs, qspec)
+    if found_inputs is not None:
+        return _validate_resolved_scale_layout(found_inputs, qspec)
+
+    if qspec is not None:
+        return qspec.scale_layout
+    return "none"
+
+
+def _bounds_from_quant_format(spec: QuantFormatSpec) -> DirectEngineAnchorBounds:
+    if spec.name == "nvfp4_w4a4":
+        return ENGINE_ANCHOR_QUANT_4BIT_NVFP4
+    if spec.name == "mxfp4_w4a4":
+        return ENGINE_ANCHOR_QUANT_4BIT_MXFP4
+    if spec.bit_width == 4 and not spec.dynamic_activation_quant:
+        return ENGINE_ANCHOR_QUANT_4BIT_WEIGHT_ONLY
+    if spec.bit_width == 8:
+        return ENGINE_ANCHOR_QUANT_8BIT_FP8
+    if spec.name == "unquantized_fp16":
+        return ENGINE_ANCHOR_STANDARD_FP16
+    if spec.name == "unquantized_bf16":
+        return ENGINE_ANCHOR_STANDARD_BF16
+    return ENGINE_ANCHOR_EXACT_FP32
+
+
+def _bounds_from_dtype_profile(prof: DtypeProfile) -> DirectEngineAnchorBounds:
+    if prof.name == "float4_e2m1fn_x2":
+        return ENGINE_ANCHOR_QUANT_4BIT_NVFP4
+    if prof.bit_width == 6 and prof.is_floating:
+        return ENGINE_ANCHOR_QUANT_6BIT
+    if (prof.is_floating and prof.bit_width == 8) or prof.name == "int8":
+        return ENGINE_ANCHOR_QUANT_8BIT_FP8
+    if prof.name == "float16":
+        return ENGINE_ANCHOR_STANDARD_FP16
+    if prof.name == "bfloat16":
+        return ENGINE_ANCHOR_STANDARD_BF16
+    return ENGINE_ANCHOR_EXACT_FP32
+
+
+def _bounds_from_precision_tier(
+    tier: QuantPrecisionTier,
+    *,
+    dtype_hint: str = "",
+    input_dtypes: Sequence[str] = (),
+) -> DirectEngineAnchorBounds:
+    tid = tier.tier_id
+    if tid == "quant_4bit_nvfp4":
+        return ENGINE_ANCHOR_QUANT_4BIT_NVFP4
+    if tid == "quant_4bit_mxfp4":
+        return ENGINE_ANCHOR_QUANT_4BIT_MXFP4
+    if tid == "quant_4bit_weight_only":
+        return ENGINE_ANCHOR_QUANT_4BIT_WEIGHT_ONLY
+    if tid in ("quant_8bit", "quant_8bit_output"):
+        return ENGINE_ANCHOR_QUANT_8BIT_FP8
+    if tid == "quant_mid_low_bit":
+        if is_fp8_family_dtype(dtype_hint) or any(is_fp8_family_dtype(dt) for dt in input_dtypes):
+            return ENGINE_ANCHOR_QUANT_8BIT_FP8
+        return ENGINE_ANCHOR_QUANT_6BIT
+    if tid == "standard_half":
+        if dtype_hint == "float16":
+            return ENGINE_ANCHOR_STANDARD_FP16
+        return ENGINE_ANCHOR_STANDARD_BF16
+    return ENGINE_ANCHOR_EXACT_FP32
+
+
+def _extract_contract_dtypes(
+    *,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Mapping[str, Any] | Any | None = None,
+    inputs: Sequence[Mapping[str, Any] | Any] = (),
+    roles: Mapping[str, TensorRole] = (),
+) -> tuple[list[str], str]:
+    in_dts: list[str] = []
+    out_dt = ""
+    spec_in: Sequence[Any] = ()
+    spec_out: Sequence[Any] = ()
+    if capture_unit is not None:
+        raw_in = _field_get(capture_unit, "inputs")
+        if isinstance(raw_in, Sequence) and not isinstance(raw_in, (str, bytes)):
+            spec_in = raw_in
+        raw_out = _field_get(capture_unit, "outputs")
+        if isinstance(raw_out, Sequence) and not isinstance(raw_out, (str, bytes)):
+            spec_out = raw_out
+    if not spec_in and launch_table is not None:
+        abi = _field_get(launch_table, "abiBinding", "abi_binding")
+        raw_lt_in = _field_get(abi, "inputs") if abi is not None else None
+        if isinstance(raw_lt_in, Sequence) and not isinstance(raw_lt_in, (str, bytes)):
+            spec_in = raw_lt_in
+        raw_lt_out = _field_get(abi, "outputs") if abi is not None else None
+        if isinstance(raw_lt_out, Sequence) and not isinstance(raw_lt_out, (str, bytes)):
+            spec_out = raw_lt_out
+    if not spec_in:
+        spec_in = inputs
+
+    for idx, item in enumerate(spec_in):
+        nm = str(_field_get(item, "name") or f"input:{idx}").strip()
+        if roles.get(nm) in ("routing_index", "mask", "scale", "global_scale", "zero_point"):
+            continue
+        dt = canonical_dtype_name(_field_get(item, "dtype"))
+        if dt:
+            in_dts.append(dt)
+    for item in spec_out:
+        dt = canonical_dtype_name(_field_get(item, "dtype"))
+        if dt:
+            out_dt = dt
+            break
+    return in_dts, out_dt
+
+
+def resolve_engine_anchor_tolerances(
+    *,
+    quant_format: str | QuantFormatSpec | None = None,
+    dtype: str | DtypeProfile | None = None,
+    precision_tier: str | QuantPrecisionTier | None = None,
+    input_dtypes: Sequence[str] = (),
+    output_dtype: str | None = None,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Mapping[str, Any] | Any | None = None,
+    inputs: Sequence[Mapping[str, Any] | Any] = (),
+) -> DirectEngineAnchorBounds:
+    """Resolve direct pairwise ``Y_cand`` vs ``Y_engine_native`` tolerance bounds."""
+    if quant_format is not None:
+        qspec = (
+            quant_format
+            if isinstance(quant_format, QuantFormatSpec)
+            else require_quant_format_spec(quant_format)
+        )
+        return _bounds_from_quant_format(qspec)
+
+    inferred_in_dts: list[str] = []
+    inferred_out_dt = ""
+    if capture_unit is not None or launch_table is not None or inputs:
+        roles_inferred, qspec_inferred = resolve_tensor_role_and_quant_spec(
+            inputs, capture_unit=capture_unit, launch_table=launch_table
+        )
+        if qspec_inferred is not None:
+            return _bounds_from_quant_format(qspec_inferred)
+        inferred_in_dts, inferred_out_dt = _extract_contract_dtypes(
+            capture_unit=capture_unit,
+            launch_table=launch_table,
+            inputs=inputs,
+            roles=roles_inferred,
+        )
+
+    eff_input_dtypes = [canonical_dtype_name(dt) for dt in input_dtypes if dt] + inferred_in_dts
+    eff_output_dtype = canonical_dtype_name(output_dtype) or inferred_out_dt
+    dtype_hint = (
+        dtype.name
+        if isinstance(dtype, DtypeProfile)
+        else (canonical_dtype_name(dtype) if dtype is not None else eff_output_dtype)
+    )
+
+    if precision_tier is not None:
+        tier = (
+            precision_tier
+            if isinstance(precision_tier, QuantPrecisionTier)
+            else get_precision_tier(precision_tier)
+        )
+        return _bounds_from_precision_tier(
+            tier, dtype_hint=dtype_hint, input_dtypes=eff_input_dtypes
+        )
+
+    if dtype is not None:
+        prof = dtype if isinstance(dtype, DtypeProfile) else require_dtype_profile(dtype)
+        return _bounds_from_dtype_profile(prof)
+
+    resolved_tier = resolve_precision_tier(
+        input_dtypes=eff_input_dtypes,
+        output_dtype=eff_output_dtype or None,
+        capture_unit=capture_unit,
+        launch_table=launch_table,
+        inputs=inputs,
+    )
+    return _bounds_from_precision_tier(
+        resolved_tier, dtype_hint=dtype_hint, input_dtypes=eff_input_dtypes
+    )
+
+
+def _is_tensor_like_value(obj: Any) -> bool:
+    return hasattr(obj, "shape") and hasattr(obj, "tolist") and callable(obj.tolist)
+
+
+def _is_pytree_list(obj: Any) -> bool:
+    return isinstance(obj, list) and any(
+        isinstance(item, tuple)
+        or item is None
+        or _is_tensor_like_value(item)
+        or _is_pytree_list(item)
+        for item in obj
+    )
+
+
+def _extract_array_shape(val: Any) -> tuple[int, ...]:
+    if _is_tensor_like_value(val):
+        return tuple(int(d) for d in val.shape)
+    shape, _ = _infer_nested_list_shape_and_flat(val)
+    return shape
+
+
+def _validate_parity_structure(cand: Any, eng: Any, path: str = "root") -> list[str]:
+    if cand is None and eng is None:
+        return []
+    if cand is None or eng is None:
+        return [
+            f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: path={path} "
+            f"cand={type(cand).__name__} vs engine_native={type(eng).__name__}"
+        ]
+    if isinstance(cand, tuple) or isinstance(eng, tuple):
+        if not (isinstance(cand, tuple) and isinstance(eng, tuple)):
+            return [
+                f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: path={path} container kind mismatch "
+                f"({type(cand).__name__} vs {type(eng).__name__})"
+            ]
+        if len(cand) != len(eng):
+            return [
+                f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: path={path} tuple arity "
+                f"cand={len(cand)} vs engine_native={len(eng)}"
+            ]
+        for idx, (c_item, e_item) in enumerate(zip(cand, eng, strict=True)):
+            sub_errs = _validate_parity_structure(c_item, e_item, f"{path}[{idx}]")
+            if sub_errs:
+                return sub_errs
+        return []
+    if _is_pytree_list(cand) or _is_pytree_list(eng):
+        if not (isinstance(cand, list) and isinstance(eng, list)):
+            return [
+                f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: path={path} container kind mismatch "
+                f"({type(cand).__name__} vs {type(eng).__name__})"
+            ]
+        if len(cand) != len(eng):
+            return [
+                f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: path={path} list arity "
+                f"cand={len(cand)} vs engine_native={len(eng)}"
+            ]
+        for idx, (c_item, e_item) in enumerate(zip(cand, eng, strict=True)):
+            sub_errs = _validate_parity_structure(c_item, e_item, f"{path}[{idx}]")
+            if sub_errs:
+                return sub_errs
+        return []
+    c_is_scalar = isinstance(cand, (int, float))
+    e_is_scalar = isinstance(eng, (int, float))
+    if c_is_scalar and e_is_scalar:
+        return []
+    if c_is_scalar or e_is_scalar:
+        return [
+            f"EVAL_ENGINE_ANCHOR_STRUCTURE_MISMATCH: path={path} scalar vs non-scalar "
+            f"({type(cand).__name__} vs {type(eng).__name__})"
+        ]
+    try:
+        c_shape = _extract_array_shape(cand)
+        e_shape = _extract_array_shape(eng)
+    except ValueError as exc:
+        return [f"EVAL_ENGINE_ANCHOR_SHAPE_MISMATCH: path={path} {exc}"]
+    if c_shape != e_shape:
+        if len(c_shape) == 1 and len(e_shape) == 1:
+            return [
+                f"EVAL_ENGINE_ANCHOR_LENGTH_MISMATCH: path={path} cand={c_shape[0]} "
+                f"vs engine_native={e_shape[0]}"
+            ]
+        return [
+            f"EVAL_ENGINE_ANCHOR_SHAPE_MISMATCH: path={path} cand_shape={c_shape} "
+            f"vs engine_native_shape={e_shape}"
+        ]
+    return []
+
+
+def _flatten_numeric_floats(values: Any) -> list[float]:
+    if values is None:
+        return []
+    if (
+        hasattr(values, "detach")
+        and hasattr(values, "cpu")
+        and hasattr(values, "float")
+        and hasattr(values, "reshape")
+        and hasattr(values, "tolist")
+    ):
+        raw = values.detach().cpu().float().reshape(-1).tolist()
+        return [float(v) for v in raw]
+    if hasattr(values, "tolist") and callable(values.tolist):
+        raw = values.tolist()
+        return _flatten_numeric_floats(raw)
+    if isinstance(values, (list, tuple)):
+        out: list[float] = []
+        for item in values:
+            if isinstance(item, (int, float)):
+                out.append(float(item))
+            else:
+                out.extend(_flatten_numeric_floats(item))
+        return out
+    return [float(values)]
+
+
+def verify_direct_engine_anchor_parity(
+    cand_values: Any,
+    engine_native_values: Any,
+    *,
+    bounds: DirectEngineAnchorBounds | None = None,
+    quant_format: str | QuantFormatSpec | None = None,
+    dtype: str | DtypeProfile | None = None,
+    precision_tier: str | QuantPrecisionTier | None = None,
+    input_dtypes: Sequence[str] = (),
+    output_dtype: str | None = None,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Mapping[str, Any] | Any | None = None,
+    inputs: Sequence[Mapping[str, Any] | Any] = (),
+    min_abs_floor: float = 1e-6,
+) -> tuple[bool, dict[str, Any], list[str]]:
+    """Verify direct pairwise ``Y_cand`` vs ``Y_engine_native`` parity.
+
+    Closes the triangle-inequality loophole of FP64 error-radius ratio checks by
+    bounding direct pairwise ``rel_l2``, cosine similarity, and RMS-scaled elementwise
+    agreement against calibrated ``DirectEngineAnchorBounds``.
+    """
+    eff_bounds = (
+        bounds
+        if bounds is not None
+        else resolve_engine_anchor_tolerances(
+            quant_format=quant_format,
+            dtype=dtype,
+            precision_tier=precision_tier,
+            input_dtypes=input_dtypes,
+            output_dtype=output_dtype,
+            capture_unit=capture_unit,
+            launch_table=launch_table,
+            inputs=inputs,
+        )
+    )
+    struct_errors = _validate_parity_structure(cand_values, engine_native_values)
+    if struct_errors:
+        return (
+            False,
+            {
+                "profile_id": eff_bounds.profile_id,
+                "rel_l2": float("inf"),
+                "cos": 0.0,
+                "matched_ratio": 0.0,
+            },
+            struct_errors,
+        )
+    c_vals = _flatten_numeric_floats(cand_values)
+    e_vals = _flatten_numeric_floats(engine_native_values)
+    if not e_vals:
+        return (
+            True,
+            {
+                "profile_id": eff_bounds.profile_id,
+                "rms_engine": 0.0,
+                "eff_atol": 0.0,
+                "max_abs_diff": 0.0,
+                "rel_l2": 0.0,
+                "cos": 1.0,
+                "matched_ratio": 1.0,
+            },
+            [],
+        )
+
+    for label, vals in (("engine_native", e_vals), ("candidate", c_vals)):
+        if any(math.isnan(v) or math.isinf(v) for v in vals):
+            return (
+                False,
+                {
+                    "profile_id": eff_bounds.profile_id,
+                    "rel_l2": float("inf"),
+                    "cos": 0.0,
+                    "matched_ratio": 0.0,
+                },
+                [
+                    f"EVAL_ENGINE_ANCHOR_NONFINITE_MISMATCH: {label} emitted NaN/Inf "
+                    f"in direct engine-anchor check"
+                ],
+            )
+
+    n = len(e_vals)
+    sum_c2 = 0.0
+    sum_e2 = 0.0
+    sum_diff2 = 0.0
+    dot = 0.0
+    max_abs = 0.0
+    for cv, ev in zip(c_vals, e_vals, strict=True):
+        diff = abs(cv - ev)
+        if diff > max_abs:
+            max_abs = diff
+        sum_c2 += cv * cv
+        sum_e2 += ev * ev
+        sum_diff2 += diff * diff
+        dot += cv * ev
+
+    rms_eng = math.sqrt(sum_e2 / float(n))
+    eff_atol = 0.0 if rms_eng == 0.0 else max(float(min_abs_floor), eff_bounds.atol_rms * rms_eng)
+    if sum_e2 == 0.0 and sum_diff2 == 0.0:
+        rel_l2 = 0.0
+    elif sum_e2 == 0.0:
+        rel_l2 = float("inf")
+    else:
+        rel_l2 = math.sqrt(sum_diff2) / math.sqrt(sum_e2)
+
+    if sum_c2 == 0.0 and sum_e2 == 0.0:
+        cos = 1.0
+    elif sum_c2 == 0.0 or sum_e2 == 0.0:
+        cos = 0.0
+    else:
+        cos = max(-1.0, min(1.0, dot / (math.sqrt(sum_c2) * math.sqrt(sum_e2))))
+
+    matched = 0
+    for cv, ev in zip(c_vals, e_vals, strict=True):
+        if abs(cv - ev) <= eff_atol + eff_bounds.rtol * abs(ev):
+            matched += 1
+    matched_ratio = float(matched) / float(n)
+
+    errors: list[str] = []
+    if rel_l2 > eff_bounds.max_rel_l2:
+        errors.append(
+            f"EVAL_ENGINE_ANCHOR_REL_L2_EXCEEDED: rel_l2={rel_l2:.6g} > "
+            f"max_rel_l2={eff_bounds.max_rel_l2:.6g} (profile={eff_bounds.profile_id})"
+        )
+    if cos < eff_bounds.min_cos:
+        errors.append(
+            f"EVAL_ENGINE_ANCHOR_COSINE_EXCEEDED: cos={cos:.6f} < "
+            f"min_cos={eff_bounds.min_cos:.6f} (profile={eff_bounds.profile_id})"
+        )
+    if matched_ratio < eff_bounds.min_matched_ratio:
+        errors.append(
+            f"EVAL_ENGINE_ANCHOR_PARITY_FAILED: matched_ratio={matched_ratio:.6f} < "
+            f"min_matched_ratio={eff_bounds.min_matched_ratio:.6f} "
+            f"(max_abs={max_abs:.6g}, eff_atol={eff_atol:.6g}, rtol={eff_bounds.rtol:.6g}, "
+            f"profile={eff_bounds.profile_id})"
+        )
+
+    metrics = {
+        "profile_id": eff_bounds.profile_id,
+        "rms_engine": round(rms_eng, 8),
+        "eff_atol": round(eff_atol, 8),
+        "max_abs_diff": round(max_abs, 8),
+        "rel_l2": round(rel_l2, 8) if math.isfinite(rel_l2) else float("inf"),
+        "cos": round(cos, 8),
+        "matched_ratio": round(matched_ratio, 8),
+        "bound_max_rel_l2": eff_bounds.max_rel_l2,
+        "bound_min_cos": eff_bounds.min_cos,
+        "bound_min_matched_ratio": eff_bounds.min_matched_ratio,
+    }
+    return len(errors) == 0, metrics, errors
+
+
+# ---------------------------------------------------------------------------
+# CUTLASS Sm100 SfAtom 32x4x4 (128x4-padded) NVFP4 Scale Swizzle / Unswizzle
+# ---------------------------------------------------------------------------
+
+
+def _is_vectorized_tensor(obj: Any) -> bool:
+    return (
+        hasattr(obj, "shape")
+        and hasattr(obj, "reshape")
+        and hasattr(obj, "permute")
+        and hasattr(obj, "new_zeros")
+        and hasattr(obj, "contiguous")
+    )
+
+
+def _is_flat_tensor_container(obj: Any) -> bool:
+    return (
+        hasattr(obj, "shape")
+        and hasattr(obj, "dtype")
+        and hasattr(obj, "tolist")
+        and callable(obj.tolist)
+        and not _is_vectorized_tensor(obj)
+    )
+
+
+def _infer_nested_list_shape_and_flat(obj: Any) -> tuple[tuple[int, ...], list[Any]]:
+    if not isinstance(obj, (list, tuple)):
+        return (), [obj]
+    if len(obj) == 0:
+        return (0,), []
+    first_shape, _ = _infer_nested_list_shape_and_flat(obj[0])
+    flat: list[Any] = []
+    for item in obj:
+        sub_shape, sub_flat = _infer_nested_list_shape_and_flat(item)
+        if sub_shape != first_shape:
+            raise ValueError(
+                f"NVFP4_SWIZZLE_SHAPE_MISMATCH: ragged nested sequence {sub_shape} != {first_shape}"
+            )
+        flat.extend(sub_flat)
+    return (len(obj), *first_shape), flat
+
+
+def _unflatten_nested_list(flat: Sequence[Any], shape: tuple[int, ...]) -> list[Any]:
+    if len(shape) == 1:
+        return list(flat)
+    dim0 = shape[0]
+    rest = shape[1:]
+    stride = 1
+    for d in rest:
+        stride *= d
+    if stride == 0:
+        return [_unflatten_nested_list([], rest) for _ in range(dim0)]
+    return [_unflatten_nested_list(flat[i * stride : (i + 1) * stride], rest) for i in range(dim0)]
+
+
+def _nvfp4_sf_atom_flat_index(row: int, k_group: int, k_tiles: int) -> int:
+    m_tile = row // 128
+    row_in_128 = row % 128
+    outer_m_4 = row_in_128 // 32
+    inner_m_32 = row_in_128 % 32
+    k_tile = k_group // 4
+    inner_k_4 = k_group % 4
+    return ((((m_tile * k_tiles + k_tile) * 32 + inner_m_32) * 4 + outer_m_4) * 4) + inner_k_4
+
+
+def nvfp4_swizzled_128x4_shape(
+    rows: int,
+    k_groups: int,
+    *,
+    batch_dims: tuple[int, ...] = (),
+    as_5d: bool = False,
+) -> tuple[int, ...]:
+    """Return the CUTLASS ``Sm100`` ``SfAtom`` padded scale shape for ``(rows, k_groups)``."""
+    r = int(rows)
+    k = int(k_groups)
+    if r < 0 or k < 0 or any(int(b) < 0 for b in batch_dims):
+        raise ValueError(
+            f"NVFP4_SWIZZLE_INVALID_DIMS: rows={r}, k_groups={k}, batch_dims={batch_dims}"
+        )
+    m_tiles = (r + 127) // 128 if r > 0 else 0
+    k_tiles = (k + 3) // 4 if k > 0 else 0
+    b_tuple = tuple(int(b) for b in batch_dims)
+    if as_5d:
+        return (*b_tuple, m_tiles, k_tiles, 32, 4, 4)
+    return (*b_tuple, m_tiles * 128, k_tiles * 4)
+
+
+def swizzle_nvfp4_scales_128x4(
+    linear_scales: Any,
+    *,
+    as_5d: bool = False,
+) -> Any:
+    """Pack linear NVFP4 scales ``[M, K_groups]`` or ``[E, M, K_groups]`` into CUTLASS ``32x4x4`` ``SfAtom`` order.
+
+    Vectorized on PyTorch tensors (CPU or CUDA, zero third-party imports)
+    and pure-Python for ``EvalTensor``, ``_PluginTensor``, and nested Python lists.
+    """
+    if _is_vectorized_tensor(linear_scales):
+        shape = tuple(int(d) for d in linear_scales.shape)
+        if len(shape) not in (2, 3):
+            raise ValueError(
+                f"NVFP4_SWIZZLE_SHAPE_MISMATCH: expected 2D [M, K_groups] or 3D [E, M, K_groups], "
+                f"got shape {shape}"
+            )
+        batch = shape[:-2]
+        rows, k_groups = shape[-2], shape[-1]
+        m_tiles = (rows + 127) // 128 if rows > 0 else 0
+        k_tiles = (k_groups + 3) // 4 if k_groups > 0 else 0
+        padded_m = m_tiles * 128
+        padded_k = k_tiles * 4
+        out_shape = (*batch, m_tiles, k_tiles, 32, 4, 4) if as_5d else (*batch, padded_m, padded_k)
+        if rows == 0 or k_groups == 0:
+            return linear_scales.new_zeros(out_shape)
+        if padded_m != rows or padded_k != k_groups:
+            padded = linear_scales.new_zeros((*batch, padded_m, padded_k))
+            padded[..., :rows, :k_groups] = linear_scales
+        else:
+            padded = linear_scales.contiguous()
+        b_ndim = len(batch)
+        view_5d = padded.reshape((*batch, m_tiles, 4, 32, k_tiles, 4))
+        perm = (*range(b_ndim), b_ndim + 0, b_ndim + 3, b_ndim + 2, b_ndim + 1, b_ndim + 4)
+        swiz = view_5d.permute(perm).contiguous()
+        return swiz if as_5d else swiz.reshape((*batch, padded_m, padded_k))
+
+    is_flat_container = _is_flat_tensor_container(linear_scales)
+    if is_flat_container:
+        shape = tuple(int(d) for d in linear_scales.shape)
+        flat_in = list(linear_scales.tolist())
+    else:
+        if isinstance(linear_scales, (list, tuple)) and len(linear_scales) == 0:
+            return []
+        shape, flat_in = _infer_nested_list_shape_and_flat(linear_scales)
+
+    if len(shape) not in (2, 3):
+        raise ValueError(
+            f"NVFP4_SWIZZLE_SHAPE_MISMATCH: expected 2D [M, K_groups] or 3D [E, M, K_groups], "
+            f"got shape {shape}"
+        )
+    batch = shape[:-2]
+    rows, k_groups = shape[-2], shape[-1]
+    batch_size = batch[0] if batch else 1
+    m_tiles = (rows + 127) // 128 if rows > 0 else 0
+    k_tiles = (k_groups + 3) // 4 if k_groups > 0 else 0
+    padded_m = m_tiles * 128
+    padded_k = k_tiles * 4
+    out_shape = (*batch, m_tiles, k_tiles, 32, 4, 4) if as_5d else (*batch, padded_m, padded_k)
+
+    tile_elems = padded_m * padded_k
+    zero_val: Any = (
+        0 if (flat_in and isinstance(flat_in[0], int) and not isinstance(flat_in[0], bool)) else 0.0
+    )
+    out_flat = [zero_val] * (batch_size * tile_elems)
+    in_mat_elems = rows * k_groups
+    for b_idx in range(batch_size):
+        in_base = b_idx * in_mat_elems
+        out_base = b_idx * tile_elems
+        for r in range(rows):
+            r_base = in_base + r * k_groups
+            for k in range(k_groups):
+                dst_idx = out_base + _nvfp4_sf_atom_flat_index(r, k, k_tiles)
+                out_flat[dst_idx] = flat_in[r_base + k]
+
+    if is_flat_container:
+        return type(linear_scales)(
+            out_flat,
+            out_shape,
+            dtype=linear_scales.dtype,
+            device=getattr(linear_scales, "device", "cpu"),
+        )
+    return _unflatten_nested_list(out_flat, out_shape)
+
+
+def _validate_swizzled_128x4_shape(
+    shape: tuple[int, ...],
+    rows: int,
+    k_groups: int,
+    *,
+    batch_dims: tuple[int, ...] | None = None,
+) -> tuple[tuple[int, ...], int, int]:
+    m_tiles = (rows + 127) // 128 if rows > 0 else 0
+    k_tiles = (k_groups + 3) // 4 if k_groups > 0 else 0
+    padded_m = m_tiles * 128
+    padded_k = k_tiles * 4
+    tile_elems = padded_m * padded_k
+    exp_batch = tuple(int(b) for b in batch_dims) if batch_dims is not None else None
+
+    if len(shape) == 1:
+        if shape[0] != tile_elems or (exp_batch is not None and exp_batch != ()):
+            raise ValueError(
+                f"NVFP4_SWIZZLE_SHAPE_MISMATCH: 1D scales len={shape[0]} != expected {tile_elems} "
+                f"for rows={rows}, k_groups={k_groups}, batch_dims={exp_batch}"
+            )
+        return (), m_tiles, k_tiles
+    if len(shape) == 2:
+        if shape == (padded_m, padded_k) and exp_batch in (None, ()):
+            return (), m_tiles, k_tiles
+        # Batched flattened 2D (E, padded_m * padded_k): unambiguous for rows>0, k_groups>0
+        # because padded_m >= 128 implies tile_elems = padded_m * padded_k > padded_k.
+        if (tile_elems > 0 and shape[1] == tile_elems) or (
+            exp_batch is not None and len(exp_batch) == 1 and shape == (exp_batch[0], tile_elems)
+        ):
+            if exp_batch is not None and exp_batch != (shape[0],):
+                raise ValueError(
+                    f"NVFP4_SWIZZLE_SHAPE_MISMATCH: 2D batched scales shape={shape} "
+                    f"does not match batch_dims={exp_batch}"
+                )
+            return (shape[0],), m_tiles, k_tiles
+        raise ValueError(
+            f"NVFP4_SWIZZLE_SHAPE_MISMATCH: 2D scales shape={shape} != expected "
+            f"{(padded_m, padded_k)} for rows={rows}, k_groups={k_groups}"
+        )
+    if len(shape) == 3:
+        if shape[1:] != (padded_m, padded_k) or (
+            exp_batch is not None and exp_batch != (shape[0],)
+        ):
+            raise ValueError(
+                f"NVFP4_SWIZZLE_SHAPE_MISMATCH: 3D scales shape={shape} != expected "
+                f"({shape[0]}, {padded_m}, {padded_k}) for rows={rows}, k_groups={k_groups}"
+            )
+        return (shape[0],), m_tiles, k_tiles
+    if len(shape) == 5:
+        if shape != (m_tiles, k_tiles, 32, 4, 4) or (exp_batch is not None and exp_batch != ()):
+            raise ValueError(
+                f"NVFP4_SWIZZLE_SHAPE_MISMATCH: 5D scales shape={shape} != expected "
+                f"{(m_tiles, k_tiles, 32, 4, 4)} for rows={rows}, k_groups={k_groups}"
+            )
+        return (), m_tiles, k_tiles
+    if len(shape) == 6:
+        if shape[1:] != (m_tiles, k_tiles, 32, 4, 4) or (
+            exp_batch is not None and exp_batch != (shape[0],)
+        ):
+            raise ValueError(
+                f"NVFP4_SWIZZLE_SHAPE_MISMATCH: 6D scales shape={shape} != expected "
+                f"({shape[0]}, {m_tiles}, {k_tiles}, 32, 4, 4) for rows={rows}, k_groups={k_groups}"
+            )
+        return (shape[0],), m_tiles, k_tiles
+    raise ValueError(
+        f"NVFP4_SWIZZLE_SHAPE_MISMATCH: unsupported swizzled scales rank={len(shape)} shape={shape}"
+    )
+
+
+def unswizzle_nvfp4_scales_128x4(
+    scales: Any,
+    rows: int,
+    k_groups: int,
+    *,
+    batch_dims: tuple[int, ...] | None = None,
+) -> Any:
+    """Unpack CUTLASS ``Sm100`` ``32x4x4`` (``128x4``-padded) NVFP4 scales back to linear ``[M, K_groups]`` or ``[E, M, K_groups]``."""
+    r = int(rows)
+    k = int(k_groups)
+    if r < 0 or k < 0 or (batch_dims is not None and any(int(b) < 0 for b in batch_dims)):
+        raise ValueError(
+            f"NVFP4_SWIZZLE_INVALID_DIMS: rows={r}, k_groups={k}, batch_dims={batch_dims}"
+        )
+
+    if _is_vectorized_tensor(scales):
+        shape = tuple(int(d) for d in scales.shape)
+        batch, m_tiles, k_tiles = _validate_swizzled_128x4_shape(shape, r, k, batch_dims=batch_dims)
+        if r == 0 or k == 0:
+            return scales.new_zeros((*batch, r, k))
+        b_ndim = len(batch)
+        view_5d = scales.contiguous().reshape((*batch, m_tiles, k_tiles, 32, 4, 4))
+        perm = (*range(b_ndim), b_ndim + 0, b_ndim + 3, b_ndim + 2, b_ndim + 1, b_ndim + 4)
+        linear_padded = (
+            view_5d.permute(perm).contiguous().reshape((*batch, m_tiles * 128, k_tiles * 4))
+        )
+        return linear_padded[..., :r, :k].contiguous()
+
+    is_flat_container = _is_flat_tensor_container(scales)
+    if is_flat_container:
+        shape = tuple(int(d) for d in scales.shape)
+        flat_in = list(scales.tolist())
+    else:
+        if isinstance(scales, (list, tuple)) and len(scales) == 0 and (r == 0 or k == 0):
+            return []
+        shape, flat_in = _infer_nested_list_shape_and_flat(scales)
+
+    batch, m_tiles, k_tiles = _validate_swizzled_128x4_shape(shape, r, k, batch_dims=batch_dims)
+    batch_size = batch[0] if batch else 1
+    out_shape = (*batch, r, k)
+    tile_elems = (m_tiles * 128) * (k_tiles * 4)
+    out_flat: list[Any] = []
+    for b_idx in range(batch_size):
+        in_base = b_idx * tile_elems
+        for row in range(r):
+            for kg in range(k):
+                src_idx = in_base + _nvfp4_sf_atom_flat_index(row, kg, k_tiles)
+                out_flat.append(flat_in[src_idx])
+
+    if is_flat_container:
+        return type(scales)(
+            out_flat,
+            out_shape,
+            dtype=scales.dtype,
+            device=getattr(scales, "device", "cpu"),
+        )
+    return _unflatten_nested_list(out_flat, out_shape)
+
+
+def normalize_nvfp4_scales(
+    scales: Any,
+    rows: int,
+    k_groups: int,
+    *,
+    scale_layout: ScaleLayoutKind | str | None = None,
+) -> Any:
+    """Return linear ``[M, K_groups]`` / ``[E, M, K_groups]`` scales, unswizzling iff ``scale_layout == 'nvfp4_swizzled_128x4'``."""
+    if isinstance(scale_layout, str) and scale_layout.strip().lower() == "nvfp4_swizzled_128x4":
+        return unswizzle_nvfp4_scales_128x4(scales, rows, k_groups)
+    return scales
+
+
 __all__ = [
+    "ALLOWED_SCALE_LAYOUTS",
     "ALLOWED_TENSOR_ROLES",
     "ARCH_SUPPORT_PREDICATES",
     "CANONICAL_ROUTING_INDEX_NAMES",
+    "DIRECT_ENGINE_ANCHOR_BOUNDS_REGISTRY",
     "DTYPE_PROFILE_REGISTRY",
     "DUAL_REFERENCE_MAX_STAT_MARGIN",
     "DUAL_REFERENCE_MIN_STAT_MARGIN",
     "DUAL_REFERENCE_OUT_ULP_MULTIPLIER",
     "DUAL_REFERENCE_SIGMA_CONFIDENCE",
+    "ENGINE_ANCHOR_EXACT_FP32",
+    "ENGINE_ANCHOR_QUANT_4BIT_MXFP4",
+    "ENGINE_ANCHOR_QUANT_4BIT_NVFP4",
+    "ENGINE_ANCHOR_QUANT_4BIT_WEIGHT_ONLY",
+    "ENGINE_ANCHOR_QUANT_6BIT",
+    "ENGINE_ANCHOR_QUANT_8BIT_FP8",
+    "ENGINE_ANCHOR_STANDARD_BF16",
+    "ENGINE_ANCHOR_STANDARD_FP16",
     "PRECISION_TIER_REGISTRY",
     "QUANT_FORMAT_REGISTRY",
     "TENSOR_ROLE_ALIASES",
@@ -2043,6 +3096,7 @@ __all__ = [
     "TIER_STANDARD_HALF",
     "ArchSupportPredicate",
     "CaptureQuantMetadataDict",
+    "DirectEngineAnchorBounds",
     "DtypeProfile",
     "PackedAxisKind",
     "QuantFormatSpec",
@@ -2056,6 +3110,7 @@ __all__ = [
     "default_fp8_dtype_for_arch",
     "dtype_saturation_max",
     "dtype_storage_bytes",
+    "encode_e8m0_scale",
     "get_dtype_profile",
     "get_precision_tier",
     "get_quant_format_spec",
@@ -2067,7 +3122,9 @@ __all__ = [
     "legal_dtypes_for_arch",
     "normalize_gpu_arch",
     "normalize_gpu_manufacturer",
+    "normalize_nvfp4_scales",
     "normalize_tensor_role",
+    "nvfp4_swizzled_128x4_shape",
     "parse_nvidia_sm_num",
     "pred_all_gpu",
     "pred_cdna3_fnuz_arch",
@@ -2078,9 +3135,14 @@ __all__ = [
     "quantize_scalar_to_profile",
     "require_dtype_profile",
     "require_quant_format_spec",
+    "resolve_engine_anchor_tolerances",
     "resolve_precision_tier",
+    "resolve_scale_layout",
     "resolve_tensor_role_and_quant_spec",
     "roles_allowed_dtypes",
+    "swizzle_nvfp4_scales_128x4",
     "unpack_e2m1_byte",
+    "unswizzle_nvfp4_scales_128x4",
     "validate_dtype_arch_legality",
+    "verify_direct_engine_anchor_parity",
 ]
