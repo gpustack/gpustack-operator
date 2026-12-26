@@ -344,7 +344,7 @@ Execution waves (all parallel tasks own strictly disjoint paths):
       Acceptance: `pack/gpustack-operator/Dockerfile` builds the zero-dependency pure-Python `gpustack_model_transfer` wheel version-locked to `GPUSTACK_GIT_VERSION` and places it under `/etc/gpustack/lib/model-transfer`; `copy-dir.sh` prunes stale regular files under `<dst>/model-transfer` atomically under `flock` when `<src>/model-transfer` is present without touching `engine-sentinel` or vendor slicing libs; shell tests prove idempotency, stale-wheel pruning across version bumps, and sibling preservation.
       Verify: `bash pack/gpustack-operator/test-copy-dir.sh`
 
-- [ ] **T3 · Image-mode opt-in model-transfer, allocator opt-out flags, and ModelPrefetch message**
+- [x] **T3 · Image-mode opt-in model-transfer, allocator opt-out flags, and ModelPrefetch message**
       Blocked by: None
       Owns: `pkg/system/control.go`, `pkg/system/control_test.go`, `pkg/setting/{types,types_test,kuberes}.go`, `pkg/worker/settings/{kuberes,kuberes_test,value}.go`, `pkg/worker/option.go`, `pkg/worker/option_test.go`, `pkg/worker/kuberess/apps.go`, `pkg/worker/kuberess/apps_test.go`, `pkg/worker/kuberess/apps_gpustack_operator.go`, `pkg/worker/kuberess/apps_gpustack_operator_test.go`, `pkg/worker/controllers/worker/model_prefetch.go`, `pkg/worker/controllers/worker/model_prefetch_test.go`
       Gate: review

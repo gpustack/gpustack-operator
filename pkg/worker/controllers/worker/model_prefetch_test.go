@@ -923,3 +923,33 @@ func TestEnqueueForAcceleratorType(t *testing.T) {
 		}, got)
 	})
 }
+
+func TestModelPrefetchSourceWorkerImageMissingMessage(t *testing.T) {
+	r := &ModelPrefetchReconciler{Now: func() time.Time { return testNow }}
+	pf := testPrefetch("warm", func(pf *workercore.ModelPrefetch) {
+		pf.Spec.Source = &workercore.ModelPrefetchSource{}
+	})
+	r.writeStatus(
+		pf,
+		prefetchProgress{desired: 1, ready: []string{"node-1"}},
+		nil,
+		false,
+		&sourceObservation{imageMissing: true},
+		false,
+	)
+
+	progressing := testCondition(pf.Status.Conditions, ModelPrefetchConditionProgressing)
+	require.NotNil(t, progressing)
+	assert.Equal(t, meta.ConditionFalse, progressing.Status)
+	assert.Equal(t, "SourceWorkerImageMissing", progressing.Reason)
+	assert.Contains(t, progressing.Message, "modelTransfer.enabled=true")
+	assert.Contains(t, progressing.Message, "modelTransfer.images")
+	assert.Contains(t, progressing.Message, "--enable-applications=model-transfer")
+
+	ready := testCondition(pf.Status.Conditions, ModelPrefetchConditionSourceReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, meta.ConditionFalse, ready.Status)
+	assert.Equal(t, "SourceWorkerImageMissing", ready.Reason)
+	assert.Contains(t, ready.Message, "modelTransfer.enabled=true")
+	assert.Contains(t, ready.Message, "--enable-applications=model-transfer")
+}

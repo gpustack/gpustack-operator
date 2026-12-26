@@ -39,8 +39,10 @@ type (
 		envName string
 		// declared reports whether envName was present during registration, including an empty value.
 		declared bool
-		admit    Admission
-		props    Prop
+		// forcedDefault asserts defVal on startup alignment when envName was not declared.
+		forcedDefault bool
+		admit         Admission
+		props         Prop
 	}
 
 	// IndexFunc is a function type that takes a setting name and returns the corresponding setting and a boolean indicating whether the setting exists.
@@ -59,6 +61,12 @@ func (s Setting) Description() string {
 
 func (s Setting) DefaultValue() string {
 	return s.defVal
+}
+
+// Declared reports whether this setting's environment variable was explicitly present at
+// registration time (including when set to an empty string).
+func (s Setting) Declared() bool {
+	return s.declared
 }
 
 // Editable returns true if the setting is editable.
@@ -321,4 +329,20 @@ func (h Settings) NewPrivate(
 func (h Settings) Index(name string) (Setting, bool) {
 	s, ok := h[name]
 	return s, ok
+}
+
+// SetDefaultIfUndeclared updates the default value of a registered setting when it was not
+// explicitly declared via its environment variable. When forceOverride is true, startup
+// alignment asserts defVal onto the delegated Secret so flag-driven transitions (such as
+// enabling or disabling an opt-in application across restarts) do not stay stuck on a prior
+// seeded value. It returns the updated Setting and true when the setting was undeclared.
+func (h Settings) SetDefaultIfUndeclared(name, defVal string, forceOverride bool) (Setting, bool) {
+	s, ok := h[name]
+	if !ok || s.declared {
+		return s, false
+	}
+	s.defVal = defVal
+	s.forcedDefault = forceOverride
+	h[name] = s
+	return s, true
 }
