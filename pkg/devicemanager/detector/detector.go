@@ -113,6 +113,11 @@ type Detector struct {
 	// observer without coupling the detector to policy.
 	OnRDMAInterfacesChanged func()
 
+	// devicesDeletedCh carries coalesced wake-ups from NotifyDevicesDeleted when this node's
+	// Devices object is deleted while hardware stays unchanged.
+	devicesDeletedOnce sync.Once
+	devicesDeletedCh   chan struct{}
+
 	// podLister and procResolver are the two node-local reads the slice section needs: which Pods
 	// this node runs, and which of them a host process belongs to. They are fields rather than
 	// direct calls so the pass tests against a fake Pod list and a fake /proc tree.
@@ -449,6 +454,36 @@ func (d *Detector) NotifyExternalCapacityChanged() {
 	}
 }
 
+func (d *Detector) devicesDeletedSignal() chan struct{} {
+	d.devicesDeletedOnce.Do(func() {
+		d.devicesDeletedCh = make(chan struct{}, 1)
+	})
+	return d.devicesDeletedCh
+}
+
+// NotifyDevicesDeleted wakes the monitor loop so the next detect pass recreates a deleted
+// Devices object instead of waiting for detectEveryNMonitorRounds (~10 min). Non-blocking and
+// coalescing: repeated calls before the loop runs collapse to one wake-up.
+func (d *Detector) NotifyDevicesDeleted() {
+	if d == nil {
+		return
+	}
+	ch := d.devicesDeletedSignal()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Detector) consumeDevicesDeleted() bool {
+	select {
+	case <-d.devicesDeletedSignal():
+		return true
+	default:
+		return false
+	}
+}
+
 // _DeviceKey represents the comparable unique identifier of a device.
 //
 // This is used to compare the devices detected in different loops,
@@ -652,7 +687,9 @@ func (d *Detector) runDetectRound(
 		d.refreshTopologySnapshot(ctx)
 	}
 
-	// Report devices.
+	// Report devices. Drain any delete signal that predates this pass so recreating the object
+	// here does not immediately trigger a redundant second pass.
+	d.consumeDevicesDeleted()
 	logger.V(2).Info("reporting")
 	reportFailed := false
 	if reportErr := d.reportDevices(ctx, devicesGrpList); reportErr != nil {
@@ -776,6 +813,14 @@ func (d *Detector) runDetectRound(
 		// for what counts.
 		if rdmaChanged {
 			logger.Info("rdma interfaces changed, going to detect again")
+			return nil, false
+		}
+
+		// If this node's Devices object was deleted while hardware stayed unchanged, exit the
+		// monitor loop so the next detect pass recreates it promptly instead of waiting for
+		// detectEveryNMonitorRounds.
+		if d.consumeDevicesDeleted() {
+			logger.Info("devices object deleted, going to detect again")
 			return nil, false
 		}
 

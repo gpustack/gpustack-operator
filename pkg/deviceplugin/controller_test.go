@@ -20,6 +20,7 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	ctrlintercept "sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlevent "sigs.k8s.io/controller-runtime/pkg/event"
+	ctrlpredicate "sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	apiv1 "gpustack.ai/gpustack/api/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
@@ -1301,4 +1302,71 @@ func TestDevicesReconciler_StatusWriteFailureStillPaysReleases(t *testing.T) {
 	got := storedDevices(t, rec)
 	mig := acceleratorByID(t, &got.Status, "mig-0")
 	assert.Zero(t, mig.Allocated, "nothing was published over the failed write")
+}
+
+func TestDevicesReconciler_DevicesPredicateNotifiesOnDelete(t *testing.T) {
+	const thisNode = "node-a"
+	ownDevs := &workercore.Devices{ObjectMeta: meta.ObjectMeta{Name: thisNode}}
+	otherDevs := &workercore.Devices{ObjectMeta: meta.ObjectMeta{Name: "node-b"}}
+
+	cases := []struct {
+		name         string
+		run          func(pred ctrlpredicate.Predicate) bool
+		wantMatch    bool
+		wantNotified int
+	}{
+		{
+			name: "delete of this node's Devices notifies detector",
+			run: func(pred ctrlpredicate.Predicate) bool {
+				return pred.Delete(ctrlevent.DeleteEvent{Object: ownDevs})
+			},
+			wantMatch:    true,
+			wantNotified: 1,
+		},
+		{
+			name: "delete of another node's Devices does not notify",
+			run: func(pred ctrlpredicate.Predicate) bool {
+				return pred.Delete(ctrlevent.DeleteEvent{Object: otherDevs})
+			},
+			wantMatch:    false,
+			wantNotified: 0,
+		},
+		{
+			name: "create of this node's Devices does not notify delete",
+			run: func(pred ctrlpredicate.Predicate) bool {
+				return pred.Create(ctrlevent.CreateEvent{Object: ownDevs})
+			},
+			wantMatch:    true,
+			wantNotified: 0,
+		},
+		{
+			name: "update of this node's Devices does not notify delete",
+			run: func(pred ctrlpredicate.Predicate) bool {
+				return pred.Update(ctrlevent.UpdateEvent{ObjectOld: ownDevs, ObjectNew: ownDevs})
+			},
+			wantMatch:    true,
+			wantNotified: 0,
+		},
+		{
+			name: "generic event for this node's Devices does not notify delete",
+			run: func(pred ctrlpredicate.Predicate) bool {
+				return pred.Generic(ctrlevent.GenericEvent{Object: ownDevs})
+			},
+			wantMatch:    true,
+			wantNotified: 0,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			notified := 0
+			rec := &DevicesReconciler{
+				NodeName:         thisNode,
+				OnDevicesDeleted: func() { notified++ },
+			}
+			pred := rec.devicesPredicate()
+			assert.Equal(t, c.wantMatch, c.run(pred))
+			assert.Equal(t, c.wantNotified, notified)
+		})
+	}
 }
