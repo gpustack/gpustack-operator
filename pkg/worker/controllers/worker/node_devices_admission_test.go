@@ -734,7 +734,7 @@ func TestParseFamilyDemands(t *testing.T) {
 			if c.want == nil {
 				want = nil
 			}
-			assert.Equal(t, want, parseFamilyDemands(workloadRequesting(c.podCount, c.reqs)))
+			assert.Equal(t, want, parseFamilyDemands(workloadRequesting(c.podCount, c.reqs), nil))
 		})
 	}
 }
@@ -761,7 +761,7 @@ func TestParseFamilyDemands_TakesStrictestUnitsWithinAPodSet(t *testing.T) {
 
 	assert.Equal(t, []familyDemand{
 		{family: nodefeature.ResourceFamilySliced, cards: 2, unitsPerCard: 480000, podSets: fromPodSets("main")},
-	}, parseFamilyDemands(wl), "cards summed across containers, strictest (max) per-card units")
+	}, parseFamilyDemands(wl, nil), "cards summed across containers, strictest (max) per-card units")
 }
 
 // TestParseFamilyDemands_KeepsPodSetCorrelation pins the reason the demand is a list rather than
@@ -792,7 +792,7 @@ func TestParseFamilyDemands_KeepsPodSetCorrelation(t *testing.T) {
 	assert.Equal(t, []familyDemand{
 		{family: nodefeature.ResourceFamilySliced, cards: 1, unitsPerCard: 1280000, podSets: fromPodSets("large")},
 		{family: nodefeature.ResourceFamilySliced, cards: 2, unitsPerCard: 160000, podSets: fromPodSets("small")},
-	}, parseFamilyDemands(wl), "the two budgets stay separate, ordered strictest first")
+	}, parseFamilyDemands(wl, nil), "the two budgets stay separate, ordered strictest first")
 }
 
 // TestParseFamilyDemands_MergesIdenticalPodSets pins the other half: podsets that agree on their
@@ -813,7 +813,7 @@ func TestParseFamilyDemands_MergesIdenticalPodSets(t *testing.T) {
 
 	assert.Equal(t, []familyDemand{
 		{family: nodefeature.ResourceFamilyExclusive, cards: 5, podSets: fromPodSets("a", "b")},
-	}, parseFamilyDemands(wl), "merged podsets accumulate BOTH names, so a verdict can say which roles it is about")
+	}, parseFamilyDemands(wl, nil), "merged podsets accumulate BOTH names, so a verdict can say which roles it is about")
 }
 
 // TestParseFamilyDemands_InitContainerPartition pins that a partition request carried only on an
@@ -838,7 +838,7 @@ func TestParseFamilyDemands_InitContainerPartition(t *testing.T) {
 
 	assert.Equal(t, []familyDemand{
 		{family: nodefeature.ResourceFamilyPartitioned, cards: 1, profile: "1g.10gb", podSets: fromPodSets("main")},
-	}, parseFamilyDemands(wl), "card count and profile read from the init container")
+	}, parseFamilyDemands(wl, nil), "card count and profile read from the init container")
 }
 
 func TestParseFamilyDemands_InitContainersSequentialVsSidecar(t *testing.T) {
@@ -909,7 +909,7 @@ func TestParseFamilyDemands_InitContainersSequentialVsSidecar(t *testing.T) {
 				family:  nodefeature.ResourceFamilyExclusive,
 				cards:   tc.wantCards,
 				podSets: fromPodSets("main"),
-			}}, parseFamilyDemands(wl))
+			}}, parseFamilyDemands(wl, nil))
 		})
 	}
 }
@@ -959,7 +959,7 @@ func TestParseFamilyDemands_SharedTieBreakPrefersWiderPerHolderDemand(t *testing
 					Containers:     tc.apps,
 				}},
 			}}}}
-			demands := parseFamilyDemands(wl)
+			demands := parseFamilyDemands(wl, nil)
 			require.Len(t, demands, 1)
 			assert.Equal(t, tc.wantNeeds, demands[0].sharedNeeds)
 		})
@@ -990,7 +990,7 @@ func TestParseFamilyDemands_LimitsOnly(t *testing.T) {
 	assert.Equal(t, []familyDemand{{
 		family: nodefeature.ResourceFamilyPartitioned, cards: 1,
 		unitsPerCard: 200000, profile: "1g.10gb", podSets: fromPodSets("main"),
-	}}, parseFamilyDemands(wl))
+	}}, parseFamilyDemands(wl, nil))
 }
 
 func TestCandidateDevices(t *testing.T) {
@@ -3341,7 +3341,7 @@ func TestParseFamilyDemands_ExternalSharedPatterns(t *testing.T) {
 		wl := workloadRequesting(1, map[core.ResourceName]string{
 			core.ResourceName("nvidia.com/gpu"): "3",
 		})
-		got := parseFamilyDemands(wl)
+		got := parseFamilyDemands(wl, nil)
 		assert.Equal(t, []familyDemand{{
 			family:             nodefeature.ResourceFamilyShared,
 			cards:              3,
@@ -3360,7 +3360,7 @@ func TestParseFamilyDemands_ExternalSharedPatterns(t *testing.T) {
 		wl := workloadRequesting(2, map[core.ResourceName]string{
 			core.ResourceName("metax-tech.com/shared-gpu"): "4",
 		})
-		got := parseFamilyDemands(wl)
+		got := parseFamilyDemands(wl, nil)
 		assert.Equal(t, []familyDemand{{
 			family:             nodefeature.ResourceFamilyShared,
 			cards:              8,
@@ -3379,7 +3379,7 @@ func TestParseFamilyDemands_ExternalSharedPatterns(t *testing.T) {
 		wl := workloadRequesting(1, map[core.ResourceName]string{
 			core.ResourceName("nvidia.com/gpu.shared"): "2",
 		})
-		got := parseFamilyDemands(wl)
+		got := parseFamilyDemands(wl, nil)
 		assert.Equal(t, []familyDemand{{
 			family:             nodefeature.ResourceFamilyShared,
 			cards:              2,
