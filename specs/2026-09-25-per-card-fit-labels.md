@@ -96,6 +96,12 @@ Success criteria:
 - Labels for the exclusive family. A card another mode holds reports its whole-card token
   `Unhealthy`, which the kubelet subtracts from `allocatable`. A node's exclusive `allocatable` is
   therefore already the count of free cards.
+  **Amended after shipping.** Resource pools break this: a node's `allocatable` counts a free pool card
+  that an ordinary request may not take. A node with such a card now carries
+  `pooled-node-exclusive-free-cards` and `pooled-node-shared-free-cards`, and exclusive and one-share
+  requests are pinned `NotIn` the counts below their demand. The statements below that leave these two
+  shapes unpinned hold for the original design. The current rule is on the Admission page
+  (`docs/reference/devices-admission.md`), under Gate 3.
 - Labels for the partitioned family. A partition request is always one instance on one card, and the
   per-profile key is each node's sum of that profile's placeable instances. For a single Pod the
   summed key is exact.

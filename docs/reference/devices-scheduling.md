@@ -134,12 +134,14 @@ interconnect gets no label at all.
 ### Per-card fit labels
 
 Every capacity key above is a node total, so it cannot say how the free room is spread over the
-node's accelerators. Two labels per accelerator model say what one accelerator can still give:
+node's accelerators. Labels per accelerator model say what one accelerator can still give:
 
 | Label | Value |
 |---|---|
 | `sliced-max-free-units.fit.gpustack.ai/<aKey>` | the largest free `units` on any one accelerator of the model that can serve a logical slice and still has a free slot for one |
 | `shared-free-cards.fit.gpustack.ai/<aKey>` | how many accelerators of the model can still grant an ownership share |
+| `pooled-node-exclusive-free-cards.fit.gpustack.ai/<aKey>` | how many wholly free accelerators of the model are outside every resource pool |
+| `pooled-node-shared-free-cards.fit.gpustack.ai/<aKey>` | how many accelerators outside every resource pool can still grant an ownership share |
 
 - Both values use Gate 3's own per-accelerator predicates. For a single `Pod` asking for one
   accelerator, a label admits a node exactly when [Gate 3](devices-admission.md#gate-3-per-accelerator-admissioncheck)
@@ -148,11 +150,16 @@ node's accelerators. Two labels per accelerator model say what one accelerator c
   has no accelerator of that population, and when the node stops being managed.
 - An accelerator hosting its full *`logicalSliced.count`* of slices is full for the sliced label, however
   much memory it has left: it takes no further slice. On Hygon that is four.
+- An accelerator assigned to a resource pool counts as full in every label, so ordinary requests skip
+  a node with no other room.
+- The two `pooled-node-*` labels exist only on a node with a resource-pool accelerator of the model, or
+  with an unreadable pool record. Elsewhere the node's capacity already counts exactly what an exclusive
+  or one-share request can take.
 - A label is written only when its value changes, after a 3 s window that coalesces ledger bursts. The
   cost is at most one `Node` metadata patch per allocation or release burst per node.
 - The labels filter only; no capacity or quota is ever charged against them.
 
-The `Workload` webhook turns them into a placement constraint: it ANDs `Gt U-1` or `Gt N-1` into the
+The `Workload` webhook turns them into a placement constraint: it ANDs `Gt U-1`, `Gt N-1` or `NotIn` into the
 required node affinity of the `Workload`'s PodSet template, which Kueue's topology-aware scheduling
 reads. How it recognizes this operator's `Workload`s in a shared Kueue, and what it leaves out, is
 under [Gate 3](devices-admission.md#gate-3-per-accelerator-admissioncheck).

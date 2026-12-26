@@ -143,16 +143,38 @@ node named there must host its own share of the PodSet from its own accelerators
 > accelerator cannot hold and a shared request its node cannot spread over distinct accelerators,
 > failing the `Pod`.
 
+**An accelerator claim narrows the accelerators a PodSet is judged on.** The check applies the
+[claim annotations](devices-discovery.md#accelerator-claim-annotations) before the fit, so a PodSet
+requiring a busy accelerator, or an ordinary one facing only pool accelerators, is answered `Retry`.
+
+- The claim is read from the `Pod`s the `Workload` owns or its owner's `Pod` template: Kueue copies
+  only the *`spec`* of a plain `Pod` into the `Workload`.
+- `Pod`s of one PodSet with different claims are held, since one verdict covers them all.
+- The `Retry` message names the accelerators the claim allows or, for an ordinary PodSet, the first
+  accelerator left out and the reason: its pool, or a pool record that cannot be read.
+
 The `Workload` fit pin: a mutating webhook on Kueue `Workload` CREATE and UPDATE adds the pin to each
 PodSet, so a logical slice of `U` units per accelerator gets `sliced-max-free-units… Gt U-1`, and a
 shared request of `N >= 2` accelerators gets `shared-free-cards… Gt N-1`. `N` is the largest count
 any one container asks for.
+
+An exclusive request of `N` accelerators gets `pooled-node-exclusive-free-cards… NotIn [0 … N-1]`, and
+a shared request of one gets `pooled-node-shared-free-cards… NotIn [0]`. A node without the label
+passes. `Gt` would reject it, and a label on every node would hide a full node from Kueue's
+preemption, which considers only nodes the affinity matches.
+
+> **Known behavior: a node with resource-pool accelerators is judged per `Pod`.** The pin admits a node
+> where one `Pod` fits. TAS can still put two `Pod`s of one PodSet there with room for one, and repeats
+> that placement after every `Retry`. A full node with pool accelerators is not preempted on for
+> exclusive and one-share requests. Partition requests get no pin, so a partitioned accelerator in a
+> pool can still draw ordinary ones.
 
 - It changes only a `Workload` whose `LocalQueue` points at a `ClusterQueue` carrying this operator's
   `InstanceType` mark and an accelerator group resolved for the pool, so other tenants'
   `Workload`s in a shared Kueue are out of its reach.
 - It acts on an UPDATE only while the old `Workload` holds no quota reservation, which is when Kueue
   rebuilds a suspended job's spec and still lets PodSets change.
+- It skips a PodSet that claims a resource pool, because the labels count pool accelerators as full.
 - It never denies. Its *`failurePolicy`* is `Ignore`, and the setting
   [`workload-fit-affinity`](settings.md#settings) turns it off while the labels keep being published.
 - The pin never reaches the `Pod` or its owner's template: Kueue copies only labels, annotations, a
