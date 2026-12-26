@@ -29,6 +29,7 @@ import (
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 	ctrlsource "sigs.k8s.io/controller-runtime/pkg/source"
 
+	apiv1 "gpustack.ai/gpustack/api/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/controller"
 	"gpustack.ai/gpustack/pkg/device"
@@ -156,6 +157,11 @@ type (
 		// externally owned ones.
 		RDMAInterfaceInventory func() *device.RDMASnapshot
 
+		// OnExternalCapacityChanged is invoked (non-blocking) whenever the local Node's
+		// Status.Capacity changes for a known accelerator base resource name, so the detector
+		// can re-evaluate source-side NodeFeature gating immediately.
+		OnExternalCapacityChanged func()
+
 		// rdmaSelectionMutex guards rdmaSelection.
 		rdmaSelectionMutex sync.RWMutex
 		// rdmaSelection is the selection the RDMA selection observer last applied. A nil
@@ -203,17 +209,57 @@ func (r *DevicesReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// event brings this reconciler back for such a write -- the Pod watch fires on the very change
 	// that is failing -- so blocking it until kubelet stops reporting one pod holds a device that
 	// nothing holds for as long as the conflict lasts.
-	_, verifyErr := r.verifyKubeletAllocations(ctx, devs, podList)
+	listed, verifyErr := r.verifyKubeletAllocations(ctx, devs, podList)
 	if verifyErr != nil {
 		logger.Error(verifyErr, "verify device bookkeeping against kubelet")
 	}
-	desiredStatus, livePodUIDs := BuildDesiredStatus(logger, devs, podList)
 
-	// The ledger is published only from a verification that passed. Only groups are compared and
-	// written: the rest of the status belongs to other writers.
+	var (
+		node           *core.Node
+		nodeErr        error
+		nodeReadFailed bool
+	)
+	external := hasExternalGroups(devs)
+	if external {
+		node, nodeErr = r.getNode(ctx, nodeName)
+		if nodeErr != nil {
+			nodeReadFailed = true
+			logger.Error(nodeErr, "fetch local node for external accelerator capacity")
+		}
+	}
+
+	var buildOpts []BuildStatusOption
+	if external {
+		if nodeErr == nil && node != nil {
+			buildOpts = append(buildOpts, WithNodeCapacity(NodeExternalCapacity(node)))
+		} else {
+			// Fail closed when local Node capacity cannot be read rather than advertising full
+			// physical capacity; existing External status rows are preserved below if present.
+			buildOpts = append(buildOpts, WithNodeCapacity(nil))
+		}
+	}
+	if verifyErr == nil && listed != nil {
+		buildOpts = append(buildOpts, WithKubeletPodResources(listed))
+	}
+	desiredStatus, livePodUIDs := BuildDesiredStatus(logger, devs, podList, buildOpts...)
+	if external && nodeReadFailed {
+		preserveExistingExternalGroups(devs, &desiredStatus)
+	}
+
+	var desiredConditions []apiv1.Condition
+	if external {
+		desiredConditions = desiredExternalConditions(devs, node, nodeErr)
+	}
+	mergedConditions, conditionsChanged := mergeExternalConditions(devs.Status.Conditions, desiredConditions, meta.Now())
+	groupsChanged := !ledgerGroupsEqual(devs.Status.Groups, desiredStatus.Groups)
+
+	// The ledger and External* conditions are published only from a verification that passed.
+	// When only groups changed, status.conditions is left untouched in the merge patch.
 	var statusErr error
-	if verifyErr == nil && !ledgerGroupsEqual(devs.Status.Groups, desiredStatus.Groups) {
-		statusErr = r.publishAcceleratorLedger(ctx, devs, desiredStatus.Groups)
+	if verifyErr == nil && (groupsChanged || conditionsChanged) {
+		statusErr = r.publishAcceleratorStatus(
+			ctx, devs, desiredStatus.Groups, groupsChanged, mergedConditions, conditionsChanged,
+		)
 		if statusErr != nil {
 			logger.Error(statusErr, "update devices status")
 		}
@@ -247,6 +293,9 @@ func (r *DevicesReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if r.hasPendingReleases() {
 		return ctrl.Result{RequeueAfter: pendingReleaseRetryPeriod}, nil
 	}
+	if nodeReadFailed {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
 	if r.kubeletPods != nil {
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
@@ -254,15 +303,39 @@ func (r *DevicesReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return ctrl.Result{}, nil
 }
 
-// publishAcceleratorLedger writes the rebuilt ledger with a merge patch carrying only
-// status.groups and the resource version the ledger was read at, so a foreign status writer that
-// moved the object in between is told so instead of overwritten. NotFound means the Devices object
-// is gone and there is nothing left to publish onto.
-func (r *DevicesReconciler) publishAcceleratorLedger(
-	ctx context.Context, devs *workercore.Devices, groups []workercore.DevicesAllocationGroup,
+// getNode reads the local Node through the cached client, falling back to the uncached APIReader
+// on NotFound before the node informer's first sync.
+func (r *DevicesReconciler) getNode(ctx context.Context, nodeName string) (*core.Node, error) {
+	node := new(core.Node)
+	err := r.Client.Get(ctx, ctrlcli.ObjectKey{Name: nodeName}, node)
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		err = r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: nodeName}, node)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return node, nil
+}
+
+// publishAcceleratorStatus writes the rebuilt ledger and/or merged External* conditions with a
+// merge patch carrying only the changed owned fields and the resource version read at, so a
+// foreign status writer that moved the object in between gets a conflict instead of an overwrite.
+// NotFound means the Devices object is gone and there is nothing left to publish onto.
+func (r *DevicesReconciler) publishAcceleratorStatus(
+	ctx context.Context,
+	devs *workercore.Devices,
+	groups []workercore.DevicesAllocationGroup,
+	groupsChanged bool,
+	conditions []apiv1.Condition,
+	conditionsChanged bool,
 ) error {
 	patched := devs.DeepCopy()
-	patched.Status.Groups = groups
+	if groupsChanged {
+		patched.Status.Groups = groups
+	}
+	if conditionsChanged {
+		patched.Status.Conditions = conditions
+	}
 	err := r.Client.Status().Patch(ctx, patched, ctrlcli.MergeFromWithOptions(
 		devs, ctrlcli.MergeFromWithOptimisticLock{},
 	))
@@ -292,9 +365,9 @@ func ledgerGroupsEqual(a, b []workercore.DevicesAllocationGroup) bool {
 // Judging against that copy would let a Pod count as charged before the ledger shows its
 // allocation.
 func BuildDesiredStatus(
-	logger logr.Logger, devs *workercore.Devices, podList *core.PodList,
+	logger logr.Logger, devs *workercore.Devices, podList *core.PodList, opts ...BuildStatusOption,
 ) (workercore.DevicesStatus, []string) {
-	return mergePodAllocations(logger, devs, podList, initDesiredStatus(devs))
+	return mergePodAllocations(logger, devs, podList, initDesiredStatus(devs), applyBuildStatusOptions(opts))
 }
 
 // initDesiredStatus seeds one Status accelerator per Spec accelerator, at Mode None and full
@@ -359,6 +432,7 @@ func foldPodAllocations(
 	devs *workercore.Devices,
 	podList *core.PodList,
 	desiredStatus workercore.DevicesStatus,
+	cfg buildStatusConfig,
 	onFailure func(step foldStep, pod *core.Pod, err error) (keepFolding bool),
 ) (workercore.DevicesStatus, []string, error) {
 	// physicalOccupied/physicalAllocated reconstruct each physical-slice accelerator's occupied
@@ -368,6 +442,7 @@ func foldPodAllocations(
 	physicalOccupied := make(Placements)
 	physicalAllocated := make(map[Resource]map[string]int32)
 	livePodUIDs := make([]string, 0, len(podList.Items))
+	extKeys := externalGroupKeySet(devs)
 
 	for i := range podList.Items {
 		pod := &podList.Items[i]
@@ -388,7 +463,7 @@ func foldPodAllocations(
 			}
 			continue
 		}
-		podStatus = heldAllocation(pod, podStatus)
+		podStatus = filterOutExternalGroups(heldAllocation(pod, podStatus), extKeys)
 
 		// The reducer's own error is reported to the caller rather than dropped, because a mode
 		// conflict between two holders of one card is produced here and nowhere else, and a caller
@@ -415,15 +490,20 @@ func foldPodAllocations(
 	// aggregated output bridge lives in foldPhysicalLedger.
 	foldPhysicalLedger(devs, &desiredStatus, physicalOccupied, physicalAllocated)
 
+	// Synthesize whole-card occupancy and capacity availability for External-mode groups.
+	if len(extKeys) > 0 {
+		foldExternalGroups(devs, podList, &desiredStatus, cfg)
+	}
+
 	return desiredStatus, livePodUIDs, nil
 }
 
 // mergePodAllocationsStrict is the fail-closed rebuild: every failure the shared fold reports stops
 // it and is returned, so an incomplete input holds the operation rather than clearing it.
 func mergePodAllocationsStrict(
-	devs *workercore.Devices, podList *core.PodList,
+	devs *workercore.Devices, podList *core.PodList, cfg buildStatusConfig,
 ) (workercore.DevicesStatus, []string, error) {
-	return foldPodAllocations(devs, podList, initDesiredStatus(devs), stopAtFoldFailure)
+	return foldPodAllocations(devs, podList, initDesiredStatus(devs), cfg, stopAtFoldFailure)
 }
 
 // stopAtFoldFailure ends the shared fold and hands the error the fold built back to its caller, which
@@ -434,9 +514,10 @@ func stopAtFoldFailure(_ foldStep, _ *core.Pod, _ error) bool { return false }
 // stops, so the error the shared fold returns is unreachable here and the two results are dropped
 // together rather than one at a time.
 func mergePodAllocations(
-	logger logr.Logger, devs *workercore.Devices, podList *core.PodList, desiredStatus workercore.DevicesStatus,
+	logger logr.Logger, devs *workercore.Devices, podList *core.PodList,
+	desiredStatus workercore.DevicesStatus, cfg buildStatusConfig,
 ) (workercore.DevicesStatus, []string) {
-	mergedStatus, livePodUIDs, _ := foldPodAllocations(devs, podList, desiredStatus, absorbFoldFailure(logger))
+	mergedStatus, livePodUIDs, _ := foldPodAllocations(devs, podList, desiredStatus, cfg, absorbFoldFailure(logger))
 
 	return mergedStatus, livePodUIDs
 }
@@ -543,6 +624,9 @@ func (r *DevicesReconciler) SetupController(ctx context.Context, opts controller
 
 	r.NodeName = osx.Getenv("KUBERNETES_NODE_NAME")
 	r.Client = opts.Manager.GetClient()
+	if reader := opts.Manager.GetAPIReader(); reader != nil {
+		r.APIReader = reader
+	}
 	if osx.Getenv(IdentifyByKubeletEnv) != "false" {
 		r.kubeletPods = newKubeletPodLister(KubeletPodResourcesSocket)
 	}
@@ -560,6 +644,16 @@ func (r *DevicesReconciler) SetupController(ctx context.Context, opts controller
 			),
 		).
 		Watches(
+			// Watch the local Node for external vendor plugin capacity changes.
+			&core.Node{},
+			ctrlhandler.EnqueueRequestsFromMapFunc(
+				r.enqueueDevicesWhenNodeCapacityChanged,
+			),
+			ctrlbuilder.WithPredicates(
+				r.nodeCapacityEventPredicate(),
+			),
+		).
+		Watches(
 			// Watch Kubernetes Pods and enqueue the corresponding v1.Devices.
 			&core.Pod{},
 			ctrlhandler.EnqueueRequestsFromMapFunc(
@@ -567,20 +661,12 @@ func (r *DevicesReconciler) SetupController(ctx context.Context, opts controller
 			),
 			ctrlbuilder.WithPredicates(
 				// Trigger reconciliation when a Pod is scheduled to the current node
-				// and has the AllocatedAcceleratorAnnoKey annotation.
+				// and holds a managed allocation annotation or requests a known base accelerator.
 				ctrlpredicate.NewPredicateFuncs(func(object ctrlcli.Object) bool {
 					pod := object.(*core.Pod)
 					return pod.Spec.NodeName == r.NodeName
 				}),
-				ctrlpredicate.Funcs{
-					CreateFunc: func(e ctrlevent.CreateEvent) bool {
-						return kubemeta.HasAnnotation(e.Object, AllocatedAcceleratorAnnoKey)
-					},
-					DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
-						return kubemeta.HasAnnotation(e.Object, AllocatedAcceleratorAnnoKey)
-					},
-					UpdateFunc: podUpdateChangesLedger,
-				},
+				r.podLedgerEventPredicate(),
 			),
 		).
 		WatchesRawSource(
@@ -592,6 +678,61 @@ func (r *DevicesReconciler) SetupController(ctx context.Context, opts controller
 			),
 		).
 		Complete(r)
+}
+
+func (r *DevicesReconciler) podLedgerEventPredicate() ctrlpredicate.Predicate {
+	return ctrlpredicate.Funcs{
+		CreateFunc: func(e ctrlevent.CreateEvent) bool {
+			pod, ok := e.Object.(*core.Pod)
+			return kubemeta.HasAnnotation(e.Object, AllocatedAcceleratorAnnoKey) ||
+				(ok && podRequestsKnownBaseAccelerator(pod))
+		},
+		DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
+			pod, ok := e.Object.(*core.Pod)
+			return kubemeta.HasAnnotation(e.Object, AllocatedAcceleratorAnnoKey) ||
+				(ok && podRequestsKnownBaseAccelerator(pod))
+		},
+		UpdateFunc: podUpdateChangesLedger,
+	}
+}
+
+func (r *DevicesReconciler) nodeCapacityEventPredicate() ctrlpredicate.Predicate {
+	return ctrlpredicate.And(
+		ctrlpredicate.NewPredicateFuncs(func(object ctrlcli.Object) bool {
+			return object != nil && object.GetName() == r.NodeName
+		}),
+		ctrlpredicate.Funcs{
+			CreateFunc: func(e ctrlevent.CreateEvent) bool {
+				return e.Object != nil
+			},
+			DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
+				return e.Object != nil
+			},
+			UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
+				oldNode, okOld := e.ObjectOld.(*core.Node)
+				newNode, okNew := e.ObjectNew.(*core.Node)
+				if !okOld || !okNew {
+					return false
+				}
+				return nodeExternalCapacityChanged(oldNode, newNode)
+			},
+			GenericFunc: func(ctrlevent.GenericEvent) bool {
+				return false
+			},
+		},
+	)
+}
+
+func (r *DevicesReconciler) enqueueDevicesWhenNodeCapacityChanged(
+	ctx context.Context, obj ctrlcli.Object,
+) []ctrlreconcile.Request {
+	if obj == nil || obj.GetName() != r.NodeName {
+		return nil
+	}
+	if r.OnExternalCapacityChanged != nil {
+		r.OnExternalCapacityChanged()
+	}
+	return r.enqueueDevicesForThisNode(ctx, obj)
 }
 
 // enqueueDevicesForThisNode enqueues this node's Devices whatever the event carried. It serves the
@@ -1833,6 +1974,9 @@ func foldPhysicalLedger(
 ) {
 	for i := range devs.Spec.Groups {
 		grp := &devs.Spec.Groups[i]
+		if grp.IsExternalAllocator() {
+			continue
+		}
 		for j := range grp.Accelerators {
 			acc := &grp.Accelerators[j]
 			profiles := acc.Status.PhysicalSliced.Profiles

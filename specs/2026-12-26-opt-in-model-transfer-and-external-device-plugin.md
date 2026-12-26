@@ -351,7 +351,7 @@ Execution waves (all parallel tasks own strictly disjoint paths):
       Acceptance: `worker` adds `--enable-applications` (opt-in `model-transfer`, conflict with `--disable-applications` fails validation), defaults `ModelArtifactRemoteDeliveryPolicy` to `Disabled` in image mode when `model-transfer` is not enabled (unless `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` is explicitly set), adds `--disable-accelerator-allocator` and `--disable-rdma-allocator` propagated into `gpustackOperatorChartTemplate`, and updates `ModelPrefetch` `SourceWorkerImageMissing` to mention enabling `modelTransfer.enabled=true`; table-driven unit tests cover flags, conflicts, policy defaulting, and rendered overlay values.
       Verify: `go test -count=1 ./pkg/system/... ./pkg/setting/... ./pkg/worker ./pkg/worker/settings/... ./pkg/worker/kuberess/... ./pkg/worker/controllers/worker/...`
 
-- [ ] **T5 · External whole-card Devices ledger, Node watch, kubelet guard, and Conditions merge**
+- [x] **T5 · External whole-card Devices ledger, Node watch, kubelet guard, and Conditions merge**
       Blocked by: T1
       Owns: `pkg/deviceplugin/**`
       Gate: review
