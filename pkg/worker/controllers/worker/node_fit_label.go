@@ -20,6 +20,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/controller"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/systemname"
@@ -115,6 +116,9 @@ func desiredFitLabels(nd *core.Node, devs *workercore.Devices) map[string]string
 // accelerator ID, as the node-devices check does. A group with no card of a population emits no
 // key for it; one whose cards are all full emits "0". A card holding its full count of logical
 // slices is full for the sliced key however much memory it has left, since it takes no further slice.
+//
+// A card a resource pool owns counts as full, because the labels steer ordinary requests and those
+// get no pool card. A request that claims a pool is not pinned to these labels.
 func fitLabelsOf(devs *workercore.Devices) map[string]string {
 	capByID := make(map[string]workercore.AcceleratorStatus)
 	for gi := range devs.Spec.Groups {
@@ -124,6 +128,7 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 		}
 	}
 
+	pools, ordinary := deviceplugin.AcceleratorPoolsOf(devs), deviceplugin.AcceleratorClaim{}
 	out := make(map[string]string)
 	for gi := range devs.Status.Groups {
 		g := &devs.Status.Groups[gi]
@@ -138,13 +143,16 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 				capability: capByID[acc.ID], mode: acc.Mode, remaining: acc.Remaining,
 				allocatedSlices: acc.AllocatedSlices,
 			}
+			free := ordinary.Refusal(pools, acc.ID) == ""
 			if card.servesFamily(nodefeature.ResourceFamilySliced) {
 				sliceable = true
-				maxFreeUnits = max(maxFreeUnits, card.freeSliceUnits())
+				if free {
+					maxFreeUnits = max(maxFreeUnits, card.freeSliceUnits())
+				}
 			}
 			if card.servesFamily(nodefeature.ResourceFamilyShared) {
 				shareable = true
-				if card.freeShares() > 0 {
+				if free && card.freeShares() > 0 {
 					freeShareCards++
 				}
 			}

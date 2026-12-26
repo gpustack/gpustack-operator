@@ -31,6 +31,7 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/controller"
 	"gpustack.ai/gpustack/pkg/device"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/slicex"
@@ -93,6 +94,9 @@ type familyDemand struct {
 	// that node's cards: the Pods are pinned there by nodeSelector once admitted, so a free card on
 	// another node of the pool cannot host them.
 	node string
+	// claim is which cards the podset's Pods may take at all: those of the resource pool they claim,
+	// those they require, or, for ordinary Pods, those no pool owns.
+	claim deviceplugin.AcceleratorClaim
 }
 
 // sharedNeed is how many container instances of a shared demand need the same count of distinct
@@ -109,14 +113,19 @@ type sharedNeed struct {
 //
 // A podset whose Pods Kueue has already placed on nodes contributes one tuple per assigned node,
 // each sized to the Pods placed there, so every node must host its own share of the podset.
-func parseFamilyDemands(wl *kueue.Workload) []familyDemand {
+//
+// claims carries the accelerator claim of each podset that has one, as PodSetAcceleratorClaims
+// returns it.
+func parseFamilyDemands(
+	wl *kueue.Workload, claims map[kueue.PodSetReference]deviceplugin.AcceleratorClaim,
+) []familyDemand {
 	var demands []familyDemand
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
 		flavor := assignedFlavor(wl, ps.Name)
 		nodes := assignedNodes(wl, ps.Name)
 		for _, d := range podSetFamilyDemands(ps, ps.Count) {
-			d.flavor = flavor
+			d.flavor, d.claim = flavor, claims[ps.Name]
 			d.podSets = []kueue.PodSetReference{ps.Name}
 			if len(nodes) == 0 {
 				demands = mergeDemand(demands, d)
@@ -124,7 +133,7 @@ func parseFamilyDemands(wl *kueue.Workload) []familyDemand {
 			}
 			for _, n := range nodes {
 				nd := podSetFamilyDemand(ps, d.family, n.count)
-				nd.flavor, nd.podSets, nd.node = flavor, d.podSets, n.hostname
+				nd.flavor, nd.claim, nd.podSets, nd.node = flavor, d.claim, d.podSets, n.hostname
 				demands = mergeDemand(demands, nd)
 			}
 		}
@@ -465,7 +474,8 @@ func mergeDemand(demands []familyDemand, d familyDemand) []familyDemand {
 			demands[i].unitsPerCard == d.unitsPerCard &&
 			demands[i].profile == d.profile &&
 			demands[i].flavor == d.flavor &&
-			demands[i].node == d.node {
+			demands[i].node == d.node &&
+			demands[i].claim.Equal(d.claim) {
 			demands[i].cards = clampInt32(int64(demands[i].cards) + int64(d.cards))
 			demands[i].sharedNeeds = mergeSharedNeeds(demands[i].sharedNeeds, d.sharedNeeds, 1)
 			demands[i].podSets = append(demands[i].podSets, d.podSets...)
@@ -497,13 +507,17 @@ func mergeSharedNeeds(acc, add []sharedNeed, times int32) []sharedNeed {
 }
 
 // sortDemands orders demands most constrained first — a partition request before a scalar
-// one, then by descending per-card units — so the greedy fit in nodeDevicesFeasibility
-// never spends a card a tighter demand needed, and so the verdict is deterministic.
+// one, then one naming the cards it requires, then by descending per-card units — so the
+// greedy fit in nodeDevicesFeasibility never spends a card a tighter demand needed, and so
+// the verdict is deterministic.
 func sortDemands(demands []familyDemand) {
 	slices.SortStableFunc(demands, func(a, b familyDemand) int {
 		partitionedA := a.family == nodefeature.ResourceFamilyPartitioned
 		partitionedB := b.family == nodefeature.ResourceFamilyPartitioned
 		if c := slicex.CompareTrueFirst(partitionedA, partitionedB); c != 0 {
+			return c
+		}
+		if c := slicex.CompareTrueFirst(a.claim.RequiresAccelerators(), b.claim.RequiresAccelerators()); c != 0 {
 			return c
 		}
 		if a.unitsPerCard != b.unitsPerCard {
@@ -535,6 +549,10 @@ func clampInt32(v int64) int32 {
 // Status-side allocation (mode, scalar remaining, and the per-profile remaining ledger),
 // matched by accelerator ID.
 type cardLedger struct {
+	// id is the accelerator ID, and pools the assignment of its node's accelerators to resource
+	// pools. Together they decide which claims may take the card.
+	id    string
+	pools deviceplugin.AcceleratorPools
 	// manufacturer is the card's own manufacturer, carried because the per-profile ledger
 	// below is keyed by that manufacturer's spelling of a profile name while a demand names
 	// the published one.
@@ -562,7 +580,15 @@ type cardLedger struct {
 // and is covered by nothing — so an unreadable assignment holds the workload with Retry instead of
 // silently widening it to every card in the pool. A demand naming a node is further covered only by
 // that node's cards.
+//
+// The demand's accelerator claim narrows it further, by the rule the device plugin applies at
+// Allocate: an ordinary demand gets no card a resource pool owns, and a claiming one gets no other.
 func (c cardLedger) coveredBy(d familyDemand) bool {
+	return c.reachedBy(d) && d.claim.Refusal(c.pools, c.id) == ""
+}
+
+// reachedBy reports whether the demand's flavor and node reach this card, whatever its claim allows.
+func (c cardLedger) reachedBy(d familyDemand) bool {
 	return c.flavors.Has(d.flavor) && (d.node == "" || c.hostname == d.node)
 }
 
@@ -608,6 +634,7 @@ func collectCards(pool []scopedDevices) []cardLedger {
 	var cards []cardLedger
 	for i := range pool {
 		d := &pool[i].devices
+		pools := deviceplugin.AcceleratorPoolsOf(d)
 		capByID := make(map[string]workercore.AcceleratorStatus)
 		for gi := range d.Spec.Groups {
 			accs := d.Spec.Groups[gi].Accelerators
@@ -631,6 +658,8 @@ func collectCards(pool []scopedDevices) []cardLedger {
 			for ai := range g.Accelerators {
 				acc := &g.Accelerators[ai]
 				cards = append(cards, cardLedger{
+					id:                acc.ID,
+					pools:             pools,
 					manufacturer:      g.Manufacturer,
 					flavors:           covering,
 					hostname:          pool[i].hostname,
@@ -762,6 +791,7 @@ func nodeDevicesFeasibility(pool []scopedDevices, inflight, demands []familyDema
 		var state kueue.CheckState
 		state, message = fitDemand(cards, budgets, d)
 		if state != kueue.CheckStateReady {
+			message += claimClause(cards, d)
 			if len(inflight) != 0 {
 				message += _inflightClause
 			}
@@ -769,6 +799,24 @@ func nodeDevicesFeasibility(pool []scopedDevices, inflight, demands []familyDema
 		}
 	}
 	return kueue.CheckStateReady, message
+}
+
+// claimClause ends a Retry verdict where the demand's accelerator claim left cards out, so an operator
+// who sees a free card on the node reads why it is not used. It is empty for an ordinary demand on
+// nodes without a pool.
+func claimClause(cards []cardLedger, d familyDemand) string {
+	if !d.claim.IsOrdinary() {
+		return "; the request may take only " + d.claim.String() + ", and no other card is used instead"
+	}
+	for i := range cards {
+		if !cards[i].reachedBy(d) {
+			continue
+		}
+		if why := d.claim.Refusal(cards[i].pools, cards[i].id); why != "" {
+			return fmt.Sprintf("; card %s is left out because %s", cards[i].id, why)
+		}
+	}
+	return ""
 }
 
 // _inflightClause ends a Retry verdict reached with inflight demands counted, so an operator who
@@ -1091,7 +1139,12 @@ func (r *NodeDevicesAdmissionReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, nil
 	}
 
-	demands := parseFamilyDemands(wl)
+	claims, err := PodSetAcceleratorClaims(ctx, r.Client, r.APIReader, wl)
+	if err != nil {
+		logger.Error(err, "resolve accelerator claims")
+		return ctrl.Result{}, err
+	}
+	demands := parseFamilyDemands(wl, claims)
 
 	// The role clause on a verdict exists to say WHICH role it is about, which is worth saying only
 	// when the Workload has more than one podset to tell apart. That is read off the Workload's own
@@ -1269,6 +1322,9 @@ func demandsSummary(demands []familyDemand) string {
 		}
 		if d.profile != "" {
 			part += " profile=" + d.profile
+		}
+		if !d.claim.IsOrdinary() {
+			part += " claim=" + d.claim.String()
 		}
 		if d.unitsPerCard > 0 {
 			part += fmt.Sprintf(" units=%d", d.unitsPerCard)

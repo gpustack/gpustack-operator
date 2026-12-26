@@ -22,6 +22,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
@@ -608,6 +609,33 @@ func TestWorkloadWebhook_AmbiguousAcceleratorGroupLeavesWorkloadUnpinned(t *test
 			before := wl.DeepCopy()
 			require.NoError(t, newWorkloadWebhook(c.objs...).Default(context.Background(), wl))
 			assert.Equal(t, before, wl)
+		})
+	}
+}
+
+// TestWorkloadWebhook_PoolClaimTakesNoFitPin covers a Workload whose Pod claims a resource pool. The
+// fit labels count only the cards left to ordinary requests, so pinning it to them would keep it off
+// the node holding its pool.
+func TestWorkloadWebhook_PoolClaimTakesNoFitPin(t *testing.T) {
+	cases := []struct {
+		name        string
+		annotations map[string]string
+		wantPinned  bool
+	}{
+		{name: "ordinary pod", wantPinned: true},
+		{name: "required card outside a pool", annotations: map[string]string{deviceplugin.RequiredAcceleratorIDAnnoKey: "GPU-1"}, wantPinned: true},
+		{name: "pool pod", annotations: map[string]string{deviceplugin.AcceleratorPoolAnnoKey: "pool-a"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			seedFitAffinity(t, "true")
+			pod := &core.Pod{ObjectMeta: meta.ObjectMeta{
+				Namespace: _fitNamespace, Name: "p", UID: "uid-p", Annotations: c.annotations,
+			}}
+			wl := fitWorkload(_fitQueue, fitPodSet("main", _slice800k))
+			wl.OwnerReferences = []meta.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: pod.UID}}
+			require.NoError(t, newWorkloadWebhook(append(fitChain(), pod)...).Default(context.Background(), wl))
+			assert.Equal(t, c.wantPinned, len(requiredTerms(wl.Spec.PodSets[0])) > 0)
 		})
 	}
 }

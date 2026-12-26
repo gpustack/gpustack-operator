@@ -47,6 +47,9 @@ import (
 // the plugin pin. The webhook never denies, and without the fit pin the node-devices check still
 // holds a request placed on a node that cannot host it.
 //
+// A PodSet whose Pods claim a resource pool takes no fit pin: the labels describe the cards left to
+// ordinary requests, not the pool's.
+//
 // An UPDATE is acted on only while the old Workload holds no quota reservation. Kueue rebuilds a
 // suspended job's Workload spec in place, which would drop the pins, and it lets PodSets change only
 // under that same condition.
@@ -57,11 +60,13 @@ import (
 // +k8s:webhook-gen:mutating:matchConditions=[{"name":"gpustack-local-queue","expression":"has(object.spec.queueName) && object.spec.queueName.startsWith('gpustack-fnv64-')"}]
 // +k8s:webhook-gen:mutating:namePrefix="gpustack-worker"
 type WorkloadWebhook struct {
-	Client ctrlcli.Client
+	Client    ctrlcli.Client
+	APIReader ctrlcli.Reader
 }
 
 func (r *WorkloadWebhook) SetupWebhook(_ context.Context, opts webhook.SetupOptions) (runtime.Object, error) {
 	r.Client = opts.Manager.GetClient()
+	r.APIReader = opts.Manager.GetAPIReader()
 
 	return &kueue.Workload{}, nil
 }
@@ -116,7 +121,19 @@ func (r *WorkloadWebhook) Default(ctx context.Context, obj runtime.Object) error
 		logger.Info("accelerator group is not a valid label key part, leaving the workload unpinned", "group", group)
 		return nil
 	}
+	owned := &kueue.Workload{ObjectMeta: *wl.ObjectMeta.DeepCopy(), Spec: wl.Spec}
+	owned.Namespace = requestNamespace(ctx, wl)
+	claims, err := workerctrl.PodSetAcceleratorClaims(ctx, r.Client, r.APIReader, owned)
+	if err != nil {
+		logger.Error(err, "resolve accelerator claims, leaving the workload unpinned")
+		return nil
+	}
 	for _, p := range pins {
+		// The fit labels leave out the cards of resource pools, so they say nothing about the room a
+		// PodSet claiming a pool has.
+		if claims[wl.Spec.PodSets[p.podSet].Name].ClaimsPool() {
+			continue
+		}
 		spec := &wl.Spec.PodSets[p.podSet].Template.Spec
 		if p.slicedUnits > 0 {
 			requireNodeExpression(spec, slicedKey, p.slicedUnits)
@@ -171,17 +188,22 @@ func oldWorkloadHoldsQuota(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// requestNamespace returns the namespace of the admission request, or the Workload's own when the
+// context carries none.
+func requestNamespace(ctx context.Context, wl *kueue.Workload) string {
+	if req, err := ctrladmission.RequestFromContext(ctx); err == nil && req.Namespace != "" {
+		return req.Namespace
+	}
+	return wl.Namespace
+}
+
 // acceleratorGroup follows the queue chain this operator builds, from the Workload's LocalQueue to a
 // ClusterQueue carrying the InstanceType mark and on to the pool's fronting AcceleratorType or
 // InstanceType (or single acceleratable schedule label), and returns that pool's accelerator group.
 // It returns an empty group when any link is missing, not this operator's, or ambiguous.
 func (r *WorkloadWebhook) acceleratorGroup(ctx context.Context, wl *kueue.Workload) (string, error) {
-	namespace := wl.Namespace
-	if req, err := ctrladmission.RequestFromContext(ctx); err == nil && req.Namespace != "" {
-		namespace = req.Namespace
-	}
 	lq := new(kueue.LocalQueue)
-	err := r.Client.Get(ctx, ctrlcli.ObjectKey{Namespace: namespace, Name: string(wl.Spec.QueueName)}, lq)
+	err := r.Client.Get(ctx, ctrlcli.ObjectKey{Namespace: requestNamespace(ctx, wl), Name: string(wl.Spec.QueueName)}, lq)
 	if err != nil {
 		return "", ctrlcli.IgnoreNotFound(err)
 	}
