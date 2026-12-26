@@ -1,7 +1,6 @@
 # Spec: Opt-In Model Transfer and Optional External Vendor Device-Plugin Reuse
 
-Status: Built
-Blocked on: Post-implementation remote Linux image packaging, chart test, and tri-profile E2E verification before PR/ship.
+Status: Shipped
 Type: Feature
 
 ## Summary
