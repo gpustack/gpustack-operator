@@ -365,7 +365,7 @@ Execution waves (all parallel tasks own strictly disjoint paths):
       Acceptance: `device-manager serve` adds `--no-accelerator-allocator` and `--no-rdma-allocator`, skips vendor accelerator device-plugin servers and reclaim loops when `--no-accelerator-allocator` is set, skips RDMA device-plugin server and disables `RDMASelectionObserver` when `--no-rdma-allocator` is set (keeping `feature.gpustack.ai/rdma.*` discovery labels informational), and relaxes `--kube-socket` validation when both are set; `Detector` stamps per-manufacturer `AllocatorMode` on `DevicesGroup` (preserved across multi-vendor merges in `alignDeviceGroups`), withholds and prunes `acceleratable.feature.gpustack.ai/<mfr>-<id>*` in `NodeFeature` and `Devices.Labels` while keeping `Devices.Spec.Groups` and `feature.gpustack.ai/acceleratable=true` when `External` and `Node.status.capacity[<base>] <= 0` (keeping `.count = physicalCards` when `capacity > 0`), and wakes immediately on `DevicesReconciler.OnExternalCapacityChanged`.
       Verify: `go test -count=1 ./pkg/devicemanager/...`
 
-- [ ] **T6 · Control-plane pool status, Gate 3 admission, fit labels, and admission webhooks**
+- [x] **T6 · Control-plane pool status, Gate 3 admission, fit labels, and admission webhooks**
       Blocked by: T1, T5
       Owns: `pkg/worker/controllers/worker/{instance_type,instance_type_test,accelerator_type,accelerator_type_test,node_devices_admission,node_devices_admission_test,node_devices_inflight,node_devices_inflight_test,node_fit_label,node_fit_label_test}.go`, `pkg/worker/webhooks/worker/{pod,pod_test,instance,instance_test,model_deployment,model_deployment_test,model_deployment_forger,model_deployment_forger_test}.go`
       Gate: review

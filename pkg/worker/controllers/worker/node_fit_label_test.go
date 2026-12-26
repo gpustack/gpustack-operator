@@ -409,3 +409,60 @@ func TestFitDevicesUpdated(t *testing.T) {
 		})
 	}
 }
+
+func TestFitLabels_ExternalAndMixedGroups(t *testing.T) {
+	extOnly := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000), freeCard(1600000)}})
+	extOnly.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+
+	mixed := fitDevices("n",
+		fitGroup{"t4", []fitCard{freeCard(1600000)}},
+		fitGroup{"l4", []fitCard{freeCard(800000), freeCard(1600000)}},
+	)
+	mixed.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	mixed.Spec.Groups[1].AllocatorMode = workercore.DeviceAllocatorModeManaged
+
+	managedOnly := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000)}})
+	managedOnly.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
+
+	cases := []struct {
+		name string
+		devs *workercore.Devices
+		want map[string]string
+	}{
+		{
+			name: "External group emits zero sliced or shared fit labels",
+			devs: extOnly,
+			want: map[string]string{},
+		},
+		{
+			name: "Mixed node emits fit labels for Managed group only",
+			devs: mixed,
+			want: map[string]string{_l4Sliced: "1600000", _l4Shared: "2"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, desiredFitLabels(fitNode("n", true, nil), c.devs))
+		})
+	}
+
+	// Transitioning Managed -> External must trigger fitDevicesUpdated and clear stale fit labels.
+	assert.True(t, fitDevicesUpdated(managedOnly, extOnly))
+
+	nd := fitNode("n", true, map[string]string{
+		"zone":    "a",
+		_t4Sliced: "1600000",
+		_t4Shared: "1",
+	})
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(nd, extOnly).Build()
+	r := &NodeFitLabelReconciler{Client: cli}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: ctrlcli.ObjectKey{Name: "n"}})
+	require.NoError(t, err)
+
+	got := new(core.Node)
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "n"}, got))
+	assert.Equal(t, map[string]string{
+		systemname.ManagedLabelKey: "true",
+		"zone":                     "a",
+	}, got.Labels)
+}

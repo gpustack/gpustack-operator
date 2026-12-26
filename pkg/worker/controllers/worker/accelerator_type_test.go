@@ -534,3 +534,121 @@ func TestAcceleratorTypeHelpers(t *testing.T) {
 func quantityToString(q resource.Quantity) string {
 	return q.String()
 }
+
+func TestAcceleratorTypeReconciler_ExternalAndMixedPoolStatus(t *testing.T) {
+	key := testAcceleratorKey
+	poolLabels := map[string]string{
+		systemname.ManagedLabelKey:                        "true",
+		nodefeature.AcceleratableFeatureLabelPrefix + key: "true",
+		core.LabelOSStable:                                "linux",
+		core.LabelArchStable:                              "amd64",
+	}
+
+	rf := &kueue.ResourceFlavor{
+		ObjectMeta: meta.ObjectMeta{
+			Name: "gpustack--generic--nvidia-a10g-linux-amd64-2d",
+			Labels: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey:             "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + key: "true",
+				core.LabelOSStable:                                "linux",
+				core.LabelArchStable:                              "amd64",
+			},
+		},
+	}
+	systemmeta.NoteResource(rf, _ResourceFlavorResType, map[string]string{
+		"manufacturer": nodefeature.ManufacturerNVIDIA,
+		"product":      "NVIDIA A10G",
+		"family":       "Ampere",
+		"memory":       "24Gi",
+		"cores":        "80",
+	})
+
+	cases := []struct {
+		name              string
+		devices           []workercore.Devices
+		wantMode          workercore.DeviceAllocatorMode
+		wantExclCap       int64
+		wantExclRem       int64
+		wantSharedCap     int64
+		wantSlicedCap     int64
+		wantLogicalSlices int32
+	}{
+		{
+			name: "pure External pool sets External mode and zeroes SH SL and SlicedDetail",
+			devices: []workercore.Devices{
+				externalNodeDevices("node-ext", poolLabels, workercore.DeviceAllocatorModeExternal,
+					unpartitionedCard(cardFree()),
+					unpartitionedCard(cardExclusive()),
+				),
+			},
+			wantMode:          workercore.DeviceAllocatorModeExternal,
+			wantExclCap:       2,
+			wantExclRem:       1,
+			wantSharedCap:     0,
+			wantSlicedCap:     0,
+			wantLogicalSlices: 0,
+		},
+		{
+			name: "Mixed pool sets Mixed mode and limits SH SL and SlicedDetail to Managed nodes",
+			devices: []workercore.Devices{
+				externalNodeDevices("node-managed", poolLabels, workercore.DeviceAllocatorModeManaged,
+					unpartitionedCard(cardFree()),
+				),
+				externalNodeDevices("node-ext", poolLabels, workercore.DeviceAllocatorModeExternal,
+					unpartitionedCard(cardFree()),
+					unpartitionedCard(cardFree()),
+				),
+			},
+			wantMode:          workercore.DeviceAllocatorModeMixed,
+			wantExclCap:       3,
+			wantExclRem:       3,
+			wantSharedCap:     10,
+			wantSlicedCap:     100,
+			wantLogicalSlices: 10,
+		},
+		{
+			name:              "pool with no matching devices leaves Detail unready",
+			devices:           nil,
+			wantMode:          "",
+			wantExclCap:       0,
+			wantExclRem:       0,
+			wantSharedCap:     0,
+			wantSlicedCap:     0,
+			wantLogicalSlices: 0,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			at := &workercore.AcceleratorType{
+				ObjectMeta: meta.ObjectMeta{Name: "at-test"},
+				Spec: workercore.AcceleratorTypeSpec{
+					GeneralGroup:     "generic",
+					AcceleratorGroup: key,
+					OS:               "linux",
+					Arch:             "amd64",
+				},
+			}
+			objs := []ctrlcli.Object{at, rf}
+			for i := range c.devices {
+				objs = append(objs, &c.devices[i])
+			}
+			cli := buildInstanceTypeClient(objs...)
+			reconcileAcceleratorTypeN(t, cli, at.Name, 3)
+
+			got := getAcceleratorType(t, cli, at.Name)
+			assert.Equal(t, c.wantMode, got.Status.Detail.AllocatorMode)
+			if c.wantMode == "" {
+				assert.False(t, got.Status.Detail.AcceleratorReady(),
+					"Detail must stay unready until at least one backing Devices group is observed")
+			} else {
+				assert.True(t, got.Status.Detail.AcceleratorReady())
+			}
+			assert.Equal(t, c.wantExclCap, got.Status.Accelerator.Capacity.Value())
+			assert.Equal(t, c.wantExclRem, got.Status.Accelerator.Remaining.Value())
+			assert.Equal(t, c.wantSharedCap, got.Status.AcceleratorShared.Capacity.Value())
+			assert.Equal(t, c.wantSlicedCap, got.Status.AcceleratorSliced.Capacity.Value())
+			assert.Equal(t, c.wantLogicalSlices, got.Status.Detail.SlicedDetail.Logical.Count)
+		})
+	}
+}

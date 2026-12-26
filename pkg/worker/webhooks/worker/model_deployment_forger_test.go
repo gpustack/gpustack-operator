@@ -2553,3 +2553,94 @@ func TestModelDeploymentForgerSLOGateWarmupAndStabilizationValidation(t *testing
 		}
 	})
 }
+
+func TestModelDeploymentForgerWebhook_ExternalAllocatorMode(t *testing.T) {
+	extPool := &worker.AcceleratorType{
+		ObjectMeta: meta.ObjectMeta{Name: "h20-8x"},
+		Status: workercore.AcceleratorTypeStatus{
+			Detail: workercore.InstanceTypeDetail{
+				Manufacturer: nodefeature.ManufacturerNVIDIA,
+				InstanceTypeAcceleratorDetail: workercore.InstanceTypeAcceleratorDetail{
+					AllocatorMode: workercore.DeviceAllocatorModeExternal,
+				},
+			},
+		},
+	}
+	notReadyPool := &worker.AcceleratorType{
+		ObjectMeta: meta.ObjectMeta{Name: "h20-8x"},
+	}
+
+	cases := []struct {
+		name          string
+		pool          ctrlcli.Object
+		resources     *workercore.ModelDeploymentForgerSandboxResources
+		wantErr       bool
+		wantRetryable bool
+		wantSubstr    string
+	}{
+		{
+			name: "whole-card sandbox allowed on External pool",
+			pool: extPool,
+		},
+		{
+			name: "logical slicing rejected with actionable error on External pool",
+			pool: extPool,
+			resources: &workercore.ModelDeploymentForgerSandboxResources{
+				AcceleratorSlicedMemoryPercentage: 50,
+			},
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+		{
+			name: "hardware partitioning rejected with actionable error on External pool",
+			pool: extPool,
+			resources: &workercore.ModelDeploymentForgerSandboxResources{
+				AcceleratorPartitionedProfile: "3g.40gb",
+			},
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name: "logical slicing returns retryable error when pool detail not ready",
+			pool: notReadyPool,
+			resources: &workercore.ModelDeploymentForgerSandboxResources{
+				AcceleratorSlicedMemoryPercentage: 50,
+			},
+			wantErr:       true,
+			wantRetryable: true,
+			wantSubstr:    "not ready yet",
+		},
+		{
+			name: "hardware partitioning returns retryable error when pool detail not ready",
+			pool: notReadyPool,
+			resources: &workercore.ModelDeploymentForgerSandboxResources{
+				AcceleratorPartitionedProfile: "3g.40gb",
+			},
+			wantErr:       true,
+			wantRetryable: true,
+			wantSubstr:    "not ready yet",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			target := newTestForgerTargetDeployment(workercore.ModelDeploymentEngineVLLM)
+			forger := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Resources = c.resources
+			})
+			wh := newTestForgerWebhook(target, c.pool)
+			_, err := wh.ValidateCreate(context.Background(), forger)
+			if !c.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			if c.wantRetryable {
+				assert.True(t, kerrors.IsInternalError(err), "expected retryable InternalError, got %v", err)
+			}
+			if c.wantSubstr != "" {
+				assert.Contains(t, err.Error(), c.wantSubstr)
+			}
+		})
+	}
+}

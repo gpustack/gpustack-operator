@@ -492,6 +492,10 @@ func (r *PodWebhook) pinSharedCardCount(ctx context.Context, pod *core.Pod) erro
 	if err != nil {
 		return err
 	}
+	if pool.detail.AcceleratorReady() && pool.detail.IsExternalAllocator() {
+		// ValidateCreate rejects non-exclusive requests on External pools with a structured error.
+		return nil
+	}
 	if pool.acceleratorGroup == "" {
 		return fmt.Errorf("%s %s names no accelerator group, so a shared request of %d cannot be pinned to nodes with that many cards",
 			pool.kind, pool.name, cards)
@@ -502,6 +506,52 @@ func (r *PodWebhook) pinSharedCardCount(ctx context.Context, pod *core.Pod) erro
 		Values:   []string{strconv.FormatInt(cards-1, 10)},
 	})
 	return nil
+}
+
+var errNoFrontingPool = errors.New("no fronting pool")
+
+// externalAllocatorModeRejectionMessage formats a consistent, actionable refusal when a workload
+// requests a Managed-only capability against an External-mode accelerator pool.
+func externalAllocatorModeRejectionMessage(poolKind, poolName, capability string) string {
+	return fmt.Sprintf(
+		"%s %s uses an external vendor device plugin (allocatorMode=External), "+
+			"which supports whole-card exclusive allocations only and does not offer %s; "+
+			"enable GPUStack's managed accelerator allocator (deviceManager.allocator.accelerator.enabled=true "+
+			"or per-manufacturer global.manufacturers.<mfr>.allocatorEnabled=true) to use %s",
+		poolKind, poolName, capability, capability,
+	)
+}
+
+func nonExclusiveFamilyCapabilityName(family nodefeature.ResourceFamily) string {
+	switch family {
+	case nodefeature.ResourceFamilyShared:
+		return "shared accelerator allocations"
+	case nodefeature.ResourceFamilySliced:
+		return "logical slicing"
+	case nodefeature.ResourceFamilyPartitioned:
+		return "hardware partitioning"
+	default:
+		return "non-exclusive accelerator allocations"
+	}
+}
+
+// podNonExclusiveRequest inspects every container and initContainer for any non-exclusive
+// accelerator family claim (.shared, .sliced*, .partitioned*) and returns the first matched
+// family and its field path.
+func podNonExclusiveRequest(pod *core.Pod) (nodefeature.ResourceFamily, *field.Path) {
+	for _, pc := range podContainers(pod) {
+		claims := containerClaims(pc.ctr)
+		for _, family := range []nodefeature.ResourceFamily{
+			nodefeature.ResourceFamilyShared,
+			nodefeature.ResourceFamilySliced,
+			nodefeature.ResourceFamilyPartitioned,
+		} {
+			if len(claims[family]) > 0 {
+				return family, pc.path.Child("resources", "limits")
+			}
+		}
+	}
+	return nodefeature.ResourceFamilyNone, nil
 }
 
 // poolDescriptor captures the observed hardware pool backing a Pod's LocalQueue, resolved from
@@ -668,7 +718,7 @@ func (r *PodWebhook) frontingPool(ctx context.Context, pod *core.Pod) (*poolDesc
 		return fallback, nil
 	}
 
-	return nil, fmt.Errorf("no accelerator type or instance type fronts local queue %s", lqName)
+	return nil, fmt.Errorf("%w: no accelerator type or instance type fronts local queue %s", errNoFrontingPool, lqName)
 }
 
 // cardVRAMMib reads the per-card VRAM (MiB) from the observed Status.Detail of the pool
@@ -701,6 +751,12 @@ func (r *PodWebhook) partitionContainerUnits(
 	if err != nil {
 		return 0, err
 	}
+	if pool.detail.AcceleratorReady() && pool.detail.IsExternalAllocator() {
+		return 0, kerrors.NewForbidden(
+			core.Resource("pods"), pod.Name,
+			errors.New(externalAllocatorModeRejectionMessage(pool.kind, pool.name, "hardware partitioning")),
+		)
+	}
 	prof, ready, found := pool.partitionProfile(profile)
 	if !found {
 		if !ready {
@@ -728,11 +784,36 @@ func (r *PodWebhook) partitionContainerUnits(
 	return units, nil
 }
 
-func (r *PodWebhook) ValidateCreate(_ context.Context, obj runtime.Object) (ctrladmission.Warnings, error) {
+func (r *PodWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) (ctrladmission.Warnings, error) {
 	pod := obj.(*core.Pod)
 
 	if errs := validatePodAcceleratorRequest(pod); len(errs) > 0 {
 		return nil, kerrors.NewInvalid(core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name, errs)
+	}
+
+	if family, errPath := podNonExclusiveRequest(pod); family != nodefeature.ResourceFamilyNone &&
+		pod.Labels[kueuectrlconst.QueueLabel] != "" {
+		pool, err := r.frontingPool(ctx, pod)
+		if err != nil {
+			if errors.Is(err, errNoFrontingPool) {
+				return nil, nil
+			}
+			return nil, kerrors.NewInternalError(err)
+		}
+		if !pool.detail.AcceleratorReady() {
+			return nil, kerrors.NewInternalError(fmt.Errorf(
+				"%s %s is not ready yet (accelerator detail not computed); retry", pool.kind, pool.name,
+			))
+		}
+		if pool.detail.IsExternalAllocator() {
+			return nil, kerrors.NewInvalid(
+				core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name,
+				field.ErrorList{field.Forbidden(
+					errPath,
+					externalAllocatorModeRejectionMessage(pool.kind, pool.name, nonExclusiveFamilyCapabilityName(family)),
+				)},
+			)
+		}
 	}
 
 	return nil, nil

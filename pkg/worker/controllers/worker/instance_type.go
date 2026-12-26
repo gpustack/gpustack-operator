@@ -751,9 +751,16 @@ func (r *InstanceTypeReconciler) computeDetail(
 		Family:       notes["family"],
 	}
 	if it.Spec.Acceleratable {
+		if !hasObservedPoolDevices(devices, it.Spec.AcceleratorGroup) {
+			// Keep Manufacturer, SlicedDetail, RuntimeVersions, and AllocatorMode atomic:
+			// until at least one backing Devices group is observed, leave Detail unready so
+			// webhooks treat the pool as not ready rather than defaulting AllocatorMode to Managed.
+			return workercore.InstanceTypeDetail{}
+		}
 		detail.Memory = notes["memory"]
 		detail.Cores = notes["cores"]
 		detail.SlicedDetail = poolAcceleratorSlicedDetail(devices, it.Spec.AcceleratorGroup)
+		detail.AllocatorMode = poolAcceleratorAllocatorMode(devices, it.Spec.AcceleratorGroup)
 		// THE INVARIANT LIVES HERE: both fields come from one sorted list, so the single value is
 		// the list's first element by construction rather than by a second computation that could
 		// drift from it.
@@ -805,14 +812,69 @@ func poolAcceleratorSlicedDetail(
 ) workercore.AcceleratorSlicedDetail {
 	var cards []workercore.Accelerator
 	for i := range devices {
-		for j := range devices[i].Spec.Groups {
-			g := &devices[i].Spec.Groups[j]
-			if acceleratorGroupMatches(g.Manufacturer, g.ID, acceleratorKey) {
-				cards = append(cards, g.Accelerators...)
+		groups := devices[i].Spec.Groups
+		for j := range groups {
+			g := &groups[j]
+			if !acceleratorGroupMatches(g.Manufacturer, g.ID, acceleratorKey) || g.IsExternalAllocator() {
+				continue
 			}
+			cards = append(cards, g.Accelerators...)
 		}
 	}
 	return device.AggregateAcceleratorSlicedDetail(cards)
+}
+
+// hasObservedPoolDevices reports whether at least one backing Devices object carries a group
+// matching acceleratorKey in Spec.Groups (or Status.Groups for minimal fixtures).
+func hasObservedPoolDevices(devices []workercore.Devices, acceleratorKey string) bool {
+	for i := range devices {
+		specGroups := devices[i].Spec.Groups
+		for j := range specGroups {
+			if acceleratorGroupMatches(specGroups[j].Manufacturer, specGroups[j].ID, acceleratorKey) {
+				return true
+			}
+		}
+		statusGroups := devices[i].Status.Groups
+		for j := range statusGroups {
+			if acceleratorGroupMatches(statusGroups[j].Manufacturer, statusGroups[j].ID, acceleratorKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// poolAcceleratorAllocatorMode summarizes allocation ownership across every backing node's
+// matching accelerator group: Managed when every group is Managed (including legacy empty values),
+// External when every group is External, Mixed when both coexist, or empty when no matching group
+// has been observed yet.
+func poolAcceleratorAllocatorMode(
+	devices []workercore.Devices, acceleratorKey string,
+) workercore.DeviceAllocatorMode {
+	var hasManaged, hasExternal bool
+	for i := range devices {
+		for j := range devices[i].Spec.Groups {
+			g := &devices[i].Spec.Groups[j]
+			if !acceleratorGroupMatches(g.Manufacturer, g.ID, acceleratorKey) {
+				continue
+			}
+			if g.IsExternalAllocator() {
+				hasExternal = true
+			} else {
+				hasManaged = true
+			}
+		}
+	}
+	switch {
+	case hasManaged && hasExternal:
+		return workercore.DeviceAllocatorModeMixed
+	case hasExternal:
+		return workercore.DeviceAllocatorModeExternal
+	case hasManaged:
+		return workercore.DeviceAllocatorModeManaged
+	default:
+		return ""
+	}
 }
 
 // poolAcceleratorRuntimeVersions returns every distinct accelerator runtime version the nodes
@@ -1043,12 +1105,13 @@ func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string
 		caps := acceleratorCapabilities(dev)
 		part.addNode(dev, acceleratorKey)
 
-		var nodeCards, nodeLogicalCards, nodeExcl, nodeShared, nodeSharedCards, nodeSliced int64
+		var nodeCards, nodeManagedCards, nodeLogicalCards, nodeExcl, nodeShared, nodeSharedCards, nodeSliced int64
 		for j := range dev.Status.Groups {
 			g := &dev.Status.Groups[j]
 			if !acceleratorGroupMatches(g.Manufacturer, g.ID, acceleratorKey) {
 				continue
 			}
+			external := isExternalAcceleratorGroup(dev, g.Manufacturer, g.ID)
 			for k := range g.Accelerators {
 				a := &g.Accelerators[k]
 				st := caps[acceleratorCapabilityKey(g.Manufacturer, g.ID, a.ID)]
@@ -1059,7 +1122,10 @@ func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string
 				}
 
 				nodeCards++
-				logicallySliceable := device.IsLogicallySliceable(st)
+				logicallySliceable := !external && device.IsLogicallySliceable(st)
+				if !external {
+					nodeManagedCards++
+				}
 				if logicallySliceable {
 					nodeLogicalCards++
 				}
@@ -1072,6 +1138,9 @@ func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string
 				free := rem >= d
 				if free {
 					nodeExcl++
+				}
+				if external {
+					continue
 				}
 				if free || a.Mode == workercore.DeviceAllocationModeShared {
 					nodeShared += rem / sharedUnit
@@ -1102,7 +1171,7 @@ func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string
 			}
 		}
 		capExcl += nodeCards
-		capShared += nodeCards * sharedMax
+		capShared += nodeManagedCards * sharedMax
 		capSliced += nodeLogicalCards * slicedMax
 		remExcl += nodeExcl
 		remShared += nodeShared
@@ -1156,7 +1225,7 @@ func (in *poolPartitionView) addNode(dev *workercore.Devices, acceleratorKey str
 	var ledger map[string]*workercore.AcceleratorAllocation
 	for i := range dev.Spec.Groups {
 		g := &dev.Spec.Groups[i]
-		if !acceleratorGroupMatches(g.Manufacturer, g.ID, acceleratorKey) {
+		if !acceleratorGroupMatches(g.Manufacturer, g.ID, acceleratorKey) || g.IsExternalAllocator() {
 			continue
 		}
 		for j := range g.Accelerators {
@@ -1170,6 +1239,18 @@ func (in *poolPartitionView) addNode(dev *workercore.Devices, acceleratorKey str
 			in.addCard(st, ledger[g.Accelerators[j].ID])
 		}
 	}
+}
+
+// isExternalAcceleratorGroup reports whether the matching DevicesSpec group uses an external
+// vendor device plugin for allocation.
+func isExternalAcceleratorGroup(dev *workercore.Devices, manufacturer, groupID string) bool {
+	for i := range dev.Spec.Groups {
+		g := &dev.Spec.Groups[i]
+		if g.Manufacturer == manufacturer && g.ID == groupID {
+			return g.IsExternalAllocator()
+		}
+	}
+	return false
 }
 
 // addCard folds one partitioned card: its capability st joined with its ledger row a, which is nil

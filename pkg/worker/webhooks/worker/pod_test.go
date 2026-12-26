@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -1892,4 +1894,179 @@ func TestPodWebhook_DefaultSharedRDMAPinsCount(t *testing.T) {
 		}
 		assert.Equal(t, required([]core.NodeSelectorRequirement{zone, gpuPin, rdmaPin("3")}), pod.Spec.Affinity)
 	})
+}
+
+func TestPodWebhook_ExternalAllocatorMode(t *testing.T) {
+	nvidiaBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive)
+	nvidiaShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
+	names := logicalResourceNamesForBase(nvidiaBase)
+	pnames := partitionResourceNamesForBase(nvidiaBase)
+	profileKey := partitionKey("1g.10gb")
+
+	externalIT := func() *workercore.InstanceType {
+		it := instanceTypeWithEntrance("81920Mi")
+		it.Spec.AcceleratorGroup = "nvidia-h100"
+		it.Status.Detail.Manufacturer = nodefeature.ManufacturerNVIDIA
+		it.Status.Detail.AllocatorMode = workercore.DeviceAllocatorModeExternal
+		return it
+	}
+	externalAT := func() *workercore.AcceleratorType {
+		return &workercore.AcceleratorType{
+			ObjectMeta: meta.ObjectMeta{
+				Name:   "at-" + testLocalQueueName,
+				Labels: map[string]string{QueueEntranceLabelKey: testLocalQueueName},
+			},
+			Spec: workercore.AcceleratorTypeSpec{
+				AcceleratorGroup: "nvidia-h100",
+			},
+			Status: workercore.AcceleratorTypeStatus{
+				Detail: workercore.InstanceTypeDetail{
+					Manufacturer: nodefeature.ManufacturerNVIDIA,
+					InstanceTypeAcceleratorDetail: workercore.InstanceTypeAcceleratorDetail{
+						Memory:        "81920Mi",
+						AllocatorMode: workercore.DeviceAllocatorModeExternal,
+					},
+				},
+			},
+		}
+	}
+	managedIT := func() *workercore.InstanceType {
+		it := instanceTypeWithPhysicalProfiles("81920Mi", physicalProfiles()...)
+		it.Spec.AcceleratorGroup = "nvidia-h100"
+		it.Status.Detail.AllocatorMode = workercore.DeviceAllocatorModeManaged
+		return it
+	}
+	notReadyIT := func() *workercore.InstanceType {
+		it := instanceTypeWithEntrance("")
+		it.Spec.AcceleratorGroup = "nvidia-h100"
+		return it
+	}
+
+	cases := []struct {
+		name          string
+		pool          ctrlcli.Object
+		pod           *core.Pod
+		runDefault    bool
+		wantErr       bool
+		wantRetryable bool
+		wantSubstr    string
+	}{
+		{
+			name:       "shared: 1 rejected on External InstanceType",
+			pool:       externalIT(),
+			pod:        slicedPod(map[core.ResourceName]string{nvidiaShared: "1"}),
+			runDefault: true,
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+		{
+			name:       "shared: 2 rejected on External InstanceType",
+			pool:       externalIT(),
+			pod:        slicedPod(map[core.ResourceName]string{nvidiaShared: "2"}),
+			runDefault: true,
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name:       "sliced memory-percentage rejected on External AcceleratorType",
+			pool:       externalAT(),
+			pod:        slicedPod(map[core.ResourceName]string{names.card: "1", names.memPct: "50"}),
+			runDefault: true,
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+		{
+			name:       "sliced memory-mib rejected on External InstanceType",
+			pool:       externalIT(),
+			pod:        slicedPod(map[core.ResourceName]string{names.card: "1", names.memMib: "10240"}),
+			runDefault: true,
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name:       "sliced units rejected on External InstanceType",
+			pool:       externalIT(),
+			pod:        slicedPod(map[core.ResourceName]string{names.card: "1", names.memPct: "25", names.units: "400000"}),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name:       "partitioned rejected on External InstanceType (ValidateCreate)",
+			pool:       externalIT(),
+			pod:        slicedPod(map[core.ResourceName]string{pnames.card: "1", profileKey: "1"}),
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+		{
+			name:       "partitioned rejected with actionable message on External InstanceType (Default)",
+			pool:       externalIT(),
+			pod:        slicedPod(map[core.ResourceName]string{pnames.card: "1", profileKey: "1"}),
+			runDefault: true,
+			wantErr:    true,
+			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+		},
+		{
+			name:       "initContainer shared: 1 rejected on External pool",
+			pool:       externalIT(),
+			pod:        initContainerPod(map[core.ResourceName]string{nvidiaShared: "1"}),
+			wantErr:    true,
+			wantSubstr: "allocatorMode=External",
+		},
+		{
+			name:          "non-exclusive request returns retryable error when pool detail is not ready",
+			pool:          notReadyIT(),
+			pod:           slicedPod(map[core.ResourceName]string{nvidiaShared: "1"}),
+			wantErr:       true,
+			wantRetryable: true,
+			wantSubstr:    "not ready yet",
+		},
+		{
+			name:       "non-exclusive shared: 1 allowed on Managed pool",
+			pool:       managedIT(),
+			pod:        slicedPod(map[core.ResourceName]string{nvidiaShared: "1"}),
+			runDefault: true,
+		},
+		{
+			name:       "non-exclusive sliced allowed on Managed pool",
+			pool:       managedIT(),
+			pod:        slicedPod(map[core.ResourceName]string{names.card: "1", names.memPct: "50"}),
+			runDefault: true,
+		},
+		{
+			name:       "whole-card exclusive allowed on External pool",
+			pool:       externalIT(),
+			pod:        slicedPod(map[core.ResourceName]string{nvidiaBase: "2"}),
+			runDefault: true,
+		},
+		{
+			name: "whole-card exclusive allowed even when pool detail is not ready",
+			pool: notReadyIT(),
+			pod:  slicedPod(map[core.ResourceName]string{nvidiaBase: "1"}),
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := newPodWebhook(c.pool)
+			pod := c.pod.DeepCopy()
+			var err error
+			if c.runDefault {
+				err = w.Default(context.Background(), pod)
+			}
+			if err == nil {
+				_, err = w.ValidateCreate(context.Background(), pod)
+			}
+			if !c.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			if c.wantRetryable {
+				assert.True(t, kerrors.IsInternalError(err), "expected retryable InternalError, got %v", err)
+			}
+			if c.wantSubstr != "" {
+				assert.Contains(t, err.Error(), c.wantSubstr)
+			}
+		})
+	}
 }
