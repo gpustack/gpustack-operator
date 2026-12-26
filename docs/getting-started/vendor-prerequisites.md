@@ -573,7 +573,7 @@ global:
     nvidia:
       allocatorEnabled: null  # null inherits cluster-wide; false uses external, true forces managed
     ascend:
-      resourceName: huawei.com/npu  # override for external Ascend910/Ascend310P plugins
+      resourceName: huawei.com/Ascend910  # override for external Ascend910 (Ascend310P uses huawei.com/Ascend310P)
 ```
 
 - **Per-manufacturer override**: `global.manufacturers.<mfr>.allocatorEnabled` accepts `true`,

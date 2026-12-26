@@ -102,19 +102,20 @@ Use these chart switches to scope what chart mode deploys:
 Runtime `Setting` objects (`gpustack.ai/v1`, short name `set`, backed by `Secret/gpustack-settings` in
 `gpustack-system`) can be patched live with
 `kubectl -n gpustack-system patch setting <name> --type merge -p '{"spec":{"value":"..."}}'`. On every
-worker start, restart, or upgrade, the worker reconciles each `Setting` in four ordered rules:
+worker start, restart, or upgrade, the worker reconciles each `Setting` in five ordered rules:
 
 | Rule | Precedence | Behavior |
 |---|---|---|
 | 1. `Backfill` | Missing key only | Seeds an absent `Setting` from `GPUSTACK_<UPPER_SNAKE_NAME>` if set, else the built-in default. |
 | 2. `env-declared` | Wins on every start | Any non-blank `GPUSTACK_*` variable on the worker `Deployment` (from `global.imageRegistry`, `global.imagePullPolicy`, `modelManager.enabled`, `modelTransfer.enabled`, `modelTransfer.policy`, or `worker.env`) overwrites the stored `Setting`. |
-| 3. `default-tracked` | Wins if unclaimed by env | If `settings-default-tracking` lists the `Setting` (built-in image `Setting`s are tracked by default), the built-in default overwrites the stored value on start. |
-| 4. Administrator-owned | Preserved | Every other `Setting` keeps its stored value across restarts and upgrades. |
+| 3. `default-forced` | Wins if unclaimed by env | Image-mode opt-in application switches assert their built-in default on every start (`model-artifact-remote-delivery-policy` is `Disabled` by default, or `Prefer` with `--enable-applications=model-transfer`) unless the setting's `GPUSTACK_*` env variable is declared. |
+| 4. `default-tracked` | Wins if unclaimed above | If `settings-default-tracking` lists the `Setting` (built-in image `Setting`s are tracked by default), the built-in default overwrites the stored value on start. |
+| 5. Administrator-owned | Preserved | Every other `Setting` keeps its stored value across restarts and upgrades. |
 
-In image mode, the worker asserts `model-artifact-remote-delivery-policy` on every start
-(`Disabled` when `model-transfer` is disabled, `Prefer` when `--enable-applications=model-transfer`
-is passed). To pin another value such as `Require` across restarts, set
-`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` explicitly in the worker environment.
+In image mode, the worker uses `default-forced` for `model-artifact-remote-delivery-policy` on every
+start. To pin another value such as `Require` across restarts, set
+`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` explicitly in the worker environment so rule 2
+(`env-declared`) takes precedence.
 
 ### Reverted setting after restart
 
@@ -122,7 +123,7 @@ If a patched `Setting` reverts after a worker restart or upgrade, inspect which 
 it:
 
 ```bash
-# 1. Read worker startup override logs (prints rule="env-declared" or rule="default-tracked" and envName):
+# 1. Read worker startup override logs (prints rule="env-declared", rule="default-forced", or rule="default-tracked"):
 kubectl -n gpustack-system logs deploy/gpustack-operator-worker | grep 'setting overridden on start'
 
 # 2. Inspect non-blank GPUSTACK_* variables on the worker Deployment:
@@ -134,6 +135,9 @@ kubectl -n gpustack-system get setting settings-default-tracking -o yaml
 
 - **`rule="env-declared"`**: update or clear the owning Helm value (an empty string `""` releases env
   ownership) or `worker.env` entry, then run `helm upgrade`.
+- **`rule="default-forced"`**: pass or omit `--enable-applications=model-transfer` in image mode, or
+  set `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` explicitly in the worker environment to pin a
+  custom value such as `Require` under `env-declared`.
 - **`rule="default-tracked"`**: remove that `Setting` name from `settings-default-tracking` with
   `kubectl -n gpustack-system patch setting settings-default-tracking --type merge -p '{"spec":{"value":"<remaining-comma-separated-names>"}}'`,
   then re-apply your `Setting` value.
