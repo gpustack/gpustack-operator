@@ -3,6 +3,7 @@ package deviceplugin
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -1289,5 +1290,187 @@ func TestVerifyKubeletAllocations_UnDrainedManagedToExternalAndEmptySpec(t *test
 		}
 		conds := desiredExternalConditions(zeroGrpDevs, &core.Node{ObjectMeta: meta.ObjectMeta{Name: node}}, nil)
 		assert.Nil(t, conds)
+	})
+
+	t.Run("malformed managed allocation annotation fails verifyKubeletAllocations and BuildDesiredStatus closed", func(t *testing.T) {
+		badPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace:   "team-a",
+				Name:        "corrupt-managed",
+				Annotations: map[string]string{AllocatedAcceleratorAnnoKey: "{not-json"},
+			},
+			Spec:   core.PodSpec{NodeName: node},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		rec := &DevicesReconciler{NodeName: node}
+		_, err := rec.verifyKubeletAllocations(context.Background(), devs, &core.PodList{Items: []core.Pod{*badPod}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "team-a/corrupt-managed")
+
+		status, _ := BuildDesiredStatus(
+			logr.Discard(), devs, &core.PodList{Items: []core.Pod{*badPod}},
+			WithNodeCapacity(core.ResourceList{nv: resource.MustParse("2")}),
+		)
+		require.Len(t, status.Groups, 1)
+		for _, acc := range status.Groups[0].Accelerators {
+			assert.Equal(t, workercore.DeviceAllocationModeNone, acc.Mode)
+			assert.Equal(t, int32(0), acc.Remaining)
+		}
+	})
+
+	t.Run("undrained sliced managed Pod fails BuildDesiredStatus closed on External manufacturer only", func(t *testing.T) {
+		mixed := externalNvidiaDevices(node, "GPU-0", "GPU-1")
+		mixed.Spec.Groups = append(mixed.Spec.Groups, workercore.DevicesGroup{
+			ID:            "amd-mi300x",
+			Manufacturer:  nodefeature.ManufacturerAMD,
+			AllocatorMode: workercore.DeviceAllocatorModeManaged,
+			Accelerators: []workercore.Accelerator{
+				{ID: "AMD-0", Index: 0},
+			},
+		})
+		managedClaim := map[string]ContainerAllocation{
+			"main": {
+				DeviceIDs: []string{"nvidia-a100:GPU-0:0000"},
+				Devices: workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{
+						{
+							ID:           mixed.Spec.Groups[0].ID,
+							Manufacturer: nodefeature.ManufacturerNVIDIA,
+							Accelerators: []workercore.AcceleratorAllocation{
+								{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeSliced, Allocated: 400000, Remaining: 1200000},
+							},
+						},
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(managedClaim)
+		require.NoError(t, err)
+		slicedPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace:   "team-a",
+				Name:        "undrained-sliced",
+				Annotations: map[string]string{AllocatedAcceleratorAnnoKey: string(raw)},
+			},
+			Spec:   core.PodSpec{NodeName: node},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		status, _ := BuildDesiredStatus(
+			logr.Discard(), mixed, &core.PodList{Items: []core.Pod{*slicedPod}},
+			WithNodeCapacity(core.ResourceList{nv: resource.MustParse("2")}),
+		)
+		require.Len(t, status.Groups, 2)
+		for _, acc := range status.Groups[0].Accelerators {
+			assert.Equal(t, workercore.DeviceAllocationModeNone, acc.Mode)
+			assert.Equal(t, int32(0), acc.Remaining, "external nvidia cards must fail closed while managed sliced Pod remains")
+		}
+		assert.Equal(t, int32(nodefeature.ResourceMaxUnits), status.Groups[1].Accelerators[0].Remaining,
+			"sibling managed AMD group must stay unaffected")
+	})
+
+	t.Run("NodeExternalAdvertisedCapacity prefers Capacity while NodeExternalCapacity prefers Allocatable", func(t *testing.T) {
+		nd := &core.Node{
+			Status: core.NodeStatus{
+				Capacity:    core.ResourceList{nv: resource.MustParse("4")},
+				Allocatable: core.ResourceList{nv: resource.MustParse("0")},
+			},
+		}
+		adv := NodeExternalAdvertisedCapacity(nd)
+		live := NodeExternalCapacity(nd)
+		advQty := adv[nv]
+		liveQty := live[nv]
+		assert.Equal(t, int64(4), advQty.Value())
+		assert.Equal(t, int64(0), liveQty.Value())
+
+		allocOnly := &core.Node{
+			Status: core.NodeStatus{
+				Allocatable: core.ResourceList{nv: resource.MustParse("2")},
+			},
+		}
+		allocOnlyQty := NodeExternalAdvertisedCapacity(allocOnly)[nv]
+		assert.Equal(t, int64(2), allocOnlyQty.Value())
+		assert.Nil(t, NodeExternalAdvertisedCapacity(nil))
+	})
+
+	t.Run("Reconcile publishes DrainRequired condition without overwriting Status.Groups and prunes after drain", func(t *testing.T) {
+		rdmaCond := apiv1.Condition{
+			Type:    RDMASelectionResolvedConditionType,
+			Status:  meta.ConditionTrue,
+			Reason:  "Resolved",
+			Message: "rdma intact",
+		}
+		managedDevs := externalNvidiaDevices(node, "GPU-0")
+		managedDevs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
+		managedDevs.Status.Conditions = []apiv1.Condition{rdmaCond}
+		managedDevs.Status.Groups = []workercore.DevicesAllocationGroup{{
+			ID:           managedDevs.Spec.Groups[0].ID,
+			Manufacturer: nodefeature.ManufacturerNVIDIA,
+			Accelerators: []workercore.AcceleratorAllocation{{
+				ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits, Remaining: 0,
+			}},
+		}}
+		extPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{Namespace: "foreign", Name: "ext-leftover"},
+			Spec:       core.PodSpec{NodeName: node},
+			Status:     core.PodStatus{Phase: core.PodRunning},
+		}
+		tracker := k8stesting.NewObjectTracker(
+			scheme.Scheme, serializer.NewCodecFactory(scheme.Scheme).UniversalDecoder(),
+		)
+		cli := ctrlfake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithObjectTracker(tracker).
+			WithStatusSubresource(&workercore.Devices{}).
+			WithIndex(&core.Pod{}, IndexingPodsByNodeName, func(obj ctrlcli.Object) []string {
+				return []string{obj.(*core.Pod).Spec.NodeName}
+			}).
+			WithObjects(managedDevs, extPod).
+			Build()
+
+		var kubeletItems []*podresources.PodResources
+		kubeletItems = []*podresources.PodResources{
+			kubeletPodResource("foreign", "ext-leftover", "main", nv, "GPU-0"),
+		}
+		rec := &DevicesReconciler{
+			NodeName: node,
+			Client:   cli,
+			kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+				return kubeletItems, nil
+			},
+		}
+
+		_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: node}})
+		require.Error(t, err)
+
+		got := new(workercore.Devices)
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: node}, got))
+		// Status.Groups must remain untouched when verification fails.
+		require.Len(t, got.Status.Groups, 1)
+		assert.Equal(t, workercore.DeviceAllocationModeExclusive, got.Status.Groups[0].Accelerators[0].Mode)
+		// DrainRequired condition is surfaced while RDMASelectionResolved is preserved.
+		var sawRDMA, sawDrain bool
+		for _, c := range got.Status.Conditions {
+			if c.Type == RDMASelectionResolvedConditionType && c.Status == meta.ConditionTrue {
+				sawRDMA = true
+			}
+			if c.Type == workercore.DevicesConditionExternalResourceReady {
+				sawDrain = c.Status == meta.ConditionFalse && c.Reason == "DrainRequired" &&
+					strings.Contains(c.Message, "foreign/ext-leftover")
+			}
+		}
+		assert.True(t, sawRDMA, "RDMASelectionResolved must be preserved")
+		assert.True(t, sawDrain, "DrainRequired condition must name un-drained Pod")
+
+		// Drain the Pod and re-reconcile: stale DrainRequired condition is pruned cleanly in Managed mode.
+		require.NoError(t, cli.Delete(context.Background(), extPod))
+		kubeletItems = nil
+		_, err = rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: node}})
+		require.NoError(t, err)
+
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: node}, got))
+		for _, c := range got.Status.Conditions {
+			assert.NotEqual(t, workercore.DevicesConditionExternalResourceReady, c.Type,
+				"stale DrainRequired condition must be pruned after Managed recovery")
+		}
 	})
 }

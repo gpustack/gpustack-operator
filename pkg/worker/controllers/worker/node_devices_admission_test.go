@@ -28,9 +28,11 @@ import (
 	kueuetas "sigs.k8s.io/kueue/pkg/util/tas"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
 // devicesWithRemaining builds one Devices ledger whose single group lists a card per value
@@ -3286,5 +3288,45 @@ func TestNodeDevicesAdmission_ExternalNodeCapacityAndForeignPod(t *testing.T) {
 
 		state1, _ := judge(t, r, cli, "ask-1")
 		assert.Equal(t, kueue.CheckStateReady, state1)
+	})
+
+	t.Run("undrained GPUStack sliced Pod after Managed to External switch fails Gate 3 closed with Retry", func(t *testing.T) {
+		devs, nd := mkExtNode("2", "2")
+		managedClaim := map[string]deviceplugin.ContainerAllocation{
+			"main": {
+				DeviceIDs: []string{"nvidia-gpu:gpu-0:0000"},
+				Devices: workercore.DevicesStatus{
+					Groups: []workercore.DevicesAllocationGroup{{
+						ID:           devs.Spec.Groups[0].ID,
+						Manufacturer: devs.Spec.Groups[0].Manufacturer,
+						Accelerators: []workercore.AcceleratorAllocation{{
+							ID:        devs.Spec.Groups[0].Accelerators[0].ID,
+							Index:     0,
+							Mode:      workercore.DeviceAllocationModeSliced,
+							Allocated: 400000,
+							Remaining: 1200000,
+						}},
+					}},
+				},
+			},
+		}
+		raw, err := json.Marshal(managedClaim)
+		require.NoError(t, err)
+		undrainedSliced := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace:   "team-a",
+				Name:        "undrained-sliced",
+				Annotations: map[string]string{deviceplugin.AllocatedAcceleratorAnnoKey: string(raw)},
+			},
+			Spec:   core.PodSpec{NodeName: nd.Name},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		wl1 := f.workload("ask-1", "host-ext", 1, core.ResourceList{f.base: resource.MustParse("1")}, kueue.CheckStatePending)
+		cli := f.client(devs, nd, undrainedSliced, wl1)
+		r := &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}
+
+		state, _ := judge(t, r, cli, "ask-1")
+		assert.Equal(t, kueue.CheckStateRetry, state,
+			"Gate 3 must fail closed on an External node holding an undrained GPUStack sliced Pod")
 	})
 }

@@ -203,7 +203,8 @@ following defaults (user *`roles[].env`* overrides any entry).
 
 `device-manager`'s `stage-libs` initContainer stages the pure-Python `gpustack_model_transfer` wheel
 onto `/var/lib/gpustack/operator/lib/model-transfer` even when `modelTransfer.enabled: false`
-(`model-transfer`'s `stage-libs` runs only as a fallback when `deviceManager.enabled: false`):
+(`model-transfer`'s `stage-libs` runs only as a fallback when `deviceManager.enabled: false`; if
+both are disabled, pre-install `gpustack_model_transfer` in the engine image or host path):
 
 ```yaml
 apiVersion: v1

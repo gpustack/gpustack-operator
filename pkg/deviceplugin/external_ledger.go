@@ -20,11 +20,12 @@ import (
 	"gpustack.ai/gpustack/pkg/nodefeature"
 )
 
-// NodeExternalCapacity returns the ResourceList used to determine external vendor device-plugin
-// capacity on node. Real kubelets immediately drop Status.Allocatable[<base>] to 0 when an
-// external plugin stops or marks a card unhealthy while retaining Status.Capacity[<base>] for
-// kubelet's 5-minute endpointStopGracePeriod; Status.Allocatable is therefore preferred whenever
-// populated, falling back to Status.Capacity for minimal fixtures that populate only Capacity.
+// NodeExternalCapacity returns the ResourceList used to determine live external vendor
+// device-plugin availability for Devices.Status and Gate 3 admission. Real kubelets immediately
+// drop Status.Allocatable[<base>] to 0 when an external plugin stops or marks a card unhealthy
+// while retaining Status.Capacity[<base>] for kubelet's 5-minute endpointStopGracePeriod;
+// Status.Allocatable is therefore preferred whenever populated, falling back to Status.Capacity
+// for minimal fixtures that populate only Capacity.
 func NodeExternalCapacity(node *core.Node) core.ResourceList {
 	if node == nil {
 		return nil
@@ -33,6 +34,21 @@ func NodeExternalCapacity(node *core.Node) core.ResourceList {
 		return node.Status.Allocatable
 	}
 	return node.Status.Capacity
+}
+
+// NodeExternalAdvertisedCapacity returns the ResourceList used for source-side NodeFeature label
+// gating on External-mode nodes. Preferring Status.Capacity over Status.Allocatable leverages
+// kubelet's 5-minute endpointStopGracePeriod so routine vendor device-plugin DaemonSet restarts or
+// upgrades do not flap acceleratable.feature.gpustack.ai/* labels and churn ClusterQueue quotas
+// while NodeExternalCapacity still stops Gate 3 from admitting onto an unavailable node.
+func NodeExternalAdvertisedCapacity(node *core.Node) core.ResourceList {
+	if node == nil {
+		return nil
+	}
+	if len(node.Status.Capacity) > 0 {
+		return node.Status.Capacity
+	}
+	return node.Status.Allocatable
 }
 
 type buildStatusConfig struct {
@@ -231,6 +247,63 @@ type externalPodDemand struct {
 	remaining int
 }
 
+// undrainedManagedExternalManufacturers identifies External-mode manufacturers on a node that
+// still have live GPUStack-managed allocation annotations (for example .shared, .sliced, or
+// .partitioned Pods surviving an un-drained Managed -> External switch). Because the external
+// vendor device plugin has no visibility into GPUStack-managed leases and may hand out the same
+// physical card to a new <base> Pod, any affected external manufacturer fails closed (effectiveCap=0)
+// in BuildDesiredStatus and BuildDesiredStatusStrict until those managed Pods are drained.
+func undrainedManagedExternalManufacturers(
+	devs *workercore.Devices,
+	podList *core.PodList,
+	releaseTerminated bool,
+) (blockedMfrs sets.Set[string], blockAll bool) {
+	if devs == nil || podList == nil {
+		return nil, false
+	}
+	extKeys := externalGroupKeySet(devs)
+	externalMfrs := sets.New[string]()
+	managedMfrs := sets.New[string]()
+	for i := range devs.Spec.Groups {
+		grp := &devs.Spec.Groups[i]
+		if grp.IsExternalAllocator() {
+			externalMfrs.Insert(grp.Manufacturer)
+		} else {
+			managedMfrs.Insert(grp.Manufacturer)
+		}
+	}
+	if len(extKeys) == 0 && externalMfrs.Len() == 0 {
+		return nil, false
+	}
+	blockedMfrs = sets.New[string]()
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		podStatus, err := allocatedStatusOf(pod)
+		if err != nil {
+			if releaseTerminated && podTerminated(pod) {
+				continue
+			}
+			return nil, true
+		}
+		held := heldAllocation(pod, podStatus)
+		for j := range held.Groups {
+			grp := &held.Groups[j]
+			if len(grp.Accelerators) == 0 {
+				continue
+			}
+			_, isExtGroup := extKeys[deviceGroupKey{id: grp.ID, manufacturer: grp.Manufacturer}]
+			isExtMfrOnly := externalMfrs.Has(grp.Manufacturer) && !managedMfrs.Has(grp.Manufacturer)
+			if isExtGroup || isExtMfrOnly {
+				blockedMfrs.Insert(grp.Manufacturer)
+			}
+		}
+	}
+	return blockedMfrs, false
+}
+
 // foldExternalGroups synthesizes whole-card Exclusive occupancy and capacity availability for
 // every External-mode group on devs. Managed groups are untouched.
 func foldExternalGroups(
@@ -263,6 +336,7 @@ func foldExternalGroups(
 	}
 
 	releaseTerminated := terminatedPodsReleased()
+	blockedMfrs, blockAllExternal := undrainedManagedExternalManufacturers(devs, podList, releaseTerminated)
 
 	for _, mfr := range slices.Sorted(maps.Keys(slotsByMfr)) {
 		slots := slotsByMfr[mfr]
@@ -291,6 +365,9 @@ func foldExternalGroups(
 				}
 			}
 			effectiveCap = min(rawCap, physCount)
+		}
+		if blockAllExternal || blockedMfrs.Has(mfr) {
+			effectiveCap = 0
 		}
 
 		if effectiveCap == 0 {

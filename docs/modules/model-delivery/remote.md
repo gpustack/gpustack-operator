@@ -254,9 +254,9 @@ supported).
 
 The pure-Python `gpustack_model_transfer` wheel (`py3-none-any.whl`) ships inside
 `gpustack-operator` and is staged onto `/var/lib/gpustack/operator/lib/model-transfer` by
-`device-manager`'s `stage-libs` initContainer (`model-transfer`'s `stage-libs` runs only as a
-fallback when `deviceManager.enabled: false`). ModelExpress therefore works even when
-`modelTransfer.enabled: false`.
+`device-manager`'s `stage-libs` initContainer (`model-transfer` acts as fallback only when
+`deviceManager.enabled: false`). ModelExpress works with `modelTransfer.enabled: false` whenever
+`deviceManager.enabled: true` (if both are disabled, pre-install the wheel in the engine image).
 
 ![ModelExpress peer and source delivery](../../assets/diagrams/model-delivery-modelexpress.svg)
 

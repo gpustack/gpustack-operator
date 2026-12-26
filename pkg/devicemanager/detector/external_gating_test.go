@@ -199,12 +199,73 @@ func TestReportDevices_ExternalAllocatorModeAndSourceSideGating(t *testing.T) {
 			},
 		},
 		{
-			name:          "external mode with Allocatable=0 and Capacity=4 prefers Allocatable and prunes stale keys while preserving sibling vendor",
+			name:          "external mode with Capacity=4 and Allocatable=0 (transient plugin restart) retains NodeFeature labels",
 			externalMode:  true,
 			manufacturers: sets.New(nodefeature.ManufacturerNVIDIA),
 			groups:        device.DevicesGroupList{externalGroupFixture(nodefeature.ManufacturerNVIDIA, "h100", "H100", 4)},
 			node: baseNode(
 				core.ResourceList{nvRes: resource.MustParse("4")},
+				core.ResourceList{core.ResourceCPU: resource.MustParse("8"), nvRes: resource.MustParse("0")},
+			),
+			existingNF: &nfd.NodeFeature{
+				ObjectMeta: meta.ObjectMeta{
+					Name:      nfName,
+					Namespace: kuberess.SystemNamespaceName,
+				},
+				Spec: nfd.NodeFeatureSpec{
+					Labels: map[string]string{
+						nodefeature.NodeAcceleratableLabelKey:                             "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "nvidia":            "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100":       "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100.count": "4",
+						nodefeature.AcceleratableFeatureLabelPrefix + "amd":               "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x":        "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x.count":  "2",
+					},
+				},
+			},
+			existingDevs: &workercore.Devices{
+				ObjectMeta: meta.ObjectMeta{
+					Name: nodeName,
+					Labels: map[string]string{
+						"gpustack.ai/managed": "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100": "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x":  "true",
+					},
+				},
+				Spec: workercore.DevicesSpec{
+					Groups: []workercore.DevicesGroup{
+						func() workercore.DevicesGroup {
+							g := externalGroupFixture(nodefeature.ManufacturerAMD, "mi300x", "MI300X", 2)
+							g.AllocatorMode = workercore.DeviceAllocatorModeManaged
+							return g
+						}(),
+					},
+				},
+			},
+			wantAllocatorMode: workercore.DeviceAllocatorModeExternal,
+			wantAcceleratable: "true",
+			wantNFHas: map[string]string{
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia":            "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100":       "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100.count": "4",
+				nodefeature.AcceleratableFeatureLabelPrefix + "amd":               "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x":        "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x.count":  "2",
+			},
+			wantDevsLabelsHas: map[string]string{
+				"gpustack.ai/managed": "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100": "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x":  "true",
+			},
+		},
+		{
+			name:          "external mode with Capacity=0 prunes stale keys while preserving sibling vendor",
+			externalMode:  true,
+			manufacturers: sets.New(nodefeature.ManufacturerNVIDIA),
+			groups:        device.DevicesGroupList{externalGroupFixture(nodefeature.ManufacturerNVIDIA, "h100", "H100", 4)},
+			node: baseNode(
+				core.ResourceList{nvRes: resource.MustParse("0")},
 				core.ResourceList{core.ResourceCPU: resource.MustParse("8"), nvRes: resource.MustParse("0")},
 			),
 			existingNF: &nfd.NodeFeature{
@@ -564,9 +625,25 @@ func TestDetectorStart_NotifyExternalCapacityChangedConvergesImmediately(t *test
 	// Wait until the monitor tick for round 2 completes before triggering the next wake.
 	awaitPasses(t, scripted.monitored, 1, "monitor")
 
-	// 3. External plugin stops (Allocatable 4 -> 0 while Capacity stays 4).
-	stopped := updated.DeepCopy()
-	stopped.Status.Allocatable = core.ResourceList{
+	// 3. Transient plugin restart (Allocatable 4 -> 0 while Capacity stays 4): labels remain stable.
+	restarting := updated.DeepCopy()
+	restarting.Status.Allocatable = core.ResourceList{
+		core.ResourceCPU: resource.MustParse("8"),
+		nvRes:            resource.MustParse("0"),
+	}
+	_, err = cli.CoreV1().Nodes().Update(ctx, restarting, meta.UpdateOptions{})
+	require.NoError(t, err)
+	d.NotifyExternalCapacityChanged()
+	awaitPasses(t, scripted.monitored, 1, "monitor")
+
+	curNF, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Get(ctx, nfName, meta.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "true", curNF.Spec.Labels[nodefeature.AcceleratableFeatureLabelPrefix+"nvidia-h100"],
+		"transient Allocatable=0 while Capacity=4 must not flap NodeFeature labels")
+
+	// 4. Real external plugin removal (Capacity 4 -> 0): labels are pruned immediately on wake.
+	stopped := restarting.DeepCopy()
+	stopped.Status.Capacity = core.ResourceList{
 		core.ResourceCPU: resource.MustParse("8"),
 		nvRes:            resource.MustParse("0"),
 	}

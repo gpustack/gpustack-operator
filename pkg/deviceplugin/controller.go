@@ -2,6 +2,7 @@ package deviceplugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -246,23 +247,44 @@ func (r *DevicesReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		preserveExistingExternalGroups(devs, &desiredStatus)
 	}
 
-	var desiredConditions []apiv1.Condition
-	if external {
+	var (
+		desiredConditions []apiv1.Condition
+		drainErr          *externalDrainRequiredError
+	)
+	drainRequired := verifyErr != nil && errors.As(verifyErr, &drainErr)
+	switch {
+	case drainRequired:
+		desiredConditions = []apiv1.Condition{
+			{
+				Type:               workercore.DevicesConditionExternalResourceReady,
+				Status:             meta.ConditionFalse,
+				Reason:             "DrainRequired",
+				Message:            drainErr.Error(),
+				ObservedGeneration: devs.Generation,
+			},
+		}
+	case external:
 		desiredConditions = desiredExternalConditions(devs, node, nodeErr)
 	}
 	mergedConditions, conditionsChanged := mergeExternalConditions(devs.Status.Conditions, desiredConditions, meta.Now())
 	groupsChanged := !ledgerGroupsEqual(devs.Status.Groups, desiredStatus.Groups)
 
-	// The ledger and External* conditions are published only from a verification that passed.
-	// When only groups changed, status.conditions is left untouched in the merge patch.
+	// The ledger is published only from a verification that passed. When an un-drained
+	// Managed <-> External switch blocks verification, publish only the DrainRequired condition
+	// so kubectl get devices surfaces actionable diagnostics while leaving status.groups untouched.
 	var statusErr error
-	if verifyErr == nil && (groupsChanged || conditionsChanged) {
+	switch {
+	case verifyErr == nil && (groupsChanged || conditionsChanged):
 		statusErr = r.publishAcceleratorStatus(
 			ctx, devs, desiredStatus.Groups, groupsChanged, mergedConditions, conditionsChanged,
 		)
-		if statusErr != nil {
-			logger.Error(statusErr, "update devices status")
-		}
+	case drainRequired && conditionsChanged:
+		statusErr = r.publishAcceleratorStatus(
+			ctx, devs, nil, false, mergedConditions, true,
+		)
+	}
+	if statusErr != nil {
+		logger.Error(statusErr, "update devices status")
 	}
 
 	// Drop the in-process claims whose pod is gone (same live set the sliced working-dir GC uses).

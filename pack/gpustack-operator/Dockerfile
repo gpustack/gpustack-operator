@@ -273,6 +273,8 @@ RUN --mount=type=bind,src=model-transfer/python,target=/tmp/model-transfer-src,r
     cp /tmp/model-transfer-src/pyproject.toml \
         /tmp/model-transfer-src/hatch.toml \
         /tmp/model-transfer-src/README.md \
+        /tmp/model-transfer-src/LICENSE \
+        /tmp/model-transfer-src/gpustack_model_transfer_autoload.pth \
         /build/model-transfer/python/
     cp -r /tmp/model-transfer-src/gpustack_model_transfer /build/model-transfer/python/
     cd /build/model-transfer/python

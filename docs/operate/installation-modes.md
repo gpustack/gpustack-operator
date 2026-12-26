@@ -111,9 +111,10 @@ worker start, restart, or upgrade, the worker reconciles each `Setting` in four 
 | 3. `default-tracked` | Wins if unclaimed by env | If `settings-default-tracking` lists the `Setting` (built-in image `Setting`s are tracked by default), the built-in default overwrites the stored value on start. |
 | 4. Administrator-owned | Preserved | Every other `Setting` keeps its stored value across restarts and upgrades. |
 
-In image mode, `model-artifact-remote-delivery-policy` defaults to `Disabled` when `model-transfer`
-is disabled and to `Prefer` when `--enable-applications=model-transfer` is passed, unless
-`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` is set explicitly in the worker environment.
+In image mode, the worker asserts `model-artifact-remote-delivery-policy` on every start
+(`Disabled` when `model-transfer` is disabled, `Prefer` when `--enable-applications=model-transfer`
+is passed). To pin another value such as `Require` across restarts, set
+`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` explicitly in the worker environment.
 
 ### Reverted setting after restart
 

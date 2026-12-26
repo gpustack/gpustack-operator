@@ -1977,6 +1977,8 @@ func (f *elasticConvergenceFixture) admitExternalMembers(t *testing.T) {
 		pod.Spec.Containers[0].Resources.Requests[baseRes] = resource.MustParse("1")
 		pod.Spec.Containers[0].Resources.Limits[baseRes] = resource.MustParse("1")
 		require.NoError(t, cli.Update(context.Background(), pod))
+		pod.Status.Phase = core.PodRunning
+		require.NoError(t, cli.Status().Update(context.Background(), pod))
 
 		node := externalReleaseNode(nodeName, "2")
 		require.NoError(t, cli.Create(context.Background(), node))

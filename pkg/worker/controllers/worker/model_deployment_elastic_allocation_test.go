@@ -1495,6 +1495,28 @@ func TestCaptureModelDeploymentElasticRelease_ExternalMode(t *testing.T) {
 			want: "not running",
 		},
 		{
+			name: "PodUnknown with stale Running container status refuses external capture",
+			mutate: func(p *core.Pod) {
+				p.Status.Phase = core.PodUnknown
+				p.Status.ContainerStatuses = []core.ContainerStatus{{
+					Name:  modelDeploymentMainContainerName,
+					State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+				}}
+			},
+			want: "not running",
+		},
+		{
+			name: "empty Pod phase with stale Running container status refuses external capture",
+			mutate: func(p *core.Pod) {
+				p.Status.Phase = ""
+				p.Status.ContainerStatuses = []core.ContainerStatus{{
+					Name:  modelDeploymentMainContainerName,
+					State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+				}}
+			},
+			want: "not running",
+		},
+		{
 			name: "non-exclusive sliced request refuses external capture",
 			mutate: func(p *core.Pod) {
 				slicedRes := nodefeature.GetAcceleratableResourceName(

@@ -201,11 +201,11 @@ Manager never asserts a node-management decision it does not own. Each `Devices.
 carries *`allocatorMode`* (`Managed` or `External`; empty treated as `Managed`), merged per
 manufacturer across multi-vendor `DaemonSet`s.
 
-When an `External` group sees `Node.status.allocatable[<base>]` (or `capacity[<base>]` fallback)
-`<= 0`, the detector still publishes `Devices.spec.groups` and
-`feature.gpustack.ai/acceleratable=true` while pruning `acceleratable.feature.gpustack.ai/<mfr>-<id>*`
-labels until `<base>` appears. `DevicesReconciler` watches local `Node` allocatable/capacity changes
-and wakes the detector via `OnExternalCapacityChanged`.
+When an `External` group sees `Node.status.capacity[<base>] <= 0`, the detector still publishes
+`Devices.spec.groups` and `feature.gpustack.ai/acceleratable=true` while pruning
+`acceleratable.feature.gpustack.ai/<mfr>-<id>*` labels (using `Capacity` avoids label flapping during
+vendor plugin restarts, while `Devices.status` and Gate 3 read `Allocatable`). Un-drained
+`Managed <-> External` switches report `ExternalResourceReady=False` (`DrainRequired`) on `Devices`.
 
 > **A pass that failed is not a manufacturer with no accelerators** — a detector answers an absent
 > driver (with no matching PCI devices) or a clean empty bus with an empty list and no error. A

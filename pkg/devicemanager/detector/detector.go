@@ -916,7 +916,7 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 	stampedGroups := stampAllocatorMode(eGroups, d.externalAcceleratorAllocator)
 	var externalCapacity core.ResourceList
 	if d.externalAcceleratorAllocator {
-		externalCapacity = deviceplugin.NodeExternalCapacity(nd)
+		externalCapacity = deviceplugin.NodeExternalAdvertisedCapacity(nd)
 	}
 
 	// The network interfaces are read here rather than inside the per-manufacturer loop, because a
@@ -1212,6 +1212,19 @@ func filterExternalPublishableGroups(
 		return ownGroups, hasPhysical
 	}
 	return publishable, hasPhysical
+}
+
+// ExternalNodeFeatureLabels constructs the source-side NodeFeature labels produced by the
+// detector for ownGroups under the given external allocation mode and advertised node capacity.
+func ExternalNodeFeatureLabels(
+	ownGroups, nodeGroups device.DevicesGroupList,
+	externalMode bool, externalCapacity core.ResourceList,
+) map[string]string {
+	return nodeFeatureLabelsForMode(
+		ownGroups, nodeGroups, nil, nil,
+		false, true, true,
+		externalMode, externalCapacity,
+	)
 }
 
 func nodeFeatureLabelsForMode(

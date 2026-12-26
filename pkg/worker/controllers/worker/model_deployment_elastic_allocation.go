@@ -205,14 +205,10 @@ type elasticNodeLedgerVerify func(
 ) (string, bool)
 
 // elasticExternalPodRunning reports whether a bound External-mode member Pod has started running
-// its main container. Pending or terminal Pods return false so they count as known pending zero
-// rather than verified allocations.
+// its main container. Non-Running phases (including Pending, Unknown, empty, Succeeded, and Failed)
+// return false so unreachable or non-running Pods are never treated as verified allocations.
 func elasticExternalPodRunning(pod *core.Pod) bool {
-	if pod == nil || pod.Spec.NodeName == "" {
-		return false
-	}
-	switch pod.Status.Phase {
-	case core.PodSucceeded, core.PodFailed, core.PodPending:
+	if pod == nil || pod.Spec.NodeName == "" || pod.Status.Phase != core.PodRunning {
 		return false
 	}
 	for i := range pod.Status.ContainerStatuses {
@@ -221,7 +217,7 @@ func elasticExternalPodRunning(pod *core.Pod) bool {
 			return cs.State.Running != nil
 		}
 	}
-	return pod.Status.Phase == core.PodRunning
+	return true
 }
 
 // elasticExternalRequestOf validates an External-mode elastic member's main-container whole-card

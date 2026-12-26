@@ -139,6 +139,23 @@ func (r *DevicesReconciler) verifyKubeletAllocations(
 	return listed, nil
 }
 
+// externalDrainRequiredError indicates that live Pods from the previous allocation ownership mode
+// remain on the node after an un-drained Managed <-> External switch. DevicesReconciler surfaces
+// this error on Devices.Status.Conditions (ExternalResourceReady=False, Reason=DrainRequired)
+// while keeping Status.Groups unpublished until the Pods are drained.
+type externalDrainRequiredError struct {
+	msg   string
+	cause error
+}
+
+func (e *externalDrainRequiredError) Error() string {
+	return e.msg
+}
+
+func (e *externalDrainRequiredError) Unwrap() error {
+	return e.cause
+}
+
 // verifyNoManagedPodsOnExternalGroups fails closed when live GPUStack-managed Pods still hold
 // allocation annotations targeting External-mode groups after an un-drained Managed -> External switch.
 func verifyNoManagedPodsOnExternalGroups(
@@ -149,6 +166,7 @@ func verifyNoManagedPodsOnExternalGroups(
 	if pods == nil || (len(extKeys) == 0 && externalMfrs.Len() == 0) {
 		return nil
 	}
+	releaseTerminated := terminatedPodsReleased()
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.Spec.NodeName == "" {
@@ -156,7 +174,16 @@ func verifyNoManagedPodsOnExternalGroups(
 		}
 		podStatus, err := allocatedStatusOf(pod)
 		if err != nil {
-			continue
+			if releaseTerminated && podTerminated(pod) {
+				continue
+			}
+			return &externalDrainRequiredError{
+				msg: fmt.Sprintf(
+					"read managed allocation annotation of pod %s on external-mode node: %v",
+					ctrlcli.ObjectKeyFromObject(pod), err,
+				),
+				cause: err,
+			}
 		}
 		held := heldAllocation(pod, podStatus)
 		for j := range held.Groups {
@@ -167,11 +194,13 @@ func verifyNoManagedPodsOnExternalGroups(
 			_, isExtGroup := extKeys[deviceGroupKey{id: grp.ID, manufacturer: grp.Manufacturer}]
 			isExtMfrOnly := externalMfrs.Has(grp.Manufacturer) && !managedMfrs.Has(grp.Manufacturer)
 			if isExtGroup || isExtMfrOnly {
-				return fmt.Errorf(
-					"pod %s still holds GPUStack managed allocation for external-mode manufacturer %q (group %q); "+
-						"drain managed GPU Pods before switching from Managed to External mode",
-					ctrlcli.ObjectKeyFromObject(pod), grp.Manufacturer, grp.ID,
-				)
+				return &externalDrainRequiredError{
+					msg: fmt.Sprintf(
+						"pod %s still holds GPUStack managed allocation for external-mode manufacturer %q (group %q); "+
+							"drain managed GPU Pods before switching from Managed to External mode",
+						ctrlcli.ObjectKeyFromObject(pod), grp.Manufacturer, grp.ID,
+					),
+				}
 			}
 		}
 	}
@@ -222,19 +251,23 @@ func verifyExternalKubeletContainer(
 		}
 	}
 	if !isBase {
-		return fmt.Errorf(
-			"kubelet holds GPUStack managed resource %q for pod %s/%s container %q on external-mode manufacturer %q; "+
-				"drain managed GPU Pods before switching from Managed to External mode",
-			resourceName, reported.GetNamespace(), reported.GetName(), container, manufacturer,
-		)
+		return &externalDrainRequiredError{
+			msg: fmt.Sprintf(
+				"kubelet holds GPUStack managed resource %q for pod %s/%s container %q on external-mode manufacturer %q; "+
+					"drain managed GPU Pods before switching from Managed to External mode",
+				resourceName, reported.GetNamespace(), reported.GetName(), container, manufacturer,
+			),
+		}
 	}
 	for _, id := range deviceIDs {
 		if _, err := ParseResourceToken(id); err == nil {
-			return fmt.Errorf(
-				"kubelet holds GPUStack managed token %q for pod %s/%s container %q on external-mode manufacturer %q; "+
-					"drain managed GPU Pods before switching from Managed to External mode",
-				id, reported.GetNamespace(), reported.GetName(), container, manufacturer,
-			)
+			return &externalDrainRequiredError{
+				msg: fmt.Sprintf(
+					"kubelet holds GPUStack managed token %q for pod %s/%s container %q on external-mode manufacturer %q; "+
+						"drain managed GPU Pods before switching from Managed to External mode",
+					id, reported.GetNamespace(), reported.GetName(), container, manufacturer,
+				),
+			}
 		}
 	}
 	return nil
@@ -256,12 +289,15 @@ func verifyKubeletContainer(devs *workercore.Devices, pods *core.PodList,
 	for _, id := range deviceIDs {
 		token, err := ParseResourceToken(id)
 		if err != nil {
-			return fmt.Errorf(
-				"parse kubelet device ID %q for pod %s container %q (%w): "+
-					"non-GPUStack device ID indicates a pre-existing external-plugin Pod "+
-					"that must be drained before GPUStack's managed allocator can manage this device",
-				id, ctrlcli.ObjectKeyFromObject(pod), container, err,
-			)
+			return &externalDrainRequiredError{
+				msg: fmt.Sprintf(
+					"parse kubelet device ID %q for pod %s container %q (%v): "+
+						"non-GPUStack device ID indicates a pre-existing external-plugin Pod "+
+						"that must be drained before GPUStack's managed allocator can manage this device",
+					id, ctrlcli.ObjectKeyFromObject(pod), container, err,
+				),
+				cause: err,
+			}
 		}
 		tokens[token.Resource] = append(tokens[token.Resource], token)
 	}
