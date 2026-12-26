@@ -44,10 +44,11 @@ func TestPodSetFitDemand(t *testing.T) {
 	)
 
 	cases := []struct {
-		name       string
-		podSet     *kueue.PodSet
-		wantUnits  int32
-		wantShared int32
+		name          string
+		podSet        *kueue.PodSet
+		wantUnits     int32
+		wantShared    int32
+		wantExclusive int32
 	}{
 		{
 			name:      "a slice is read per Pod, not scaled by the Pod count",
@@ -73,8 +74,17 @@ func TestPodSetFitDemand(t *testing.T) {
 			wantShared: 3,
 		},
 		{
-			name:   "exclusive asks for no fit pin",
-			podSet: fitDemandPodSet(fitDemandContainer{requests: core.ResourceList{excl: qty("2")}}),
+			name:          "an exclusive request is read per Pod",
+			podSet:        fitDemandPodSet(fitDemandContainer{requests: core.ResourceList{excl: qty("2")}}),
+			wantExclusive: 2,
+		},
+		{
+			name: "two exclusive containers need the sum, each card being its own",
+			podSet: fitDemandPodSet(
+				fitDemandContainer{requests: core.ResourceList{excl: qty("2")}},
+				fitDemandContainer{requests: core.ResourceList{excl: qty("1")}},
+			),
+			wantExclusive: 3,
 		},
 		{
 			name: "a partition asks for no fit pin",
@@ -118,9 +128,10 @@ func TestPodSetFitDemand(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			gotUnits, gotShared := PodSetFitDemand(c.podSet)
+			gotUnits, gotShared, gotExclusive := PodSetFitDemand(c.podSet)
 			assert.Equal(t, c.wantUnits, gotUnits, "sliced units")
 			assert.Equal(t, c.wantShared, gotShared, "shared cards")
+			assert.Equal(t, c.wantExclusive, gotExclusive, "exclusive cards")
 		})
 	}
 }

@@ -31,7 +31,8 @@ import (
 
 // NodeFitLabelReconciler keeps the fit labels on a managed Node, derived from the same-named Devices
 // ledger: per accelerator model, the largest free units on any one card that can serve a logical
-// slice, and the number of cards that can still grant an ownership share.
+// slice, and the number of cards that can still grant an ownership share. A node with a card withheld
+// from ordinary requests also tells how many cards are left to them, for a whole card and for a share.
 //
 // Kueue's topology-aware scheduling places a Workload from a node's summed capacity, so on a node
 // whose free room is spread over cards none of which fits, it places the Workload there, the
@@ -111,7 +112,7 @@ func desiredFitLabels(nd *core.Node, devs *workercore.Devices) map[string]string
 	return fitLabelsOf(devs)
 }
 
-// fitLabelsOf derives the fit labels from a Devices ledger, one pair per "<manufacturer>-<id>"
+// fitLabelsOf derives the fit labels from a Devices ledger, one set per "<manufacturer>-<id>"
 // group, joining each allocation on the status side with its capability on the spec side by
 // accelerator ID, as the node-devices check does. A group with no card of a population emits no
 // key for it; one whose cards are all full emits "0". A card holding its full count of logical
@@ -119,6 +120,11 @@ func desiredFitLabels(nd *core.Node, devs *workercore.Devices) map[string]string
 //
 // A card a resource pool owns counts as full, because the labels steer ordinary requests and those
 // get no pool card. A request that claims a pool is not pinned to these labels.
+//
+// The node's summed capacity still counts a pool card, so a group with a card withheld from ordinary
+// requests also emits the pooled-node keys. Other groups must not: a whole card or a single share fits
+// wherever the summed capacity has room, and a requirement on their free cards would hide a full node
+// from Kueue's preemption.
 func fitLabelsOf(devs *workercore.Devices) map[string]string {
 	capByID := make(map[string]workercore.AcceleratorStatus)
 	externalByGroup := make(map[ledgerGroupKey]groupExternalMode)
@@ -141,9 +147,9 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 		g := &devs.Status.Groups[gi]
 		extMode := externalByGroup[ledgerGroupKey{manufacturer: g.Manufacturer, id: g.ID}]
 		var (
-			sliceable, shareable bool
-			maxFreeUnits         int32
-			freeShareCards       int
+			sliceable, shareable, withheld bool
+			maxFreeUnits                   int32
+			freeShareCards, freeWholeCards int
 		)
 		for ai := range g.Accelerators {
 			acc := &g.Accelerators[ai]
@@ -154,6 +160,7 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 				allocatedSlices: acc.AllocatedSlices,
 			}
 			free := ordinary.Refusal(pools, acc.ID) == ""
+			withheld = withheld || !free
 			if card.servesFamily(nodefeature.ResourceFamilySliced) {
 				sliceable = true
 				if free {
@@ -169,6 +176,9 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 						freeShareCards++
 					}
 				}
+				if free && card.isFreeWhole() {
+					freeWholeCards++
+				}
 			}
 		}
 		// A key built from a group ID that is not valid label grammar is skipped: it would make the
@@ -179,6 +189,10 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 		}
 		if key := nodefeature.FitSharedFreeCardsLabelKey(aKey); shareable && nodefeature.IsFitLabelKey(key) {
 			out[key] = strconv.Itoa(freeShareCards)
+			if withheld {
+				out[nodefeature.FitPooledNodeSharedFreeCardsLabelKey(aKey)] = strconv.Itoa(freeShareCards)
+				out[nodefeature.FitPooledNodeExclusiveFreeCardsLabelKey(aKey)] = strconv.Itoa(freeWholeCards)
+			}
 		}
 	}
 	return out

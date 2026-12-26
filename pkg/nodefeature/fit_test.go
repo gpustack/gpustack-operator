@@ -25,6 +25,16 @@ func TestFitLabelKeys(t *testing.T) {
 			want: "shared-free-cards.fit.gpustack.ai/nvidia-tesla-t4",
 		},
 		{
+			name: "exclusive on a node with pool cards",
+			got:  FitPooledNodeExclusiveFreeCardsLabelKey("nvidia-tesla-t4"),
+			want: "pooled-node-exclusive-free-cards.fit.gpustack.ai/nvidia-tesla-t4",
+		},
+		{
+			name: "shared on a node with pool cards",
+			got:  FitPooledNodeSharedFreeCardsLabelKey("nvidia-tesla-t4"),
+			want: "pooled-node-shared-free-cards.fit.gpustack.ai/nvidia-tesla-t4",
+		},
+		{
 			name: "the longest accelerator key still makes a valid label key",
 			got:  FitSlicedMaxFreeUnitsLabelKey(strings.Repeat("a", 63)),
 			want: "sliced-max-free-units.fit.gpustack.ai/" + strings.Repeat("a", 63),
@@ -45,6 +55,8 @@ func TestIsFitLabelKey(t *testing.T) {
 	}{
 		{key: "sliced-max-free-units.fit.gpustack.ai/nvidia-tesla-t4", want: true},
 		{key: "shared-free-cards.fit.gpustack.ai/nvidia-tesla-t4", want: true},
+		{key: "pooled-node-exclusive-free-cards.fit.gpustack.ai/nvidia-tesla-t4", want: true},
+		{key: "pooled-node-shared-free-cards.fit.gpustack.ai/nvidia-tesla-t4", want: true},
 		{key: "sliced-max-free-units.fit.gpustack.ai/", want: false},
 		{key: "fit.gpustack.ai/nvidia-tesla-t4", want: false},
 		{key: "other.fit.gpustack.ai/nvidia-tesla-t4", want: false},

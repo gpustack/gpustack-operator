@@ -27,7 +27,21 @@ const (
 	// _FitSharedFreeCardsLabelPrefix prefixes the number of cards that can serve a whole-card
 	// family and still have a free ownership share.
 	_FitSharedFreeCardsLabelPrefix = "shared-free-cards." + FitLabelDomainSuffix
+
+	// _FitPooledNodeExclusiveFreeCardsLabelPrefix and _FitPooledNodeSharedFreeCardsLabelPrefix prefix
+	// the number of cards left to requests outside every resource pool. A node carries them only while
+	// some card of the model is withheld from such requests, because everywhere else the node's summed
+	// capacity already counts exactly those cards.
+	_FitPooledNodeExclusiveFreeCardsLabelPrefix = "pooled-node-exclusive-free-cards." + FitLabelDomainSuffix
+	_FitPooledNodeSharedFreeCardsLabelPrefix    = "pooled-node-shared-free-cards." + FitLabelDomainSuffix
 )
+
+var _fitLabelPrefixes = []string{
+	_FitSlicedMaxFreeUnitsLabelPrefix,
+	_FitSharedFreeCardsLabelPrefix,
+	_FitPooledNodeExclusiveFreeCardsLabelPrefix,
+	_FitPooledNodeSharedFreeCardsLabelPrefix,
+}
 
 // FitSlicedMaxFreeUnitsLabelKey returns the label key carrying the largest free units on any one
 // card of the accelerator model aKey ("<manufacturer>-<id>") that can serve a logical slice and still
@@ -43,12 +57,27 @@ func FitSharedFreeCardsLabelKey(aKey string) string {
 	return _FitSharedFreeCardsLabelPrefix + aKey
 }
 
-// IsFitLabelKey reports whether key is one of the two fit label keys, with a non-empty model, and
+// FitPooledNodeExclusiveFreeCardsLabelKey returns the label key carrying the number of wholly free
+// cards of the accelerator model aKey ("<manufacturer>-<id>") outside every resource pool. Only a node
+// with a card withheld from ordinary requests carries it, so a requirement on it must also match a
+// node without it.
+func FitPooledNodeExclusiveFreeCardsLabelKey(aKey string) string {
+	return _FitPooledNodeExclusiveFreeCardsLabelPrefix + aKey
+}
+
+// FitPooledNodeSharedFreeCardsLabelKey returns the label key carrying the number of cards of the
+// accelerator model aKey ("<manufacturer>-<id>") outside every resource pool that still have a free
+// ownership share. It is present under the same condition as the exclusive one.
+func FitPooledNodeSharedFreeCardsLabelKey(aKey string) string {
+	return _FitPooledNodeSharedFreeCardsLabelPrefix + aKey
+}
+
+// IsFitLabelKey reports whether key is one of the fit label keys, with a non-empty model, and
 // is a valid label key. A model taken from an administrator's InstanceType or a Devices ledger is not
 // checked against label-key grammar anywhere else, and a key built from a malformed one would make
 // the Node patch or the node affinity carrying it invalid, so callers skip such a key instead.
 func IsFitLabelKey(key string) bool {
-	for _, prefix := range []string{_FitSlicedMaxFreeUnitsLabelPrefix, _FitSharedFreeCardsLabelPrefix} {
+	for _, prefix := range _fitLabelPrefixes {
 		if aKey, ok := strings.CutPrefix(key, prefix); ok && aKey != "" {
 			return len(validation.IsQualifiedName(key)) == 0
 		}

@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -247,10 +249,74 @@ func TestFitLabels_LeaveOutPoolCards(t *testing.T) {
 		deviceplugin.AcceleratorPoolsAnnoKey: `{"` + devs.Spec.Groups[0].Accelerators[1].ID + `":"pool-a"}`,
 	}
 
-	sliced, shared := nodefeature.FitSlicedMaxFreeUnitsLabelKey("nvidia-g0"), nodefeature.FitSharedFreeCardsLabelKey("nvidia-g0")
-	assert.Equal(t, map[string]string{sliced: "1600000", shared: "1"}, fitLabelsOf(&devs))
-	assert.Equal(t, map[string]string{sliced: "800000", shared: "0"}, fitLabelsOf(&pooled))
+	unreadable := *devs.DeepCopy()
+	unreadable.Annotations = map[string]string{deviceplugin.AcceleratorPoolsAnnoKey: "["}
+
+	labels := func(sliced, shared string) map[string]string {
+		return map[string]string{
+			nodefeature.FitSlicedMaxFreeUnitsLabelKey("nvidia-g0"): sliced,
+			nodefeature.FitSharedFreeCardsLabelKey("nvidia-g0"):    shared,
+		}
+	}
+	pooledLabels := func(sliced, shared, exclusive string) map[string]string {
+		out := labels(sliced, shared)
+		out[nodefeature.FitPooledNodeSharedFreeCardsLabelKey("nvidia-g0")] = shared
+		out[nodefeature.FitPooledNodeExclusiveFreeCardsLabelKey("nvidia-g0")] = exclusive
+		return out
+	}
+	assert.Equal(t, labels("1600000", "1"), fitLabelsOf(&devs), "a node without a pool carries no pooled-node label")
+	assert.Equal(t, pooledLabels("800000", "0", "0"), fitLabelsOf(&pooled))
+	assert.Equal(t, pooledLabels("0", "0", "0"), fitLabelsOf(&unreadable), "an unreadable record withholds every card")
 	assert.True(t, fitSignatureChanged(&devs, &pooled), "assigning a card to a pool refreshes the labels")
+}
+
+// TestPooledNodeFitLabelsAgreeWithNodeDevicesFeasibility checks that, on a node with a pool card, the
+// pooled-node labels admit an ordinary request exactly when the node-devices check answers Ready.
+func TestPooledNodeFitLabelsAgreeWithNodeDevicesFeasibility(t *testing.T) {
+	busy := fitCard{mode: workercore.DeviceAllocationModeExclusive, logical: true}
+	whole := freeCard(int32(nodefeature.ResourceMaxUnits))
+	shared := fitCard{remaining: 160000, mode: workercore.DeviceAllocationModeShared, logical: true}
+	partitioned := fitCard{remaining: int32(nodefeature.ResourceMaxUnits), partitioned: true}
+
+	cases := []struct {
+		name string
+		// cards lists the node's cards; the last one belongs to a pool.
+		cards []fitCard
+	}{
+		{"only the pool card is free", []fitCard{busy, busy, whole}},
+		{"one card is free beside it", []fitCard{busy, whole, whole}},
+		{"every card is free", []fitCard{whole, whole, whole}},
+		{"the pool card is busy", []fitCard{whole, whole, busy}},
+		{"a share is left on a shared card", []fitCard{busy, shared, whole}},
+		{"a partitioned card serves neither", []fitCard{partitioned, whole, whole}},
+	}
+	for _, c := range cases {
+		devs := fitDevices("n", fitGroup{"t4", c.cards})
+		poolCard := devs.Spec.Groups[0].Accelerators[len(c.cards)-1].ID
+		devs.Annotations = map[string]string{deviceplugin.AcceleratorPoolsAnnoKey: `{"` + poolCard + `":"pool-a"}`}
+		labels := fitLabelsOf(devs)
+		admits := func(t *testing.T, key string, need int32) bool {
+			n, err := strconv.Atoi(labels[key])
+			require.NoError(t, err)
+			return n >= int(need)
+		}
+		for n := int32(1); n <= 3; n++ {
+			t.Run(fmt.Sprintf("%s/%d exclusive", c.name, n), func(t *testing.T) {
+				state, _ := feasibilityOfOnePool([]workercore.Devices{*devs}, []familyDemand{{
+					family: nodefeature.ResourceFamilyExclusive, cards: n,
+				}})
+				assert.Equal(t, state == kueue.CheckStateReady,
+					admits(t, nodefeature.FitPooledNodeExclusiveFreeCardsLabelKey("nvidia-t4"), n))
+			})
+		}
+		t.Run(c.name+"/one share", func(t *testing.T) {
+			state, _ := feasibilityOfOnePool([]workercore.Devices{*devs}, []familyDemand{{
+				family: nodefeature.ResourceFamilyShared, cards: 1, sharedNeeds: []sharedNeed{{cards: 1, containers: 1}},
+			}})
+			assert.Equal(t, state == kueue.CheckStateReady,
+				admits(t, nodefeature.FitPooledNodeSharedFreeCardsLabelKey("nvidia-t4"), 1))
+		})
+	}
 }
 
 // TestNodeDevicesAdmission_InflightAdmittedWorkloadWithMissingPodsHoldsCards checks that an

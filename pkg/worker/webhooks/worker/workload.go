@@ -31,7 +31,13 @@ import (
 //
 // Per PodSet, a logical slice of U units per card requires the sliced-max-free-units label to be
 // greater than U-1, and a shared request of N >= 2 cards requires the shared-free-cards label to be
-// greater than N-1. The expression is ANDed into every required node-selector term of the PodSet
+// greater than N-1. An exclusive request and a shared request of one card need no such pin, because the
+// node's summed capacity already counts the cards they can take. The exception is a node with cards of
+// a resource pool, which that sum still counts. Such a node carries a pooled-node label with the cards
+// left to ordinary requests, and those two requests require it not to be below N. A node without the
+// label passes, so nothing changes for them where no pool exists, preemption on a full node included.
+//
+// Each expression is ANDed into every required node-selector term of the PodSet
 // template. TAS reads that template's affinity; the Pod and its owner's template never carry it,
 // because Kueue copies only labels, annotations, a nodeSelector, tolerations and scheduling gates
 // onto them. That matters: the kubelet re-admits a running Pod against current node labels when it
@@ -78,8 +84,13 @@ type fitPin struct {
 	podSet         int
 	slicedUnits    int32
 	sharedCards    int32
+	exclusiveCards int32
 	externalShared bool
 }
+
+// _maxFitPinCards bounds the values a pooled-node pin lists. No node has as many cards of one model,
+// so a larger request fits none whatever its pin says.
+const _maxFitPinCards = 128
 
 func (r *WorkloadWebhook) Default(ctx context.Context, obj runtime.Object) error {
 	wl := obj.(*kueue.Workload)
@@ -139,8 +150,14 @@ func (r *WorkloadWebhook) Default(ctx context.Context, obj runtime.Object) error
 		if p.slicedUnits > 0 {
 			requireNodeExpression(spec, slicedKey, p.slicedUnits)
 		}
-		if p.sharedCards >= 2 || (p.externalShared && p.sharedCards >= 1) {
+		switch {
+		case p.sharedCards >= 2 || (p.externalShared && p.sharedCards >= 1):
 			requireNodeExpression(spec, sharedKey, p.sharedCards)
+		case p.sharedCards == 1:
+			requireNodeNotBelow(spec, nodefeature.FitPooledNodeSharedFreeCardsLabelKey(group), 1)
+		}
+		if p.exclusiveCards > 0 {
+			requireNodeNotBelow(spec, nodefeature.FitPooledNodeExclusiveFreeCardsLabelKey(group), p.exclusiveCards)
 		}
 	}
 	return nil
@@ -161,19 +178,20 @@ func nodeDeliveryPodSets(wl *kueue.Workload) []int {
 }
 
 // fitPinsOf returns the PodSets of a Workload that ask for a fit pin, with their per-Pod demand.
-// A managed shared request of one card needs none because GPUStack's own device plugin withdraws
-// unavailable cards from Node.Status.Allocatable. External shared pools always pin cards >= 1
-// because external vendor plugins can over-advertise beyond GPUStack's capped/healthy ledger.
+// A managed shared request of one card only avoids pooled nodes with no free ordinary cards;
+// external shared pools always pin cards >= 1 via shared-free-cards because external vendor plugins
+// can over-advertise beyond GPUStack's capped/healthy ledger.
 func fitPinsOf(wl *kueue.Workload) []fitPin {
 	var pins []fitPin
 	for i := range wl.Spec.PodSets {
-		units, cards := workerctrl.PodSetFitDemand(&wl.Spec.PodSets[i])
+		units, shared, exclusive := workerctrl.PodSetFitDemand(&wl.Spec.PodSets[i])
 		extShared := workerctrl.PodSetHasExternalShared(&wl.Spec.PodSets[i])
-		if units > 0 || cards >= 2 || (extShared && cards >= 1) {
+		if units > 0 || shared > 0 || exclusive > 0 {
 			pins = append(pins, fitPin{
 				podSet:         i,
 				slicedUnits:    units,
-				sharedCards:    cards,
+				sharedCards:    shared,
+				exclusiveCards: exclusive,
 				externalShared: extShared,
 			})
 		}
@@ -319,6 +337,19 @@ func requireNodeExpression(spec *core.PodSpec, key string, need int32) {
 		Key:      key,
 		Operator: core.NodeSelectorOpGt,
 		Values:   []string{strconv.FormatInt(int64(need)-1, 10)},
+	})
+}
+
+// requireNodeNotBelow requires the node label key, where the node carries it, not to be a count below
+// need, ANDed in as requireNodeExpression does. Gt cannot say that, since it never matches a node
+// without the label.
+func requireNodeNotBelow(spec *core.PodSpec, key string, need int32) {
+	values := make([]string, 0, min(need, _maxFitPinCards))
+	for n := range min(need, _maxFitPinCards) {
+		values = append(values, strconv.Itoa(int(n)))
+	}
+	requireNodeRequirement(spec, core.NodeSelectorRequirement{
+		Key: key, Operator: core.NodeSelectorOpNotIn, Values: values,
 	})
 }
 
