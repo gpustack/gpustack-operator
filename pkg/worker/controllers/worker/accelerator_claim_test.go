@@ -344,3 +344,148 @@ func TestNodeDevicesAdmission_InflightAdmittedWorkloadWithMissingPodsHoldsCards(
 	assert.Equal(t, kueue.CheckStateRetry, state,
 		"the admitted Workload with a momentarily absent Pod must still hold its card: %s", message)
 }
+
+// TestNodeDevicesAdmission_HoldsClaimsOnExternalNodes judges Workloads on a node of two free cards, the
+// second of which pool-a owns, while the vendor's device plugin hands the cards out. That plugin reads
+// no claim, so a claiming Workload is held there, and goes on once the node is Managed. A Workload
+// without a claim is judged the same in both modes.
+func TestNodeDevicesAdmission_HoldsClaimsOnExternalNodes(t *testing.T) {
+	const (
+		freeCard = "node-a-gpu-0"
+		poolCard = "node-a-gpu-1"
+	)
+	f := newInflightFixture()
+	cases := []struct {
+		name        string
+		annotations map[string]string
+		// anyNode leaves the Workload without a node Kueue assigned.
+		anyNode bool
+		// wantExternal is the reason the Workload is held for in External mode, empty when it is Ready.
+		wantExternal []string
+	}{
+		{
+			name: "pool claim", annotations: poolClaim("pool-a"),
+			wantExternal: []string{`accelerators of resource pool "pool-a"`, `node "host-a"`, "vendor's device plugin", "allocator mode Managed"},
+		},
+		{
+			name: "required card", annotations: requiredClaim(freeCard),
+			wantExternal: []string{freeCard, `node "host-a"`, "vendor's device plugin", "allocator mode Managed"},
+		},
+		{
+			name: "pool claim without an assigned node", annotations: poolClaim("pool-a"), anyNode: true,
+			wantExternal: []string{`accelerators of resource pool "pool-a"`, "every node", "vendor's device plugin", "allocator mode Managed"},
+		},
+		{name: "no claim"},
+		{name: "preferred card", annotations: map[string]string{"device.gpustack.ai/accelerator.preferred-id": freeCard}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			devs, nd := f.node("a", devicesWithRemaining(int32(nodefeature.ResourceMaxUnits), int32(nodefeature.ResourceMaxUnits)))
+			devs.Annotations = map[string]string{deviceplugin.AcceleratorPoolsAnnoKey: `{"` + poolCard + `":"pool-a"}`}
+			devs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+			nd.Status.Allocatable = core.ResourceList{f.base: resource.MustParse("2")}
+			wl := f.workload("wl", "host-a", 1, core.ResourceList{f.base: resource.MustParse("1")}, kueue.CheckStatePending)
+			if c.anyNode {
+				wl.Status.Admission.PodSetAssignments[0].TopologyAssignment = nil
+			}
+			cli := f.client(devs, nd, wl, claimingPod(wl, "p", c.annotations))
+			r := &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}
+
+			state, message := judge(t, r, cli, "wl")
+			if len(c.wantExternal) == 0 {
+				assert.Equal(t, kueue.CheckStateReady, state, message)
+				return
+			}
+			assert.Equal(t, kueue.CheckStateRetry, state, message)
+			for _, part := range c.wantExternal {
+				assert.Contains(t, message, part)
+			}
+
+			devs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
+			require.NoError(t, cli.Update(context.Background(), devs))
+			state, message = judge(t, r, cli, "wl")
+			assert.Equal(t, kueue.CheckStateReady, state, "the same Workload goes on once the node is Managed: %s", message)
+		})
+	}
+}
+
+// TestNodeDevicesAdmission_PoolRecordOnExternalNode judges a Workload without a claim on a node whose only
+// card a pool record withholds. The record counts in Managed mode only: in External mode the vendor's
+// device plugin reads no record, so the Workload is judged as on a node without one.
+func TestNodeDevicesAdmission_PoolRecordOnExternalNode(t *testing.T) {
+	f := newInflightFixture()
+	whole := core.ResourceList{f.base: resource.MustParse("1")}
+	for _, c := range []struct {
+		name, record string
+		mode         workercore.DeviceAllocatorMode
+		want         kueue.CheckState
+	}{
+		{"pool card, External", `{"node-a-gpu-0":"pool-a"}`, workercore.DeviceAllocatorModeExternal, kueue.CheckStateReady},
+		{"unreadable record, External", `broken`, workercore.DeviceAllocatorModeExternal, kueue.CheckStateReady},
+		{"pool card, Managed", `{"node-a-gpu-0":"pool-a"}`, workercore.DeviceAllocatorModeManaged, kueue.CheckStateRetry},
+		{"unreadable record, Managed", `broken`, workercore.DeviceAllocatorModeManaged, kueue.CheckStateRetry},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			devs, nd := f.node("a", devicesWithRemaining(int32(nodefeature.ResourceMaxUnits)))
+			devs.Annotations = map[string]string{deviceplugin.AcceleratorPoolsAnnoKey: c.record}
+			devs.Spec.Groups[0].AllocatorMode = c.mode
+			nd.Status.Allocatable = whole
+			wl := f.workload("wl", "host-a", 1, whole, kueue.CheckStatePending)
+			cli := f.client(devs, nd, wl, claimingPod(wl, "p", nil))
+			state, message := judge(t, &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}, cli, "wl")
+			assert.Equal(t, c.want, state, message)
+		})
+	}
+}
+
+// TestNodeDevicesAdmission_ClaimInMixedPool judges a claiming Workload that Kueue assigned no node, in a
+// pool of an External and a Managed node: only the cards of the Managed one count.
+func TestNodeDevicesAdmission_ClaimInMixedPool(t *testing.T) {
+	const full = int32(nodefeature.ResourceMaxUnits)
+	f := newInflightFixture()
+	for _, c := range []struct {
+		name          string
+		managedIsFree bool
+		want          kueue.CheckState
+	}{
+		{name: "the Managed node has room", managedIsFree: true, want: kueue.CheckStateReady},
+		{name: "only the External node has room", want: kueue.CheckStateRetry},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ext, extNode := f.node("ext", devicesWithRemaining(full))
+			ext.Annotations = map[string]string{deviceplugin.AcceleratorPoolsAnnoKey: `{"node-ext-gpu-0":"pool-a"}`}
+			ext.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+			extNode.Status.Allocatable = core.ResourceList{f.base: resource.MustParse("1")}
+			managed, managedNode := f.node("man", devicesWithRemaining(full))
+			managed.Annotations = map[string]string{deviceplugin.AcceleratorPoolsAnnoKey: `{"node-man-gpu-0":"pool-a"}`}
+			wl := f.workload("wl", "", 1, core.ResourceList{f.base: resource.MustParse("1")}, kueue.CheckStatePending)
+			wl.Status.Admission.PodSetAssignments[0].TopologyAssignment = nil
+			objs := []ctrlcli.Object{ext, extNode, managed, managedNode, wl, claimingPod(wl, "p", poolClaim("pool-a"))}
+			if !c.managedIsFree {
+				objs = append(objs, allocatedPod("holder", managed.Name, managed,
+					workercore.DeviceAllocationModeExclusive, map[string]int32{"node-man-gpu-0": full}))
+			}
+			cli := f.client(objs...)
+			state, message := judge(t, &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}, cli, "wl")
+			assert.Equal(t, c.want, state, message)
+			if c.want == kueue.CheckStateRetry {
+				assert.Contains(t, message, "allocator mode External are left out")
+			}
+		})
+	}
+}
+
+// TestNodeDevicesAdmission_InflightClaimOnExternalNodeHoldsCards covers a claiming Workload admitted
+// before its node became External: it still counts against the node's cards.
+func TestNodeDevicesAdmission_InflightClaimOnExternalNodeHoldsCards(t *testing.T) {
+	f := newInflightFixture()
+	whole := core.ResourceList{f.base: resource.MustParse("1")}
+	devs, nd := f.node("a", devicesWithRemaining(int32(nodefeature.ResourceMaxUnits)))
+	devs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	nd.Status.Allocatable = whole
+	ahead := f.workload("ahead", "host-a", 1, whole, kueue.CheckStateReady)
+	wl := f.workload("wl", "host-a", 1, whole, kueue.CheckStatePending)
+	cli := f.client(devs, nd, ahead, claimingPod(ahead, "ahead", requiredClaim("node-a-gpu-0")), wl, claimingPod(wl, "p", nil))
+	state, message := judge(t, &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}, cli, "wl")
+	assert.Equal(t, kueue.CheckStateRetry, state, message)
+}

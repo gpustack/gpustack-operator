@@ -820,3 +820,61 @@ func TestWorkloadWebhook_PooledNodePinAdmits(t *testing.T) {
 		})
 	}
 }
+
+// TestWorkloadWebhook_ClaimPrefersManagedNodes scores nodes as Kueue does for a whole-card request that
+// claims cards. A Managed node, which carries the shared-free-cards label even when it is full, must
+// outrank an External one whatever else the template prefers. An External node is still allowed, so a
+// cluster of only such nodes gets the reason from the node-devices check.
+func TestWorkloadWebhook_ClaimPrefersManagedNodes(t *testing.T) {
+	cacheTerm := core.PreferredSchedulingTerm{Weight: 100, Preference: core.NodeSelectorTerm{
+		MatchExpressions: []core.NodeSelectorRequirement{{Key: "holds-weights", Operator: core.NodeSelectorOpExists}},
+	}}
+	cases := []struct {
+		name        string
+		annotations map[string]string
+		reqs        map[core.ResourceName]string
+		want        bool
+	}{
+		{name: "pool claim", annotations: map[string]string{deviceplugin.AcceleratorPoolAnnoKey: "pool-a"}, reqs: _exclusive2, want: true},
+		{name: "required card", annotations: map[string]string{deviceplugin.RequiredAcceleratorIDAnnoKey: "GPU-1"}, reqs: _exclusive2, want: true},
+		{name: "no claim", reqs: _exclusive2},
+		{name: "a slice reaches no External node", annotations: map[string]string{deviceplugin.AcceleratorPoolAnnoKey: "pool-a"}, reqs: _slice800k},
+	}
+	seedFitAffinity(t, "true")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pod := &core.Pod{ObjectMeta: meta.ObjectMeta{
+				Namespace: _fitNamespace, Name: "p", UID: "uid-p", Annotations: c.annotations,
+			}}
+			before := []core.PreferredSchedulingTerm{cacheTerm}
+			wl := fitWorkload(_fitQueue, fitPodSet("main", c.reqs))
+			wl.OwnerReferences = []meta.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: pod.UID}}
+			spec := &wl.Spec.PodSets[0].Template.Spec
+			spec.Affinity = &core.Affinity{NodeAffinity: &core.NodeAffinity{
+				PreferredDuringSchedulingIgnoredDuringExecution: []core.PreferredSchedulingTerm{*cacheTerm.DeepCopy()},
+			}}
+			webhook := newWorkloadWebhook(append(fitChain(), pod)...)
+			require.NoError(t, webhook.Default(context.Background(), wl))
+			preferred := spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+			if !c.want {
+				assert.Equal(t, before, preferred)
+				return
+			}
+
+			once := wl.DeepCopy()
+			require.NoError(t, webhook.Default(context.Background(), wl))
+			assert.Equal(t, once, wl, "a second pass changes nothing")
+
+			terms, err := nodeaffinity.NewPreferredSchedulingTerms(preferred)
+			require.NoError(t, err)
+			score := func(labels map[string]string) int64 {
+				return terms.Score(&core.Node{ObjectMeta: meta.ObjectMeta{Name: "n", Labels: labels}})
+			}
+			external := score(map[string]string{"holds-weights": "true"})
+			managed := score(map[string]string{_fitSharedKey: "0"})
+			managedWithWeights := score(map[string]string{_fitSharedKey: "1", "holds-weights": "true"})
+			assert.Greater(t, managed, external)
+			assert.Greater(t, managedWithWeights, managed, "the template's own preference still ranks Managed nodes")
+		})
+	}
+}

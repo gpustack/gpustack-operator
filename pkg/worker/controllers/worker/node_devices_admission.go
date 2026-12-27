@@ -102,6 +102,15 @@ type familyDemand struct {
 	// claim is which cards the podset's Pods may take at all: those of the resource pool they claim,
 	// those they require, or, for ordinary Pods, those no pool owns.
 	claim deviceplugin.AcceleratorClaim
+	// promised marks an inflight demand: its Workload was answered already, so it counts against the
+	// cards of its node even where its claim would not be admitted now.
+	promised bool
+}
+
+// claimsCards reports whether the demand asks for particular cards: those of a resource pool, or the
+// ones it names.
+func (d familyDemand) claimsCards() bool {
+	return d.claim.ClaimsPool() || d.claim.RequiresAccelerators()
 }
 
 // sharedNeed is how many container instances of a shared demand need the same count of distinct
@@ -600,9 +609,29 @@ type cardLedger struct {
 // that node's cards.
 //
 // The demand's accelerator claim narrows it further, by the rule the device plugin applies at
-// Allocate: an ordinary demand gets no card a resource pool owns, and a claiming one gets no other.
+// Allocate: an ordinary demand gets no card a resource pool owns, and a claiming one gets no other. An
+// External card follows no claim and no pool record, see refusalOf.
 func (c cardLedger) coveredBy(d familyDemand) bool {
-	return c.reachedBy(d) && d.claim.Refusal(c.pools, c.id) == ""
+	return c.reachedBy(d) && c.refusalOf(d) == ""
+}
+
+// refusalOf says why the demand may not take this card, empty when it may. The vendor's device plugin
+// reads neither claims nor pool records, so an External card is open to every ordinary demand, whatever
+// pool it is recorded for, and closed to every new claiming one.
+func (c cardLedger) refusalOf(d familyDemand) string {
+	switch {
+	case c.external && (d.claim.IsOrdinary() || d.promised):
+		return ""
+	case c.ignoresClaimOf(d):
+		return "the vendor's device plugin hands it out"
+	}
+	return d.claim.Refusal(c.pools, c.id)
+}
+
+// ignoresClaimOf reports whether the demand claims cards and this card is handed out by the vendor's
+// device plugin. That plugin reads no claim, so the Pod could start on any card of the node.
+func (c cardLedger) ignoresClaimOf(d familyDemand) bool {
+	return c.external && d.claimsCards() && !d.promised
 }
 
 // reachedBy reports whether the demand's flavor and node reach this card, whatever its claim allows.
@@ -841,6 +870,9 @@ func nodeDevicesFeasibility(pool []scopedDevices, inflight, demands []familyDema
 		fitDemand(cards, budgets, d)
 	}
 	for _, d := range demands {
+		if held := externalClaimMessage(cards, d); held != "" {
+			return kueue.CheckStateRetry, held
+		}
 		var state kueue.CheckState
 		state, message = fitDemand(cards, budgets, d)
 		if state != kueue.CheckStateReady {
@@ -854,18 +886,48 @@ func nodeDevicesFeasibility(pool []scopedDevices, inflight, demands []familyDema
 	return kueue.CheckStateReady, message
 }
 
+// externalClaimMessage explains the hold of a demand that claims cards and reaches only cards the
+// vendor's device plugin hands out. Free capacity never clears it, so it says what does: a node in
+// Managed mode. It is empty for every other demand.
+func externalClaimMessage(cards []cardLedger, d familyDemand) string {
+	reached := false
+	for i := range cards {
+		if !cards[i].reachedBy(d) {
+			continue
+		}
+		if !cards[i].ignoresClaimOf(d) {
+			return ""
+		}
+		reached = true
+	}
+	if !reached {
+		return ""
+	}
+	where := "every node of the assigned flavor pool"
+	if d.node != "" {
+		where = fmt.Sprintf("the node %q", d.node)
+	}
+	return fmt.Sprintf("the request%s asks for %s, but the cards of %s are handed out by the vendor's device plugin"+
+		" (allocator mode External), which cannot give out a chosen card; it needs a node in allocator mode Managed"+
+		" (will retry)", forRoles(d.podSets), d.claim, where)
+}
+
 // claimClause ends a Retry verdict where the demand's accelerator claim left cards out, so an operator
 // who sees a free card on the node reads why it is not used. It is empty for an ordinary demand on
 // nodes without a pool.
 func claimClause(cards []cardLedger, d familyDemand) string {
 	if !d.claim.IsOrdinary() {
-		return "; the request may take only " + d.claim.String() + ", and no other card is used instead"
+		clause := "; the request may take only " + d.claim.String() + ", and no other card is used instead"
+		if slices.ContainsFunc(cards, func(c cardLedger) bool { return c.reachedBy(d) && c.ignoresClaimOf(d) }) {
+			clause += "; nodes in allocator mode External are left out, because the vendor's device plugin hands out their cards"
+		}
+		return clause
 	}
 	for i := range cards {
 		if !cards[i].reachedBy(d) {
 			continue
 		}
-		if why := d.claim.Refusal(cards[i].pools, cards[i].id); why != "" {
+		if why := cards[i].refusalOf(d); why != "" {
 			return fmt.Sprintf("; card %s is left out because %s", cards[i].id, why)
 		}
 	}

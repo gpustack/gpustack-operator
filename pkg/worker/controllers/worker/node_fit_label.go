@@ -206,7 +206,7 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 				capability:     capByID[acc.ID], mode: acc.Mode, remaining: acc.Remaining,
 				allocatedSlices: acc.AllocatedSlices,
 			}
-			free := ordinary.Refusal(pools, acc.ID) == ""
+			free := extMode.external || ordinary.Refusal(pools, acc.ID) == ""
 			withheld = withheld || !free
 			if card.servesFamily(nodefeature.ResourceFamilySliced) {
 				sliceable = true

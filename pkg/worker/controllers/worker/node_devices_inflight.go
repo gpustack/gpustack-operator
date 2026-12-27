@@ -304,7 +304,7 @@ func (r *NodeDevicesAdmissionReconciler) inflightDemands(
 			return nil, "", err
 		}
 		for i := range demands {
-			demands[i].claim = claims[demands[i].podSets[0]]
+			demands[i].claim, demands[i].promised = claims[demands[i].podSets[0]], true
 		}
 		inflight = append(inflight, demands...)
 	}

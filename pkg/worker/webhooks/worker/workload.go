@@ -56,6 +56,10 @@ import (
 // A PodSet whose Pods claim a resource pool takes no fit pin: the labels describe the cards left to
 // ordinary requests, not the pool's.
 //
+// A whole-card PodSet that claims a pool or names its cards prefers the nodes whose cards GPUStack hands
+// out, because the node-devices check holds it on any other. It is a preference and not a requirement, so
+// that where only such other nodes exist the Workload still reaches the check, which says why it is held.
+//
 // An UPDATE is acted on only while the old Workload holds no quota reservation. Kueue rebuilds a
 // suspended job's Workload spec in place, which would drop the pins, and it lets PodSets change only
 // under that same condition.
@@ -141,9 +145,14 @@ func (r *WorkloadWebhook) Default(ctx context.Context, obj runtime.Object) error
 		return nil
 	}
 	for _, p := range pins {
+		claim := claims[wl.Spec.PodSets[p.podSet].Name]
+		// Only a whole-card request can be placed on an External node, which offers nothing else.
+		if p.exclusiveCards > 0 && (claim.ClaimsPool() || claim.RequiresAccelerators()) {
+			preferManagedNodes(&wl.Spec.PodSets[p.podSet].Template.Spec, sharedKey)
+		}
 		// The fit labels leave out the cards of resource pools, so they say nothing about the room a
 		// PodSet claiming a pool has.
-		if claims[wl.Spec.PodSets[p.podSet].Name].ClaimsPool() {
+		if claim.ClaimsPool() {
 			continue
 		}
 		spec := &wl.Spec.PodSets[p.podSet].Template.Spec
@@ -357,6 +366,44 @@ func requireNodeValue(spec *core.PodSpec, key, value string) {
 	requireNodeRequirement(spec, core.NodeSelectorRequirement{
 		Key: key, Operator: core.NodeSelectorOpIn, Values: []string{value},
 	})
+}
+
+// preferManagedNodes makes spec prefer the nodes carrying the label managedKey over every other one. The
+// fit labels are published for Managed groups only, whatever room their cards have, so the
+// shared-free-cards key tells a Managed node of the model from an External one.
+//
+// The key is also ANDed into every preference spec already has. Preferences add up, and without that the
+// others together could rank an External node first.
+func preferManagedNodes(spec *core.PodSpec, managedKey string) {
+	if spec.Affinity == nil {
+		spec.Affinity = &core.Affinity{}
+	}
+	if spec.Affinity.NodeAffinity == nil {
+		spec.Affinity.NodeAffinity = &core.NodeAffinity{}
+	}
+	na := spec.Affinity.NodeAffinity
+	managed := core.NodeSelectorRequirement{Key: managedKey, Operator: core.NodeSelectorOpExists}
+	isManaged := func(e core.NodeSelectorRequirement) bool {
+		return e.Key == managed.Key && e.Operator == managed.Operator
+	}
+	present := false
+	for i := range na.PreferredDuringSchedulingIgnoredDuringExecution {
+		term := &na.PreferredDuringSchedulingIgnoredDuringExecution[i].Preference
+		switch {
+		case len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0:
+			// An empty preference scores no node.
+		case !slices.ContainsFunc(term.MatchExpressions, isManaged):
+			term.MatchExpressions = append(term.MatchExpressions, managed)
+		case len(term.MatchExpressions) == 1 && len(term.MatchFields) == 0:
+			present = true
+		}
+	}
+	if !present {
+		na.PreferredDuringSchedulingIgnoredDuringExecution = append(na.PreferredDuringSchedulingIgnoredDuringExecution,
+			core.PreferredSchedulingTerm{Weight: 100, Preference: core.NodeSelectorTerm{
+				MatchExpressions: []core.NodeSelectorRequirement{managed},
+			}})
+	}
 }
 
 func requireNodeRequirement(spec *core.PodSpec, pin core.NodeSelectorRequirement) {
