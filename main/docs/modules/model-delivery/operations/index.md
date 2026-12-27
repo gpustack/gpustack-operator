@@ -53,8 +53,10 @@ The worker merges cluster `Setting`s and matching `ModelStore` overrides into ev
 Non-empty `GPUSTACK_*` environment variables on the worker `Deployment` overwrite stored `Setting`
 values on every worker restart (`modelManager.enabled: true` sets
 `GPUSTACK_MODEL_ARTIFACT_DELIVERY_MODE=Node`; `modelTransfer.enabled: false` sets
-`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled`). Persist changes to chart-seeded settings
-in Helm `values.yaml`, and check overrides on startup:
+`GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled`, and `modelTransfer.enabled: true` sets
+`modelTransfer.policy` when non-empty).
+
+Persist changes to chart-seeded settings in Helm `values.yaml`, and check overrides on startup:
 
 ```bash
 kubectl -n gpustack-system get settings
@@ -65,7 +67,7 @@ kubectl -n gpustack-system logs deploy/gpustack-operator-worker | grep 'setting 
 | `Setting` (`GPUSTACK_*` env) | Default | Effect and constraints |
 |---|---|---|
 | `model-artifact-delivery-mode` (`..._DELIVERY_MODE`) | `Engine` (`Node` in chart) | Immediate; `Engine` or `Node` (`Node` requires `CSIDriver`). |
-| `model-artifact-remote-delivery-policy` (`..._REMOTE_DELIVERY_POLICY`) | `Prefer` | Immediate; `Disabled`, `Require`, or `Prefer`. |
+| `model-artifact-remote-delivery-policy` (`..._REMOTE_DELIVERY_POLICY`) | `Disabled` (`Prefer` when enabled) | Immediate; `Disabled`, `Require`, or `Prefer`. |
 | `model-artifact-huggingface-endpoint` (`..._HUGGINGFACE_ENDPOINT`) | `https://huggingface.co` | Next trigger; hub URL for resolution and downloads. |
 | `model-artifact-modelscope-endpoint` (`..._MODELSCOPE_ENDPOINT`) | `https://www.modelscope.cn` | Next trigger; bare host passed to engines as `MODELSCOPE_DOMAIN`. |
 | `model-artifact-https-proxy` (`..._HTTPS_PROXY`) | *(blank)* | Next trigger; `http`/`https` URL without embedded credentials. |

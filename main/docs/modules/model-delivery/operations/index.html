@@ -1319,8 +1319,9 @@ kubelet passes each mount&rsquo;s <code>ModelArtifact</code> token):</p>
 <p>Non-empty <code>GPUSTACK_*</code> environment variables on the worker <code>Deployment</code> overwrite stored <code>Setting</code>
 values on every worker restart (<code>modelManager.enabled: true</code> sets
 <code>GPUSTACK_MODEL_ARTIFACT_DELIVERY_MODE=Node</code>; <code>modelTransfer.enabled: false</code> sets
-<code>GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled</code>). Persist changes to chart-seeded settings
-in Helm <code>values.yaml</code>, and check overrides on startup:</p>
+<code>GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled</code>, and <code>modelTransfer.enabled: true</code> sets
+<code>modelTransfer.policy</code> when non-empty).</p>
+<p>Persist changes to chart-seeded settings in Helm <code>values.yaml</code>, and check overrides on startup:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n gpustack-system get settings
@@ -1343,7 +1344,7 @@ in Helm <code>values.yaml</code>, and check overrides on startup:</p>
 			</tr>
 			<tr>
 					<td><code>model-artifact-remote-delivery-policy</code> (<code>..._REMOTE_DELIVERY_POLICY</code>)</td>
-					<td><code>Prefer</code></td>
+					<td><code>Disabled</code> (<code>Prefer</code> when enabled)</td>
 					<td>Immediate; <code>Disabled</code>, <code>Require</code>, or <code>Prefer</code>.</td>
 			</tr>
 			<tr>

@@ -1297,6 +1297,18 @@ across batches so successful remote loads write zero checkpoint shards to target
 </li>
 </ul>
 <h2 id="configuration">Configuration</h2>
+<p>Remote weight delivery is opt-in (<code>modelTransfer.enabled: false</code> in Helm, or
+<code>--enable-applications=model-transfer</code> omitted in image mode).</p>
+<p>With <code>modelTransfer.enabled: false</code>, the chart deploys zero <code>model-transfer</code> <code>DaemonSet</code>s,
+<code>Service</code>s, TLS objects, or RBAC rules, omits <code>--model-transfer-state-root</code> and
+<code>/var/lib/gpustack/model-transfer</code> from <code>model-manager</code> (keeping its <code>5m</code> idle report cadence),
+omits <code>requiresRepublish</code> and <code>tokenRequests</code> from <code>CSIDriver/model.csi.gpustack.ai</code>, and sets
+<code>GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled</code>.</p>
+<p>Enable remote delivery on install or upgrade with <code>--set modelTransfer.enabled=true</code>.
+<code>modelTransfer.policy</code> sets the worker&rsquo;s declared policy when <code>modelTransfer.enabled</code> is <code>true</code>:
+<code>&quot;Prefer&quot;</code> (default, transitions <code>Setting/model-artifact-remote-delivery-policy</code> from <code>Disabled</code> on
+upgrade), <code>&quot;Require&quot;</code>, or <code>&quot;&quot;</code> (releases env ownership so <code>kubectl patch setting</code> persists across
+worker restarts).</p>
 <p>The <code>model-artifact-remote-delivery-policy</code> <code>Setting</code> controls cluster-wide activation:</p>
 <table>
 	<thead>
@@ -1308,19 +1320,19 @@ across batches so successful remote loads write zero checkpoint shards to target
 	</thead>
 	<tbody>
 			<tr>
-					<td><strong><code>Prefer</code></strong> (default)</td>
+					<td><strong><code>Disabled</code></strong> (default)</td>
+					<td>Disables remote delivery, leaving <code>Pod</code> specs and status fields unchanged.</td>
+					<td>Default when <code>modelTransfer.enabled: false</code>.</td>
+			</tr>
+			<tr>
+					<td><code>Prefer</code></td>
 					<td>Streams remotely when a prepared source is <code>SourceReady</code>; falls back to local delivery otherwise.</td>
-					<td><code>model.csi.gpustack.ai</code> <code>CSIDriver</code> for metadata mounts.</td>
+					<td>Default when <code>modelTransfer.enabled: true</code>; needs <code>model.csi.gpustack.ai</code>.</td>
 			</tr>
 			<tr>
 					<td><code>Require</code></td>
 					<td>Streams remotely and waits within startup limits; never downloads locally.</td>
 					<td><code>model.csi.gpustack.ai</code> <code>CSIDriver</code> and an allowlisted role/backend.</td>
-			</tr>
-			<tr>
-					<td><code>Disabled</code></td>
-					<td>Disables remote delivery, leaving <code>Pod</code> specs and status fields unchanged.</td>
-					<td>None (<code>modelTransfer.enabled: false</code> seeds <code>Disabled</code> on start).</td>
 			</tr>
 	</tbody>
 </table>
@@ -1547,6 +1559,11 @@ in <code>modelTransfer.images.nvidia</code> on AWS EFA clusters.</p>
 <p>ModelExpress streams GPU tensors peer-to-peer over NIXL device-to-device (D2D) transfers and shares
 <code>torch.compile</code> and Triton caches across NVIDIA <code>vLLM</code> and <code>SGLang</code> replicas (HIXL D2D is not
 supported).</p>
+<p>The pure-Python <code>gpustack_model_transfer</code> wheel (<code>py3-none-any.whl</code>) ships inside
+<code>gpustack-operator</code> and is staged onto <code>/var/lib/gpustack/operator/lib/model-transfer</code> by
+<code>device-manager</code>&rsquo;s <code>stage-libs</code> initContainer (<code>model-transfer</code> acts as fallback only when
+<code>deviceManager.enabled: false</code>). ModelExpress works with <code>modelTransfer.enabled: false</code> whenever
+<code>deviceManager.enabled: true</code> (if both are disabled, pre-install the wheel in the engine image).</p>
 <p><span class="diagram-scroll"><img src="/gpustack-operator/main/docs/assets/diagrams/model-delivery-modelexpress.svg" alt="ModelExpress peer and source delivery" decoding="async"></span></p>
 <!--
 flowchart LR
@@ -1940,8 +1957,10 @@ at <em>TP</em> = 4; <code>235B</code> = <code>Qwen/Qwen3-235B-A22B-Instruct-2507
 	</tbody>
 </table>
 <h3 id="rollback">Rollback</h3>
-<p>Patch <code>model-artifact-remote-delivery-policy</code> to <code>Disabled</code> (or set <code>modelTransfer.enabled: false</code>
-in Helm values):</p>
+<p>Set <code>modelTransfer.enabled: false</code> in Helm values (or set <code>modelTransfer.policy: &quot;&quot;</code> before patching
+<code>model-artifact-remote-delivery-policy</code> to <code>Disabled</code> so worker restarts do not revert it). In image
+mode, omit <code>--enable-applications=model-transfer</code> or set
+<code>GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled</code>:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: gpustack.ai/v1

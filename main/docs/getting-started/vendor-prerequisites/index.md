@@ -9,6 +9,7 @@ section.
 
 - [Third-party dependencies](#third-party-dependencies)
 - [Vendor setup requirements](#vendor-setup-requirements)
+- [External plugin reuse](#external-plugin-reuse)
 - [Shared cluster requirements](#shared-cluster-requirements)
 
 ## Third-party dependencies
@@ -547,6 +548,87 @@ HGGCRT v3 (backward compatible with v2), and verify with `ppu-smi` and `hgcc --v
 [Container toolkit requirements](#container-toolkit-requirements), GPUStack injects `/dev/alixpu`, `/dev/alixpu_ctl`, and
 `/dev/alixpu_ppu<N>` (plus MIG partition nodes) directly without a vendor container runtime.
 
+## External plugin reuse
+
+GPUStack's managed accelerator allocator (`deviceManager.allocator.accelerator.enabled: true`) stays
+the default and recommended mode because it provides logical slicing, sharing, hardware partitioning,
+and SSH `Instance` visibility. Clusters that already run a vendor Kubernetes device plugin (such as
+NVIDIA GPU Operator or AMD GPU Operator) can opt out of GPUStack's accelerator allocator to reuse
+the external plugin for whole-card scheduling.
+
+### Allocator switches
+
+Disable GPUStack's accelerator device plugins cluster-wide or per manufacturer while keeping
+discovery, single-node topology, metrics, and *RDMA* allocation active:
+
+```yaml
+deviceManager:
+  allocator:
+    accelerator:
+      enabled: true   # default; set false to reuse external vendor plugins cluster-wide
+    rdma:
+      enabled: true   # default; independent of accelerator allocation
+global:
+  manufacturers:
+    nvidia:
+      allocatorEnabled: null  # null inherits cluster-wide; false uses external, true forces managed
+    ascend:
+      resourceName: huawei.com/Ascend910  # override for external Ascend910 (Ascend310P uses huawei.com/Ascend310P)
+```
+
+- **Per-manufacturer override**: `global.manufacturers.<mfr>.allocatorEnabled` accepts `true`,
+  `false`, or `null` (default, inherits `deviceManager.allocator.accelerator.enabled`), letting mixed
+  clusters run one vendor in external mode and another in managed mode. To clear a prior override
+  back to `null` in Helm 3, pass `--reset-then-reuse-values --set global.manufacturers.<mfr>.allocatorEnabled=null`
+  (plain `--reuse-values --set ...=null` preserves the stored boolean override).
+- **Independent *RDMA* allocation**: `deviceManager.allocator.rdma.enabled` controls
+  `device.gpustack.ai/rdma*` plugins separately from accelerator allocation.
+- **Ascend and Intel resource names**: Override `global.manufacturers.<mfr>.resourceName` for a
+  matching external key (for example `huawei.com/Ascend910`, `huawei.com/Ascend310P`,
+  `gpu.intel.com/i915`, or `gpu.intel.com/xe`). Only one extended resource name per manufacturer is
+  supported per cluster; heterogeneous multi-resource-name Ascend or Intel pools are unsupported.
+- **CDI-only vendor operators**: On clusters where an external operator uses Container Device
+  Interface (CDI) without a `RuntimeClass` handler (such as NVIDIA GPU Operator with
+  `cdi.enabled: true`), set `global.manufacturers.<mfr>.runtimeInjectsDriver: false` and
+  `deviceManager.createRuntimeClasses: false` so `device-manager` omits `runtimeClassName` and the
+  chart does not create an unused `RuntimeClass`.
+
+### External mode boundaries
+
+External mode reuses the vendor plugin's `<base>` extended resource for whole-card `Exclusive`
+allocations only:
+
+- **Supported workloads**: Whole-card `Pod`s (including foreign non-Kueue `Pod`s), non-SSH
+  whole-card `Instance`s, `ModelDeployment`s (create, rollout, graceful retirement, Elastic *EP*),
+  `ModelDeploymentForger`, CPU-only SSH `Instance`s, and `accelerator: 0` SSH `Instance`s.
+- **Rejected capabilities**: Requests for `.sliced*`, `.shared` (including `.shared: 1`), and
+  `.partitioned*` are rejected at admission on `External` pools.
+- **Accelerated SSH `Instance`s**: Submissions with *`spec.sshPublicKey`* and `accelerator > 0` (or
+  unset) are rejected on `External` and `Mixed` pools because `sshd` requires narrow device-cgroup
+  visibility from GPUStack's managed allocator.
+- **Vendor slicing and MIG**: Vendor-side time-slicing and vendor-managed MIG resources
+  (`nvidia.com/mig-*`) are not modeled as GPUStack slicing or partitioning pools; whole-card
+  accounting caps at physical card count.
+
+### Mode switching runbook
+
+Same-node, same-manufacturer `Managed` and `External` plugins cannot share kubelet simultaneously.
+Live hot-swap without draining is unsupported because kubelet does not transfer live device leases
+between device plugins, and un-drained `Pod`s fail `Devices` reconciliation closed:
+
+1. Cordon the target `Node`: `kubectl cordon <node>`.
+2. Drain live accelerated `Pod`s off the node:
+   `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`.
+3. Update Helm values (`deviceManager.allocator.accelerator.enabled` or
+   `global.manufacturers.<mfr>.allocatorEnabled`) and start or stop the external vendor plugin, then
+   wait until `Node.status.allocatable` reflects the target plugin.
+4. Uncordon the `Node`: `kubectl uncordon <node>`.
+
+Because `device-manager` uses `RollingUpdate` (`maxUnavailable: 1`), drain every node of that
+manufacturer before `helm upgrade`, or temporarily set `OnDelete` for node-by-node migration. On
+clusters with pre-installed NVIDIA drivers, verify nodes omit `nvidia.com/gpu.deploy.operands=false`
+when reusing NVIDIA GPU Operator's device plugin.
+
 ## Shared cluster requirements
 
 ### Container toolkit requirements
@@ -576,7 +658,9 @@ kubelet:
 
 Kubelet allows a second device plugin to overwrite an existing registration for the same resource key.
 Node capacity then oscillates between both plugins, and `Allocate` calls fail when kubelet sends one
-plugin's device IDs to the other. Stop competing vendor plugins before deploying GPUStack.
+plugin's device IDs to the other. Stop competing vendor plugins before deploying GPUStack in managed
+mode, or opt out of GPUStack's accelerator allocator under
+[External plugin reuse](#external-plugin-reuse).
 
 ### Single NFD per cluster
 

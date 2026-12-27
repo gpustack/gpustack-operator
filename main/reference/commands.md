@@ -83,6 +83,9 @@ connection; see [Settings](settings.md) for what is configured through the `Sett
 |---|---|---|
 | `--manufacturer` | all manufacturers | which manufacturers to detect |
 | `--disable-applications` | none | applications to skip installing, or `*` for all. See [Installation Modes](../docs/operate/installation-modes/index.md) |
+| `--enable-applications` | none | optional opt-in applications to enable (`model-transfer`). Conflicts with `--disable-applications` for the same name (except `*`) |
+| `--disable-accelerator-allocator` | `false` | disable GPUStack's accelerator device-plugin allocator in image mode so nodes can reuse external vendor device plugins |
+| `--disable-rdma-allocator` | `false` | disable GPUStack's *RDMA* device-plugin allocator in image mode |
 | `--secure-port` | `31443` | the HTTPS port |
 | `--bind-address` | `0.0.0.0` | the address to serve on |
 | `--cert-dir` | — | where `tls.crt` and `tls.key` are |
@@ -132,6 +135,8 @@ subset of the allocation modes its hardware would otherwise offer.
 | Flag | Default | Effect |
 |---|---|---|
 | `--manufacturer` | all manufacturers | which manufacturers to detect |
+| `--no-accelerator-allocator` | `false` | disable vendor accelerator device-plugin allocators so nodes can reuse external vendor device plugins |
+| `--no-rdma-allocator` | `false` | disable *RDMA* device-plugin allocators |
 | `--no-sliced` | `false` | do not create logically sliced devices |
 | `--no-partitioned` | `false` | do not create hardware-partitioned devices |
 | `--no-shared` | `false` | do not create shared devices |
@@ -141,8 +146,8 @@ subset of the allocation modes its hardware would otherwise offer.
 | `--no-interface-metrics` | `false` | disable periodic physical RDMA port counter collection and `gpustack_rdma_*` Prometheus metrics |
 | `--no-topology` | `false` | disable single-node accelerator interconnect topology and GPU/NPU-to-RDMA affinity probing |
 | `--monitor-period` | `15s` | how often utilization is sampled; only the latest sample is kept |
-| `--mock-devices-file` | `$GPUSTACK_MOCK_DEVICES_FILE` | path to a YAML or JSON mock hardware specification for CPU-only testing; see [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/e391e36268d79806c397128db9644f603aa4cd39/docs/contribute/local-cluster-setup.md#mock-device-manager) |
-| `--kube-socket` | `/var/lib/kubelet/device-plugins/kubelet.sock` | the kubelet socket to register on |
+| `--mock-devices-file` | `$GPUSTACK_MOCK_DEVICES_FILE` | path to a YAML or JSON mock hardware specification for CPU-only testing; see [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/5ce3d8e75c6451d850869a9dfa19175c38b287d7/docs/contribute/local-cluster-setup.md#mock-device-manager) |
+| `--kube-socket` | `/var/lib/kubelet/device-plugins/kubelet.sock` | the kubelet socket to register on; existence validation is skipped when both `--no-accelerator-allocator` and `--no-rdma-allocator` are set |
 | `--secure-port` | `32443` | the HTTPS port |
 | `--bind-address`, `--cert-dir`, `--kube-conn-*`, `--informer-cache-resync-period`, `--gopool-worker-factor` | as `worker` | serving, client and cache tuning |
 
@@ -227,7 +232,7 @@ cluster recorded; `kubectl get devices <node> -o yaml` beside it is a diff.
 | `--manufacturer` | all manufacturers | which manufacturers to detect |
 | `--no-pci-check` | `false` | skip the PCI check |
 | `--no-fast-failed` | `false` | publish a first pass that found nothing rather than detecting again |
-| `--mock-devices-file` | `$GPUSTACK_MOCK_DEVICES_FILE` | path to a YAML or JSON mock hardware specification for CPU-only testing; see [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/e391e36268d79806c397128db9644f603aa4cd39/docs/contribute/local-cluster-setup.md#mock-device-manager) |
+| `--mock-devices-file` | `$GPUSTACK_MOCK_DEVICES_FILE` | path to a YAML or JSON mock hardware specification for CPU-only testing; see [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/5ce3d8e75c6451d850869a9dfa19175c38b287d7/docs/contribute/local-cluster-setup.md#mock-device-manager) |
 
 ```bash
 docker run --rm --privileged -v /dev:/dev -v /sys:/sys \
@@ -414,5 +419,5 @@ answering.
 
 **See also** — [Preflight](../docs/modules/devices/preflight/index.md) for the procedure and the per-manufacturer
 tables · [Settings](settings.md) for what is configured through the `Setting` CR ·
-[Internals](https://github.com/gpustack/gpustack-operator/blob/e391e36268d79806c397128db9644f603aa4cd39/docs/contribute/internals.md) for startup order and the invariants these commands rest
+[Internals](https://github.com/gpustack/gpustack-operator/blob/5ce3d8e75c6451d850869a9dfa19175c38b287d7/docs/contribute/internals.md) for startup order and the invariants these commands rest
 on.
