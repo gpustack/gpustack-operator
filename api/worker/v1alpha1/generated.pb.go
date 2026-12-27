@@ -2069,6 +2069,11 @@ func (m *DevicesGroup) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	i -= len(m.ExternalResourceMode)
+	copy(dAtA[i:], m.ExternalResourceMode)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.ExternalResourceMode)))
+	i--
+	dAtA[i] = 0x6a
 	i -= len(m.AllocatorMode)
 	copy(dAtA[i:], m.AllocatorMode)
 	i = encodeVarintGenerated(dAtA, i, uint64(len(m.AllocatorMode)))
@@ -18023,6 +18028,8 @@ func (m *DevicesGroup) Size() (n int) {
 	n += 1 + l + sovGenerated(uint64(l))
 	l = len(m.AllocatorMode)
 	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.ExternalResourceMode)
+	n += 1 + l + sovGenerated(uint64(l))
 	return n
 }
 
@@ -24017,6 +24024,7 @@ func (this *DevicesGroup) String() string {
 		`Accelerators:` + repeatedStringForAccelerators + `,`,
 		`AcceleratorSlicedDetail:` + strings.Replace(strings.Replace(this.AcceleratorSlicedDetail.String(), "AcceleratorSlicedDetail", "AcceleratorSlicedDetail", 1), `&`, ``, 1) + `,`,
 		`AllocatorMode:` + fmt.Sprintf("%v", this.AllocatorMode) + `,`,
+		`ExternalResourceMode:` + fmt.Sprintf("%v", this.ExternalResourceMode) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -33259,6 +33267,38 @@ func (m *DevicesGroup) Unmarshal(dAtA []byte) error {
 				return io.ErrUnexpectedEOF
 			}
 			m.AllocatorMode = DeviceAllocatorMode(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 13:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ExternalResourceMode", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ExternalResourceMode = ExternalResourceMode(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/exp/maps"
@@ -98,14 +99,20 @@ const (
 	// ".sliced.units" for a logically sliceable accelerator.
 	PartitionedUnitsResourceNameSuffix = ".partitioned.units"
 
-	// VisibilityResourceNamePrefix and VisibilityResourceNameSuffix compose the device-only
-	// "visibility" resource the SSH sidecar requests to co-allocate the same physical
-	// accelerator(s) its workload container (main) was granted, e.g.
+	// VisibilityResourceNamePrefix is the operator's device-resource namespace prefix
+	// ("device.gpustack.ai/"). It is actively used by RDMA resources in pkg/nodefeature/rdma.go
+	// and must not be removed when .visibility is retired.
+	VisibilityResourceNamePrefix = "device.gpustack.ai/"
+	// VisibilityResourceNameSuffix composes with VisibilityResourceNamePrefix to form the
+	// device-only "visibility" resource the legacy SSH sidecar requests to co-allocate the same
+	// physical accelerator(s) its workload container (main) was granted, e.g.
 	// "device.gpustack.ai/nvidia.visibility". It is deliberately outside the accelerator
 	// resource families ("<vendor>/<device>[.shared|.sliced…]") so the Pod webhook's
 	// one-mode check ignores it, and the device-plugin serves it as a virtual resource that
 	// injects only device visibility (no slice, no ledger unit).
-	VisibilityResourceNamePrefix = "device.gpustack.ai/"
+	//
+	// Deprecated: superseded by single-container static gpustack-sshd and slated for removal
+	// after two releases.
 	VisibilityResourceNameSuffix = ".visibility"
 )
 
@@ -131,16 +138,22 @@ const (
 )
 
 var (
-	_ManufacturerPciVendorIDMap               map[string]string
-	_ManufacturerPciClassPrefixesMap          map[string][]string
-	_ManufacturerAcceleratableResourceNameMap map[string]core.ResourceName
-	_ManufacturerAcceleratableRuntimeNameMap  map[string]string
-	_ManufacturerPartitionKindMap             map[string]string
-	_AcceleratableResourceNameSet             sets.Set[core.ResourceName]
-	_PartitionedProfileResourceNamePrefixMap  map[string]string
-	_SlicedResourceSizes                      []int64
-	_SlicedResourceOperatedSizesSet           sets.Set[string]
-	_SlicedResourceUnitsPerSlice              map[int64]int64
+	_ManufacturerPciVendorIDMap                map[string]string
+	_ManufacturerPciClassPrefixesMap           map[string][]string
+	_ManufacturerAcceleratableResourceNameMap  map[string]core.ResourceName
+	_ManufacturerAcceleratableRuntimeNameMap   map[string]string
+	_ManufacturerPartitionKindMap              map[string]string
+	_AcceleratableResourceNameSet              sets.Set[core.ResourceName]
+	_AcceleratableBaseToManufacturerMap        map[core.ResourceName]string
+	_ManufacturerExternalSharedEnabledMap      map[string]bool
+	_ManufacturerExternalSharedResourceNameMap map[string]core.ResourceName
+	_ExternalSharedResourceToBaseMap           map[core.ResourceName]core.ResourceName
+	_ConfiguredExternalSharedResourceNameMap   map[string]core.ResourceName
+	_ConfiguredExternalSharedToMfrMap          map[core.ResourceName]string
+	_PartitionedProfileResourceNamePrefixMap   map[string]string
+	_SlicedResourceSizes                       []int64
+	_SlicedResourceOperatedSizesSet            sets.Set[string]
+	_SlicedResourceUnitsPerSlice               map[int64]int64
 )
 
 // _AcceleratablePciClassPrefixes are the PCI device-class prefixes a device carrying an
@@ -249,8 +262,24 @@ func init() {
 		}
 	}
 
-	// Make a set of all known resource names for quick lookup.
+	// Make a set of all known resource names for quick lookup, plus a reverse base->manufacturer map.
 	_AcceleratableResourceNameSet = sets.New[core.ResourceName](maps.Values(_ManufacturerAcceleratableResourceNameMap)...)
+	_AcceleratableBaseToManufacturerMap = make(map[core.ResourceName]string, len(_ManufacturerAcceleratableResourceNameMap))
+	for _, manufacturer := range GetKnownAcceleratableManufacturers() {
+		if base := _ManufacturerAcceleratableResourceNameMap[manufacturer]; base != "" {
+			_AcceleratableBaseToManufacturerMap[base] = manufacturer
+		}
+	}
+
+	// Parse per-manufacturer external shared device-plugin overrides.
+	_ManufacturerExternalSharedEnabledMap,
+		_ManufacturerExternalSharedResourceNameMap,
+		_ExternalSharedResourceToBaseMap,
+		_ConfiguredExternalSharedResourceNameMap,
+		_ConfiguredExternalSharedToMfrMap = parseExternalSharedOverrides(
+		GetKnownAcceleratableManufacturers(),
+		os.LookupEnv,
+	)
 
 	// Resolve the hardware partitioning names, which build on the resource names above.
 	_PartitionedProfileResourceNamePrefixMap = make(map[string]string, len(_ManufacturerPartitionKindMap))
@@ -298,6 +327,237 @@ func applyAcceleratableRuntimeNameOverrides(
 			dst[manufacturer] = strings.TrimSpace(v)
 		}
 	}
+}
+
+// ExternalSharedConfig configures external vendor device-plugin sharing for a manufacturer.
+type ExternalSharedConfig struct {
+	// Enabled reports whether external vendor device-plugin sharing is active for the manufacturer.
+	Enabled bool
+	// ResourceName is the external shared extended resource name. An empty value or a value equal
+	// to the manufacturer's base resource selects Pattern B (same-name overcommit); a distinct
+	// value selects Pattern A (dedicated shared resource).
+	ResourceName core.ResourceName
+}
+
+// parseExternalSharedOverrides reads GPUSTACK_<MFR>_EXTERNAL_SHARED_ENABLED and
+// GPUSTACK_<MFR>_EXTERNAL_SHARED_RESOURCE_NAME for each manufacturer and builds the
+// lookup maps. When ENABLED is false or unparseable, external sharing stays disabled
+// for scheduling/classification, while any configured custom RESOURCE_NAME is still
+// retained in the drain-lookup maps so External -> Managed switches detect lingering Pods.
+func parseExternalSharedOverrides(
+	manufacturers []string,
+	lookup func(string) (string, bool),
+) (
+	map[string]bool,
+	map[string]core.ResourceName,
+	map[core.ResourceName]core.ResourceName,
+	map[string]core.ResourceName,
+	map[core.ResourceName]string,
+) {
+	configs := make(map[string]ExternalSharedConfig, len(manufacturers))
+	for _, manufacturer := range manufacturers {
+		prefix := "GPUSTACK_" + strings.ToUpper(manufacturer) + "_EXTERNAL_SHARED_"
+		enabled := false
+		if rawEnabled, ok := lookup(prefix + "ENABLED"); ok {
+			trimmed := strings.ToLower(strings.TrimSpace(rawEnabled))
+			if trimmed != "" {
+				parsed, err := strconv.ParseBool(trimmed)
+				if err != nil {
+					klog.Warningf("ignoring unparseable external shared enabled value %q for %s", rawEnabled, manufacturer)
+				} else if parsed {
+					enabled = true
+				}
+			}
+		}
+		var resName core.ResourceName
+		if rawRes, ok := lookup(prefix + "RESOURCE_NAME"); ok {
+			resName = core.ResourceName(strings.TrimSpace(rawRes))
+		}
+		if !enabled && resName == "" {
+			continue
+		}
+		configs[manufacturer] = ExternalSharedConfig{
+			Enabled:      enabled,
+			ResourceName: resName,
+		}
+	}
+	return buildExternalSharedMaps(configs)
+}
+
+func isReservedOrCollidingExternalSharedResource(
+	manufacturer string,
+	res core.ResourceName,
+	claimed map[core.ResourceName]string,
+) (string, bool) {
+	s := string(res)
+	if !strings.Contains(s, "/") {
+		return "must be a qualified extended resource name containing '/'", true
+	}
+	if errs := validation.IsQualifiedName(s); len(errs) > 0 {
+		return "is not a valid qualified Kubernetes resource name: " + strings.Join(errs, "; "), true
+	}
+	if strings.HasPrefix(s, "credits.gpustack.ai/") || strings.HasPrefix(s, VisibilityResourceNamePrefix) {
+		return "conflicts with reserved GPUStack resource prefix", true
+	}
+	if strings.Contains(s, SlicedResourceNameSuffix) || strings.Contains(s, PartitionedResourceNameSuffix) {
+		return "conflicts with GPUStack sliced or partitioned resource suffix", true
+	}
+	for otherMfr, otherBase := range _ManufacturerAcceleratableResourceNameMap {
+		if otherMfr == manufacturer || otherBase == "" {
+			continue
+		}
+		if res == otherBase || res == otherBase+SharedResourceNameSuffix {
+			return "conflicts with manufacturer " + otherMfr + " resource " + string(res), true
+		}
+	}
+	if owner, ok := claimed[res]; ok && owner != manufacturer {
+		return "already claimed by manufacturer " + owner, true
+	}
+	return "", false
+}
+
+func buildExternalSharedMaps(
+	configs map[string]ExternalSharedConfig,
+) (
+	map[string]bool,
+	map[string]core.ResourceName,
+	map[core.ResourceName]core.ResourceName,
+	map[string]core.ResourceName,
+	map[core.ResourceName]string,
+) {
+	enabledMap := make(map[string]bool, len(configs))
+	resMap := make(map[string]core.ResourceName, len(configs))
+	customToBase := make(map[core.ResourceName]core.ResourceName)
+	configuredResMap := make(map[string]core.ResourceName, len(configs))
+	configuredToMfr := make(map[core.ResourceName]string)
+
+	mfrs := maps.Keys(configs)
+	sort.Strings(mfrs)
+	for _, manufacturer := range mfrs {
+		cfg := configs[manufacturer]
+		base := _ManufacturerAcceleratableResourceNameMap[manufacturer]
+		if base == "" {
+			continue
+		}
+		res := core.ResourceName(strings.TrimSpace(string(cfg.ResourceName)))
+		if res != "" && res != base {
+			if reason, bad := isReservedOrCollidingExternalSharedResource(
+				manufacturer, res, configuredToMfr,
+			); bad {
+				klog.Warningf("ignoring invalid external shared resourceName %q for %s: %s", res, manufacturer, reason)
+				continue
+			}
+			configuredResMap[manufacturer] = res
+			if res != base+SharedResourceNameSuffix {
+				configuredToMfr[res] = manufacturer
+			}
+		}
+		if !cfg.Enabled {
+			continue
+		}
+		enabledMap[manufacturer] = true
+		if res != "" && res != base {
+			resMap[manufacturer] = res
+			customToBase[res] = base
+		}
+	}
+	return enabledMap, resMap, customToBase, configuredResMap, configuredToMfr
+}
+
+func swapExternalSharedMaps(
+	enabledMap map[string]bool,
+	resMap map[string]core.ResourceName,
+	customToBase map[core.ResourceName]core.ResourceName,
+	configuredResMap map[string]core.ResourceName,
+	configuredToMfr map[core.ResourceName]string,
+) func() {
+	prevEnabled := _ManufacturerExternalSharedEnabledMap
+	prevRes := _ManufacturerExternalSharedResourceNameMap
+	prevCustomToBase := _ExternalSharedResourceToBaseMap
+	prevConfiguredRes := _ConfiguredExternalSharedResourceNameMap
+	prevConfiguredToMfr := _ConfiguredExternalSharedToMfrMap
+
+	_ManufacturerExternalSharedEnabledMap = enabledMap
+	_ManufacturerExternalSharedResourceNameMap = resMap
+	_ExternalSharedResourceToBaseMap = customToBase
+	_ConfiguredExternalSharedResourceNameMap = configuredResMap
+	_ConfiguredExternalSharedToMfrMap = configuredToMfr
+
+	return func() {
+		_ManufacturerExternalSharedEnabledMap = prevEnabled
+		_ManufacturerExternalSharedResourceNameMap = prevRes
+		_ExternalSharedResourceToBaseMap = prevCustomToBase
+		_ConfiguredExternalSharedResourceNameMap = prevConfiguredRes
+		_ConfiguredExternalSharedToMfrMap = prevConfiguredToMfr
+	}
+}
+
+// ApplyExternalSharedConfigForTest replaces the package-level external shared configuration
+// with overrides and returns a restore function that reverts to the previous state. It is
+// intended for deterministic unit tests across packages.
+func ApplyExternalSharedConfigForTest(overrides map[string]ExternalSharedConfig) func() {
+	enabledMap, resMap, customToBase, configuredResMap, configuredToMfr := buildExternalSharedMaps(overrides)
+	return swapExternalSharedMaps(enabledMap, resMap, customToBase, configuredResMap, configuredToMfr)
+}
+
+// GetConfiguredExternalSharedResourceName returns any configured non-base external shared
+// resource name for manufacturer regardless of whether external sharing is currently enabled.
+// This preserves custom shared resource names across External -> Managed upgrades for drain checks.
+func GetConfiguredExternalSharedResourceName(manufacturer string) core.ResourceName {
+	return _ConfiguredExternalSharedResourceNameMap[manufacturer]
+}
+
+// ConfiguredExternalSharedManufacturer returns the owning manufacturer for a configured custom
+// external shared resource name distinct from GPUStack's built-in <base> and <base>.shared keys,
+// regardless of whether external sharing is currently enabled.
+func ConfiguredExternalSharedManufacturer(name core.ResourceName) (string, bool) {
+	mfr, ok := _ConfiguredExternalSharedToMfrMap[name]
+	return mfr, ok
+}
+
+// IsGroupExternalShared reports the effective External Shared status of a DevicesGroup,
+// reconciling Devices.Spec.Groups[].ExternalResourceMode with the active process-level
+// external-shared configuration so rollouts (enabling Pattern B or disabling external sharing
+// before every node refreshes Devices.Spec) stay consistent across deviceplugin and worker.
+func IsGroupExternalShared(g workercore.DevicesGroup) bool {
+	if !g.IsExternalAllocator() || !IsExternalSharedEnabled(g.Manufacturer) {
+		return false
+	}
+	return IsExternalSharedPatternB(g.Manufacturer) || g.IsExternalShared()
+}
+
+// IsExternalSharedEnabled reports whether external vendor device-plugin sharing is enabled
+// for manufacturer.
+func IsExternalSharedEnabled(manufacturer string) bool {
+	return _ManufacturerExternalSharedEnabledMap[manufacturer]
+}
+
+// IsExternalSharedPatternB reports whether manufacturer uses Pattern B external sharing
+// (same-name overcommit reusing its base extended resource as a 10-shares-per-card key).
+func IsExternalSharedPatternB(manufacturer string) bool {
+	if !IsExternalSharedEnabled(manufacturer) {
+		return false
+	}
+	base := _ManufacturerAcceleratableResourceNameMap[manufacturer]
+	if base == "" {
+		return false
+	}
+	res := _ManufacturerExternalSharedResourceNameMap[manufacturer]
+	return res == "" || res == base
+}
+
+// GetExternalSharedResourceName returns the external shared extended resource name configured
+// for manufacturer when external sharing is enabled. It returns "" when disabled; an empty
+// override selects Pattern B (returning the manufacturer's base resource name); a distinct
+// name selects Pattern A (returning that dedicated shared resource name).
+func GetExternalSharedResourceName(manufacturer string) core.ResourceName {
+	if !IsExternalSharedEnabled(manufacturer) {
+		return ""
+	}
+	if res := _ManufacturerExternalSharedResourceNameMap[manufacturer]; res != "" {
+		return res
+	}
+	return _ManufacturerAcceleratableResourceNameMap[manufacturer]
 }
 
 // GetPartitionKind returns the manufacturer's own name for hardware partitioning
@@ -396,6 +656,8 @@ func GetAcceleratableResourceName(manufacturer string, mode workercore.DeviceAll
 		}
 		return resName + PartitionedResourceNameSuffix
 	case workercore.DeviceAllocationModeVisibility:
+		// Deprecated: superseded by single-container static gpustack-sshd and slated for removal
+		// after two releases.
 		return core.ResourceName(VisibilityResourceNamePrefix + manufacturer + VisibilityResourceNameSuffix)
 	}
 }
@@ -630,9 +892,12 @@ const (
 	// ResourceFamilyPartitioned is the physical (hardware partitioning) family,
 	// "<base>.partitioned" and its sub-keys.
 	ResourceFamilyPartitioned ResourceFamily = "partitioned"
-	// ResourceFamilyVisibility is the device-only co-allocation family the SSH sidecar
+	// ResourceFamilyVisibility is the device-only co-allocation family the legacy SSH sidecar
 	// requests, "device.gpustack.ai/<manufacturer>.visibility". It is deliberately
 	// outside the accelerator families, so the one-family rules ignore it.
+	//
+	// Deprecated: superseded by single-container static gpustack-sshd and slated for removal
+	// after two releases.
 	ResourceFamilyVisibility ResourceFamily = "visibility"
 )
 
@@ -684,10 +949,65 @@ func ResourceFamilyOf(name core.ResourceName) ResourceFamily {
 		}
 	}
 
+	if _, ok := _ExternalSharedResourceToBaseMap[name]; ok {
+		return ResourceFamilyShared
+	}
+
 	if _AcceleratableResourceNameSet.Has(name) {
+		if mfr, ok := _AcceleratableBaseToManufacturerMap[name]; ok && IsExternalSharedPatternB(mfr) {
+			return ResourceFamilyShared
+		}
 		return ResourceFamilyExclusive
 	}
 	return ResourceFamilyNone
+}
+
+// BaseResourceOf returns the manufacturer's base accelerator resource name (for example
+// "nvidia.com/gpu" or "metax-tech.com/gpu") for any known accelerator resource key across
+// Exclusive, Shared (including configured Pattern A custom shared resources and Pattern B
+// base resources), Sliced, and Partitioned families. It returns ("", false) for
+// non-accelerator resources and for the deprecated .visibility resource.
+func BaseResourceOf(name core.ResourceName) (core.ResourceName, bool) {
+	s := string(name)
+
+	if strings.HasPrefix(s, VisibilityResourceNamePrefix) {
+		return "", false
+	}
+
+	if mfr, _, ok := partitionedProfileOf(name); ok {
+		base := _ManufacturerAcceleratableResourceNameMap[mfr]
+		return base, base != ""
+	}
+
+	for _, e := range _ResourceFamilyFixedSuffixes {
+		if base, ok := strings.CutSuffix(s, e.suffix); ok &&
+			_AcceleratableResourceNameSet.Has(core.ResourceName(base)) {
+			return core.ResourceName(base), true
+		}
+	}
+
+	if base, ok := _ExternalSharedResourceToBaseMap[name]; ok {
+		return base, true
+	}
+
+	if _AcceleratableResourceNameSet.Has(name) {
+		return name, true
+	}
+
+	return "", false
+}
+
+// ManufacturerOfAcceleratableResource returns the manufacturer owning a known accelerator
+// resource key across Exclusive, Shared (including configured external shared resources),
+// Sliced, and Partitioned families. It returns ("", false) for non-accelerator resources
+// and for the deprecated .visibility resource.
+func ManufacturerOfAcceleratableResource(name core.ResourceName) (string, bool) {
+	base, ok := BaseResourceOf(name)
+	if !ok {
+		return "", false
+	}
+	mfr, ok := _AcceleratableBaseToManufacturerMap[base]
+	return mfr, ok
 }
 
 // GetAcceleratableRuntimeName returns the accelerator runtime name for the given manufacturer,

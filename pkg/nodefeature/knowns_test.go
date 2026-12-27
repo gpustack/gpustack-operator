@@ -804,3 +804,347 @@ func TestApplyAcceleratableRuntimeNameOverrides(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalSharedOverridesAndHelpers(t *testing.T) {
+	cases := []struct {
+		name             string
+		env              map[string]string
+		mfr              string
+		wantEnabled      bool
+		wantPatternB     bool
+		wantResourceName core.ResourceName
+	}{
+		{
+			name:             "unset env disables external shared",
+			env:              map[string]string{},
+			mfr:              ManufacturerNVIDIA,
+			wantEnabled:      false,
+			wantPatternB:     false,
+			wantResourceName: "",
+		},
+		{
+			name: "disabled ignores configured resource name",
+			env: map[string]string{
+				"GPUSTACK_NVIDIA_EXTERNAL_SHARED_ENABLED":       "false",
+				"GPUSTACK_NVIDIA_EXTERNAL_SHARED_RESOURCE_NAME": "nvidia.com/gpu.shared",
+			},
+			mfr:              ManufacturerNVIDIA,
+			wantEnabled:      false,
+			wantPatternB:     false,
+			wantResourceName: "",
+		},
+		{
+			name: "invalid boolean defaults to disabled",
+			env: map[string]string{
+				"GPUSTACK_NVIDIA_EXTERNAL_SHARED_ENABLED":       "not-a-bool",
+				"GPUSTACK_NVIDIA_EXTERNAL_SHARED_RESOURCE_NAME": "nvidia.com/gpu.shared",
+			},
+			mfr:              ManufacturerNVIDIA,
+			wantEnabled:      false,
+			wantPatternB:     false,
+			wantResourceName: "",
+		},
+		{
+			name: "pattern A with standard .shared resource name",
+			env: map[string]string{
+				"GPUSTACK_NVIDIA_EXTERNAL_SHARED_ENABLED":       "true",
+				"GPUSTACK_NVIDIA_EXTERNAL_SHARED_RESOURCE_NAME": "nvidia.com/gpu.shared",
+			},
+			mfr:              ManufacturerNVIDIA,
+			wantEnabled:      true,
+			wantPatternB:     false,
+			wantResourceName: "nvidia.com/gpu.shared",
+		},
+		{
+			name: "pattern A with custom vendor resource name and whitespace",
+			env: map[string]string{
+				"GPUSTACK_METAX_EXTERNAL_SHARED_ENABLED":       " true ",
+				"GPUSTACK_METAX_EXTERNAL_SHARED_RESOURCE_NAME": " metax-tech.com/shared-gpu ",
+			},
+			mfr:              ManufacturerMetaX,
+			wantEnabled:      true,
+			wantPatternB:     false,
+			wantResourceName: "metax-tech.com/shared-gpu",
+		},
+		{
+			name: "pattern B with empty resource name",
+			env: map[string]string{
+				"GPUSTACK_NVIDIA_EXTERNAL_SHARED_ENABLED": "TRUE",
+			},
+			mfr:              ManufacturerNVIDIA,
+			wantEnabled:      true,
+			wantPatternB:     true,
+			wantResourceName: "nvidia.com/gpu",
+		},
+		{
+			name: "pattern B with resource name equal to base",
+			env: map[string]string{
+				"GPUSTACK_ASCEND_EXTERNAL_SHARED_ENABLED":       "1",
+				"GPUSTACK_ASCEND_EXTERNAL_SHARED_RESOURCE_NAME": "huawei.com/npu",
+			},
+			mfr:              ManufacturerAscend,
+			wantEnabled:      true,
+			wantPatternB:     true,
+			wantResourceName: "huawei.com/npu",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			enabledMap, resMap, customToBase, configuredResMap, configuredToMfr := parseExternalSharedOverrides(
+				GetKnownAcceleratableManufacturers(),
+				func(k string) (string, bool) {
+					v, ok := c.env[k]
+					return v, ok
+				},
+			)
+			restore := swapExternalSharedMaps(enabledMap, resMap, customToBase, configuredResMap, configuredToMfr)
+			defer restore()
+
+			assert.Equal(t, c.wantEnabled, IsExternalSharedEnabled(c.mfr))
+			assert.Equal(t, c.wantPatternB, IsExternalSharedPatternB(c.mfr))
+			assert.Equal(t, c.wantResourceName, GetExternalSharedResourceName(c.mfr))
+			assert.False(t, IsExternalSharedEnabled("unknown-mfr"))
+			assert.False(t, IsExternalSharedPatternB("unknown-mfr"))
+			assert.Empty(t, GetExternalSharedResourceName("unknown-mfr"))
+		})
+	}
+
+	t.Run("disabled custom resourceName stays in drain lookup without enabling shared classification", func(t *testing.T) {
+		enabledMap, resMap, customToBase, configuredResMap, configuredToMfr := parseExternalSharedOverrides(
+			GetKnownAcceleratableManufacturers(),
+			func(k string) (string, bool) {
+				if k == "GPUSTACK_METAX_EXTERNAL_SHARED_RESOURCE_NAME" {
+					return "metax-tech.com/shared-gpu", true
+				}
+				return "", false
+			},
+		)
+		restore := swapExternalSharedMaps(enabledMap, resMap, customToBase, configuredResMap, configuredToMfr)
+		defer restore()
+
+		assert.False(t, IsExternalSharedEnabled(ManufacturerMetaX))
+		assert.Empty(t, GetExternalSharedResourceName(ManufacturerMetaX))
+		assert.Equal(t, ResourceFamilyNone, ResourceFamilyOf("metax-tech.com/shared-gpu"))
+		assert.Equal(t, core.ResourceName("metax-tech.com/shared-gpu"), GetConfiguredExternalSharedResourceName(ManufacturerMetaX))
+		mfr, ok := ConfiguredExternalSharedManufacturer("metax-tech.com/shared-gpu")
+		assert.True(t, ok)
+		assert.Equal(t, ManufacturerMetaX, mfr)
+	})
+
+	t.Run("colliding or reserved resourceName overrides are ignored safely", func(t *testing.T) {
+		restore := ApplyExternalSharedConfigForTest(map[string]ExternalSharedConfig{
+			ManufacturerNVIDIA: {Enabled: true, ResourceName: "amd.com/gpu"},
+			ManufacturerMetaX:  {Enabled: true, ResourceName: "nvidia.com/gpu.sliced.units"},
+			ManufacturerAscend: {Enabled: true, ResourceName: "cpu"},
+			ManufacturerAMD:    {Enabled: true, ResourceName: "vendor.com/shared-gpu"},
+			ManufacturerIntel:  {Enabled: true, ResourceName: "vendor.com/shared-gpu"},
+		})
+		defer restore()
+
+		// AMD base must not be hijacked into ResourceFamilyShared by NVIDIA's invalid override.
+		assert.Equal(t, ResourceFamilyExclusive, ResourceFamilyOf("amd.com/gpu"))
+		assert.False(t, IsExternalSharedEnabled(ManufacturerNVIDIA))
+		assert.False(t, IsExternalSharedPatternB(ManufacturerNVIDIA))
+		// Sliced sub-key must stay ResourceFamilySliced and MetaX must fail closed.
+		assert.Equal(t, ResourceFamilySliced, ResourceFamilyOf("nvidia.com/gpu.sliced.units"))
+		assert.False(t, IsExternalSharedEnabled(ManufacturerMetaX))
+		// Core resource must stay ResourceFamilyNone and Ascend must fail closed.
+		assert.Equal(t, ResourceFamilyNone, ResourceFamilyOf("cpu"))
+		assert.False(t, IsExternalSharedEnabled(ManufacturerAscend))
+		// First manufacturer alphabetically (amd) wins duplicate sharedRes; intel fails closed
+		// rather than silently switching to Pattern B overcommit.
+		mfr, ok := ManufacturerOfAcceleratableResource("vendor.com/shared-gpu")
+		assert.True(t, ok)
+		assert.Equal(t, ManufacturerAMD, mfr)
+		assert.False(t, IsExternalSharedEnabled(ManufacturerIntel))
+		assert.False(t, IsExternalSharedPatternB(ManufacturerIntel))
+	})
+
+	t.Run("IsGroupExternalShared reconciles rollout states consistently", func(t *testing.T) {
+		extUnstamped := workercore.DevicesGroup{
+			Manufacturer:  ManufacturerNVIDIA,
+			AllocatorMode: workercore.DeviceAllocatorModeExternal,
+		}
+		extShared := workercore.DevicesGroup{
+			Manufacturer:         ManufacturerNVIDIA,
+			AllocatorMode:        workercore.DeviceAllocatorModeExternal,
+			ExternalResourceMode: workercore.ExternalResourceModeShared,
+		}
+		managed := workercore.DevicesGroup{
+			Manufacturer:         ManufacturerNVIDIA,
+			AllocatorMode:        workercore.DeviceAllocatorModeManaged,
+			ExternalResourceMode: workercore.ExternalResourceModeShared,
+		}
+
+		// Pattern B active: even unstamped External groups are treated as External Shared during rollout.
+		restoreB := ApplyExternalSharedConfigForTest(map[string]ExternalSharedConfig{
+			ManufacturerNVIDIA: {Enabled: true},
+		})
+		assert.True(t, IsGroupExternalShared(extUnstamped))
+		assert.True(t, IsGroupExternalShared(extShared))
+		assert.False(t, IsGroupExternalShared(managed))
+		restoreB()
+
+		// Pattern A active: only explicitly Shared groups are External Shared.
+		restoreA := ApplyExternalSharedConfigForTest(map[string]ExternalSharedConfig{
+			ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+		})
+		assert.False(t, IsGroupExternalShared(extUnstamped))
+		assert.True(t, IsGroupExternalShared(extShared))
+		restoreA()
+
+		// Disabled (reverse rollout): stale ExternalResourceMode=Shared returns false.
+		restoreOff := ApplyExternalSharedConfigForTest(nil)
+		assert.False(t, IsGroupExternalShared(extShared))
+		restoreOff()
+	})
+}
+
+func TestExternalSharedClassificationAndBaseResource(t *testing.T) {
+	t.Run("default base resource and manufacturer lookup", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			res      core.ResourceName
+			wantBase core.ResourceName
+			wantMfr  string
+			wantOK   bool
+		}{
+			{"exclusive", "nvidia.com/gpu", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"shared", "nvidia.com/gpu.shared", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"sliced token", "nvidia.com/gpu.sliced", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"sliced units", "nvidia.com/gpu.sliced.units", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"sliced cores percentage", "nvidia.com/gpu.sliced.cores-percentage", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"sliced memory percentage", "nvidia.com/gpu.sliced.memory-percentage", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"sliced memory mib", "nvidia.com/gpu.sliced.memory-mib", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"partitioned token", "nvidia.com/gpu.partitioned", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"partitioned units", "nvidia.com/gpu.partitioned.units", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"partitioned profile", "nvidia.com/gpu.partitioned.mig-3g.40gb", "nvidia.com/gpu", ManufacturerNVIDIA, true},
+			{"visibility excluded", "device.gpustack.ai/nvidia.visibility", "", "", false},
+			{"rdma excluded", "device.gpustack.ai/rdma", "", "", false},
+			{"credits excluded", "credits.gpustack.ai/nvidia", "", "", false},
+			{"cpu excluded", "cpu", "", "", false},
+			{"unknown excluded", "example.com/foo", "", "", false},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				base, ok := BaseResourceOf(c.res)
+				assert.Equal(t, c.wantOK, ok)
+				assert.Equal(t, c.wantBase, base)
+
+				mfr, mfrOK := ManufacturerOfAcceleratableResource(c.res)
+				assert.Equal(t, c.wantOK, mfrOK)
+				assert.Equal(t, c.wantMfr, mfr)
+			})
+		}
+	})
+
+	t.Run("pattern A custom shared resource classifies as shared", func(t *testing.T) {
+		restore := ApplyExternalSharedConfigForTest(map[string]ExternalSharedConfig{
+			ManufacturerMetaX: {
+				Enabled:      true,
+				ResourceName: "metax-tech.com/shared-gpu",
+			},
+			ManufacturerNVIDIA: {
+				Enabled:      true,
+				ResourceName: "nvidia.com/gpu.shared",
+			},
+		})
+		defer restore()
+
+		assert.True(t, IsExternalSharedEnabled(ManufacturerMetaX))
+		assert.False(t, IsExternalSharedPatternB(ManufacturerMetaX))
+		assert.Equal(t, core.ResourceName("metax-tech.com/shared-gpu"), GetExternalSharedResourceName(ManufacturerMetaX))
+
+		assert.Equal(t, ResourceFamilyShared, ResourceFamilyOf("metax-tech.com/shared-gpu"))
+		assert.Equal(t, ResourceFamilyShared, ResourceFamilyOf("metax-tech.com/gpu.shared"))
+		assert.Equal(t, ResourceFamilyExclusive, ResourceFamilyOf("metax-tech.com/gpu"))
+		assert.True(t, IsKnownAcceleratableResourceName("metax-tech.com/shared-gpu"))
+
+		base, ok := BaseResourceOf("metax-tech.com/shared-gpu")
+		assert.True(t, ok)
+		assert.Equal(t, core.ResourceName("metax-tech.com/gpu"), base)
+
+		mfr, ok := ManufacturerOfAcceleratableResource("metax-tech.com/shared-gpu")
+		assert.True(t, ok)
+		assert.Equal(t, ManufacturerMetaX, mfr)
+
+		// Pattern A using standard <base>.shared keeps <base> as Exclusive.
+		assert.Equal(t, ResourceFamilyExclusive, ResourceFamilyOf("nvidia.com/gpu"))
+		assert.Equal(t, ResourceFamilyShared, ResourceFamilyOf("nvidia.com/gpu.shared"))
+		assert.False(t, IsExternalSharedPatternB(ManufacturerNVIDIA))
+	})
+
+	t.Run("pattern B classifies base as shared while preserving sliced and partitioned suffixes", func(t *testing.T) {
+		restore := ApplyExternalSharedConfigForTest(map[string]ExternalSharedConfig{
+			ManufacturerNVIDIA: {
+				Enabled:      true,
+				ResourceName: "",
+			},
+			ManufacturerAscend: {
+				Enabled:      true,
+				ResourceName: "huawei.com/npu",
+			},
+		})
+		defer restore()
+
+		assert.True(t, IsExternalSharedEnabled(ManufacturerNVIDIA))
+		assert.True(t, IsExternalSharedPatternB(ManufacturerNVIDIA))
+		assert.Equal(t, core.ResourceName("nvidia.com/gpu"), GetExternalSharedResourceName(ManufacturerNVIDIA))
+
+		assert.True(t, IsExternalSharedEnabled(ManufacturerAscend))
+		assert.True(t, IsExternalSharedPatternB(ManufacturerAscend))
+		assert.Equal(t, core.ResourceName("huawei.com/npu"), GetExternalSharedResourceName(ManufacturerAscend))
+
+		assert.Equal(t, ResourceFamilyShared, ResourceFamilyOf("nvidia.com/gpu"))
+		assert.Equal(t, ResourceFamilyShared, ResourceFamilyOf("nvidia.com/gpu.shared"))
+		assert.Equal(t, ResourceFamilyShared, ResourceFamilyOf("huawei.com/npu"))
+		assert.Equal(t, ResourceFamilyExclusive, ResourceFamilyOf("amd.com/gpu"))
+
+		assert.Equal(t, ResourceFamilySliced, ResourceFamilyOf("nvidia.com/gpu.sliced"))
+		assert.Equal(t, ResourceFamilySliced, ResourceFamilyOf("nvidia.com/gpu.sliced.units"))
+		assert.Equal(t, ResourceFamilySliced, ResourceFamilyOf("nvidia.com/gpu.sliced.cores-percentage"))
+		assert.Equal(t, ResourceFamilySliced, ResourceFamilyOf("nvidia.com/gpu.sliced.memory-percentage"))
+		assert.Equal(t, ResourceFamilySliced, ResourceFamilyOf("nvidia.com/gpu.sliced.memory-mib"))
+		assert.Equal(t, ResourceFamilyPartitioned, ResourceFamilyOf("nvidia.com/gpu.partitioned"))
+		assert.Equal(t, ResourceFamilyPartitioned, ResourceFamilyOf("nvidia.com/gpu.partitioned.units"))
+		assert.Equal(t, ResourceFamilyPartitioned, ResourceFamilyOf("nvidia.com/gpu.partitioned.mig-3g.40gb"))
+		assert.True(t, IsKnownAcceleratableResourceName("nvidia.com/gpu"))
+
+		base, ok := BaseResourceOf("nvidia.com/gpu")
+		assert.True(t, ok)
+		assert.Equal(t, core.ResourceName("nvidia.com/gpu"), base)
+
+		mfr, ok := ManufacturerOfAcceleratableResource("nvidia.com/gpu")
+		assert.True(t, ok)
+		assert.Equal(t, ManufacturerNVIDIA, mfr)
+	})
+
+	// Confirm invalid qualified names are rejected rather than registered.
+	t.Run("rejects malformed external shared resourceName values", func(t *testing.T) {
+		for _, bad := range []core.ResourceName{
+			"cpu",
+			"nvidia.com/gpu/shared",
+			"nvidia.com/",
+			"/shared",
+			"NVIDIA.com/gpu.shared",
+			"nvidia.com/-gpu",
+			"credits.gpustack.ai/nvidia",
+			"device.gpustack.ai/nvidia.visibility",
+			"nvidia.com/gpu.sliced.custom",
+			"nvidia.com/gpu.partitioned.custom",
+			"amd.com/gpu",
+		} {
+			reason, rejected := isReservedOrCollidingExternalSharedResource(
+				ManufacturerNVIDIA, bad, map[core.ResourceName]string{},
+			)
+			assert.True(t, rejected, "expected %q to be rejected", bad)
+			assert.NotEmpty(t, reason, "expected rejection reason for %q", bad)
+		}
+	})
+
+	// Confirm restore cleaned up package state.
+	assert.Equal(t, ResourceFamilyExclusive, ResourceFamilyOf("nvidia.com/gpu"))
+	assert.Equal(t, ResourceFamilyNone, ResourceFamilyOf("metax-tech.com/shared-gpu"))
+	assert.False(t, IsExternalSharedEnabled(ManufacturerNVIDIA))
+}

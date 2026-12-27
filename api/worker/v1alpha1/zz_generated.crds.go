@@ -1124,6 +1124,18 @@ func crd_gpustack_api_worker_v1alpha1_Devices() *v1.CustomResourceDefinition {
 															Description: "DriverVersion is the version of the driver used by the device.",
 															Type:        "string",
 														},
+														"externalResourceMode": {
+															Description: "ExternalResourceMode identifies whether an External-mode device group advertises\nwhole-card exclusive resources or shared resources on the node. Absent (\"\") means\nExclusive when AllocatorMode is External for backward compatibility, and is unused\nwhen AllocatorMode is Managed.",
+															Type:        "string",
+															Enum: []v1.JSON{
+																{
+																	Raw: []byte(`"Exclusive"`),
+																},
+																{
+																	Raw: []byte(`"Shared"`),
+																},
+															},
+														},
 														"family": {
 															Description: "Family is the family of the device.",
 															Type:        "string",
