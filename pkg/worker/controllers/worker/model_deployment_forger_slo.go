@@ -2571,6 +2571,7 @@ func (r *ModelDeploymentForgerReconciler) revertInconclusivePromotion(
 		StartedAt:      &startMeta,
 		FinishedAt:     &finMeta,
 	})
+	r.forgetStalledMoEFusedBlockKeys(mdf.UID, roleName)
 
 	isRepromotion := roleHasActiveRepromotionForArtifact(rs, artifactName)
 	rs.ActiveKernelArtifact = revertTarget

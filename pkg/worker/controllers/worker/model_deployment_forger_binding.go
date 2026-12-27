@@ -530,6 +530,7 @@ func (r *ModelDeploymentForgerReconciler) cleanupRemovedRoles(
 			}
 		}
 		r.forgetPromotion(mdf.UID, rs.Name)
+		r.forgetStalledMoEFusedBlockKeys(mdf.UID, rs.Name)
 	}
 	return nil
 }
