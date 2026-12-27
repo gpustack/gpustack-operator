@@ -310,23 +310,49 @@ to 1. The three constants are restated here; a Go test renders this chart and ho
 equal to what pkg/nodefeature computes.
 */}}
 {{- define "gpustack-operator.kueue.transformations" -}}
+{{- include "gpustack-operator.validateManufacturers" . -}}
 {{- $creditsPerCard := 1600000 -}}
 {{- $sharedMaxSize := 10 -}}
 {{- $resourceMaxUnits := 1600000 -}}
+{{- $sharedCredits := div $creditsPerCard $sharedMaxSize -}}
 {{- range $manu := (keys .Values.global.manufacturers | sortAlpha) }}
 {{- $row := index $.Values.global.manufacturers $manu }}
+{{- if kindIs "map" $row }}
 {{- $credits := printf "credits.gpustack.ai/%s" $manu }}
-- input: {{ $row.resourceName }}
+{{- $base := $row.resourceName }}
+{{- $extSharedEnabled := false }}
+{{- $extSharedRes := "" }}
+{{- if and (hasKey $row "allocator") (kindIs "map" $row.allocator) }}
+{{-   if and (hasKey $row.allocator "external") (kindIs "map" $row.allocator.external) }}
+{{-     if and (hasKey $row.allocator.external "shared") (kindIs "map" $row.allocator.external.shared) }}
+{{-       $extShared := $row.allocator.external.shared }}
+{{-       if and (hasKey $extShared "enabled") (kindIs "bool" $extShared.enabled) $extShared.enabled }}
+{{-         $extSharedEnabled = true }}
+{{-         if and (hasKey $extShared "resourceName") (kindIs "string" $extShared.resourceName) }}
+{{-           $extSharedRes = trim $extShared.resourceName }}
+{{-         end }}
+{{-       end }}
+{{-     end }}
+{{-   end }}
+{{- end }}
+{{- $patternB := and $extSharedEnabled (or (eq $extSharedRes "") (eq $extSharedRes $base)) }}
+- input: {{ $base }}
   strategy: Replace
   outputs:
-    {{ $credits }}: {{ $creditsPerCard | quote }}
-- input: {{ $row.resourceName }}.shared
+    {{ $credits }}: {{ ternary $sharedCredits $creditsPerCard $patternB | quote }}
+- input: {{ $base }}.shared
   strategy: Replace
   outputs:
-    {{ $credits }}: {{ div $creditsPerCard $sharedMaxSize | quote }}
-- input: {{ $row.resourceName }}.sliced.units
+    {{ $credits }}: {{ $sharedCredits | quote }}
+{{- if and $extSharedEnabled (not $patternB) (ne $extSharedRes (printf "%s.shared" $base)) }}
+- input: {{ $extSharedRes }}
   strategy: Replace
-  multiplyBy: {{ $row.resourceName }}.sliced
+  outputs:
+    {{ $credits }}: {{ $sharedCredits | quote }}
+{{- end }}
+- input: {{ $base }}.sliced.units
+  strategy: Replace
+  multiplyBy: {{ $base }}.sliced
   outputs:
     {{ $credits }}: {{ div $creditsPerCard $resourceMaxUnits | quote }}
 {{- if $row.partitionKind }}
@@ -335,10 +361,11 @@ equal to what pkg/nodefeature computes.
   and are multiplied by no counting resource — unlike the logical/sliced family, whose units are
   spread across however many cards the ".sliced" token grants.
 */}}
-- input: {{ $row.resourceName }}.partitioned.units
+- input: {{ $base }}.partitioned.units
   strategy: Replace
   outputs:
     {{ $credits }}: {{ div $creditsPerCard $resourceMaxUnits | quote }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end -}}
@@ -385,15 +412,211 @@ Takes a dict of "name" (the manufacturer) and "identity" (its row).
 - name: {{ $prefix }}_PARTITION_KIND
   value: {{ . | quote }}
 {{- end }}
+{{- $alloc := dict }}
+{{- if and (hasKey .identity "allocator") (kindIs "map" .identity.allocator) }}
+{{-   $alloc = .identity.allocator }}
+{{- end }}
+{{- $ext := dict }}
+{{- if and (hasKey $alloc "external") (kindIs "map" $alloc.external) }}
+{{-   $ext = $alloc.external }}
+{{- end }}
+{{- $shared := dict }}
+{{- if and (hasKey $ext "shared") (kindIs "map" $ext.shared) }}
+{{-   $shared = $ext.shared }}
+{{- end }}
+{{- if and (hasKey $shared "enabled") (kindIs "bool" $shared.enabled) $shared.enabled }}
+- name: {{ $prefix }}_EXTERNAL_SHARED_ENABLED
+  value: "true"
+{{- end }}
+{{- if and (hasKey $shared "resourceName") (kindIs "string" $shared.resourceName) }}
+{{-   $sharedRes := trim $shared.resourceName }}
+{{-   if $sharedRes }}
+- name: {{ $prefix }}_EXTERNAL_SHARED_RESOURCE_NAME
+  value: {{ $sharedRes | quote }}
+{{-   end }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Validate chart toggle types and cross-field constraints independently of component enablement.
+*/}}
+{{- define "gpustack-operator.validateCleanup" -}}
+{{- $cleanup := dict -}}
+{{- if and (hasKey .Values "cleanup") (not (kindIs "invalid" .Values.cleanup)) -}}
+{{-   if not (kindIs "map" .Values.cleanup) -}}
+{{-     fail (printf "cleanup must be a map, got %v (%T)" .Values.cleanup .Values.cleanup) -}}
+{{-   end -}}
+{{-   $cleanup = .Values.cleanup -}}
+{{- end -}}
+{{- if and (hasKey $cleanup "enabled") (not (kindIs "invalid" $cleanup.enabled)) -}}
+{{-   if not (kindIs "bool" $cleanup.enabled) -}}
+{{-     fail (printf "cleanup.enabled must be a boolean, got %v (%T)" $cleanup.enabled $cleanup.enabled) -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gpustack-operator.validateDeviceManager" -}}
+{{- $dmCfg := .Values.deviceManager | default dict -}}
+{{- $allocatorCfg := $dmCfg.allocator | default dict -}}
+{{- $accAllocatorCfg := $allocatorCfg.accelerator | default dict -}}
+{{- $rdmaAllocatorCfg := $allocatorCfg.rdma | default dict -}}
+{{- if and (hasKey $accAllocatorCfg "enabled") (not (kindIs "invalid" $accAllocatorCfg.enabled)) -}}
+{{-   if not (kindIs "bool" $accAllocatorCfg.enabled) -}}
+{{-     fail (printf "deviceManager.allocator.accelerator.enabled must be a boolean, got %v (%T)" $accAllocatorCfg.enabled $accAllocatorCfg.enabled) -}}
+{{-   end -}}
+{{- end -}}
+{{- if and (hasKey $rdmaAllocatorCfg "enabled") (not (kindIs "invalid" $rdmaAllocatorCfg.enabled)) -}}
+{{-   if not (kindIs "bool" $rdmaAllocatorCfg.enabled) -}}
+{{-     fail (printf "deviceManager.allocator.rdma.enabled must be a boolean, got %v (%T)" $rdmaAllocatorCfg.enabled $rdmaAllocatorCfg.enabled) -}}
+{{-   end -}}
+{{- end -}}
+{{- $rcCfg := dict -}}
+{{- if and (hasKey $dmCfg "runtimeClasses") (not (kindIs "invalid" $dmCfg.runtimeClasses)) -}}
+{{-   if not (kindIs "map" $dmCfg.runtimeClasses) -}}
+{{-     fail (printf "deviceManager.runtimeClasses must be a map, got %v (%T)" $dmCfg.runtimeClasses $dmCfg.runtimeClasses) -}}
+{{-   end -}}
+{{-   $rcCfg = $dmCfg.runtimeClasses -}}
+{{- end -}}
+{{- if and (hasKey $rcCfg "enabled") (not (kindIs "invalid" $rcCfg.enabled)) -}}
+{{-   if not (kindIs "bool" $rcCfg.enabled) -}}
+{{-     fail (printf "deviceManager.runtimeClasses.enabled must be a boolean, got %v (%T)" $rcCfg.enabled $rcCfg.enabled) -}}
+{{-   end -}}
+{{- end -}}
+{{- $mockCfg := $dmCfg.mock | default dict -}}
+{{- $mockRCCfg := dict -}}
+{{- if and (hasKey $mockCfg "runtimeClasses") (not (kindIs "invalid" $mockCfg.runtimeClasses)) -}}
+{{-   if not (kindIs "map" $mockCfg.runtimeClasses) -}}
+{{-     fail (printf "deviceManager.mock.runtimeClasses must be a map, got %v (%T)" $mockCfg.runtimeClasses $mockCfg.runtimeClasses) -}}
+{{-   end -}}
+{{-   $mockRCCfg = $mockCfg.runtimeClasses -}}
+{{- end -}}
+{{- if and (hasKey $mockRCCfg "enabled") (not (kindIs "invalid" $mockRCCfg.enabled)) -}}
+{{-   if not (kindIs "bool" $mockRCCfg.enabled) -}}
+{{-     fail (printf "deviceManager.mock.runtimeClasses.enabled must be a boolean, got %v (%T)" $mockRCCfg.enabled $mockRCCfg.enabled) -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gpustack-operator.validateManufacturers" -}}
+{{- $dmCfg := .Values.deviceManager | default dict -}}
+{{- $allocatorCfg := $dmCfg.allocator | default dict -}}
+{{- $accAllocatorCfg := $allocatorCfg.accelerator | default dict -}}
+{{- $globalAccAllocator := true -}}
+{{- if and (hasKey $accAllocatorCfg "enabled") (not (kindIs "invalid" $accAllocatorCfg.enabled)) -}}
+{{-   if kindIs "bool" $accAllocatorCfg.enabled -}}
+{{-     $globalAccAllocator = $accAllocatorCfg.enabled -}}
+{{-   else -}}
+{{-     fail (printf "deviceManager.allocator.accelerator.enabled must be a boolean, got %v (%T)" $accAllocatorCfg.enabled $accAllocatorCfg.enabled) -}}
+{{-   end -}}
+{{- end -}}
+{{- $baseOwners := dict -}}
+{{- range $manu := (keys .Values.global.manufacturers | sortAlpha) -}}
+{{-   $identity := index $.Values.global.manufacturers $manu -}}
+{{-   if and (kindIs "map" $identity) (hasKey $identity "resourceName") (kindIs "string" $identity.resourceName) -}}
+{{-     $b := trim $identity.resourceName -}}
+{{-     if $b -}}
+{{-       $_ := set $baseOwners $b $manu -}}
+{{-       $_ := set $baseOwners (printf "%s.shared" $b) $manu -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- $sharedOwners := dict -}}
+{{- range $manu := (keys .Values.global.manufacturers | sortAlpha) -}}
+{{-   $identity := index $.Values.global.manufacturers $manu -}}
+{{-   if kindIs "map" $identity -}}
+{{-     $effectiveManaged := $globalAccAllocator -}}
+{{-     $alloc := dict -}}
+{{-     if and (hasKey $identity "allocator") (not (kindIs "invalid" $identity.allocator)) -}}
+{{-       if not (kindIs "map" $identity.allocator) -}}
+{{-         fail (printf "global.manufacturers.%s.allocator must be a map, got %v (%T)" $manu $identity.allocator $identity.allocator) -}}
+{{-       end -}}
+{{-       $alloc = $identity.allocator -}}
+{{-     end -}}
+{{-     if and (hasKey $alloc "enabled") (not (kindIs "invalid" $alloc.enabled)) -}}
+{{-       if kindIs "bool" $alloc.enabled -}}
+{{-         $effectiveManaged = $alloc.enabled -}}
+{{-       else -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.enabled must be a boolean or null, got %v (%T)" $manu $alloc.enabled $alloc.enabled) -}}
+{{-       end -}}
+{{-     end -}}
+{{-     $ext := dict -}}
+{{-     if and (hasKey $alloc "external") (not (kindIs "invalid" $alloc.external)) -}}
+{{-       if not (kindIs "map" $alloc.external) -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external must be a map, got %v (%T)" $manu $alloc.external $alloc.external) -}}
+{{-       end -}}
+{{-       $ext = $alloc.external -}}
+{{-     end -}}
+{{-     $shared := dict -}}
+{{-     if and (hasKey $ext "shared") (not (kindIs "invalid" $ext.shared)) -}}
+{{-       if not (kindIs "map" $ext.shared) -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external.shared must be a map, got %v (%T)" $manu $ext.shared $ext.shared) -}}
+{{-       end -}}
+{{-       $shared = $ext.shared -}}
+{{-     end -}}
+{{-     $sharedEnabled := false -}}
+{{-     if and (hasKey $shared "enabled") (not (kindIs "invalid" $shared.enabled)) -}}
+{{-       if kindIs "bool" $shared.enabled -}}
+{{-         $sharedEnabled = $shared.enabled -}}
+{{-       else -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external.shared.enabled must be a boolean, got %v (%T)" $manu $shared.enabled $shared.enabled) -}}
+{{-       end -}}
+{{-     end -}}
+{{-     $sharedRes := "" -}}
+{{-     if and (hasKey $shared "resourceName") (not (kindIs "invalid" $shared.resourceName)) -}}
+{{-       if not (kindIs "string" $shared.resourceName) -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external.shared.resourceName must be a string, got %v (%T)" $manu $shared.resourceName $shared.resourceName) -}}
+{{-       end -}}
+{{-       $sharedRes = trim $shared.resourceName -}}
+{{-     end -}}
+{{-     if and $sharedEnabled $effectiveManaged -}}
+{{-       fail (printf "global.manufacturers.%s.allocator.external.shared.enabled=true requires external allocator mode (set global.manufacturers.%s.allocator.enabled=false or deviceManager.allocator.accelerator.enabled=false)" $manu $manu) -}}
+{{-     end -}}
+{{-     $base := "" -}}
+{{-     if and (hasKey $identity "resourceName") (kindIs "string" $identity.resourceName) -}}
+{{-       $base = trim $identity.resourceName -}}
+{{-     end -}}
+{{-     if and (ne $sharedRes "") (ne $sharedRes $base) -}}
+{{-       $parts := splitList "/" $sharedRes -}}
+{{-       $validExtRes := regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$" $sharedRes -}}
+{{-       if or (not $validExtRes) (ne (len $parts) 2) (gt (len (index $parts 0)) 253) (gt (len (index $parts 1)) 63) -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external.shared.resourceName (%q) must be a qualified extended resource name (<dns-subdomain>/<name>)" $manu $sharedRes) -}}
+{{-       end -}}
+{{-       if or (hasPrefix "credits.gpustack.ai/" $sharedRes) (hasPrefix "device.gpustack.ai/" $sharedRes) -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external.shared.resourceName (%q) cannot use reserved GPUStack prefix" $manu $sharedRes) -}}
+{{-       end -}}
+{{-       if or (contains ".sliced" $sharedRes) (contains ".partitioned" $sharedRes) -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external.shared.resourceName (%q) cannot use reserved .sliced or .partitioned suffix" $manu $sharedRes) -}}
+{{-       end -}}
+{{-       if and (hasKey $baseOwners $sharedRes) (ne (index $baseOwners $sharedRes) $manu) -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external.shared.resourceName (%q) collides with manufacturer %s resource" $manu $sharedRes (index $baseOwners $sharedRes)) -}}
+{{-       end -}}
+{{-       if hasKey $sharedOwners $sharedRes -}}
+{{-         fail (printf "global.manufacturers.%s.allocator.external.shared.resourceName (%q) duplicates external shared resourceName of manufacturer %s" $manu $sharedRes (index $sharedOwners $sharedRes)) -}}
+{{-       end -}}
+{{-       $_ := set $sharedOwners $sharedRes $manu -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gpustack-operator.validate" -}}
+{{- include "gpustack-operator.validateCleanup" . -}}
+{{- include "gpustack-operator.validateDeviceManager" . -}}
+{{- include "gpustack-operator.validateManufacturers" . -}}
 {{- end -}}
 
 {{/*
 Report whether this release suppresses vendor RuntimeClass creation and worker RuntimeClass
-injection because the CPU-only mock device-manager is enabled with omitRuntimeClass=true.
+injection because the CPU-only mock device-manager is enabled with mock.runtimeClasses.enabled=false.
 Returns "true" when suppressed and "" otherwise, matching gpustack-operator.certmanager.enabled.
 */}}
-{{- define "gpustack-operator.deviceManager.omitRuntimeClass" -}}
-{{- if and .Values.deviceManager.enabled .Values.deviceManager.mock.enabled .Values.deviceManager.mock.omitRuntimeClass -}}
+{{- define "gpustack-operator.deviceManager.suppressRuntimeClass" -}}
+{{- $mockCfg := .Values.deviceManager.mock | default dict -}}
+{{- $mockRCCfg := $mockCfg.runtimeClasses | default dict -}}
+{{- if and (hasKey $mockRCCfg "enabled") (not (kindIs "invalid" $mockRCCfg.enabled)) (not (kindIs "bool" $mockRCCfg.enabled)) -}}
+{{-   fail (printf "deviceManager.mock.runtimeClasses.enabled must be a boolean, got %v (%T)" $mockRCCfg.enabled $mockRCCfg.enabled) -}}
+{{- end -}}
+{{- if and .Values.deviceManager.enabled $mockCfg.enabled (not $mockRCCfg.enabled) -}}
 true
 {{- end -}}
 {{- end -}}

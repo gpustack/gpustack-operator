@@ -14,7 +14,7 @@
 # deletes that tenant's entry from the master's quota ledger. Neither has another trigger.
 #
 # Used in two places, both reusing this one file as the single source of truth:
-#   - the chart's gated pre-delete hook Job (cleanupOnUninstall=true) runs it in-cluster with the
+#   - the chart's gated pre-delete hook Job (cleanup.enabled=true) runs it in-cluster with the
 #     operator image, before helm removes the release's own resources;
 #   - the e2e teardown.sh runs it on the host, before its `helm uninstall`.
 #

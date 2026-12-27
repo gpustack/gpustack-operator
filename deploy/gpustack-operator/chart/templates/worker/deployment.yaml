@@ -1,3 +1,5 @@
+{{- include "gpustack-operator.validateDeviceManager" . -}}
+{{- include "gpustack-operator.validateManufacturers" . -}}
 {{- if .Values.worker.enabled }}
 {{- $certmanager := eq (include "gpustack-operator.certmanager.enabled" .) "true" }}
 apiVersion: apps/v1
@@ -164,10 +166,10 @@ spec:
             # Propagate each manufacturer's identity, so the worker reads the same facts the
             # chart states: its NodeFeatureRule, its resource accounting and the RuntimeClass
             # it attaches to a workload all come from these.
-            {{- $omitRuntime := eq (include "gpustack-operator.deviceManager.omitRuntimeClass" .) "true" }}
+            {{- $suppressRuntime := eq (include "gpustack-operator.deviceManager.suppressRuntimeClass" .) "true" }}
             {{- range $manu := (keys .Values.global.manufacturers | sortAlpha) }}
             {{- include "gpustack-operator.manufacturer.env"
-                  (dict "name" $manu "identity" (index $.Values.global.manufacturers $manu) "omitRuntimeName" $omitRuntime)
+                  (dict "name" $manu "identity" (index $.Values.global.manufacturers $manu) "omitRuntimeName" $suppressRuntime)
                   | trim | nindent 12 }}
             {{- end }}
           ports:

@@ -1,4 +1,5 @@
-{{- if and .Values.cleanupOnUninstall .Values.kueue.enabled }}
+{{- include "gpustack-operator.validateCleanup" . -}}
+{{- if and .Values.cleanup.enabled .Values.kueue.enabled }}
 {{- /*
   Pre-delete hook Job that stops the worker and deletes the Kueue objects it created, while Kueue
   is still running to finalize them. Weight 1 runs it after the drain at weight 0, which needs the

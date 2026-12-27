@@ -906,9 +906,9 @@ fi
 
 dm_mixed="$(render \
   --set deviceManager.allocator.accelerator.enabled=true \
-  --set global.manufacturers.nvidia.allocatorEnabled=false \
-  --set global.manufacturers.hygon.allocatorEnabled=true \
-  --set global.manufacturers.amd.allocatorEnabled=null \
+  --set global.manufacturers.nvidia.allocator.enabled=false \
+  --set global.manufacturers.hygon.allocator.enabled=true \
+  --set global.manufacturers.amd.allocator.enabled=null \
   --show-only templates/device-manager/daemonset.yaml)"
 dm_mixed_nvidia="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-nvidia$/{on=1} on' <<<"${dm_mixed}")"
 dm_mixed_hygon="$(awk '/^---$/{on=0} /^  name: gpustack-operator-device-manager-hygon$/{on=1} on' <<<"${dm_mixed}")"
@@ -919,20 +919,40 @@ if ! grep -q '^            - --manufacturer=nvidia$' <<<"${dm_mixed_nvidia}" \
   || ! grep -q '^            - --no-accelerator-allocator$' <<<"${dm_mixed_nvidia}" \
   || grep -q -- '--no-accelerator-allocator' <<<"${dm_mixed_hygon}" \
   || grep -q -- '--no-accelerator-allocator' <<<"${dm_mixed_amd}"; then
-  echo 'device-manager mixed matrix: per-manufacturer allocatorEnabled override mismatch' >&2
+  echo 'device-manager mixed matrix: per-manufacturer allocator.enabled override mismatch' >&2
   exit 1
 fi
 
-if render --set-string global.manufacturers.nvidia.allocatorEnabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
-  echo 'device-manager: non-boolean string allocatorEnabled must fail render' >&2
+if render --skip-schema-validation --set-string global.manufacturers.nvidia.allocator.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string allocator.enabled must fail render' >&2
   exit 1
 fi
-if render --set-string deviceManager.allocator.accelerator.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+if render --skip-schema-validation --set-string deviceManager.allocator.accelerator.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
   echo 'device-manager: non-boolean string allocator.accelerator.enabled must fail render' >&2
   exit 1
 fi
-if render --set-string deviceManager.allocator.rdma.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
+if render --skip-schema-validation --set-string deviceManager.allocator.rdma.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
   echo 'device-manager: non-boolean string allocator.rdma.enabled must fail render' >&2
+  exit 1
+fi
+if render --skip-schema-validation --set-string deviceManager.runtimeClasses.enabled=false >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string runtimeClasses.enabled must fail render' >&2
+  exit 1
+fi
+if render --skip-schema-validation --set-string deviceManager.mock.runtimeClasses.enabled=true >/dev/null 2>&1; then
+  echo 'device-manager: non-boolean string mock.runtimeClasses.enabled must fail render' >&2
+  exit 1
+fi
+if render --skip-schema-validation --set-string cleanup.enabled=true >/dev/null 2>&1; then
+  echo 'cleanup: non-boolean string cleanup.enabled must fail render' >&2
+  exit 1
+fi
+if render --skip-schema-validation --set-string global.manufacturers.nvidia.allocator.external.shared.enabled=true >/dev/null 2>&1; then
+  echo 'external.shared: non-boolean string enabled must fail render' >&2
+  exit 1
+fi
+if render --set deviceManager.enabled=false --set global.manufacturers.nvidia.allocator.external.shared.enabled=true >/dev/null 2>&1; then
+  echo 'external.shared: Managed mode with external.shared.enabled=true must fail even when deviceManager.enabled=false' >&2
   exit 1
 fi
 

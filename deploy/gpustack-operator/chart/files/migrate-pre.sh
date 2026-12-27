@@ -21,6 +21,13 @@
 #      Deployment, DaemonSet or StatefulSet that label sits inside spec.selector, which
 #      the API server refuses to change. Skipped on install, where nothing is adopted.
 #
+#   4. Stamp helm.sh/resource-policy=keep onto any live RuntimeClass that appeared in the
+#      previous release manifest before Helm applies the new manifest. Helm v3 evaluates
+#      resource-policy=keep against the live cluster object, so without this an upgrade
+#      from an older chart or after a vendor GPU Operator strips meta.helm.sh/release-name
+#      would prune a live RuntimeClass. Checking the previous release manifest guarantees
+#      foreign RuntimeClasses this release never managed are left untouched.
+#
 # Every input arrives as an environment variable, all set by the hook Job:
 #   GPUSTACK_NAMESPACE      release namespace
 #   GPUSTACK_RELEASE        release name, which is how this operator's Kueue is told
@@ -247,9 +254,72 @@ free_immutable_selectors() {
   done
 }
 
+# --- 4. Protect live RuntimeClasses from Helm upgrade pruning -----------------------------
+
+# preserve_vendor_runtime_classes stamps helm.sh/resource-policy=keep onto any existing
+# RuntimeClass that was rendered in this release's previous manifest before Helm runs
+# KubeClient.Update. Helm v3 checks resource-policy=keep on the live cluster object (via
+# info.Get()), not on the stored previous release manifest. When upgrading from an older
+# release that lacked the annotation, or after a vendor GPU Operator overwrites live
+# RuntimeClass metadata (stripping both meta.helm.sh/release-name and
+# helm.sh/resource-policy), runtimeclass.yaml omits the object from the target manifest
+# and Helm would otherwise delete the live RuntimeClass out from under running Pods.
+# Scoping to RuntimeClasses present in the previous release manifest guarantees foreign
+# RuntimeClasses that this release never managed are never modified.
+preserve_vendor_runtime_classes() {
+  local prev_manifest prev_rcs rc
+
+  prev_manifest="$(helm get manifest "${RELEASE}" -n "${NS}")" ||
+    die "read previous release manifest for ${NS}/${RELEASE}"
+  prev_rcs="$(
+    printf '%s\n' "${prev_manifest}" | awk '
+      function flush() {
+        if (kind == "RuntimeClass" && name != "") print name
+        kind=""; name=""; in_meta=0; meta_indent=0
+      }
+      /^---/ { flush(); next }
+      /^[[:space:]]*(#|$)/ { next }
+      {
+        match($0, /^[[:space:]]*/)
+        indent = RLENGTH
+        if (indent == 0) in_meta = 0
+      }
+      /^kind:[[:space:]]*/ {
+        kind = $0
+        sub(/^kind:[[:space:]]*/, "", kind)
+        sub(/[[:space:]]*#.*$/, "", kind)
+        gsub(/["'\''[:space:]]/, "", kind)
+        next
+      }
+      /^metadata:[[:space:]]*(#.*)?$/ { in_meta = 1; meta_indent = 0; next }
+      in_meta {
+        if (meta_indent == 0) meta_indent = indent
+        if (indent == meta_indent && /^[[:space:]]+name:[[:space:]]*/ && name == "") {
+          name = $0
+          sub(/^[[:space:]]+name:[[:space:]]*/, "", name)
+          sub(/[[:space:]]*#.*$/, "", name)
+          gsub(/["'\''[:space:]]/, "", name)
+        }
+      }
+      END { flush() }
+    '
+  )"
+  [[ -n "${prev_rcs}" ]] || return 0
+
+  while IFS= read -r rc; do
+    [[ -n "${rc}" ]] || continue
+    if kubectl get runtimeclass "${rc}" >/dev/null 2>&1; then
+      log "preserving live RuntimeClass ${rc} with helm.sh/resource-policy=keep"
+      kubectl annotate runtimeclass "${rc}" helm.sh/resource-policy=keep --overwrite >/dev/null ||
+        die "could not annotate RuntimeClass ${rc} with helm.sh/resource-policy=keep"
+    fi
+  done <<<"${prev_rcs}"
+}
+
 if [[ "${PHASE}" == "upgrade" ]]; then
   apply_subchart_crds
   free_immutable_selectors
+  preserve_vendor_runtime_classes
 else
   log "install: Helm applies the subchart CRDs itself and nothing is adopted, skipping"
 fi

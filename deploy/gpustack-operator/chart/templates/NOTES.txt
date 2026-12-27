@@ -1,3 +1,4 @@
+{{- include "gpustack-operator.validate" . -}}
 GPUStack Operator {{ .Chart.AppVersion }} has been deployed as release "{{ .Release.Name }}" in namespace "{{ include "gpustack-operator.namespace" . }}".
 
 Components:
@@ -31,11 +32,11 @@ Components:
 {{- $accOverrides := list }}
 {{- range $manu := (keys .Values.global.manufacturers | sortAlpha) }}
 {{-   $identity := index $.Values.global.manufacturers $manu }}
-{{-   if and (kindIs "map" $identity) (hasKey $identity "allocatorEnabled") (not (kindIs "invalid" $identity.allocatorEnabled)) }}
-{{-     if not (kindIs "bool" $identity.allocatorEnabled) }}
-{{-       fail (printf "global.manufacturers.%s.allocatorEnabled must be a boolean or null, got %v (%T)" $manu $identity.allocatorEnabled $identity.allocatorEnabled) }}
+{{-   if and (kindIs "map" $identity) (hasKey $identity "allocator") (kindIs "map" $identity.allocator) (hasKey $identity.allocator "enabled") (not (kindIs "invalid" $identity.allocator.enabled)) }}
+{{-     if not (kindIs "bool" $identity.allocator.enabled) }}
+{{-       fail (printf "global.manufacturers.%s.allocator.enabled must be a boolean or null, got %v (%T)" $manu $identity.allocator.enabled $identity.allocator.enabled) }}
 {{-     end }}
-{{-     $modeLabel := ternary "managed" "external" $identity.allocatorEnabled }}
+{{-     $modeLabel := ternary "managed" "external" $identity.allocator.enabled }}
 {{-     $accOverrides = append $accOverrides (printf "%s=%s" $manu $modeLabel) }}
 {{-   end }}
 {{- end }}
@@ -107,14 +108,14 @@ with them. Earlier versions installed Kueue as a release of its own, which outli
 uninstall; this one does not. To keep a Kueue this release does not own, install with
 `--set kueue.enabled=false` and bring your own.
 {{- end }}
-{{- if .Values.cleanupOnUninstall }}
+{{- if .Values.cleanup.enabled }}
 
 NOTE: `helm uninstall` runs a pre-delete Job that deletes this operator's custom resources while
 its controllers are still up, so the teardown each finalizer holds for gets to run — a
 KVCacheBackend empties every node's cache tier, a KVCachePoolBinding drops its tenant from the
-master's quota ledger. It stops after {{ .Values.cleanupDrainBudgetSeconds }}s, and helm gives up
+master's quota ledger. It stops after {{ .Values.cleanup.drainBudgetSeconds }}s, and helm gives up
 on a delete hook after `--timeout` (5m by default) and fails the uninstall. Both apply, so a large
-cache tier needs `--set cleanupDrainBudgetSeconds=<n>` AND a larger `--timeout`; raising either on
+cache tier needs `--set cleanup.drainBudgetSeconds=<n>` AND a larger `--timeout`; raising either on
 its own changes nothing. Whatever has not drained is reported, and the post-delete Job removes it
 by force.
 {{- if .Values.kueue.enabled }}
@@ -133,7 +134,7 @@ teardown each finalizer holds for never runs: a node keeps the cache blocks its 
 cache master keeps the quota ledger entries of tenants that are gone. The finalizers themselves,
 the CRDs and aggregated APIServices the worker registers itself, and its webhook configurations
 also stay behind. Run the chart's files/drain.sh BEFORE the uninstall and its files/cleanup.sh
-after, or install with `--set cleanupOnUninstall=true` to have two hook Jobs do both — which is
+after, or install with `--set cleanup.enabled=true` to have two hook Jobs do both — which is
 safe only where this release exclusively owns those CRDs.
 {{- end }}
 
@@ -146,7 +147,7 @@ Clusters upgrading from a release that relied on `model-transfer` must pass
 NOTE: To reuse an existing external vendor device plugin for whole-card scheduling while keeping
 GPUStack discovery, topology, metrics, and RDMA allocation active, install or upgrade with
 `--set deviceManager.allocator.accelerator.enabled=false` (cluster-wide) or
-`--set global.manufacturers.<mfr>.allocatorEnabled=false` (per manufacturer). When switching a
+`--set global.manufacturers.<mfr>.allocator.enabled=false` (per manufacturer). When switching a
 node between Managed and External allocation modes in either direction, run the standard
 drain-and-switch sequence per node: `kubectl cordon <node>` -> drain live GPU Pods -> switch the
 vendor plugin / Helm values -> `kubectl uncordon <node>`.

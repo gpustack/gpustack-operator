@@ -26,7 +26,7 @@
 # Used in two places, both reusing this one file as the single source of truth:
 #   - the gpustack-operator-e2e / gpustack-operator-chart-e2e skills run it on the
 #     host against the active kube context;
-#   - the chart's gated post-delete hook Job (cleanupOnUninstall=true) runs it
+#   - the chart's gated post-delete hook Job (cleanup.enabled=true) runs it
 #     in-cluster with the operator image (which bundles kubectl + helm).
 #
 # Idempotent and safe to re-run. It NEVER deletes namespaces, and touches only the gpustack CRDs plus

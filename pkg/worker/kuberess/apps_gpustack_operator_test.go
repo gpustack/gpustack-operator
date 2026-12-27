@@ -11,6 +11,7 @@ import (
 	helmdriver "helm.sh/helm/v3/pkg/storage/driver"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 )
 
@@ -18,7 +19,7 @@ import (
 // given overrides applied.
 func operatorChartValuesContext(overrides map[string]any) map[string]any {
 	manufacturers := nodefeature.GetKnownAcceleratableManufacturers()
-	manufacturerIdentities := make(map[string]map[string]string, len(manufacturers))
+	manufacturerIdentities := make(map[string]manufacturerIdentityOverlay, len(manufacturers))
 	for _, m := range manufacturers {
 		manufacturerIdentities[m] = manufacturerIdentity(m)
 	}
@@ -445,4 +446,109 @@ func Test_splitImageReference(t *testing.T) {
 			assert.Equal(t, tc.wantTag, tag, "tag")
 		})
 	}
+}
+
+func Test_gpustackOperatorChartTemplateExternalShared(t *testing.T) {
+	restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+		nodefeature.ManufacturerNVIDIA: {
+			Enabled:      true,
+			ResourceName: "nvidia.com/gpu.shared",
+		},
+		nodefeature.ManufacturerMetaX: {
+			Enabled:      true,
+			ResourceName: "metax-tech.com/shared-gpu",
+		},
+		nodefeature.ManufacturerAscend: {
+			Enabled: true,
+		},
+		nodefeature.ManufacturerHygon: {
+			Enabled:      false,
+			ResourceName: "hygon.com/shared-dcu",
+		},
+	})
+	defer restore()
+
+	overlay := renderOperatorChartValues(t, operatorChartValuesContext(map[string]any{
+		"DisableAcceleratorAllocator": true,
+	}))
+
+	global, ok := overlay["global"].(map[string]any)
+	require.True(t, ok)
+	manus, ok := global["manufacturers"].(map[string]any)
+	require.True(t, ok)
+
+	type sharedExpectation struct {
+		mfr          string
+		wantPresent  bool
+		wantEnabled  bool
+		wantResource string
+	}
+	cases := []sharedExpectation{
+		{
+			mfr:          nodefeature.ManufacturerNVIDIA,
+			wantPresent:  true,
+			wantEnabled:  true,
+			wantResource: "nvidia.com/gpu.shared",
+		},
+		{
+			mfr:          nodefeature.ManufacturerMetaX,
+			wantPresent:  true,
+			wantEnabled:  true,
+			wantResource: "metax-tech.com/shared-gpu",
+		},
+		{
+			mfr:          nodefeature.ManufacturerAscend,
+			wantPresent:  true,
+			wantEnabled:  true,
+			wantResource: string(nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerAscend, workercore.DeviceAllocationModeExclusive)),
+		},
+		{
+			mfr:          nodefeature.ManufacturerHygon,
+			wantPresent:  true,
+			wantEnabled:  false,
+			wantResource: "hygon.com/shared-dcu",
+		},
+		{
+			mfr:         nodefeature.ManufacturerAMD,
+			wantPresent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mfr, func(t *testing.T) {
+			row, ok := manus[tc.mfr].(map[string]any)
+			require.True(t, ok)
+			alloc, hasAlloc := row["allocator"].(map[string]any)
+			if !tc.wantPresent {
+				assert.False(t, hasAlloc, "allocator overlay omitted when external shared is disabled")
+				return
+			}
+			require.True(t, hasAlloc, "allocator block rendered")
+			ext, ok := alloc["external"].(map[string]any)
+			require.True(t, ok)
+			shared, ok := ext["shared"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantEnabled, shared["enabled"])
+			assert.Equal(t, tc.wantResource, shared["resourceName"])
+		})
+	}
+
+	t.Run("rejects external shared enabled without --disable-accelerator-allocator in image mode", func(t *testing.T) {
+		_, err := buildManufacturerIdentitiesOverlay([]string{nodefeature.ManufacturerNVIDIA}, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--disable-accelerator-allocator")
+
+		// Disabled external shared with retained resourceName is allowed for Managed transition drain.
+		ids, err := buildManufacturerIdentitiesOverlay([]string{nodefeature.ManufacturerHygon}, false)
+		require.NoError(t, err)
+		require.NotNil(t, ids[nodefeature.ManufacturerHygon].ExternalShared)
+		assert.False(t, ids[nodefeature.ManufacturerHygon].ExternalShared.Enabled)
+		assert.Equal(t, "hygon.com/shared-dcu", ids[nodefeature.ManufacturerHygon].ExternalShared.ResourceName)
+
+		// External shared enabled succeeds when --disable-accelerator-allocator is set.
+		ids, err = buildManufacturerIdentitiesOverlay([]string{nodefeature.ManufacturerNVIDIA}, true)
+		require.NoError(t, err)
+		require.NotNil(t, ids[nodefeature.ManufacturerNVIDIA].ExternalShared)
+		assert.True(t, ids[nodefeature.ManufacturerNVIDIA].ExternalShared.Enabled)
+	})
 }

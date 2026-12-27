@@ -1,18 +1,26 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
-    "cleanupDrainBudgetSeconds": {
-      "default": "210",
-      "description": "Seconds the pre-delete drain spends waiting for this operator's custom resources to\nfinish deleting, so each finalizer's teardown runs while its controller is still up (a\nKVCacheBackend empties every node's cache tier; a KVCachePoolBinding drops its tenant from\nthe cache master's quota ledger). The Job's own deadline is derived from this, so RAISING IT\nALONE IS NOT ENOUGH: helm waits on a delete hook for `--timeout` (5m by default) and then\nfails the uninstall, so a larger budget needs a larger `--timeout` beside it. The default is\nsized to fit inside the default `--timeout`. Whatever has not drained by then is reported,\nand the post-delete cleanup removes it by force. The floor of 1 is enforced by the schema\nbecause a zero or negative budget makes the drain a no-op that still reports success -\nthe silent skip this whole phase exists to prevent.",
-      "minimum": 1,
+    "cleanup": {
+      "description": "Uninstall cleanup configuration.",
+      "properties": {
+        "drainBudgetSeconds": {
+          "default": "210",
+          "description": "Seconds the pre-delete drain spends waiting for this operator's custom resources to\nfinish deleting, so each finalizer's teardown runs while its controller is still up (a\nKVCacheBackend empties every node's cache tier; a KVCachePoolBinding drops its tenant from\nthe cache master's quota ledger). The Job's own deadline is derived from this, so RAISING IT\nALONE IS NOT ENOUGH: helm waits on a delete hook for `--timeout` (5m by default) and then\nfails the uninstall, so a larger budget needs a larger `--timeout` beside it. The default is\nsized to fit inside the default `--timeout`. Whatever has not drained by then is reported,\nand the post-delete cleanup removes it by force. The floor of 1 is enforced by the schema\nbecause a zero or negative budget makes the drain a no-op that still reports success -\nthe silent skip this whole phase exists to prevent.",
+          "minimum": 1,
+          "required": [],
+          "title": "drainBudgetSeconds"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Run a post-delete cleanup Job on `helm uninstall` that removes the leftovers\nthe worker creates at runtime but Helm does not manage: the Kueue / Node Feature\nDiscovery / CSI Helm releases, the finalizers pinning Kueue and Instance objects,\nand the aggregated APIServices / webhooks. Of the CRDs it removes this chart's own\nand the Kueue ones this release installed; Node Feature Discovery's are LEFT IN\nPLACE, because its subchart ships them in a way that records no Helm ownership and\ndeleting them would be a guess with a cluster-wide blast radius. Disabled by\ndefault because the CRDs it does remove may be shared with other workloads; enable\nonly when this release exclusively owns them (e.g. CI / e2e).",
+          "title": "enabled",
+          "type": "boolean"
+        }
+      },
       "required": [],
-      "title": "cleanupDrainBudgetSeconds"
-    },
-    "cleanupOnUninstall": {
-      "default": false,
-      "description": "Run a post-delete cleanup Job on `helm uninstall` that removes the leftovers\nthe worker creates at runtime but Helm does not manage: the Kueue / Node Feature\nDiscovery / CSI Helm releases, the finalizers pinning Kueue and Instance objects,\nand the aggregated APIServices / webhooks. Of the CRDs it removes this chart's own\nand the Kueue ones this release installed; Node Feature Discovery's are LEFT IN\nPLACE, because its subchart ships them in a way that records no Helm ownership and\ndeleting them would be a guess with a cluster-wide blast radius. Disabled by\ndefault because the CRDs it does remove may be shared with other workloads; enable\nonly when this release exclusively owns them (e.g. CI / e2e).",
-      "title": "cleanupOnUninstall",
-      "type": "boolean"
+      "title": "cleanup",
+      "type": "object"
     },
     "commonAnnotations": {
       "description": "Extra annotations added to every resource.",
@@ -531,7 +539,7 @@
               "properties": {
                 "enabled": {
                   "default": true,
-                  "description": "Enable GPUStack managed accelerator device-plugin allocation across nodes (`--no-accelerator-allocator`\nwhen false). Set to false to reuse external vendor Kubernetes device plugins for whole-card\nscheduling while keeping discovery, topology, metrics, and RDMA allocation active; individual\nmanufacturers can override this via `global.manufacturers.\u003cmfr\u003e.allocatorEnabled`.",
+                  "description": "Enable GPUStack managed accelerator device-plugin allocation across nodes (`--no-accelerator-allocator`\nwhen false). Set to false to reuse external vendor Kubernetes device plugins for whole-card\nscheduling while keeping discovery, topology, metrics, and RDMA allocation active; individual\nmanufacturers can override this via `global.manufacturers.\u003cmfr\u003e.allocator.enabled`.",
                   "title": "enabled",
                   "type": "boolean"
                 }
@@ -563,12 +571,6 @@
           "description": "Directory holding the container engine's `config.toml`, mounted read-only into every\ndevice manager at that same path and named to them as `GPUSTACK_CONTAINERD_CONFIG_DIR`.\n\nA distribution that keeps it elsewhere is served by naming that directory here: k3s uses\n`/var/lib/rancher/k3s/agent/etc/containerd` and RKE2 `/var/lib/rancher/rke2/agent/etc/containerd`.\nSet it to the directory itself, never the tree above it — on those two distributions that tree\nalso holds the cluster's tokens and keys. An empty value mounts nothing and passes nothing.\n\nIt is read for one purpose: a device-injection strategy of `auto` needs to know whether the\ncontainer engine resolves CDI requests, and which runtime handler a Pod naming no\n`runtimeClassName` runs under. With the configuration unreadable, `auto` keeps the\nenvironment-variable channel. Nothing else depends on it.",
           "title": "containerdConfigDir",
           "type": "string"
-        },
-        "createRuntimeClasses": {
-          "default": true,
-          "description": "Create a RuntimeClass for every manufacturer whose `global.manufacturers` row sets\n`runtimeInjectsDriver` or `runtimeInjectsDevices`, where the cluster does not already have\none. That is the set whose container runtime is certain to be installed, since without it\nthose accelerators cannot work at all — see the note on `global.manufacturers`.\nDisable when something else provides them (e.g. a vendor GPU operator).",
-          "title": "createRuntimeClasses",
-          "type": "boolean"
         },
         "enabled": {
           "default": true,
@@ -676,11 +678,18 @@
               "title": "nodeSelector",
               "type": "object"
             },
-            "omitRuntimeClass": {
-              "default": true,
-              "description": "When true and `deviceManager.mock.enabled` is true, omit `runtimeClassName` on the\nmock DaemonSet and skip rendering vendor `RuntimeClass` objects so CPU-only kubelets\nwithout GPU container runtimes can run mock workload Pods.",
-              "title": "omitRuntimeClass",
-              "type": "boolean"
+            "runtimeClasses": {
+              "properties": {
+                "enabled": {
+                  "default": false,
+                  "description": "When false (default) and `deviceManager.mock.enabled` is true, omit `runtimeClassName`\non the mock DaemonSet and skip rendering vendor `RuntimeClass` objects so CPU-only kubelets\nwithout GPU container runtimes can run mock workload Pods. Set to true to keep vendor\n`RuntimeClass` objects and `GPUSTACK_\u003cMFR\u003e_ACCELERATABLE_RUNTIME_NAME` when mock mode is enabled.",
+                  "title": "enabled",
+                  "type": "boolean"
+                }
+              },
+              "required": [],
+              "title": "runtimeClasses",
+              "type": "object"
             }
           },
           "required": [],
@@ -759,6 +768,19 @@
           },
           "required": [],
           "title": "resources",
+          "type": "object"
+        },
+        "runtimeClasses": {
+          "properties": {
+            "enabled": {
+              "default": true,
+              "description": "Create a RuntimeClass for every manufacturer whose `global.manufacturers` row sets\n`runtimeInjectsDriver` or `runtimeInjectsDevices`, where the cluster does not already have\none. That is the set whose container runtime is certain to be installed, since without it\nthose accelerators cannot work at all — see the note on `global.manufacturers`.\nDisable when something else provides them (e.g. a vendor GPU operator).",
+              "title": "enabled",
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "title": "runtimeClasses",
           "type": "object"
         },
         "securePort": {
@@ -903,18 +925,49 @@
           "type": "string"
         },
         "manufacturers": {
-          "description": "Accelerator manufacturers to manage, one row per manufacturer holding everything the\nrelease needs to know about it. `pciVendorID` is what NFD labels its devices with,\n`resourceName` what its device-plugin advertises to the kubelet, `runtimeName` the\nRuntimeClass its workloads run under, and `partitionKind` its own name for hardware\npartitioning (\"mig\" is NVIDIA's name for the concept, not the concept's). Each of those\nfour is also a `pkg/nodefeature` default overridable by a `GPUSTACK_\u003cMANUFACTURER\u003e_*`\nvariable, and this chart fans every stated one out as that variable to the worker and to\nthe device-managers — so a row here decides them rather than restating them, and a field\nleft out keeps the operator's own default. The two `runtimeInjects*` fields are the\nexception, deployment facts no Go code holds, and they answer different questions:\n\n  `runtimeInjectsDriver` marks a manufacturer whose user-space driver reaches a container\n  only through its container runtime, so that manufacturer's device-manager runs under the\n  RuntimeClass too. Every other vendor's device-manager reads its management library from a\n  hostPath mount the DaemonSet already makes.\n\n  `runtimeInjectsDevices` marks a manufacturer whose allocator contributes no device node of\n  its own, so its container runtime is the only thing that turns an allocation into `/dev`\n  entries inside the container. This is the WORKLOAD's need, not the device-manager's: such a\n  device-manager still reads its library from a hostPath and does not run under the class.\n  Ascend and Iluvatar are the cases in point: their allocators emit `ASCEND_VISIBLE_DEVICES` and\n  `IX_VISIBLE_DEVICES` and no device node, so without their runtime the container starts with the\n  variable set and no accelerator behind it — and no error anywhere. AMD used to be a third and\n  is not any more: its allocator injects `/dev/kfd` and the accelerator's DRM nodes itself.\n\nEither of the two — never `runtimeName` — is what decides which RuntimeClasses this chart\ncreates (`deviceManager.createRuntimeClasses`), because either one means the runtime's\npresence can be inferred: a vendor missing what it names cannot work at all unless its\ncontainer toolkit registered the handler. `runtimeName` alone is only the class the operator\nwill USE for a vendor. A vendor with neither field injects its own device nodes and needs no\nRuntimeClass, so the handler may well be absent while its accelerators work — and creating\none there would break them: the operator attaches a RuntimeClass to a workload whenever one\nexists, so the kubelet would reject every Pod of that vendor for a runtime nothing\nconfigured. A class the vendor's own operator created is still used; this chart just never\nconjures one.\n\nThe optional `allocatorEnabled` override (`null` by default) controls whether GPUStack's\ndevice-manager registers accelerator device-plugin servers for that manufacturer (`null` or\nomitted inherits `deviceManager.allocator.accelerator.enabled`, `false` reuses an external\nvendor device plugin for whole-card scheduling, `true` forces GPUStack managed allocation).\n\nThe keys are the manufacturer list: they become the worker's `--manufacturer` flag (which\nis where the `gpustack-cpu-info` NodeFeatureRule's vendor IDs come from, since the worker\nrenders that rule itself), one device-manager DaemonSet each, and Kueue's credits mapping.\nEach DaemonSet only schedules on nodes NFD labelled with the matching PCI vendor, so\nadding a row is all it takes for a new vendor's devices to be labelled, detected and given\na device-manager, and a row no node in the cluster carries simply runs nothing.\n\nIt lives under `global` because the vendored Kueue subchart reads it too, and `global` is\nthe only channel Helm gives a subchart to this chart's values. The defaults are every\nmanufacturer `pkg/nodefeature` knows, which a Go test asserts. Narrow the list by setting a\nrow to `null` — an unwanted row is otherwise harmless (its DaemonSet schedules on no node),\nso this is about how much a release renders, not about what works.",
+          "description": "Accelerator manufacturers to manage, one row per manufacturer holding everything the\nrelease needs to know about it. `pciVendorID` is what NFD labels its devices with,\n`resourceName` what its device-plugin advertises to the kubelet, `runtimeName` the\nRuntimeClass its workloads run under, and `partitionKind` its own name for hardware\npartitioning (\"mig\" is NVIDIA's name for the concept, not the concept's). Each of those\nfour is also a `pkg/nodefeature` default overridable by a `GPUSTACK_\u003cMANUFACTURER\u003e_*`\nvariable, and this chart fans every stated one out as that variable to the worker and to\nthe device-managers — so a row here decides them rather than restating them, and a field\nleft out keeps the operator's own default. The two `runtimeInjects*` fields are the\nexception, deployment facts no Go code holds, and they answer different questions:\n\n  `runtimeInjectsDriver` marks a manufacturer whose user-space driver reaches a container\n  only through its container runtime, so that manufacturer's device-manager runs under the\n  RuntimeClass too. Every other vendor's device-manager reads its management library from a\n  hostPath mount the DaemonSet already makes.\n\n  `runtimeInjectsDevices` marks a manufacturer whose allocator contributes no device node of\n  its own, so its container runtime is the only thing that turns an allocation into `/dev`\n  entries inside the container. This is the WORKLOAD's need, not the device-manager's: such a\n  device-manager still reads its library from a hostPath and does not run under the class.\n  Ascend and Iluvatar are the cases in point: their allocators emit `ASCEND_VISIBLE_DEVICES` and\n  `IX_VISIBLE_DEVICES` and no device node, so without their runtime the container starts with the\n  variable set and no accelerator behind it — and no error anywhere. AMD used to be a third and\n  is not any more: its allocator injects `/dev/kfd` and the accelerator's DRM nodes itself.\n\nEither of the two — never `runtimeName` — is what decides which RuntimeClasses this chart\ncreates (`deviceManager.runtimeClasses.enabled`), because either one means the runtime's\npresence can be inferred: a vendor missing what it names cannot work at all unless its\ncontainer toolkit registered the handler. `runtimeName` alone is only the class the operator\nwill USE for a vendor. A vendor with neither field injects its own device nodes and needs no\nRuntimeClass, so the handler may well be absent while its accelerators work — and creating\none there would break them: the operator attaches a RuntimeClass to a workload whenever one\nexists, so the kubelet would reject every Pod of that vendor for a runtime nothing\nconfigured. A class the vendor's own operator created is still used; this chart just never\nconjures one.\n\nThe optional `allocator.enabled` override (`null` by default) controls whether GPUStack's\ndevice-manager registers accelerator device-plugin servers for that manufacturer (`null` or\nomitted inherits `deviceManager.allocator.accelerator.enabled`, `false` reuses an external\nvendor device plugin for whole-card scheduling, `true` forces GPUStack managed allocation).\nWhen external allocation is selected, `allocator.external.shared.enabled` (`false` by default)\nopts into mapping a vendor shared device plugin (10 shares per card) via either a dedicated\n`allocator.external.shared.resourceName` (Pattern A, e.g. `nvidia.com/gpu.shared`) or the\nbase resource name itself (Pattern B, empty or equal to `resourceName`).\n\nThe keys are the manufacturer list: they become the worker's `--manufacturer` flag (which\nis where the `gpustack-cpu-info` NodeFeatureRule's vendor IDs come from, since the worker\nrenders that rule itself), one device-manager DaemonSet each, and Kueue's credits mapping.\nEach DaemonSet only schedules on nodes NFD labelled with the matching PCI vendor, so\nadding a row is all it takes for a new vendor's devices to be labelled, detected and given\na device-manager, and a row no node in the cluster carries simply runs nothing.\n\nIt lives under `global` because the vendored Kueue subchart reads it too, and `global` is\nthe only channel Helm gives a subchart to this chart's values. The defaults are every\nmanufacturer `pkg/nodefeature` knows, which a Go test asserts. Narrow the list by setting a\nrow to `null` — an unwanted row is otherwise harmless (its DaemonSet schedules on no node),\nso this is about how much a release renders, not about what works.",
           "properties": {
             "amd": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "pciVendorID": {
                   "default": "1002",
@@ -938,14 +991,45 @@
             },
             "ascend": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "pciVendorID": {
                   "default": "19e5",
@@ -974,14 +1058,45 @@
             },
             "cambricon": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "pciVendorID": {
                   "default": "cabc",
@@ -1005,14 +1120,45 @@
             },
             "denglin": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "pciVendorID": {
                   "default": "1e27",
@@ -1046,14 +1192,45 @@
             },
             "hygon": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "partitionKind": {
                   "default": "mig",
@@ -1077,14 +1254,45 @@
             },
             "iluvatar": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "pciVendorID": {
                   "default": "1e3e",
@@ -1113,14 +1321,45 @@
             },
             "intel": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "pciVendorID": {
                   "default": "8086",
@@ -1139,14 +1378,45 @@
             },
             "metax": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "pciVendorID": {
                   "default": "9999",
@@ -1165,14 +1435,45 @@
             },
             "mthreads": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "pciVendorID": {
                   "default": "1ed5",
@@ -1201,14 +1502,45 @@
             },
             "nvidia": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "partitionKind": {
                   "default": "mig",
@@ -1242,14 +1574,45 @@
             },
             "thead": {
               "properties": {
-                "allocatorEnabled": {
-                  "default": "null",
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
                   "required": [],
-                  "title": "allocatorEnabled",
-                  "type": [
-                    "boolean",
-                    "null"
-                  ]
+                  "title": "allocator",
+                  "type": "object"
                 },
                 "partitionKind": {
                   "default": "mig",

@@ -159,9 +159,17 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 	require.NotEmpty(t, useOnly, "some manufacturer names a runtime it does not create")
 
 	got := sets.New[string]()
-	for key := range renderChart(t, nil) {
+	for key, obj := range renderChart(t, nil) {
 		if name, ok := strings.CutPrefix(key, "RuntimeClass//"); ok {
 			got.Insert(name)
+			var rc struct {
+				Metadata struct {
+					Annotations map[string]string `yaml:"annotations"`
+				} `yaml:"metadata"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &rc))
+			assert.Equal(t, "keep", rc.Metadata.Annotations["helm.sh/resource-policy"],
+				"RuntimeClass %q must carry helm.sh/resource-policy=keep so upgrades never prune a vendor-adopted RuntimeClass", name)
 		}
 	}
 
@@ -1144,6 +1152,19 @@ func renderChart(t *testing.T, values map[string]any) map[string]renderedObject 
 func renderRelease(t *testing.T, chart *helmchart.Chart, values map[string]any) *helmrelease.Release {
 	t.Helper()
 
+	release, err := renderReleaseErr(t, chart, values, false)
+	require.NoError(t, err, "render the operator chart")
+
+	return release
+}
+
+func renderReleaseErr(t *testing.T, chart *helmchart.Chart, values map[string]any, skipSchema bool) (*helmrelease.Release, error) {
+	t.Helper()
+
+	if skipSchema {
+		chart.Schema = nil
+	}
+
 	install := helmaction.NewInstall(&helmaction.Configuration{})
 	install.ClientOnly = true
 	install.DryRun = true
@@ -1154,10 +1175,7 @@ func renderRelease(t *testing.T, chart *helmchart.Chart, values map[string]any) 
 	// Every render gets the same version, so nothing version-gated diverges between them.
 	install.KubeVersion = &helmchartutil.KubeVersion{Version: "v1.33.0", Major: "1", Minor: "33"}
 
-	release, err := install.RunWithContext(t.Context(), chart, values)
-	require.NoError(t, err, "render the operator chart")
-
-	return release
+	return install.RunWithContext(t.Context(), chart, values)
 }
 
 func sorted(s sets.Set[string]) []string {
@@ -2255,8 +2273,8 @@ func TestChartDeviceManagerAllocatorAndMultiVendorEnv(t *testing.T) {
 				"manufacturers": map[string]any{
 					"ascend": map[string]any{"resourceName": "huawei.com/Ascend910"},
 					"intel":  map[string]any{"resourceName": "gpu.intel.com/i915"},
-					"nvidia": map[string]any{"allocatorEnabled": false},
-					"hygon":  map[string]any{"allocatorEnabled": true},
+					"nvidia": map[string]any{"allocator": map[string]any{"enabled": false}},
+					"hygon":  map[string]any{"allocator": map[string]any{"enabled": true}},
 				},
 			},
 			"deviceManager": map[string]any{
@@ -2307,7 +2325,7 @@ func TestChartDeviceManagerAllocatorAndMultiVendorEnv(t *testing.T) {
 		inverted := renderChart(t, map[string]any{
 			"global": map[string]any{
 				"manufacturers": map[string]any{
-					"hygon": map[string]any{"allocatorEnabled": true},
+					"hygon": map[string]any{"allocator": map[string]any{"enabled": true}},
 				},
 			},
 			"deviceManager": map[string]any{
@@ -2328,7 +2346,7 @@ func TestChartDeviceManagerAllocatorAndMultiVendorEnv(t *testing.T) {
 		mockBase := renderChart(t, map[string]any{
 			"global": map[string]any{
 				"manufacturers": map[string]any{
-					"nvidia": map[string]any{"allocatorEnabled": false},
+					"nvidia": map[string]any{"allocator": map[string]any{"enabled": false}},
 				},
 			},
 			"deviceManager": map[string]any{
@@ -2355,7 +2373,7 @@ func TestChartDeviceManagerAllocatorAndMultiVendorEnv(t *testing.T) {
 		}
 		assert.True(t, hasLibVol, "mock DaemonSet must mount gpustack-lib-dir at /var/lib/gpustack/operator/lib")
 		assert.NotContains(t, mockDS.Spec.Template.Spec.Containers[0].Args, "--no-accelerator-allocator",
-			"mock DaemonSet ignores per-manufacturer allocatorEnabled")
+			"mock DaemonSet ignores per-manufacturer allocator.enabled")
 		assert.NotContains(t, mockDS.Spec.Template.Spec.Containers[0].Args, "--no-rdma-allocator")
 
 		mockDisabled := renderChart(t, map[string]any{
@@ -2373,5 +2391,655 @@ func TestChartDeviceManagerAllocatorAndMultiVendorEnv(t *testing.T) {
 		mockDisabledDS := parseDM(t, mockDisabled, "mock")
 		assert.Contains(t, mockDisabledDS.Spec.Template.Spec.Containers[0].Args, "--no-accelerator-allocator")
 		assert.Contains(t, mockDisabledDS.Spec.Template.Spec.Containers[0].Args, "--no-rdma-allocator")
+	})
+}
+
+func TestChartToggleRenamesAndValidation(t *testing.T) {
+	t.Parallel()
+
+	workerEnvMap := func(t *testing.T, objects map[string]renderedObject) map[string]string {
+		t.Helper()
+		obj, ok := objects["Deployment/"+SystemNamespaceName+"/gpustack-operator-worker"]
+		require.True(t, ok, "worker Deployment rendered")
+		var dep struct {
+			Spec struct {
+				Template struct {
+					Spec struct {
+						Containers []struct {
+							Name string `yaml:"name"`
+							Env  []struct {
+								Name  string `yaml:"name"`
+								Value string `yaml:"value"`
+							} `yaml:"env"`
+						} `yaml:"containers"`
+					} `yaml:"spec"`
+				} `yaml:"template"`
+			} `yaml:"spec"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &dep))
+		for _, c := range dep.Spec.Template.Spec.Containers {
+			if c.Name != "main" {
+				continue
+			}
+			out := make(map[string]string, len(c.Env))
+			for _, e := range c.Env {
+				out[e.Name] = e.Value
+			}
+			return out
+		}
+		t.Fatal("worker main container not found")
+		return nil
+	}
+
+	hasRuntimeClasses := func(objects map[string]renderedObject) bool {
+		for k := range objects {
+			if strings.HasPrefix(k, "RuntimeClass//") {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("runtimeClasses and mock runtimeClasses toggles", func(t *testing.T) {
+		t.Parallel()
+
+		testCases := []struct {
+			name               string
+			values             map[string]any
+			wantRuntimeClasses bool
+			wantNvidiaRuntime  string
+		}{
+			{
+				name:               "default enables RuntimeClasses and sets nvidia runtime",
+				values:             nil,
+				wantRuntimeClasses: true,
+				wantNvidiaRuntime:  "nvidia",
+			},
+			{
+				name: "deviceManager.runtimeClasses.enabled=false suppresses RuntimeClasses",
+				values: map[string]any{
+					"deviceManager": map[string]any{
+						"runtimeClasses": map[string]any{"enabled": false},
+					},
+				},
+				wantRuntimeClasses: false,
+				wantNvidiaRuntime:  "nvidia",
+			},
+			{
+				name: "mock default (mock.runtimeClasses.enabled=false) suppresses RuntimeClasses and clears runtime env",
+				values: map[string]any{
+					"deviceManager": map[string]any{
+						"mock": map[string]any{
+							"enabled":       true,
+							"configMapName": "mock-devices",
+						},
+					},
+				},
+				wantRuntimeClasses: false,
+				wantNvidiaRuntime:  "",
+			},
+			{
+				name: "mock with mock.runtimeClasses.enabled=true keeps RuntimeClasses and runtime env",
+				values: map[string]any{
+					"deviceManager": map[string]any{
+						"mock": map[string]any{
+							"enabled":        true,
+							"configMapName":  "mock-devices",
+							"runtimeClasses": map[string]any{"enabled": true},
+						},
+					},
+				},
+				wantRuntimeClasses: true,
+				wantNvidiaRuntime:  "nvidia",
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				objects := renderChart(t, tc.values)
+				assert.Equal(t, tc.wantRuntimeClasses, hasRuntimeClasses(objects))
+				env := workerEnvMap(t, objects)
+				val, ok := env["GPUSTACK_NVIDIA_ACCELERATABLE_RUNTIME_NAME"]
+				require.True(t, ok, "GPUSTACK_NVIDIA_ACCELERATABLE_RUNTIME_NAME must be set")
+				assert.Equal(t, tc.wantNvidiaRuntime, val)
+			})
+		}
+	})
+
+	t.Run("cleanup.enabled and cleanup.drainBudgetSeconds", func(t *testing.T) {
+		t.Parallel()
+
+		chart, err := helmloader.Load(chartDir)
+		require.NoError(t, err)
+
+		defaultRel := renderRelease(t, chart, nil)
+		for _, h := range defaultRel.Hooks {
+			assert.NotContains(t, h.Name, "cleanup")
+			assert.NotContains(t, h.Name, "drain")
+		}
+
+		enabledRel := renderRelease(t, chart, map[string]any{
+			"cleanup": map[string]any{
+				"enabled":            true,
+				"drainBudgetSeconds": 300,
+			},
+		})
+		var foundDrain, foundPreKueue, foundCleanup bool
+		for _, h := range enabledRel.Hooks {
+			switch {
+			case strings.HasSuffix(h.Name, "-drain"):
+				foundDrain = true
+				assert.Contains(t, h.Manifest, "activeDeadlineSeconds: 360")
+				assert.Contains(t, h.Manifest, `"300"`)
+			case strings.HasSuffix(h.Name, "-drain-kueue"):
+				foundPreKueue = true
+			case strings.HasSuffix(h.Name, "-cleanup") && strings.Contains(h.Manifest, "kind: Job"):
+				foundCleanup = true
+			}
+		}
+		assert.True(t, foundDrain, "drain hook Job rendered")
+		assert.True(t, foundPreKueue, "drain-kueue hook Job rendered")
+		assert.True(t, foundCleanup, "post-delete cleanup hook Job rendered")
+	})
+
+	t.Run("strict boolean template checks fail under skip-schema-validation", func(t *testing.T) {
+		t.Parallel()
+
+		testCases := []struct {
+			name    string
+			values  map[string]any
+			wantErr string
+		}{
+			{
+				name: "string allocator.enabled",
+				values: map[string]any{
+					"global": map[string]any{
+						"manufacturers": map[string]any{
+							"nvidia": map[string]any{
+								"allocator": map[string]any{"enabled": "false"},
+							},
+						},
+					},
+				},
+				wantErr: "global.manufacturers.nvidia.allocator.enabled must be a boolean or null",
+			},
+			{
+				name: "string deviceManager.runtimeClasses.enabled",
+				values: map[string]any{
+					"deviceManager": map[string]any{
+						"runtimeClasses": map[string]any{"enabled": "false"},
+					},
+				},
+				wantErr: "deviceManager.runtimeClasses.enabled must be a boolean",
+			},
+			{
+				name: "string deviceManager.mock.runtimeClasses.enabled",
+				values: map[string]any{
+					"deviceManager": map[string]any{
+						"mock": map[string]any{
+							"runtimeClasses": map[string]any{"enabled": "true"},
+						},
+					},
+				},
+				wantErr: "deviceManager.mock.runtimeClasses.enabled must be a boolean",
+			},
+			{
+				name: "string cleanup.enabled",
+				values: map[string]any{
+					"cleanup": map[string]any{"enabled": "true"},
+				},
+				wantErr: "cleanup.enabled must be a boolean",
+			},
+			{
+				name: "string allocator.external.shared.enabled",
+				values: map[string]any{
+					"global": map[string]any{
+						"manufacturers": map[string]any{
+							"nvidia": map[string]any{
+								"allocator": map[string]any{
+									"enabled": false,
+									"external": map[string]any{
+										"shared": map[string]any{"enabled": "true"},
+									},
+								},
+							},
+						},
+					},
+				},
+				wantErr: "global.manufacturers.nvidia.allocator.external.shared.enabled must be a boolean",
+			},
+			{
+				name: "non-string allocator.external.shared.resourceName",
+				values: map[string]any{
+					"global": map[string]any{
+						"manufacturers": map[string]any{
+							"nvidia": map[string]any{
+								"allocator": map[string]any{
+									"enabled": false,
+									"external": map[string]any{
+										"shared": map[string]any{
+											"enabled":      true,
+											"resourceName": 42,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				wantErr: "global.manufacturers.nvidia.allocator.external.shared.resourceName must be a string",
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				chart, err := helmloader.Load(chartDir)
+				require.NoError(t, err)
+				_, err = renderReleaseErr(t, chart, tc.values, true)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+}
+
+func TestChartExternalSharedValidationEnvAndKueue(t *testing.T) {
+	t.Parallel()
+
+	extractEnvMap := func(t *testing.T, obj renderedObject) map[string]string {
+		t.Helper()
+		var workload struct {
+			Spec struct {
+				Template struct {
+					Spec struct {
+						Containers []struct {
+							Name string `yaml:"name"`
+							Env  []struct {
+								Name  string `yaml:"name"`
+								Value string `yaml:"value"`
+							} `yaml:"env"`
+						} `yaml:"containers"`
+					} `yaml:"spec"`
+				} `yaml:"template"`
+			} `yaml:"spec"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &workload))
+		for _, c := range workload.Spec.Template.Spec.Containers {
+			if c.Name != "main" {
+				continue
+			}
+			out := make(map[string]string, len(c.Env))
+			for _, e := range c.Env {
+				out[e.Name] = e.Value
+			}
+			return out
+		}
+		t.Fatal("main container not found")
+		return nil
+	}
+
+	t.Run("rejects external.shared.enabled=true under Managed mode regardless of deviceManager.enabled", func(t *testing.T) {
+		t.Parallel()
+
+		testCases := []struct {
+			name   string
+			values map[string]any
+		}{
+			{
+				name: "default Managed mode (inherited true)",
+				values: map[string]any{
+					"global": map[string]any{
+						"manufacturers": map[string]any{
+							"nvidia": map[string]any{
+								"allocator": map[string]any{
+									"external": map[string]any{
+										"shared": map[string]any{"enabled": true},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				name: "explicit per-manufacturer Managed override while cluster-wide is external",
+				values: map[string]any{
+					"deviceManager": map[string]any{
+						"allocator": map[string]any{
+							"accelerator": map[string]any{"enabled": false},
+						},
+					},
+					"global": map[string]any{
+						"manufacturers": map[string]any{
+							"nvidia": map[string]any{
+								"allocator": map[string]any{
+									"enabled": true,
+									"external": map[string]any{
+										"shared": map[string]any{"enabled": true},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				name: "deviceManager.enabled=false with worker.enabled=true and kueue.enabled=true cannot bypass validation",
+				values: map[string]any{
+					"worker":        map[string]any{"enabled": true},
+					"kueue":         map[string]any{"enabled": true},
+					"deviceManager": map[string]any{"enabled": false},
+					"global": map[string]any{
+						"manufacturers": map[string]any{
+							"nvidia": map[string]any{
+								"allocator": map[string]any{
+									"external": map[string]any{
+										"shared": map[string]any{"enabled": true},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				chart, err := helmloader.Load(chartDir)
+				require.NoError(t, err)
+				_, err = renderReleaseErr(t, chart, tc.values, false)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "external.shared.enabled=true requires external allocator mode")
+			})
+		}
+	})
+
+	t.Run("Pattern A and Pattern B env propagation and Kueue transformations", func(t *testing.T) {
+		t.Parallel()
+
+		findTransformations := func(ts []transformation, input string) []transformation {
+			var out []transformation
+			for _, tr := range ts {
+				if tr.Input == input {
+					out = append(out, tr)
+				}
+			}
+			return out
+		}
+
+		testCases := []struct {
+			name              string
+			mfr               string
+			envPrefix         string
+			baseRes           string
+			creditsRes        string
+			sharedResValue    string
+			wantEnvResName    string
+			wantHasEnvResName bool
+			wantBaseCredits   string
+			wantExtraInput    string
+		}{
+			{
+				name:              "Pattern A default .shared suffix (nvidia.com/gpu.shared) has no duplicate transformations",
+				mfr:               "nvidia",
+				envPrefix:         "GPUSTACK_NVIDIA_EXTERNAL_SHARED_",
+				baseRes:           "nvidia.com/gpu",
+				creditsRes:        "credits.gpustack.ai/nvidia",
+				sharedResValue:    "nvidia.com/gpu.shared",
+				wantEnvResName:    "nvidia.com/gpu.shared",
+				wantHasEnvResName: true,
+				wantBaseCredits:   "1600000",
+			},
+			{
+				name:              "Pattern A custom resource name (metax-tech.com/shared-gpu) adds transformation and trims whitespace",
+				mfr:               "metax",
+				envPrefix:         "GPUSTACK_METAX_EXTERNAL_SHARED_",
+				baseRes:           "metax-tech.com/gpu",
+				creditsRes:        "credits.gpustack.ai/metax",
+				sharedResValue:    " metax-tech.com/shared-gpu ",
+				wantEnvResName:    "metax-tech.com/shared-gpu",
+				wantHasEnvResName: true,
+				wantBaseCredits:   "1600000",
+				wantExtraInput:    "metax-tech.com/shared-gpu",
+			},
+			{
+				name:              "Pattern B empty resourceName maps base resource to 160000 credits",
+				mfr:               "nvidia",
+				envPrefix:         "GPUSTACK_NVIDIA_EXTERNAL_SHARED_",
+				baseRes:           "nvidia.com/gpu",
+				creditsRes:        "credits.gpustack.ai/nvidia",
+				sharedResValue:    "",
+				wantHasEnvResName: false,
+				wantBaseCredits:   "160000",
+			},
+			{
+				name:              "Pattern B base resourceName maps base resource to 160000 credits",
+				mfr:               "nvidia",
+				envPrefix:         "GPUSTACK_NVIDIA_EXTERNAL_SHARED_",
+				baseRes:           "nvidia.com/gpu",
+				creditsRes:        "credits.gpustack.ai/nvidia",
+				sharedResValue:    "nvidia.com/gpu",
+				wantEnvResName:    "nvidia.com/gpu",
+				wantHasEnvResName: true,
+				wantBaseCredits:   "160000",
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				values := map[string]any{
+					"global": map[string]any{
+						"manufacturers": map[string]any{
+							tc.mfr: map[string]any{
+								"allocator": map[string]any{
+									"enabled": false,
+									"external": map[string]any{
+										"shared": map[string]any{
+											"enabled":      true,
+											"resourceName": tc.sharedResValue,
+										},
+									},
+								},
+							},
+						},
+					},
+				}
+
+				objects := renderChart(t, values)
+				workerEnv := extractEnvMap(t, objects["Deployment/"+SystemNamespaceName+"/gpustack-operator-worker"])
+				dmEnv := extractEnvMap(t, objects["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-"+tc.mfr])
+
+				for _, env := range []map[string]string{workerEnv, dmEnv} {
+					assert.Equal(t, "true", env[tc.envPrefix+"ENABLED"])
+					gotRes, ok := env[tc.envPrefix+"RESOURCE_NAME"]
+					assert.Equal(t, tc.wantHasEnvResName, ok)
+					if tc.wantHasEnvResName {
+						assert.Equal(t, tc.wantEnvResName, gotRes)
+					}
+				}
+
+				kueueCfg := renderKueueConfig(t, values)
+				baseMatches := findTransformations(kueueCfg.Resources.Transformations, tc.baseRes)
+				require.Len(t, baseMatches, 1)
+				assert.Equal(t, map[string]string{tc.creditsRes: tc.wantBaseCredits}, baseMatches[0].Outputs)
+
+				sharedMatches := findTransformations(kueueCfg.Resources.Transformations, tc.baseRes+".shared")
+				require.Len(t, sharedMatches, 1, "must not duplicate .shared transformation")
+				assert.Equal(t, map[string]string{tc.creditsRes: "160000"}, sharedMatches[0].Outputs)
+
+				if tc.wantExtraInput != "" {
+					extraMatches := findTransformations(kueueCfg.Resources.Transformations, tc.wantExtraInput)
+					require.Len(t, extraMatches, 1)
+					assert.Equal(t, map[string]string{tc.creditsRes: "160000"}, extraMatches[0].Outputs)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves RESOURCE_NAME env when external.shared.enabled=false for Managed transition drain", func(t *testing.T) {
+		t.Parallel()
+		objects := renderChart(t, map[string]any{
+			"global": map[string]any{
+				"manufacturers": map[string]any{
+					"metax": map[string]any{
+						"allocator": map[string]any{
+							"enabled": true,
+							"external": map[string]any{
+								"shared": map[string]any{
+									"enabled":      false,
+									"resourceName": "metax-tech.com/shared-gpu",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+		dmEnv := extractEnvMap(t, objects["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-metax"])
+		_, hasEnabled := dmEnv["GPUSTACK_METAX_EXTERNAL_SHARED_ENABLED"]
+		assert.False(t, hasEnabled)
+		assert.Equal(t, "metax-tech.com/shared-gpu", dmEnv["GPUSTACK_METAX_EXTERNAL_SHARED_RESOURCE_NAME"])
+	})
+
+	t.Run("rejects colliding or reserved allocator.external.shared.resourceName values", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			manus   map[string]any
+			wantErr string
+		}{
+			{
+				name: "unqualified core resource",
+				manus: map[string]any{
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "cpu"}},
+						},
+					},
+				},
+				wantErr: "must be a qualified extended resource name",
+			},
+			{
+				name: "double slash invalid qualified resource",
+				manus: map[string]any{
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "nvidia.com/gpu/shared"}},
+						},
+					},
+				},
+				wantErr: "must be a qualified extended resource name",
+			},
+			{
+				name: "empty name after slash",
+				manus: map[string]any{
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "nvidia.com/"}},
+						},
+					},
+				},
+				wantErr: "must be a qualified extended resource name",
+			},
+			{
+				name: "empty domain prefix before slash",
+				manus: map[string]any{
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "/shared"}},
+						},
+					},
+				},
+				wantErr: "must be a qualified extended resource name",
+			},
+			{
+				name: "uppercase domain prefix",
+				manus: map[string]any{
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "NVIDIA.com/gpu.shared"}},
+						},
+					},
+				},
+				wantErr: "must be a qualified extended resource name",
+			},
+			{
+				name: "reserved GPUStack prefix",
+				manus: map[string]any{
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "credits.gpustack.ai/nvidia"}},
+						},
+					},
+				},
+				wantErr: "cannot use reserved GPUStack prefix",
+			},
+			{
+				name: "reserved sliced suffix",
+				manus: map[string]any{
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "nvidia.com/gpu.sliced.units"}},
+						},
+					},
+				},
+				wantErr: "cannot use reserved .sliced or .partitioned suffix",
+			},
+			{
+				name: "cross-manufacturer base collision",
+				manus: map[string]any{
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "amd.com/gpu"}},
+						},
+					},
+				},
+				wantErr: "collides with manufacturer amd resource",
+			},
+			{
+				name: "duplicate custom sharedRes across manufacturers",
+				manus: map[string]any{
+					"amd": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "vendor.com/shared-gpu"}},
+						},
+					},
+					"nvidia": map[string]any{
+						"allocator": map[string]any{
+							"enabled":  false,
+							"external": map[string]any{"shared": map[string]any{"enabled": true, "resourceName": "vendor.com/shared-gpu"}},
+						},
+					},
+				},
+				wantErr: "duplicates external shared resourceName of manufacturer amd",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				chart, err := helmloader.Load(chartDir)
+				require.NoError(t, err)
+				_, err = renderReleaseErr(t, chart, map[string]any{
+					"global": map[string]any{"manufacturers": tc.manus},
+				}, true)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
 	})
 }
