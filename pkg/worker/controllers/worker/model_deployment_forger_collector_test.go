@@ -944,6 +944,7 @@ func TestModelDeploymentForgerCollector_PerKernelTargetSeries(t *testing.T) {
 
 	assert.Equal(t, "moe_grouped_gemm · a458d8b4efc6bfce", formatTargetKernelLabel("moe_grouped_gemm", "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/a458d8b4efc6bfce"))
 	assert.Equal(t, "moe_grouped_gemm · 15069ddac3e05f69", formatTargetKernelLabel("moe_grouped_gemm", "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/15069DDAC3E05F69"))
+	assert.Equal(t, "dense_gemv · bf7be9cea89e2e0b", formatTargetKernelLabel("dense_gemv", "vllm/0.36/nvidia/sm_90/dense_gemv/bf7be9cea89e2e0b"))
 	assert.Equal(t, "rmsnorm", formatTargetKernelLabel("rmsnorm", ""))
 
 	// Non-canonical / truncated / punctuation-only suffixes carry a stable per-key digest even

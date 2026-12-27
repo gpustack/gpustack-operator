@@ -1391,6 +1391,8 @@ func TestCanonicalOpFamily(t *testing.T) {
 		{name: "moe_fused_block canonical", raw: modelkernelkey.OpFamilyMoEFusedBlock, want: "moe_fused_block"},
 		{name: "moe_fused_block normalized", raw: " MOE_FUSED_BLOCK ", want: "moe_fused_block"},
 		{name: "moe_grouped_gemm canonical", raw: modelkernelkey.OpFamilyMoEGroupedGEMM, want: "moe_grouped_gemm"},
+		{name: "dense_gemv canonical", raw: modelkernelkey.OpFamilyDenseGEMV, want: "dense_gemv"},
+		{name: "dense_gemv normalized", raw: " DENSE_GEMV ", want: "dense_gemv"},
 		{name: "unknown clamps to other", raw: "unregistered_custom_op", want: "other"},
 	}
 

@@ -30,6 +30,12 @@ func TestAllowedOpFamilies(t *testing.T) {
 	if IsCapabilityGatedOpFamily(OpFamilyMoEGroupedGEMM) {
 		t.Fatalf("IsCapabilityGatedOpFamily(%q) = true, want false", OpFamilyMoEGroupedGEMM)
 	}
+	if IsAllowedOpFamily(OpFamilyDenseGEMV) {
+		t.Fatalf("IsAllowedOpFamily(%q) = true without plugin capabilities, want false", OpFamilyDenseGEMV)
+	}
+	if err := ValidateOpFamily(OpFamilyDenseGEMV); err == nil {
+		t.Fatalf("ValidateOpFamily(%q) = nil without plugin capabilities, want error", OpFamilyDenseGEMV)
+	}
 }
 
 func TestClassifyOpAndExclusions(t *testing.T) {

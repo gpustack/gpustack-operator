@@ -25,6 +25,7 @@ const (
 	OpFamilyMoEGroupedGEMM           = "moe_grouped_gemm"
 	OpFamilyMoEFusedBlock            = "moe_fused_block"
 	OpFamilyFP8BlockScaledGEMM       = "fp8_block_scaled_gemm"
+	OpFamilyDenseGEMV                = "dense_gemv"
 	OpFamilyCustomOp                 = "custom_op"
 	OpFamilyFXSubgraph               = "fx_subgraph"
 

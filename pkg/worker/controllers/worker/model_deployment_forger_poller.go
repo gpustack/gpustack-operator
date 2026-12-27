@@ -84,6 +84,7 @@ var (
 		modelkernelkey.OpFamilyMoEGroupedGEMM:           {},
 		modelkernelkey.OpFamilyMoEFusedBlock:            {},
 		modelkernelkey.OpFamilyFP8BlockScaledGEMM:       {},
+		modelkernelkey.OpFamilyDenseGEMV:                {},
 		modelkernelkey.OpFamilyCustomOp:                 {},
 		modelkernelkey.OpFamilyFXSubgraph:               {},
 	}
@@ -1252,7 +1253,7 @@ func isForgerGenerationAlreadyBilled(rs *workercore.ModelDeploymentForgerRoleSta
 	return last.Generation >= rs.ActiveGeneration && last.Usage != nil
 }
 
-// CanonicalOpFamily clamps raw to the closed set of 19 canonical single-GPU op families or "other".
+// CanonicalOpFamily clamps raw to the closed set of 20 canonical single-GPU op families or "other".
 func CanonicalOpFamily(raw string) string {
 	norm := strings.ToLower(strings.TrimSpace(raw))
 	if _, ok := canonicalOpFamilySet[norm]; ok {
