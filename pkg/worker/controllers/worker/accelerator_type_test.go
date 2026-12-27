@@ -652,3 +652,113 @@ func TestAcceleratorTypeReconciler_ExternalAndMixedPoolStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestAcceleratorTypeReconciler_ExternalSharedAndCoexistenceStatus(t *testing.T) {
+	t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+		nodefeature.ManufacturerNVIDIA: {
+			Enabled:      true,
+			ResourceName: "nvidia.com/gpu.shared",
+		},
+	}))
+	key := testAcceleratorKey
+	poolLabels := map[string]string{
+		systemname.ManagedLabelKey:                        "true",
+		nodefeature.AcceleratableFeatureLabelPrefix + key: "true",
+		core.LabelOSStable:                                "linux",
+		core.LabelArchStable:                              "amd64",
+	}
+	rf := &kueue.ResourceFlavor{
+		ObjectMeta: meta.ObjectMeta{
+			Name: "gpustack--generic--nvidia-a10g-linux-amd64-8d",
+			Labels: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey:             "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + key: "true",
+				core.LabelOSStable:                                "linux",
+				core.LabelArchStable:                              "amd64",
+			},
+		},
+	}
+	systemmeta.NoteResource(rf, _ResourceFlavorResType, map[string]string{
+		"manufacturer": nodefeature.ManufacturerNVIDIA,
+		"product":      "NVIDIA A10G",
+		"family":       "Ampere",
+		"memory":       "24Gi",
+		"cores":        "80",
+	})
+
+	eightFree := func() []nodeCard {
+		cards := make([]nodeCard, 8)
+		for i := range cards {
+			cards[i] = unpartitionedCard(cardFree())
+		}
+		return cards
+	}
+
+	cases := []struct {
+		name          string
+		devices       []workercore.Devices
+		wantExclCap   int64
+		wantExclRem   int64
+		wantExclORM   int64
+		wantSharedCap int64
+		wantSharedRem int64
+		wantSharedORM int64
+	}{
+		{
+			name: "External Shared 8-card Pattern B pool reports EX=0 SH=80 SH.OnceMaxRequest=80",
+			devices: []workercore.Devices{
+				externalSharedNodeDevices("node-ext-shared", poolLabels, eightFree()...),
+			},
+			wantExclCap:   0,
+			wantExclRem:   0,
+			wantExclORM:   0,
+			wantSharedCap: 80,
+			wantSharedRem: 80,
+			wantSharedORM: 80,
+		},
+		{
+			name: "Pattern A coexistence pool aggregates Node A External Exclusive 8 cards and Node B External Shared 80 shares",
+			devices: []workercore.Devices{
+				externalNodeDevices("node-ext-excl", poolLabels, workercore.DeviceAllocatorModeExternal, eightFree()...),
+				externalSharedNodeDevices("node-ext-shared", poolLabels, eightFree()...),
+			},
+			wantExclCap:   8,
+			wantExclRem:   8,
+			wantExclORM:   8,
+			wantSharedCap: 80,
+			wantSharedRem: 80,
+			wantSharedORM: 80,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			at := &workercore.AcceleratorType{
+				ObjectMeta: meta.ObjectMeta{Name: "at-ext-shared"},
+				Spec: workercore.AcceleratorTypeSpec{
+					GeneralGroup:     "generic",
+					AcceleratorGroup: key,
+					OS:               "linux",
+					Arch:             "amd64",
+				},
+			}
+			objs := []ctrlcli.Object{at, rf}
+			for i := range c.devices {
+				objs = append(objs, &c.devices[i])
+			}
+			cli := buildInstanceTypeClient(objs...)
+			reconcileAcceleratorTypeN(t, cli, at.Name, 3)
+
+			got := getAcceleratorType(t, cli, at.Name)
+			assert.Equal(t, workercore.DeviceAllocatorModeExternal, got.Status.Detail.AllocatorMode)
+			assert.Equal(t, c.wantExclCap, got.Status.Accelerator.Capacity.Value())
+			assert.Equal(t, c.wantExclRem, got.Status.Accelerator.Remaining.Value())
+			assert.Equal(t, c.wantExclORM, got.Status.Accelerator.OnceMaxRequest.Value())
+			assert.Equal(t, c.wantSharedCap, got.Status.AcceleratorShared.Capacity.Value())
+			assert.Equal(t, c.wantSharedRem, got.Status.AcceleratorShared.Remaining.Value())
+			assert.Equal(t, c.wantSharedORM, got.Status.AcceleratorShared.OnceMaxRequest.Value())
+			assert.Equal(t, int64(0), got.Status.AcceleratorSliced.Capacity.Value())
+			assert.Equal(t, int64(0), got.Status.AcceleratorPartitioned.Capacity.Value())
+		})
+	}
+}

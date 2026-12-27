@@ -69,6 +69,11 @@ type familyDemand struct {
 	family       nodefeature.ResourceFamily
 	cards        int32
 	unitsPerCard int32
+	// externalSharedOnly is true for shared demands whose resource key is not "<base>.shared"
+	// (Pattern B same-name base resource or Pattern A custom external shared resource).
+	// On Mixed pools, Managed nodes never serve those keys as shared allocations — in Pattern B
+	// their base key grants a whole card — so Gate 3 restricts them to External Shared cards.
+	externalSharedOnly bool
 	// profile is the requested partition profile in the published spelling its resource key
 	// carries — the spelling every verdict message quotes back to the user. A card's own
 	// ledger is keyed by its manufacturer's spelling, so the feasibility check converts per
@@ -258,6 +263,7 @@ func podSetFamilyDemands(ps *kueue.PodSet, count int32) []familyDemand {
 		family             nodefeature.ResourceFamily
 		unitsPerCard       int32
 		profile            string
+		externalSharedOnly bool
 		steadyCards        int32
 		steadyShared       []sharedNeed
 		prefixSidecarCards int32
@@ -297,6 +303,10 @@ func podSetFamilyDemands(ps *kueue.PodSet, count int32) []familyDemand {
 				}
 			case isCardKey(name, family):
 				cardsByFamily[family] = clampInt32(int64(cardsByFamily[family]) + qty.Value())
+				if family == nodefeature.ResourceFamilyShared &&
+					!strings.HasSuffix(string(name), nodefeature.SharedResourceNameSuffix) {
+					acc.externalSharedOnly = true
+				}
 			default:
 				// One profile per Pod is a request rule, but the Pod webhook enforces it on a
 				// Pod and Kueue builds this Workload from a pod TEMPLATE before any Pod exists —
@@ -380,11 +390,12 @@ func podSetFamilyDemands(ps *kueue.PodSet, count int32) []familyDemand {
 			continue
 		}
 		out = append(out, familyDemand{
-			family:       acc.family,
-			cards:        scaledCards,
-			unitsPerCard: acc.unitsPerCard,
-			profile:      acc.profile,
-			sharedNeeds:  mergeSharedNeeds(nil, podShared, count),
+			family:             acc.family,
+			cards:              scaledCards,
+			unitsPerCard:       acc.unitsPerCard,
+			profile:            acc.profile,
+			externalSharedOnly: acc.externalSharedOnly,
+			sharedNeeds:        mergeSharedNeeds(nil, podShared, count),
 		})
 	}
 	sortDemands(out)
@@ -424,7 +435,9 @@ func isCardKey(name core.ResourceName, family nodefeature.ResourceFamily) bool {
 	case nodefeature.ResourceFamilyExclusive:
 		return true
 	case nodefeature.ResourceFamilyShared:
-		return strings.HasSuffix(string(name), nodefeature.SharedResourceNameSuffix)
+		// Standard "<base>.shared", Pattern A custom external shared resources, and Pattern B
+		// base resources all resolve to ResourceFamilyShared and carry the share count directly.
+		return nodefeature.ResourceFamilyOf(name) == nodefeature.ResourceFamilyShared
 	case nodefeature.ResourceFamilySliced:
 		return strings.HasSuffix(string(name), nodefeature.SlicedResourceNameSuffix)
 	case nodefeature.ResourceFamilyPartitioned:
@@ -465,6 +478,7 @@ func mergeDemand(demands []familyDemand, d familyDemand) []familyDemand {
 		if demands[i].family == d.family &&
 			demands[i].unitsPerCard == d.unitsPerCard &&
 			demands[i].profile == d.profile &&
+			demands[i].externalSharedOnly == d.externalSharedOnly &&
 			demands[i].flavor == d.flavor &&
 			demands[i].node == d.node {
 			demands[i].cards = clampInt32(int64(demands[i].cards) + int64(d.cards))
@@ -541,8 +555,9 @@ type cardLedger struct {
 	// the published one.
 	manufacturer string
 	// external reports whether an external vendor device plugin owns allocation for this card's
-	// group. External cards serve whole-card exclusive demands only.
-	external bool
+	// group. External cards serve Exclusive when externalShared is false and Shared when true.
+	external       bool
+	externalShared bool
 	// flavors are the assigned ResourceFlavors that cover this card — those whose selector
 	// matched its node AND whose nodeLabels pin its own accelerator key. A card a mixed-model
 	// node contributes appears once with the flavors that actually cover it, so the per-card
@@ -600,13 +615,21 @@ type scopedDevices struct {
 	// hostname is the node's kubernetes.io/hostname label, empty when the Node could not be read.
 	hostname string
 	// nodeCapacity is the node's observed external capacity (Allocatable preferred, Capacity fallback),
-	// passed to deviceplugin.BuildDesiredStatus for External-mode whole-card accounting.
+	// passed to deviceplugin.BuildDesiredStatus for External-mode accounting.
 	nodeCapacity core.ResourceList
+	// nodeAdvertisedCapacity is the node's advertised external capacity (Capacity preferred),
+	// passed to deviceplugin.BuildDesiredStatus so Pattern A ambiguity fails closed consistently.
+	nodeAdvertisedCapacity core.ResourceList
 }
 
 type ledgerGroupKey struct {
 	manufacturer string
 	id           string
+}
+
+type groupExternalMode struct {
+	external bool
+	shared   bool
 }
 
 // collectCards flattens every accelerator across the candidate nodes into one list, joining each
@@ -621,11 +644,14 @@ func collectCards(pool []scopedDevices) []cardLedger {
 	for i := range pool {
 		d := &pool[i].devices
 		capByID := make(map[string]workercore.AcceleratorStatus)
-		externalByGroup := make(map[ledgerGroupKey]bool)
+		externalByGroup := make(map[ledgerGroupKey]groupExternalMode)
 		for gi := range d.Spec.Groups {
 			sg := &d.Spec.Groups[gi]
 			if sg.IsExternalAllocator() {
-				externalByGroup[ledgerGroupKey{manufacturer: sg.Manufacturer, id: sg.ID}] = true
+				externalByGroup[ledgerGroupKey{manufacturer: sg.Manufacturer, id: sg.ID}] = groupExternalMode{
+					external: true,
+					shared:   nodefeature.IsGroupExternalShared(*sg),
+				}
 			}
 			for ai := range sg.Accelerators {
 				capByID[sg.Accelerators[ai].ID] = sg.Accelerators[ai].Status
@@ -634,7 +660,7 @@ func collectCards(pool []scopedDevices) []cardLedger {
 		for gi := range d.Status.Groups {
 			g := &d.Status.Groups[gi]
 			aKey := acceleratorKeyOf(g.Manufacturer, g.ID)
-			external := externalByGroup[ledgerGroupKey{manufacturer: g.Manufacturer, id: g.ID}]
+			extMode := externalByGroup[ledgerGroupKey{manufacturer: g.Manufacturer, id: g.ID}]
 			// The flavors covering every card of this group: those that matched the node, whose
 			// own accelerator key is this group's model, AND whose pinned node batch is this
 			// group's card count — the three together are what the flavor's identity means.
@@ -649,7 +675,8 @@ func collectCards(pool []scopedDevices) []cardLedger {
 				acc := &g.Accelerators[ai]
 				cards = append(cards, cardLedger{
 					manufacturer:      g.Manufacturer,
-					external:          external,
+					external:          extMode.external,
+					externalShared:    extMode.shared,
 					flavors:           covering,
 					hostname:          pool[i].hostname,
 					capability:        capByID[acc.ID],
@@ -710,8 +737,14 @@ func acceleratorKeyOf(manufacturer, groupID string) string {
 // token pool. Without it an exclusive tenant's Pod would be judged feasible against a
 // partitioned card, admitted, and left Pending forever.
 func (c cardLedger) servesFamily(family nodefeature.ResourceFamily) bool {
-	if c.external {
-		return family == nodefeature.ResourceFamilyExclusive && device.IsWholeAcceleratorCapable(c.capability)
+	if c.external || c.externalShared {
+		if !device.IsWholeAcceleratorCapable(c.capability) {
+			return false
+		}
+		if c.externalShared {
+			return family == nodefeature.ResourceFamilyShared
+		}
+		return family == nodefeature.ResourceFamilyExclusive
 	}
 	switch family {
 	case nodefeature.ResourceFamilyPartitioned:
@@ -843,44 +876,92 @@ func fitExclusiveDemand(cards []cardLedger, budgets []cardBudget, d familyDemand
 	return kueue.CheckStateRetry, demandVerdictMessage(kueue.CheckStateRetry, d)
 }
 
-// fitSharedDemand gates a shared demand holder by holder. Each holder needs its own count of
-// distinct cards on one node, one ownership share on each, and a card hosts as many holders as it
-// has free shares, because the device plugin allocates each container's tokens on their own and
-// charges one share per card it grants. Only a free card or one already held in shared mode can
-// take a share.
-//
-// Holders are placed largest first, each on the node with the most cards that still have a free
-// share, and there on the cards with the most free shares. Spending the fullest cards last keeps
-// the most cards available to the holders still to come, which is what lets several Pods share a
-// node instead of each being judged against a card of its own.
+// fitSharedDemand gates a shared demand holder by holder. On Managed nodes each holder needs its
+// own count of distinct cards on one node, taking one ownership share on each; on External Shared
+// nodes external vendor plugins may place multiple shares on the same physical card, so a holder
+// fits whenever the node's total free shares cover its requested share count. Only a free card or
+// one already held in shared mode can take a share.
 func fitSharedDemand(cards []cardLedger, budgets []cardBudget, d familyDemand) (kueue.CheckState, string) {
 	freeShares := func(i int) int32 {
 		if budgets[i].whole || budgets[i].slices > 0 || !cards[i].coveredBy(d) {
 			return 0
 		}
+		if d.externalSharedOnly && !cards[i].externalShared {
+			return 0
+		}
 		return cards[i].freeShares() - budgets[i].shares
+	}
+
+	type sharedBucketKey struct {
+		hostname       string
+		externalShared bool
+	}
+	type sharedBucket struct {
+		indices     []int
+		totalShares int64
 	}
 
 	for _, need := range d.sharedNeeds {
 		for range need.containers {
-			byNode := make(map[string][]int)
+			buckets := make(map[sharedBucketKey]*sharedBucket)
 			for i := range cards {
-				if freeShares(i) > 0 {
-					byNode[cards[i].hostname] = append(byNode[cards[i].hostname], i)
+				fs := freeShares(i)
+				if fs <= 0 {
+					continue
+				}
+				key := sharedBucketKey{hostname: cards[i].hostname, externalShared: cards[i].externalShared}
+				b := buckets[key]
+				if b == nil {
+					b = &sharedBucket{}
+					buckets[key] = b
+				}
+				b.indices = append(b.indices, i)
+				b.totalShares += int64(fs)
+			}
+
+			keys := slices.Collect(maps.Keys(buckets))
+			slices.SortFunc(keys, func(a, b sharedBucketKey) int {
+				return cmp.Or(
+					cmp.Compare(a.hostname, b.hostname),
+					slicex.CompareTrueFirst(a.externalShared, b.externalShared),
+				)
+			})
+
+			var (
+				chosenKey sharedBucketKey
+				chosen    *sharedBucket
+				bestCap   int64
+			)
+			for _, key := range keys {
+				b := buckets[key]
+				capForHolder := int64(len(b.indices))
+				if key.externalShared {
+					capForHolder = b.totalShares
+				}
+				if capForHolder > bestCap {
+					bestCap = capForHolder
+					chosenKey = key
+					chosen = b
 				}
 			}
-			var chosen []int
-			for _, host := range slices.Sorted(maps.Keys(byNode)) {
-				if len(byNode[host]) > len(chosen) {
-					chosen = byNode[host]
-				}
-			}
-			if int32(len(chosen)) < need.cards {
+			if chosen == nil || bestCap < int64(need.cards) {
 				return kueue.CheckStateRetry, demandVerdictMessage(kueue.CheckStateRetry, d)
 			}
-			slices.SortStableFunc(chosen, func(a, b int) int { return cmp.Compare(freeShares(b), freeShares(a)) })
-			for _, i := range chosen[:need.cards] {
-				budgets[i].shares++
+			slices.SortStableFunc(chosen.indices, func(a, b int) int { return cmp.Compare(freeShares(b), freeShares(a)) })
+			if chosenKey.externalShared {
+				rem := need.cards
+				for _, i := range chosen.indices {
+					if rem <= 0 {
+						break
+					}
+					take := min(freeShares(i), rem)
+					budgets[i].shares += take
+					rem -= take
+				}
+			} else {
+				for _, i := range chosen.indices[:need.cards] {
+					budgets[i].shares++
+				}
 			}
 		}
 	}
@@ -933,7 +1014,8 @@ func fitSlicedDemand(cards []cardLedger, budgets []cardBudget, d familyDemand) (
 func (c cardLedger) freeShares() int32 {
 	const share = nodefeature.ResourceMaxUnits / nodefeature.SharedResourceMaxSize
 	if c.capability.Unhealthy || !c.servesFamily(nodefeature.ResourceFamilyShared) ||
-		(c.mode != workercore.DeviceAllocationModeNone && c.mode != workercore.DeviceAllocationModeShared) {
+		(c.mode != workercore.DeviceAllocationModeNone && c.mode != workercore.DeviceAllocationModeShared) ||
+		c.remaining <= 0 {
 		return 0
 	}
 	return c.remaining / share
@@ -1374,12 +1456,13 @@ func (r *NodeDevicesAdmissionReconciler) candidateDevices(ctx context.Context, w
 	pool := make([]scopedDevices, 0, len(order))
 	for _, name := range order {
 		sd := byName[name]
-		hostname, capacity, err := r.nodeInfo(ctx, name)
+		hostname, capacity, advCapacity, err := r.nodeInfo(ctx, name)
 		if err != nil {
 			return nil, err
 		}
 		sd.hostname = hostname
 		sd.nodeCapacity = capacity
+		sd.nodeAdvertisedCapacity = advCapacity
 		pool = append(pool, *sd)
 	}
 	return pool, nil
@@ -1390,15 +1473,18 @@ func (r *NodeDevicesAdmissionReconciler) candidateDevices(ctx context.Context, w
 // that label, and the two need not agree. A Node that is gone yields an empty hostname and nil
 // capacity rather than an error: its cards then serve no node-scoped demand and external groups
 // fail closed with zero capacity.
-func (r *NodeDevicesAdmissionReconciler) nodeInfo(ctx context.Context, name string) (string, core.ResourceList, error) {
+func (r *NodeDevicesAdmissionReconciler) nodeInfo(ctx context.Context, name string) (string, core.ResourceList, core.ResourceList, error) {
 	nd := new(core.Node)
 	if err := r.Client.Get(ctx, ctrlcli.ObjectKey{Name: name}, nd); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", nil, nil
+			return "", nil, nil, nil
 		}
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	return nd.Labels[core.LabelHostname], deviceplugin.NodeExternalCapacity(nd), nil
+	return nd.Labels[core.LabelHostname],
+		deviceplugin.NodeExternalCapacity(nd),
+		deviceplugin.NodeExternalAdvertisedCapacity(nd),
+		nil
 }
 
 // flavorAcceleratorKey reads the accelerator device key a ResourceFlavor pins in its

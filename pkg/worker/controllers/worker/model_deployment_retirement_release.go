@@ -1375,6 +1375,7 @@ func devicesInventoryProjection(devices *workercore.Devices) string {
 		groupLine := strings.Join([]string{
 			group.ID, group.Manufacturer, group.Name,
 			string(group.EffectiveAllocatorMode()),
+			string(group.EffectiveExternalResourceMode()),
 			strconv.FormatUint(group.Memory, 10),
 			strconv.FormatUint(uint64(group.Cores), 10),
 			group.ComputeCapability, group.Family, group.DriverVersion, group.RuntimeVersion,
@@ -1629,23 +1630,8 @@ func acceleratorResourceManufacturer(name core.ResourceName) (string, nodefeatur
 	default:
 		return "", nodefeature.ResourceFamilyNone
 	}
-	matchedMfr := ""
-	matchedLen := 0
-	for _, mfr := range nodefeature.GetKnownAcceleratableManufacturers() {
-		base := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
-		if base == "" {
-			continue
-		}
-		if name == base {
-			return mfr, family
-		}
-		prefix := string(base) + "."
-		if strings.HasPrefix(string(name), prefix) && len(prefix) > matchedLen {
-			matchedMfr = mfr
-			matchedLen = len(prefix)
-		}
-	}
-	return matchedMfr, family
+	mfr, _ := nodefeature.ManufacturerOfAcceleratableResource(name)
+	return mfr, family
 }
 
 // podExclusiveRequests returns the sorted list of whole-card exclusive requests across pod's
@@ -1777,23 +1763,31 @@ func (r *ModelDeploymentReconciler) releaseBuildStatusOptions(
 	}
 	return kubeNode, []deviceplugin.BuildStatusOption{
 		deviceplugin.WithNodeCapacity(deviceplugin.NodeExternalCapacity(kubeNode)),
+		deviceplugin.WithNodeAdvertisedCapacity(deviceplugin.NodeExternalAdvertisedCapacity(kubeNode)),
 	}, nil
 }
 
 // sameNodeExternalCapacity reports whether the effective external capacity for every External
-// manufacturer on devices is identical between before and after.
+// manufacturer on devices is identical between before and after across both the base exclusive
+// resource and any configured external shared resource.
 func sameNodeExternalCapacity(devices *workercore.Devices, before, after *core.Node) bool {
 	left := deviceplugin.NodeExternalCapacity(before)
 	right := deviceplugin.NodeExternalCapacity(after)
 	for _, mfr := range sets.List(devicesExternalManufacturers(devices)) {
 		baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
-		if baseRes == "" {
-			continue
+		if baseRes != "" {
+			lq := left[baseRes]
+			rq := right[baseRes]
+			if !lq.Equal(rq) {
+				return false
+			}
 		}
-		lq := left[baseRes]
-		rq := right[baseRes]
-		if !lq.Equal(rq) {
-			return false
+		if sharedRes := nodefeature.GetExternalSharedResourceName(mfr); sharedRes != "" && sharedRes != baseRes {
+			lq := left[sharedRes]
+			rq := right[sharedRes]
+			if !lq.Equal(rq) {
+				return false
+			}
 		}
 	}
 	return true

@@ -1624,3 +1624,125 @@ func TestCaptureModelDeploymentElasticRelease_ExternalMode(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveModelDeploymentElasticAllocation_ExternalSharedProjectionGuards(t *testing.T) {
+	t.Run("mid-read ExternalResourceMode flip Exclusive to Shared fails closed", func(t *testing.T) {
+		md := allocationDeployment()
+		devs := externalReleaseDevices(func(d *workercore.Devices) {
+			d.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeExclusive
+		})
+		devs.Status = workercore.DevicesStatus{
+			Groups: []workercore.DevicesAllocationGroup{{
+				ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+				Accelerators: []workercore.AcceleratorAllocation{
+					{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+					{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+				},
+			}},
+		}
+		node := externalReleaseNode(releaseNode, "2")
+		member := externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+		wl := allocationWorkload("wl-1", "wl-uid-1", "m1", "uid-1")
+		cli := newModelDeploymentClient(md, devs, node, member, wl)
+
+		mutated := false
+		podLists := 0
+		reader := &uncachedReadCounter{
+			Reader: cli,
+			beforeRead: func(_ int, obj any) {
+				if _, ok := obj.(*core.PodList); !ok {
+					return
+				}
+				podLists++
+				if mutated || podLists != 2 {
+					return
+				}
+				mutated = true
+				d := new(workercore.Devices)
+				require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, d))
+				d.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+				require.NoError(t, cli.Update(context.Background(), d))
+			},
+		}
+		r := &ModelDeploymentReconciler{Client: cli, APIReader: reader}
+		admitted, allocated := r.observeModelDeploymentElasticAllocation(context.Background(), md, []core.Pod{*member})
+		assertLayer(t, "admitted", admitted, knownLayer(1))
+		assertLayer(t, "allocated", allocated, unknownLayer("inventory on node"))
+	})
+
+	t.Run("mid-read external sharedRes Node capacity change fails closed", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+		})
+		defer restore()
+
+		md := allocationDeployment()
+		devs := externalReleaseDevices()
+		devs.Status = workercore.DevicesStatus{
+			Groups: []workercore.DevicesAllocationGroup{{
+				ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+				Accelerators: []workercore.AcceleratorAllocation{
+					{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+					{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+				},
+			}},
+		}
+		node := externalReleaseNode(releaseNode, "2")
+		node.Status.Capacity["nvidia.com/gpu.shared"] = resource.MustParse("0")
+		node.Status.Allocatable["nvidia.com/gpu.shared"] = resource.MustParse("0")
+		member := externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+		wl := allocationWorkload("wl-1", "wl-uid-1", "m1", "uid-1")
+		cli := newModelDeploymentClient(md, devs, node, member, wl)
+
+		mutated := false
+		podLists := 0
+		reader := &uncachedReadCounter{
+			Reader: cli,
+			beforeRead: func(_ int, obj any) {
+				if _, ok := obj.(*core.PodList); !ok {
+					return
+				}
+				podLists++
+				if mutated || podLists != 2 {
+					return
+				}
+				mutated = true
+				nd := new(core.Node)
+				require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, nd))
+				nd.Status.Capacity["nvidia.com/gpu.shared"] = resource.MustParse("20")
+				nd.Status.Allocatable["nvidia.com/gpu.shared"] = resource.MustParse("20")
+				require.NoError(t, cli.Status().Update(context.Background(), nd))
+			},
+		}
+		r := &ModelDeploymentReconciler{Client: cli, APIReader: reader}
+		admitted, allocated := r.observeModelDeploymentElasticAllocation(context.Background(), md, []core.Pod{*member})
+		assertLayer(t, "admitted", admitted, knownLayer(1))
+		assertLayer(t, "allocated", allocated, unknownLayer("external accelerator capacity"))
+	})
+
+	t.Run("elasticExternalRequestOf rejects Pattern A custom sharedRes on external manufacturer", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerMetaX: {Enabled: true, ResourceName: "metax-tech.com/shared-gpu"},
+		})
+		defer restore()
+
+		devs := externalReleaseDevices(func(d *workercore.Devices) {
+			d.Spec.Groups[0].Manufacturer = nodefeature.ManufacturerMetaX
+		})
+		pod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{Name: "m-custom-shared"},
+			Spec: core.PodSpec{
+				NodeName: releaseNode,
+				Containers: []core.Container{{
+					Name: modelDeploymentMainContainerName,
+					Resources: core.ResourceRequirements{
+						Limits: core.ResourceList{core.ResourceName("metax-tech.com/shared-gpu"): resource.MustParse("1")},
+					},
+				}},
+			},
+		}
+		_, isExt, reason := elasticExternalRequestOf(pod, devs, 1)
+		assert.True(t, isExt)
+		assert.Contains(t, reason, "non-exclusive")
+	})
+}

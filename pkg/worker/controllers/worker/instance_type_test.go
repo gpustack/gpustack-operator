@@ -2640,6 +2640,43 @@ func TestInstanceTypeReconciler_ExternalAndMixedPoolStatus(t *testing.T) {
 		assert.Equal(t, int64(0), got.Status.AcceleratorPartitioned.Capacity.Value())
 	})
 
+	t.Run("Pattern A coexistence pool publishes EX from External Exclusive and SH from External Shared", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+		}))
+		it := &workercore.InstanceType{
+			ObjectMeta: meta.ObjectMeta{Name: "it-ext-coexist"},
+			Spec: workercore.InstanceTypeSpec{
+				Acceleratable:    true,
+				GeneralGroup:     "generic",
+				AcceleratorGroup: key,
+				OS:               "linux",
+				Arch:             "amd64",
+			},
+		}
+		exclCards := make([]nodeCard, 8)
+		sharedCards := make([]nodeCard, 8)
+		for i := range 8 {
+			exclCards[i] = unpartitionedCard(cardFree())
+			sharedCards[i] = unpartitionedCard(cardFree())
+		}
+		nodeA := externalNodeDevices("node-ext-excl", poolLabels, workercore.DeviceAllocatorModeExternal, exclCards...)
+		nodeB := externalSharedNodeDevices("node-ext-shared", poolLabels, sharedCards...)
+		cli := buildInstanceTypeClient(it, rf, &nodeA, &nodeB)
+		reconcileInstanceTypeN(t, cli, it.Name, 3)
+
+		got := getInstanceType(t, cli, it.Name)
+		assert.Equal(t, workercore.DeviceAllocatorModeExternal, got.Status.Detail.AllocatorMode)
+		assert.Equal(t, int64(8), got.Status.Accelerator.Capacity.Value())
+		assert.Equal(t, int64(8), got.Status.Accelerator.Remaining.Value())
+		assert.Equal(t, int64(8), got.Status.Accelerator.OnceMaxRequest.Value())
+		assert.Equal(t, int64(80), got.Status.AcceleratorShared.Capacity.Value())
+		assert.Equal(t, int64(80), got.Status.AcceleratorShared.Remaining.Value())
+		assert.Equal(t, int64(80), got.Status.AcceleratorShared.OnceMaxRequest.Value())
+		assert.Equal(t, int64(0), got.Status.AcceleratorSliced.Capacity.Value())
+		assert.Equal(t, int64(0), got.Status.AcceleratorPartitioned.Capacity.Value())
+	})
+
 	t.Run("CPU-only InstanceType leaves AllocatorMode empty", func(t *testing.T) {
 		settingtest.MergeDelegatedSettings(t, map[string]string{"instance-type-aware-cpu-manufacturer": "true"})
 		t.Cleanup(func() {
@@ -2880,4 +2917,170 @@ func TestExternalTASConservation(t *testing.T) {
 		"transient Allocatable=0 while Capacity=4 must not shrink ClusterQueue quota")
 	assert.Equal(t, int64(4), it.Status.Accelerator.Remaining.Value(),
 		"live Remaining must immediately exclude restarting Node B")
+}
+
+func externalSharedNodeDevices(
+	name string,
+	labels map[string]string,
+	cards ...nodeCard,
+) workercore.Devices {
+	dev := externalNodeDevices(name, labels, workercore.DeviceAllocatorModeExternal, cards...)
+	for i := range dev.Spec.Groups {
+		dev.Spec.Groups[i].ExternalResourceMode = workercore.ExternalResourceModeShared
+	}
+	return dev
+}
+
+func TestGetAcceleratorResources_ExternalSharedAndCoexistence(t *testing.T) {
+	t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+		nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+	}))
+
+	const shareUnit = int32(nodefeature.ResourceMaxUnits / nodefeature.SharedResourceMaxSize)
+	cardDegradedPartial := workercore.AcceleratorAllocation{
+		Mode:      workercore.DeviceAllocationModeNone,
+		Remaining: 5 * shareUnit,
+	}
+	cardUnavailable := workercore.AcceleratorAllocation{
+		Mode:      workercore.DeviceAllocationModeNone,
+		Remaining: 0,
+	}
+	cardSharedUsed := func(usedShares int32) workercore.AcceleratorAllocation {
+		return workercore.AcceleratorAllocation{
+			Mode:      workercore.DeviceAllocationModeShared,
+			Allocated: usedShares * shareUnit,
+			Remaining: (nodefeature.SharedResourceMaxSize - usedShares) * shareUnit,
+		}
+	}
+
+	t.Run("8-card External Shared Pattern B node reports EX=0 SH=80 and SH OnceMaxRequest=80", func(t *testing.T) {
+		cards := make([]nodeCard, 8)
+		for i := range cards {
+			cards[i] = unpartitionedCard(cardFree())
+		}
+		dev := externalSharedNodeDevices("node-ext-shared-8", nil, cards...)
+		excl, shared, sliced, part := getAcceleratorResources([]workercore.Devices{dev}, testAcceleratorKey)
+
+		assert.Equal(t, int64(0), excl.Capacity.Value())
+		assert.Equal(t, int64(0), excl.Remaining.Value())
+		assert.Equal(t, int64(0), excl.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(80), shared.Capacity.Value())
+		assert.Equal(t, int64(80), shared.Remaining.Value())
+		assert.Equal(t, int64(80), shared.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(0), sliced.Capacity.Value())
+		assert.Equal(t, int64(0), sliced.Remaining.Value())
+		assert.Equal(t, int64(0), sliced.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(0), part.Capacity.Value())
+		assert.Equal(t, int64(0), part.Remaining.Value())
+		assert.Equal(t, int64(0), part.OnceMaxRequest.Value())
+	})
+
+	t.Run("1-card External Shared node reports SH OnceMaxRequest=10", func(t *testing.T) {
+		dev := externalSharedNodeDevices("node-ext-shared-1", nil, unpartitionedCard(cardFree()))
+		excl, shared, _, _ := getAcceleratorResources([]workercore.Devices{dev}, testAcceleratorKey)
+
+		assert.Equal(t, int64(0), excl.Capacity.Value())
+		assert.Equal(t, int64(10), shared.Capacity.Value())
+		assert.Equal(t, int64(10), shared.Remaining.Value())
+		assert.Equal(t, int64(10), shared.OnceMaxRequest.Value())
+	})
+
+	t.Run("External Shared degraded Mode=None partial card, Mode=Shared card, and unhealthy card", func(t *testing.T) {
+		unhealthy := unpartitionedCard(cardFree())
+		unhealthy.capability.Unhealthy = true
+		dev := externalSharedNodeDevices("node-ext-shared-partial", nil,
+			unpartitionedCard(cardDegradedPartial), // 5 free shares (Mode=None, partial)
+			unpartitionedCard(cardSharedUsed(3)),   // 7 free shares (Mode=Shared)
+			unpartitionedCard(cardUnavailable),     // 0 free shares
+			unhealthy,                              // 0 free shares, still in Capacity
+		)
+		excl, shared, sliced, part := getAcceleratorResources([]workercore.Devices{dev}, testAcceleratorKey)
+
+		assert.Equal(t, int64(0), excl.Capacity.Value())
+		assert.Equal(t, int64(0), excl.Remaining.Value())
+		assert.Equal(t, int64(0), excl.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(40), shared.Capacity.Value())
+		assert.Equal(t, int64(12), shared.Remaining.Value())
+		assert.Equal(t, int64(12), shared.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(0), sliced.Capacity.Value())
+		assert.Equal(t, int64(0), part.Capacity.Value())
+	})
+
+	t.Run("Pattern A coexistence: Node A External Exclusive 8 cards + Node B External Shared 80 shares", func(t *testing.T) {
+		exclCards := make([]nodeCard, 8)
+		sharedCards := make([]nodeCard, 8)
+		for i := range 8 {
+			exclCards[i] = unpartitionedCard(cardFree())
+			sharedCards[i] = unpartitionedCard(cardFree())
+		}
+		nodeA := externalNodeDevices("node-ext-excl", nil, workercore.DeviceAllocatorModeExternal, exclCards...)
+		nodeA.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeExclusive
+		nodeB := externalSharedNodeDevices("node-ext-shared", nil, sharedCards...)
+
+		devs := []workercore.Devices{nodeA, nodeB}
+		excl, shared, sliced, part := getAcceleratorResources(devs, testAcceleratorKey)
+
+		assert.Equal(t, int64(8), excl.Capacity.Value())
+		assert.Equal(t, int64(8), excl.Remaining.Value())
+		assert.Equal(t, int64(8), excl.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(80), shared.Capacity.Value())
+		assert.Equal(t, int64(80), shared.Remaining.Value())
+		assert.Equal(t, int64(80), shared.OnceMaxRequest.Value())
+
+		assert.Equal(t, int64(0), sliced.Capacity.Value())
+		assert.Equal(t, int64(0), part.Capacity.Value())
+		assert.Equal(t, workercore.DeviceAllocatorModeExternal, poolAcceleratorAllocatorMode(devs, testAcceleratorKey))
+	})
+
+	t.Run("Mixed Managed + External Shared pool preserves Managed per-card ormShared and External Shared total-shares ormShared", func(t *testing.T) {
+		managedNode := externalNodeDevices("node-managed", nil, workercore.DeviceAllocatorModeManaged,
+			unpartitionedCard(cardFree()),
+			unpartitionedCard(cardFree()),
+		)
+		extSharedNode := externalSharedNodeDevices("node-ext-shared", nil,
+			unpartitionedCard(cardSharedUsed(2)), // 8 free shares
+		)
+		devs := []workercore.Devices{managedNode, extSharedNode}
+		excl, shared, sliced, _ := getAcceleratorResources(devs, testAcceleratorKey)
+
+		// EX: 2 managed cards only.
+		assert.Equal(t, int64(2), excl.Capacity.Value())
+		assert.Equal(t, int64(2), excl.Remaining.Value())
+		assert.Equal(t, int64(2), excl.OnceMaxRequest.Value())
+
+		// SH: 20 (managed) + 10 (ext shared) = 30 cap; 20 + 8 = 28 rem; orm = max(2, 8) = 8.
+		assert.Equal(t, int64(30), shared.Capacity.Value())
+		assert.Equal(t, int64(28), shared.Remaining.Value())
+		assert.Equal(t, int64(8), shared.OnceMaxRequest.Value())
+
+		// SL: 200 (managed only).
+		assert.Equal(t, int64(200), sliced.Capacity.Value())
+		assert.Equal(t, workercore.DeviceAllocatorModeMixed, poolAcceleratorAllocatorMode(devs, testAcceleratorKey))
+	})
+
+	t.Run("Pattern B rollout treats unstamped External group as External Shared", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true},
+		}))
+		cards := make([]nodeCard, 8)
+		for i := range cards {
+			cards[i] = unpartitionedCard(cardFree())
+		}
+		dev := externalNodeDevices("node-ext-patb-rollout", nil, workercore.DeviceAllocatorModeExternal, cards...)
+		excl, shared, sliced, part := getAcceleratorResources([]workercore.Devices{dev}, testAcceleratorKey)
+
+		assert.Equal(t, int64(0), excl.Capacity.Value())
+		assert.Equal(t, int64(0), excl.Remaining.Value())
+		assert.Equal(t, int64(80), shared.Capacity.Value())
+		assert.Equal(t, int64(80), shared.Remaining.Value())
+		assert.Equal(t, int64(80), shared.OnceMaxRequest.Value())
+		assert.Equal(t, int64(0), sliced.Capacity.Value())
+		assert.Equal(t, int64(0), part.Capacity.Value())
+	})
 }

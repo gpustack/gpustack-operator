@@ -466,3 +466,87 @@ func TestFitLabels_ExternalAndMixedGroups(t *testing.T) {
 		"zone":                     "a",
 	}, got.Labels)
 }
+
+func TestFitLabels_ExternalSharedGroups(t *testing.T) {
+	t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+		nodefeature.ManufacturerNVIDIA: {
+			Enabled:      true,
+			ResourceName: "nvidia.com/gpu.shared",
+		},
+	}))
+	extExcl := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000), freeCard(1600000)}})
+	extExcl.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	extExcl.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeExclusive
+
+	extSharedFull := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000), freeCard(1600000)}})
+	extSharedFull.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	extSharedFull.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+
+	extSharedPartial := fitDevices("n", fitGroup{"t4", []fitCard{
+		{remaining: 480000, mode: workercore.DeviceAllocationModeNone, logical: true},    // degraded 3 free shares
+		{remaining: 1120000, mode: workercore.DeviceAllocationModeShared, logical: true}, // 7 free shares
+	}})
+	extSharedPartial.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	extSharedPartial.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+
+	extSharedEmpty := fitDevices("n", fitGroup{"t4", []fitCard{
+		{remaining: 0, mode: workercore.DeviceAllocationModeShared, logical: true},
+	}})
+	extSharedEmpty.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	extSharedEmpty.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+
+	cases := []struct {
+		name string
+		devs *workercore.Devices
+		want map[string]string
+	}{
+		{
+			name: "External Exclusive emits neither sliced nor shared fit labels",
+			devs: extExcl,
+			want: map[string]string{},
+		},
+		{
+			name: "External Shared emits total free shares across cards and omits sliced label",
+			devs: extSharedFull,
+			want: map[string]string{_t4Shared: "20"},
+		},
+		{
+			name: "External Shared sums free shares across degraded Mode=None and Mode=Shared cards",
+			devs: extSharedPartial,
+			want: map[string]string{_t4Shared: "10"},
+		},
+		{
+			name: "External Shared with zero free shares emits 0",
+			devs: extSharedEmpty,
+			want: map[string]string{_t4Shared: "0"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, desiredFitLabels(fitNode("n", true, nil), c.devs))
+		})
+	}
+
+	// Switching External Exclusive <-> External Shared must trigger fitDevicesUpdated.
+	assert.True(t, fitDevicesUpdated(extExcl, extSharedFull))
+	assert.True(t, fitDevicesUpdated(extSharedFull, extExcl))
+	// Changing total free shares on an External Shared node must trigger fitDevicesUpdated.
+	assert.True(t, fitDevicesUpdated(extSharedFull, extSharedPartial))
+
+	// Fit label must agree with Gate 3 feasibility for single-Pod multi-share requests (qty > physicalCards).
+	oneCardShared := fitDevices("n", fitGroup{"t4", []fitCard{freeCard(1600000)}})
+	oneCardShared.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	oneCardShared.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+	labels := desiredFitLabels(fitNode("n", true, nil), oneCardShared)
+	require.Equal(t, "10", labels[_t4Shared])
+	for _, qty := range []int32{1, 2, 5, 10, 11} {
+		state, _ := feasibilityOfOnePool([]workercore.Devices{*oneCardShared}, []familyDemand{{
+			family:      nodefeature.ResourceFamilyShared,
+			cards:       qty,
+			sharedNeeds: []sharedNeed{{cards: qty, containers: 1}},
+		}})
+		n, err := strconv.ParseInt(labels[_t4Shared], 10, 64)
+		require.NoError(t, err)
+		assert.Equal(t, state == kueue.CheckStateReady, n > int64(qty)-1, "qty=%d", qty)
+	}
+}

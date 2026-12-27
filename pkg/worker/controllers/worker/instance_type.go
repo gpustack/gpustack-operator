@@ -1073,11 +1073,12 @@ func poolDevicesSelector(cqLabels map[string]string) map[string]string {
 //
 // Capacity is each group's whole pool seen as that mode (cards, cards×10, cards×100, and the
 // partitioned cards' instance ceilings), Remaining sums each node's availability.
-// OnceMaxRequest is the largest single allocation: for exclusive and shared, the largest single
-// node's count of cards that can take one (an allocation can span a node's cards, and a shared one
-// takes one share on each of that many distinct cards, so a card's spare shares do not add to it);
-// the freest single card for sliced (VRAM is per-card); and — for partitioned — 1 while any card
-// can still host an instance, since a partition request is capped at one instance on one card.
+// OnceMaxRequest is the largest single allocation: for exclusive, the largest single node's free
+// card count; for shared, the largest single node's free distinct-card count on Managed nodes or
+// total free shares on External Shared nodes (where vendor plugins may place multiple shares on
+// one card); the freest single card for sliced (VRAM is per-card); and — for partitioned — 1 while
+// any card can still host an instance, since a partition request is capped at one instance on one
+// card.
 func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string) (
 	exclusive, shared, sliced workercore.InstanceTypeResource,
 	partitioned workercore.InstanceTypePartitionedResource,
@@ -1100,13 +1101,16 @@ func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string
 		caps := acceleratorCapabilities(dev)
 		part.addNode(dev, acceleratorKey)
 
-		var nodeCards, nodeManagedCards, nodeLogicalCards, nodeExcl, nodeShared, nodeSharedCards, nodeSliced int64
+		var (
+			nodeExclCards, nodeSharedCapCards, nodeLogicalCards int64
+			nodeExcl, nodeShared, nodeSharedOnceMax, nodeSliced int64
+		)
 		for j := range dev.Status.Groups {
 			g := &dev.Status.Groups[j]
 			if !acceleratorGroupMatches(g.Manufacturer, g.ID, acceleratorKey) {
 				continue
 			}
-			external := isExternalAcceleratorGroup(dev, g.Manufacturer, g.ID)
+			external, externalShared := externalAcceleratorGroupMode(dev, g.Manufacturer, g.ID)
 			for k := range g.Accelerators {
 				a := &g.Accelerators[k]
 				st := caps[acceleratorCapabilityKey(g.Manufacturer, g.ID, a.ID)]
@@ -1116,11 +1120,13 @@ func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string
 					continue
 				}
 
-				nodeCards++
-				logicallySliceable := !external && device.IsLogicallySliceable(st)
-				if !external {
-					nodeManagedCards++
+				if !external || !externalShared {
+					nodeExclCards++
 				}
+				if !external || externalShared {
+					nodeSharedCapCards++
+				}
+				logicallySliceable := !external && device.IsLogicallySliceable(st)
 				if logicallySliceable {
 					nodeLogicalCards++
 				}
@@ -1131,16 +1137,26 @@ func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string
 				}
 				rem := int64(a.Remaining)
 				free := rem >= d
+				if external {
+					if externalShared {
+						if a.Mode == workercore.DeviceAllocationModeNone || a.Mode == workercore.DeviceAllocationModeShared {
+							if cardShares := rem / sharedUnit; cardShares > 0 {
+								nodeShared += cardShares
+								nodeSharedOnceMax += cardShares
+							}
+						}
+					} else if free {
+						nodeExcl++
+					}
+					continue
+				}
 				if free {
 					nodeExcl++
 				}
-				if external {
-					continue
-				}
 				if free || a.Mode == workercore.DeviceAllocationModeShared {
-					nodeShared += rem / sharedUnit
-					if rem >= sharedUnit {
-						nodeSharedCards++
+					if cardShares := rem / sharedUnit; cardShares > 0 {
+						nodeShared += cardShares
+						nodeSharedOnceMax++
 					}
 				}
 				// The logical-slice views count only the cards that actually admit a logical
@@ -1165,14 +1181,14 @@ func getAcceleratorResources(devices []workercore.Devices, acceleratorKey string
 				}
 			}
 		}
-		capExcl += nodeCards
-		capShared += nodeManagedCards * sharedMax
+		capExcl += nodeExclCards
+		capShared += nodeSharedCapCards * sharedMax
 		capSliced += nodeLogicalCards * slicedMax
 		remExcl += nodeExcl
 		remShared += nodeShared
 		remSliced += nodeSliced
 		ormExcl = max(ormExcl, nodeExcl)
-		ormShared = max(ormShared, nodeSharedCards)
+		ormShared = max(ormShared, nodeSharedOnceMax)
 		// ormSliced is tracked per-card in the loop above (a slice request is single-card), not
 		// per-node; the partition view's own once-max-request is owned by poolPartitionView.
 	}
@@ -1236,16 +1252,16 @@ func (in *poolPartitionView) addNode(dev *workercore.Devices, acceleratorKey str
 	}
 }
 
-// isExternalAcceleratorGroup reports whether the matching DevicesSpec group uses an external
-// vendor device plugin for allocation.
-func isExternalAcceleratorGroup(dev *workercore.Devices, manufacturer, groupID string) bool {
+// externalAcceleratorGroupMode reports whether the matching DevicesSpec group uses an external
+// vendor device plugin and whether it runs in External Shared mode.
+func externalAcceleratorGroupMode(dev *workercore.Devices, manufacturer, groupID string) (external, externalShared bool) {
 	for i := range dev.Spec.Groups {
 		g := &dev.Spec.Groups[i]
 		if g.Manufacturer == manufacturer && g.ID == groupID {
-			return g.IsExternalAllocator()
+			return g.IsExternalAllocator(), nodefeature.IsGroupExternalShared(*g)
 		}
 	}
-	return false
+	return false, false
 }
 
 // addCard folds one partitioned card: its capability st joined with its ledger row a, which is nil
