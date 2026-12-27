@@ -8502,6 +8502,25 @@ func TestModelDeploymentWebhook_ExternalAllocatorMode(t *testing.T) {
 			},
 		},
 	}
+	extSharedOnlyPool := &worker.AcceleratorType{
+		ObjectMeta: meta.ObjectMeta{Name: "h20-ext-shared-only"},
+		Spec: workercore.AcceleratorTypeSpec{
+			AcceleratorGroup: "nvidia-h20",
+			OS:               "linux",
+			Arch:             "amd64",
+		},
+		Status: workercore.AcceleratorTypeStatus{
+			Detail: workercore.InstanceTypeDetail{
+				Manufacturer: nodefeature.ManufacturerNVIDIA,
+				InstanceTypeAcceleratorDetail: workercore.InstanceTypeAcceleratorDetail{
+					AllocatorMode: workercore.DeviceAllocatorModeExternal,
+				},
+			},
+			AcceleratorShared: workercore.InstanceTypeResource{
+				Capacity: resource.MustParse("80"),
+			},
+		},
+	}
 	notReadyPool := &worker.AcceleratorType{
 		ObjectMeta: meta.ObjectMeta{Name: "h20-notready"},
 		Spec: workercore.AcceleratorTypeSpec{
@@ -8536,13 +8555,33 @@ func TestModelDeploymentWebhook_ExternalAllocatorMode(t *testing.T) {
 			}),
 		},
 		{
+			name: "whole-card ModelDeployment rejected on External Shared-only pool (EX=0, SH>0)",
+			md: mkMD("h20-ext-shared-only", &workercore.ModelDeploymentRoleResources{
+				Accelerator: ptr.To(resource.MustParse("1")),
+			}),
+			wantErr:    true,
+			wantSubstr: "in shared-only mode",
+		},
+		{
+			name:       "whole-card ModelDeployment with nil resources rejected on External Shared-only pool (EX=0, SH>0)",
+			md:         mkMD("h20-ext-shared-only", nil),
+			wantErr:    true,
+			wantSubstr: "in shared-only mode",
+		},
+		{
+			name:       "whole-card ModelDeployment with nil accelerator rejected on External Shared-only pool (EX=0, SH>0)",
+			md:         mkMD("h20-ext-shared-only", &workercore.ModelDeploymentRoleResources{}),
+			wantErr:    true,
+			wantSubstr: "in shared-only mode",
+		},
+		{
 			name: "logical slicing (memory percentage) rejected with actionable error on External pool",
 			md: mkMD("h20-ext", &workercore.ModelDeploymentRoleResources{
 				Accelerator:                       ptr.To(resource.MustParse("1")),
 				AcceleratorSlicedMemoryPercentage: 50,
 			}),
 			wantErr:    true,
-			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+			wantSubstr: "global.manufacturers.<mfr>.allocator.enabled=true",
 		},
 		{
 			name: "logical slicing (cores percentage) rejected with actionable error on External pool",
@@ -8560,7 +8599,7 @@ func TestModelDeploymentWebhook_ExternalAllocatorMode(t *testing.T) {
 				AcceleratorPartitionedProfile: "3g.40gb",
 			}),
 			wantErr:    true,
-			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+			wantSubstr: "global.manufacturers.<mfr>.allocator.enabled=true",
 		},
 		{
 			name: "slicing against not-ready pool returns retryable error",
@@ -8584,7 +8623,7 @@ func TestModelDeploymentWebhook_ExternalAllocatorMode(t *testing.T) {
 		},
 	}
 
-	w := newModelDeploymentWebhookWith([]ctrlcli.Object{extPool, notReadyPool})
+	w := newModelDeploymentWebhookWith([]ctrlcli.Object{extPool, extSharedOnlyPool, notReadyPool})
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := w.ValidateCreate(context.Background(), c.md)

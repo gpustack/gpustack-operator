@@ -611,3 +611,105 @@ func TestWorkloadWebhook_AmbiguousAcceleratorGroupLeavesWorkloadUnpinned(t *test
 		})
 	}
 }
+
+func TestWorkloadWebhook_ExternalSharedFitPin(t *testing.T) {
+	seedFitAffinity(t, "true")
+
+	cases := []struct {
+		name      string
+		overrides map[string]nodefeature.ExternalSharedConfig
+		reqs      map[core.ResourceName]string
+		want      []core.NodeSelectorTerm
+	}{
+		{
+			name: "Pattern A custom sharedRes >= 2 receives shared-free-cards fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerMetaX: {
+					Enabled:      true,
+					ResourceName: "metax-tech.com/shared-gpu",
+				},
+			},
+			reqs: map[core.ResourceName]string{"metax-tech.com/shared-gpu": "2"},
+			want: []core.NodeSelectorTerm{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "1")}}},
+		},
+		{
+			name: "Pattern A custom sharedRes == 1 receives shared-free-cards > 0 fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerMetaX: {
+					Enabled:      true,
+					ResourceName: "metax-tech.com/shared-gpu",
+				},
+			},
+			reqs: map[core.ResourceName]string{"metax-tech.com/shared-gpu": "1"},
+			want: []core.NodeSelectorTerm{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "0")}}},
+		},
+		{
+			name: "Pattern A standard <base>.shared == 1 receives shared-free-cards > 0 fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {
+					Enabled:      true,
+					ResourceName: "nvidia.com/gpu.shared",
+				},
+			},
+			reqs: map[core.ResourceName]string{"nvidia.com/gpu.shared": "1"},
+			want: []core.NodeSelectorTerm{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "0")}}},
+		},
+		{
+			name: "Pattern B base resource >= 2 receives shared-free-cards fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {
+					Enabled:      true,
+					ResourceName: "",
+				},
+			},
+			reqs: map[core.ResourceName]string{"nvidia.com/gpu": "3"},
+			want: []core.NodeSelectorTerm{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "2")}}},
+		},
+		{
+			name: "Pattern B base resource == 1 receives shared-free-cards > 0 fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {
+					Enabled:      true,
+					ResourceName: "",
+				},
+			},
+			reqs: map[core.ResourceName]string{"nvidia.com/gpu": "1"},
+			want: []core.NodeSelectorTerm{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "0")}}},
+		},
+		{
+			name: "Managed <base>.shared == 1 under Pattern B does not get external shared fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {
+					Enabled:      true,
+					ResourceName: "",
+				},
+			},
+			reqs: map[core.ResourceName]string{"nvidia.com/gpu.shared": "1"},
+		},
+		{
+			name: "Managed <base>.shared == 1 under custom Pattern A does not get external shared fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerMetaX: {
+					Enabled:      true,
+					ResourceName: "metax-tech.com/shared-gpu",
+				},
+			},
+			reqs: map[core.ResourceName]string{"metax-tech.com/gpu.shared": "1"},
+		},
+		{
+			name: "Managed <base>.shared == 1 without external sharing needs no fit pin",
+			reqs: map[core.ResourceName]string{"nvidia.com/gpu.shared": "1"},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			restore := nodefeature.ApplyExternalSharedConfigForTest(c.overrides)
+			defer restore()
+
+			wl := fitWorkload(_fitQueue, fitPodSet("main", c.reqs))
+			require.NoError(t, newWorkloadWebhook(fitChain()...).Default(context.Background(), wl))
+			assert.Equal(t, c.want, requiredTerms(wl.Spec.PodSets[0]))
+		})
+	}
+}

@@ -2564,6 +2564,23 @@ func TestModelDeploymentForgerWebhook_ExternalAllocatorMode(t *testing.T) {
 					AllocatorMode: workercore.DeviceAllocatorModeExternal,
 				},
 			},
+			Accelerator: workercore.InstanceTypeResource{
+				Capacity: resource.MustParse("8"),
+			},
+		},
+	}
+	extSharedOnlyPool := &worker.AcceleratorType{
+		ObjectMeta: meta.ObjectMeta{Name: "h20-8x"},
+		Status: workercore.AcceleratorTypeStatus{
+			Detail: workercore.InstanceTypeDetail{
+				Manufacturer: nodefeature.ManufacturerNVIDIA,
+				InstanceTypeAcceleratorDetail: workercore.InstanceTypeAcceleratorDetail{
+					AllocatorMode: workercore.DeviceAllocatorModeExternal,
+				},
+			},
+			AcceleratorShared: workercore.InstanceTypeResource{
+				Capacity: resource.MustParse("80"),
+			},
 		},
 	}
 	notReadyPool := &worker.AcceleratorType{
@@ -2583,13 +2600,26 @@ func TestModelDeploymentForgerWebhook_ExternalAllocatorMode(t *testing.T) {
 			pool: extPool,
 		},
 		{
+			name:       "whole-card sandbox with nil resources rejected on External Shared-only pool (EX=0, SH>0)",
+			pool:       extSharedOnlyPool,
+			wantErr:    true,
+			wantSubstr: "in shared-only mode",
+		},
+		{
+			name:       "whole-card sandbox with explicit empty resources rejected on External Shared-only pool (EX=0, SH>0)",
+			pool:       extSharedOnlyPool,
+			resources:  &workercore.ModelDeploymentForgerSandboxResources{},
+			wantErr:    true,
+			wantSubstr: "in shared-only mode",
+		},
+		{
 			name: "logical slicing rejected with actionable error on External pool",
 			pool: extPool,
 			resources: &workercore.ModelDeploymentForgerSandboxResources{
 				AcceleratorSlicedMemoryPercentage: 50,
 			},
 			wantErr:    true,
-			wantSubstr: "deviceManager.allocator.accelerator.enabled=true",
+			wantSubstr: "global.manufacturers.<mfr>.allocator.enabled=true",
 		},
 		{
 			name: "hardware partitioning rejected with actionable error on External pool",

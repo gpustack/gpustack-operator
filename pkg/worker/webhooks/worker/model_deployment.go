@@ -3065,29 +3065,24 @@ func (r *ModelDeploymentWebhook) validateRoleResourcesAgainstAcceleratorTypes(
 			}
 		}
 		roleNeedsRuntimeControl := role.RuntimeControl != nil
-		if role.AcceleratorType == "" || (role.Resources == nil && !roleInPair && !roleNeedsRuntimeControl) {
+		if role.AcceleratorType == "" {
 			continue
 		}
+		optionalLookup := role.Resources == nil && !roleInPair && !roleNeedsRuntimeControl
 
 		accType, ok := seen[role.AcceleratorType]
 		if !ok {
+			if optionalLookup && r.APIReader == nil {
+				continue
+			}
 			var err error
 			if accType, err = r.getAcceleratorType(ctx, role.AcceleratorType, i); err != nil {
-				// A FIELD ERROR JOINS THE OTHERS INSTEAD OF ENDING THE PASS. A named type that does
-				// not exist is a fact about this object's field, and returning it bare does two
-				// things wrong: the response comes back as a plain denial rather than an Invalid
-				// naming the path, and it SHORT-CIRCUITS -- one mistyped acceleratorType hides every
-				// other validation error on the object, so the operator fixes one thing per apply.
-				//
-				// A TRANSPORT FAILURE IS CARRIED AS A FIELD ERROR TOO AND MUST NOT BE FOLDED IN.
-				// getAcceleratorType reports an unreadable API with field.InternalError, which is a
-				// *field.Error like the not-found one and means something entirely different: the
-				// object may be perfectly valid and the cluster could not be asked. Folding it in
-				// would tell the operator their object is invalid on the strength of a failed read,
-				// so it still ends the pass and the failure policy decides what happens.
 				var fieldErr *field.Error
 				if !errors.As(err, &fieldErr) || fieldErr.Type == field.ErrorTypeInternal {
 					return nil, err
+				}
+				if optionalLookup {
+					continue
 				}
 				errs = append(errs, fieldErr)
 
@@ -3118,6 +3113,16 @@ func (r *ModelDeploymentWebhook) validateRoleResourcesAgainstAcceleratorTypes(
 		}
 
 		if role.Resources == nil {
+			if isExternalSharedOnlyPool(
+				accType.Status.Detail,
+				accType.Status.Accelerator.Capacity,
+				accType.Status.AcceleratorShared.Capacity,
+			) {
+				errs = append(errs, field.Forbidden(
+					rolesPath.Index(i).Child("acceleratorType"),
+					externalSharedOnlyRejectionMessage("accelerator type", accType.Name),
+				))
+			}
 			// The type was resolved for the backend rules' manufacturer alone; a role that
 			// requests no resources has nothing for the per-resource rules below to judge.
 			continue
@@ -3389,6 +3394,17 @@ func validateRoleResourcesAgainstAcceleratorType(
 		// THE CEILING IS CARRIED IN THE MESSAGE rather than left for the reader to look up. "Exceeds
 		// the maximum" states that the request was wrong; the number states what would be right, and
 		// the difference is whether the next attempt is a guess.
+		if (ress.Accelerator == nil || ress.Accelerator.Sign() > 0) && isExternalSharedOnlyPool(
+			accType.Status.Detail,
+			accType.Status.Accelerator.Capacity,
+			accType.Status.AcceleratorShared.Capacity,
+		) {
+			errs = append(errs, field.Forbidden(
+				ressPath.Child("accelerator"),
+				externalSharedOnlyRejectionMessage("accelerator type", accType.Name),
+			))
+			break
+		}
 		if ress.Accelerator != nil {
 			if ceiling := accType.Status.Accelerator.Capacity; ress.Accelerator.Cmp(ceiling) > 0 {
 				errs = append(errs, field.Invalid(

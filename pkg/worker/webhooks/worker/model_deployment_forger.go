@@ -1578,7 +1578,7 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerAgainstTarge
 	}
 
 	res := mdf.Spec.Sandbox.Resources
-	needsPoolCheck := r.APIReader != nil && res != nil &&
+	needsSlicingCheck := res != nil &&
 		(res.AcceleratorSlicedMemoryPercentage > 0 ||
 			res.AcceleratorSlicedCoresPercentage > 0 ||
 			res.AcceleratorPartitionedProfile != "")
@@ -1612,21 +1612,21 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerAgainstTarge
 			}
 		}
 
-		if needsPoolCheck && role.AcceleratorType != "" && !checkedPools.Has(role.AcceleratorType) {
+		if r.APIReader != nil && role.AcceleratorType != "" && !checkedPools.Has(role.AcceleratorType) {
 			checkedPools.Insert(role.AcceleratorType)
-			detail, found, err := r.readForgerTargetPoolDetail(ctx, role.AcceleratorType)
+			info, found, err := r.readForgerTargetPoolDetail(ctx, role.AcceleratorType)
 			if err != nil {
 				errs = append(errs, field.InternalError(resPath, err))
 				continue
 			}
 			if found {
-				if !detail.AcceleratorReady() {
+				if needsSlicingCheck && !info.detail.AcceleratorReady() {
 					return nil, kerrors.NewInternalError(
 						fmt.Errorf("accelerator type %s is not ready yet; retry", role.AcceleratorType),
 					)
 				}
 				errs = append(errs, validateForgerSandboxResourcesAgainstPoolDetail(
-					role.AcceleratorType, detail, res, resPath,
+					role.AcceleratorType, info, res, resPath,
 				)...)
 			}
 		}
@@ -1635,35 +1635,57 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerAgainstTarge
 	return errs, nil
 }
 
+type forgerTargetPoolInfo struct {
+	detail                    workercore.InstanceTypeDetail
+	acceleratorCapacity       resource.Quantity
+	acceleratorSharedCapacity resource.Quantity
+}
+
 func (r *ModelDeploymentForgerWebhook) readForgerTargetPoolDetail(
 	ctx context.Context, name string,
-) (*workercore.InstanceTypeDetail, bool, error) {
+) (*forgerTargetPoolInfo, bool, error) {
 	key := ctrlcli.ObjectKey{Name: name}
 
 	v1AT := new(worker.AcceleratorType)
 	if err := r.APIReader.Get(ctx, key, v1AT); err == nil {
-		return &v1AT.Status.Detail, true, nil
+		return &forgerTargetPoolInfo{
+			detail:                    v1AT.Status.Detail,
+			acceleratorCapacity:       v1AT.Status.Accelerator.Capacity,
+			acceleratorSharedCapacity: v1AT.Status.AcceleratorShared.Capacity,
+		}, true, nil
 	} else if !kerrors.IsNotFound(err) {
 		return nil, false, fmt.Errorf("read AcceleratorType %q: %w", name, err)
 	}
 
 	at := new(workercore.AcceleratorType)
 	if err := r.APIReader.Get(ctx, key, at); err == nil {
-		return &at.Status.Detail, true, nil
+		return &forgerTargetPoolInfo{
+			detail:                    at.Status.Detail,
+			acceleratorCapacity:       at.Status.Accelerator.Capacity,
+			acceleratorSharedCapacity: at.Status.AcceleratorShared.Capacity,
+		}, true, nil
 	} else if !kerrors.IsNotFound(err) {
 		return nil, false, fmt.Errorf("read AcceleratorType %q: %w", name, err)
 	}
 
 	v1IT := new(worker.InstanceType)
 	if err := r.APIReader.Get(ctx, key, v1IT); err == nil {
-		return &v1IT.Status.Detail, true, nil
+		return &forgerTargetPoolInfo{
+			detail:                    v1IT.Status.Detail,
+			acceleratorCapacity:       v1IT.Status.Accelerator.Capacity,
+			acceleratorSharedCapacity: v1IT.Status.AcceleratorShared.Capacity,
+		}, true, nil
 	} else if !kerrors.IsNotFound(err) {
 		return nil, false, fmt.Errorf("read InstanceType %q: %w", name, err)
 	}
 
 	it := new(workercore.InstanceType)
 	if err := r.APIReader.Get(ctx, key, it); err == nil {
-		return &it.Status.Detail, true, nil
+		return &forgerTargetPoolInfo{
+			detail:                    it.Status.Detail,
+			acceleratorCapacity:       it.Status.Accelerator.Capacity,
+			acceleratorSharedCapacity: it.Status.AcceleratorShared.Capacity,
+		}, true, nil
 	} else if !kerrors.IsNotFound(err) {
 		return nil, false, fmt.Errorf("read InstanceType %q: %w", name, err)
 	}
@@ -1673,14 +1695,15 @@ func (r *ModelDeploymentForgerWebhook) readForgerTargetPoolDetail(
 
 func validateForgerSandboxResourcesAgainstPoolDetail(
 	typeName string,
-	detail *workercore.InstanceTypeDetail,
+	info *forgerTargetPoolInfo,
 	res *workercore.ModelDeploymentForgerSandboxResources,
 	resPath *field.Path,
 ) field.ErrorList {
 	var errs field.ErrorList
+	detail := &info.detail
 
 	switch {
-	case res.AcceleratorPartitionedProfile != "":
+	case res != nil && res.AcceleratorPartitionedProfile != "":
 		profile := res.AcceleratorPartitionedProfile
 		profilePath := resPath.Child("acceleratorPartitionedProfile")
 		if detail.IsExternalAllocator() {
@@ -1711,13 +1734,21 @@ func validateForgerSandboxResourcesAgainstPoolDetail(
 			fmt.Sprintf("accelerator type %s does not offer this partition profile; offered: %v",
 				typeName, offered)))
 
-	case res.AcceleratorSlicedMemoryPercentage > 0 || res.AcceleratorSlicedCoresPercentage > 0:
+	case res != nil && (res.AcceleratorSlicedMemoryPercentage > 0 || res.AcceleratorSlicedCoresPercentage > 0):
 		if detail.IsExternalAllocator() {
 			errs = append(errs, field.Forbidden(resPath.Child("acceleratorSlicedMemoryPercentage"),
 				externalAllocatorModeRejectionMessage("accelerator type", typeName, "logical slicing")))
 		} else if !detail.IsLogicallySliceable() {
 			errs = append(errs, field.Forbidden(resPath.Child("acceleratorSlicedMemoryPercentage"),
 				fmt.Sprintf("accelerator type %s does not offer logical slicing", typeName)))
+		}
+
+	default:
+		if isExternalSharedOnlyPool(*detail, info.acceleratorCapacity, info.acceleratorSharedCapacity) {
+			errs = append(errs, field.Forbidden(
+				resPath,
+				externalSharedOnlyRejectionMessage("accelerator type", typeName),
+			))
 		}
 	}
 

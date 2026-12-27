@@ -329,8 +329,10 @@ func TestRDMAAndHostPIDWebhookControllerPipeline(t *testing.T) {
 			Build()
 
 		instWebhook := &InstanceWebhook{Client: cli, APIReader: cli}
+		require.NoError(t, instWebhook.Default(ctx, inst))
 		_, err := instWebhook.ValidateCreate(ctx, inst)
 		require.NoError(t, err)
+		require.NoError(t, cli.Update(ctx, inst))
 
 		reconciler := &workerctrl.InstanceReconciler{
 			Client:    cli,
@@ -349,20 +351,14 @@ func TestRDMAAndHostPIDWebhookControllerPipeline(t *testing.T) {
 		require.NoError(t, podWebhook.Default(ctx, &pod))
 
 		assert.False(t, pod.Spec.HostPID)
-		assert.Equal(t, ptr.To(true), pod.Spec.ShareProcessNamespace)
+		assert.Nil(t, pod.Spec.ShareProcessNamespace)
 		assert.True(t, pipelineHasRDMACountPin(&pod.Spec, "1"))
 
-		var mainC, sshdC *core.Container
-		for i := range pod.Spec.Containers {
-			switch pod.Spec.Containers[i].Name {
-			case "main":
-				mainC = &pod.Spec.Containers[i]
-			case "sshd":
-				sshdC = &pod.Spec.Containers[i]
-			}
-		}
-		require.NotNil(t, mainC)
-		require.NotNil(t, sshdC)
+		require.Len(t, pod.Spec.InitContainers, 1)
+		assert.Equal(t, "stage-ssh-server", pod.Spec.InitContainers[0].Name)
+		require.Len(t, pod.Spec.Containers, 1)
+		mainC := &pod.Spec.Containers[0]
+		assert.Equal(t, "main", mainC.Name)
 		gotLim := mainC.Resources.Limits[rdmaShared]
 		gotReq := mainC.Resources.Requests[rdmaShared]
 		assert.Equal(t, int64(2), gotLim.Value())
@@ -370,13 +366,20 @@ func TestRDMAAndHostPIDWebhookControllerPipeline(t *testing.T) {
 		require.NotNil(t, mainC.SecurityContext)
 		require.NotNil(t, mainC.SecurityContext.Capabilities)
 		assert.ElementsMatch(t, []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}, mainC.SecurityContext.Capabilities.Add)
-
-		assert.NotContains(t, sshdC.Resources.Limits, rdmaShared)
-		assert.NotContains(t, sshdC.Resources.Requests, rdmaShared)
-		if sshdC.SecurityContext != nil && sshdC.SecurityContext.Capabilities != nil {
-			assert.NotContains(t, sshdC.SecurityContext.Capabilities.Add, core.Capability("IPC_LOCK"))
-			assert.NotContains(t, sshdC.SecurityContext.Capabilities.Add, core.Capability("SYS_RESOURCE"))
-		}
+		assert.NotContains(t, mainC.SecurityContext.Capabilities.Add, core.Capability("SYS_ADMIN"))
+		assert.NotContains(t, mainC.SecurityContext.Capabilities.Add, core.Capability("SYS_PTRACE"))
+		require.NotNil(t, mainC.Lifecycle)
+		require.NotNil(t, mainC.Lifecycle.PostStart)
+		require.NotNil(t, mainC.Lifecycle.PostStart.Exec)
+		assert.Equal(t, []string{
+			"/var/run/gpustack/ssh/gpustack-sshd",
+			"serve",
+			"--daemonize",
+			"--workspace",
+			"/workspace",
+			"--keep-caps",
+			"IPC_LOCK,SYS_RESOURCE",
+		}, mainC.Lifecycle.PostStart.Exec.Command)
 	})
 
 	t.Run("KVCacheBackend fabricInterfaceCount=2 validates and renders DaemonSet with direct rdma.count > 1", func(t *testing.T) {

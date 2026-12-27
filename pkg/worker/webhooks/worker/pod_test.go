@@ -2070,3 +2070,330 @@ func TestPodWebhook_ExternalAllocatorMode(t *testing.T) {
 		})
 	}
 }
+
+func TestPodWebhook_ExternalShared(t *testing.T) {
+	nvidiaBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive)
+	nvidiaShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
+	metaxBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerMetaX, workercore.DeviceAllocationModeExclusive)
+	metaxShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerMetaX, workercore.DeviceAllocationModeShared)
+	metaxCustomShared := core.ResourceName("metax-tech.com/shared-gpu")
+
+	mkExternalIT := func(mfr, group, exCap, shCap string) *workercore.InstanceType {
+		it := instanceTypeWithEntrance("81920Mi")
+		it.Spec.AcceleratorGroup = group
+		it.Status.Detail.Manufacturer = mfr
+		it.Status.Detail.AllocatorMode = workercore.DeviceAllocatorModeExternal
+		if exCap != "" {
+			it.Status.Accelerator.Capacity = resource.MustParse(exCap)
+		}
+		if shCap != "" {
+			it.Status.AcceleratorShared.Capacity = resource.MustParse(shCap)
+		}
+		return it
+	}
+	mkManagedIT := func(mfr, group string) *workercore.InstanceType {
+		it := instanceTypeWithEntrance("81920Mi")
+		it.Spec.AcceleratorGroup = group
+		it.Status.Detail.Manufacturer = mfr
+		it.Status.Detail.AllocatorMode = workercore.DeviceAllocatorModeManaged
+		it.Status.Accelerator.Capacity = resource.MustParse("8")
+		it.Status.AcceleratorShared.Capacity = resource.MustParse("80")
+		return it
+	}
+
+	t.Run("Pattern A custom sharedRes translates standalone Pod, skips pinSharedCardCount, and enforces 8 normative rules", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerMetaX: {
+				Enabled:      true,
+				ResourceName: metaxCustomShared,
+			},
+		})
+		defer restore()
+
+		extSharedPool := mkExternalIT(nodefeature.ManufacturerMetaX, "metax-c500", "8", "80")
+		extSharedOnlyPool := mkExternalIT(nodefeature.ManufacturerMetaX, "metax-c500", "0", "80")
+		extExclusiveOnlyPool := mkExternalIT(nodefeature.ManufacturerMetaX, "metax-c500", "8", "0")
+		managedPool := mkManagedIT(nodefeature.ManufacturerMetaX, "metax-c500")
+
+		t.Run("standalone Pod <base>.shared translates to custom sharedRes and skips .count pin on External Shared pool", func(t *testing.T) {
+			w := newPodWebhook(extSharedPool)
+			pod := slicedPod(map[core.ResourceName]string{metaxShared: "2"})
+			require.NoError(t, w.Default(context.Background(), pod))
+
+			assert.Equal(t, resource.MustParse("2"), pod.Spec.Containers[0].Resources.Requests[metaxCustomShared])
+			assert.Equal(t, resource.MustParse("2"), pod.Spec.Containers[0].Resources.Limits[metaxCustomShared])
+			_, hasOldReq := pod.Spec.Containers[0].Resources.Requests[metaxShared]
+			_, hasOldLim := pod.Spec.Containers[0].Resources.Limits[metaxShared]
+			assert.False(t, hasOldReq, "expected <base>.shared removed from Requests")
+			assert.False(t, hasOldLim, "expected <base>.shared removed from Limits")
+			assert.Nil(t, pod.Spec.Affinity, "expected pinSharedCardCount skipped on External Shared pool")
+
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.NoError(t, err)
+		})
+
+		t.Run("Pod already requesting custom sharedRes directly stays intact and is admitted", func(t *testing.T) {
+			w := newPodWebhook(extSharedPool)
+			pod := slicedPod(map[core.ResourceName]string{metaxCustomShared: "3"})
+			require.NoError(t, w.Default(context.Background(), pod))
+
+			assert.Equal(t, resource.MustParse("3"), pod.Spec.Containers[0].Resources.Requests[metaxCustomShared])
+			assert.Equal(t, resource.MustParse("3"), pod.Spec.Containers[0].Resources.Limits[metaxCustomShared])
+			assert.Nil(t, pod.Spec.Affinity)
+
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.NoError(t, err)
+		})
+
+		t.Run("Managed pool does NOT rewrite <base>.shared and still pins .count", func(t *testing.T) {
+			w := newPodWebhook(managedPool)
+			pod := slicedPod(map[core.ResourceName]string{metaxShared: "2"})
+			require.NoError(t, w.Default(context.Background(), pod))
+
+			assert.Equal(t, resource.MustParse("2"), pod.Spec.Containers[0].Resources.Requests[metaxShared])
+			_, hasCustom := pod.Spec.Containers[0].Resources.Requests[metaxCustomShared]
+			assert.False(t, hasCustom, "Managed pool must not rewrite <base>.shared")
+			require.NotNil(t, pod.Spec.Affinity, "Managed pool must still pin .count for shared >= 2")
+
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.NoError(t, err)
+		})
+
+		t.Run("whole-card exclusive rejected on External Shared-only pool (EX=0, SH>0)", func(t *testing.T) {
+			w := newPodWebhook(extSharedOnlyPool)
+			pod := slicedPod(map[core.ResourceName]string{metaxBase: "1"})
+			require.NoError(t, w.Default(context.Background(), pod))
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "shared-only")
+		})
+
+		t.Run("custom sharedRes admitted for queueing during transient SH=0 when external.shared.enabled=true", func(t *testing.T) {
+			w := newPodWebhook(extExclusiveOnlyPool)
+			pod := slicedPod(map[core.ResourceName]string{metaxCustomShared: "1"})
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.NoError(t, err)
+		})
+
+		t.Run("shared request rejected on External Exclusive-only pool when external.shared.enabled=false", func(t *testing.T) {
+			w := newPodWebhook(mkExternalIT(nodefeature.ManufacturerNVIDIA, "nvidia-h100", "8", "0"))
+			pod := slicedPod(map[core.ResourceName]string{nvidiaShared: "1"})
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "allocator.enabled=true")
+		})
+
+		t.Run("Mixed pool does NOT rewrite <base>.shared to custom sharedRes", func(t *testing.T) {
+			mixedPool := mkExternalIT(nodefeature.ManufacturerMetaX, "metax-c500", "8", "80")
+			mixedPool.Status.Detail.AllocatorMode = workercore.DeviceAllocatorModeMixed
+			w := newPodWebhook(mixedPool)
+			pod := slicedPod(map[core.ResourceName]string{metaxShared: "2"})
+			require.NoError(t, w.Default(context.Background(), pod))
+
+			assert.Equal(t, resource.MustParse("2"), pod.Spec.Containers[0].Resources.Requests[metaxShared])
+			assert.Equal(t, resource.MustParse("2"), pod.Spec.Containers[0].Resources.Limits[metaxShared])
+			_, hasCustom := pod.Spec.Containers[0].Resources.Requests[metaxCustomShared]
+			assert.False(t, hasCustom, "Mixed pool must not rewrite <base>.shared to custom sharedRes")
+		})
+
+		t.Run("normative rule 1: mixing custom sharedRes and exclusive in one Pod is rejected", func(t *testing.T) {
+			w := newPodWebhook(extSharedPool)
+			pod := slicedPod(map[core.ResourceName]string{metaxCustomShared: "1", metaxBase: "1"})
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "only one accelerator family")
+		})
+
+		t.Run("normative rule 7: native sidecar requesting custom sharedRes is rejected", func(t *testing.T) {
+			w := newPodWebhook(extSharedPool)
+			always := core.ContainerRestartPolicyAlways
+			pod := &core.Pod{
+				ObjectMeta: meta.ObjectMeta{
+					Name:   "sidecar-custom-shared",
+					Labels: map[string]string{kueuectrlconst.QueueLabel: testLocalQueueName},
+				},
+				Spec: core.PodSpec{
+					InitContainers: []core.Container{{
+						Name:          "sidecar",
+						RestartPolicy: &always,
+						Resources: core.ResourceRequirements{
+							Limits: core.ResourceList{metaxCustomShared: resource.MustParse("1")},
+						},
+					}},
+					Containers: []core.Container{{Name: "main"}},
+				},
+			}
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "native sidecar")
+		})
+
+		t.Run("normative rule 8: heterogeneous initContainers with custom sharedRes rejected", func(t *testing.T) {
+			w := newPodWebhook(extSharedPool)
+			pod := &core.Pod{
+				ObjectMeta: meta.ObjectMeta{
+					Name:   "het-init-custom-shared",
+					Labels: map[string]string{kueuectrlconst.QueueLabel: testLocalQueueName},
+				},
+				Spec: core.PodSpec{
+					InitContainers: []core.Container{
+						{
+							Name: "init-1",
+							Resources: core.ResourceRequirements{
+								Limits: core.ResourceList{metaxCustomShared: resource.MustParse("1")},
+							},
+						},
+						{
+							Name: "init-2",
+							Resources: core.ResourceRequirements{
+								Limits: core.ResourceList{metaxCustomShared: resource.MustParse("2")},
+							},
+						},
+					},
+					Containers: []core.Container{{Name: "main"}},
+				},
+			}
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "identical accelerator requests")
+		})
+	})
+
+	t.Run("Pattern B base resource translates standalone <base>.shared -> <base> and skips pinSharedCardCount", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {
+				Enabled:      true,
+				ResourceName: "",
+			},
+		})
+		defer restore()
+
+		extSharedOnlyPool := mkExternalIT(nodefeature.ManufacturerNVIDIA, "nvidia-h100", "0", "80")
+
+		t.Run("standalone Pod <base>.shared translates to <base> and is admitted on Pattern B pool", func(t *testing.T) {
+			w := newPodWebhook(extSharedOnlyPool)
+			pod := slicedPod(map[core.ResourceName]string{nvidiaShared: "2"})
+			require.NoError(t, w.Default(context.Background(), pod))
+
+			assert.Equal(t, resource.MustParse("2"), pod.Spec.Containers[0].Resources.Requests[nvidiaBase])
+			assert.Equal(t, resource.MustParse("2"), pod.Spec.Containers[0].Resources.Limits[nvidiaBase])
+			_, hasOld := pod.Spec.Containers[0].Resources.Requests[nvidiaShared]
+			assert.False(t, hasOld)
+			assert.Nil(t, pod.Spec.Affinity, "expected pinSharedCardCount skipped on External Shared pool")
+
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.NoError(t, err)
+		})
+
+		t.Run("Pod directly requesting Pattern B <base> is classified as Shared and admitted on SH>0 pool", func(t *testing.T) {
+			w := newPodWebhook(extSharedOnlyPool)
+			pod := slicedPod(map[core.ResourceName]string{nvidiaBase: "4"})
+			require.NoError(t, w.Default(context.Background(), pod))
+			assert.Equal(t, resource.MustParse("4"), pod.Spec.Containers[0].Resources.Requests[nvidiaBase])
+			assert.Nil(t, pod.Spec.Affinity)
+
+			_, err := w.ValidateCreate(context.Background(), pod)
+			require.NoError(t, err)
+		})
+	})
+
+	t.Run("externalAllocatorModeRejectionMessage references allocator.enabled", func(t *testing.T) {
+		msg := externalAllocatorModeRejectionMessage("instance type", "it-ext", "logical slicing")
+		assert.Contains(t, msg, "global.manufacturers.<mfr>.allocator.enabled=true")
+	})
+
+	t.Run("translateExternalSharedResources keeps Requests and Limits aligned when target already appears in either list", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerMetaX: {
+				Enabled:      true,
+				ResourceName: metaxCustomShared,
+			},
+		})
+		defer restore()
+
+		extSharedPool := mkExternalIT(nodefeature.ManufacturerMetaX, "metax-c500", "8", "80")
+		w := newPodWebhook(extSharedPool)
+		pod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Name:   "mixed-req-lim",
+				Labels: map[string]string{kueuectrlconst.QueueLabel: testLocalQueueName},
+			},
+			Spec: core.PodSpec{
+				Containers: []core.Container{{
+					Name: "main",
+					Resources: core.ResourceRequirements{
+						Requests: core.ResourceList{metaxCustomShared: resource.MustParse("2")},
+						Limits:   core.ResourceList{metaxShared: resource.MustParse("2")},
+					},
+				}},
+			},
+		}
+		require.NoError(t, w.Default(context.Background(), pod))
+		// Neither list should be partially rewritten when the target is already present on the container.
+		assert.Contains(t, pod.Spec.Containers[0].Resources.Requests, metaxCustomShared)
+		assert.Contains(t, pod.Spec.Containers[0].Resources.Limits, metaxShared)
+		assert.NotContains(t, pod.Spec.Containers[0].Resources.Limits, metaxCustomShared)
+	})
+
+	t.Run("pinSharedCardCount skips rolling Mixed pool when external sharing is enabled and keeps pin when disabled", func(t *testing.T) {
+		mkMixedIT := func(mfr, aKey string) *workercore.InstanceType {
+			it := mkExternalIT(mfr, aKey, "8", "80")
+			it.Status.Detail.AllocatorMode = workercore.DeviceAllocatorModeMixed
+			return it
+		}
+
+		t.Run("Mixed pool with external sharing enabled skips distinct-card pin", func(t *testing.T) {
+			restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {
+					Enabled:      true,
+					ResourceName: nvidiaShared,
+				},
+			})
+			defer restore()
+
+			w := newPodWebhook(mkMixedIT(nodefeature.ManufacturerNVIDIA, "nvidia-h100"))
+			pod := slicedPod(map[core.ResourceName]string{nvidiaShared: "2"})
+			require.NoError(t, w.Default(context.Background(), pod))
+			assert.Nil(t, pod.Spec.Affinity)
+		})
+
+		t.Run("Mixed pool with custom Pattern A external sharing keeps distinct-card pin on unrewritten <base>.shared", func(t *testing.T) {
+			restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerMetaX: {
+					Enabled:      true,
+					ResourceName: metaxCustomShared,
+				},
+			})
+			defer restore()
+
+			w := newPodWebhook(mkMixedIT(nodefeature.ManufacturerMetaX, "metax-c500"))
+			pod := slicedPod(map[core.ResourceName]string{metaxShared: "2"})
+			require.NoError(t, w.Default(context.Background(), pod))
+			require.NotNil(t, pod.Spec.Affinity)
+			terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			require.Len(t, terms, 1)
+			assert.Contains(t, terms[0].MatchExpressions, core.NodeSelectorRequirement{
+				Key:      nodefeature.AcceleratableFeatureLabelPrefix + "metax-c500.count",
+				Operator: core.NodeSelectorOpGt,
+				Values:   []string{"1"},
+			})
+		})
+
+		t.Run("Mixed pool with external sharing disabled preserves distinct-card pin for Managed half", func(t *testing.T) {
+			restore := nodefeature.ApplyExternalSharedConfigForTest(nil)
+			defer restore()
+
+			w := newPodWebhook(mkMixedIT(nodefeature.ManufacturerNVIDIA, "nvidia-h100"))
+			pod := slicedPod(map[core.ResourceName]string{nvidiaShared: "2"})
+			require.NoError(t, w.Default(context.Background(), pod))
+			require.NotNil(t, pod.Spec.Affinity)
+			terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			require.Len(t, terms, 1)
+			assert.Contains(t, terms[0].MatchExpressions, core.NodeSelectorRequirement{
+				Key:      nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100.count",
+				Operator: core.NodeSelectorOpGt,
+				Values:   []string{"1"},
+			})
+		})
+	})
+}
