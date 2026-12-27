@@ -178,7 +178,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -206,6 +211,16 @@
         
         
           <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
           
           
         
@@ -1371,9 +1386,9 @@ exclusive with slice percentages; host CPU/RAM scale by the profile&rsquo;s VRAM
 <li><strong>Packing and reclaim</strong>: Device Manager bin-packs onto the most-occupied MIG GPU with a valid
 slot, keeping sibling GPUs free for wider profiles. On <code>Pod</code> exit, the reclaimer destroys the
 Compute Instance then the GPU Instance (retrying <code>NVML_ERROR_IN_USE</code> with bounded backoff).</li>
-<li><strong>SSH sidecar isolation</strong>: On SSH-enabled <code>Instance</code>s, the <code>sshd</code> sidecar verifies the on-disk
-ownership marker and MIG UUID under the GPU lock and receives <strong>only</strong> <code>main</code>&rsquo;s MIG instance,
-never the parent GPU.</li>
+<li><strong>SSH session isolation</strong>: SSH-enabled <code>Instance</code>s run <code>gpustack-sshd</code> directly inside <code>main</code>,
+inheriting only <code>main</code>&rsquo;s carved MIG instance; legacy 2/2 <code>.visibility</code> sidecars also verify the
+on-disk ownership marker and MIG UUID under the GPU lock for two releases during deprecation.</li>
 </ul>
 <h2 id="operations">Operations</h2>
 <h3 id="enabling-partitioning">Enabling partitioning</h3>

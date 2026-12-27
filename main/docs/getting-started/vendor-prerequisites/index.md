@@ -130,7 +130,7 @@ on Atlas A5 (`950` series).
 **Install before GPUStack** — install the Ascend NPU driver, firmware, and Ascend Docker Runtime. Per
 [Container toolkit requirements](#container-toolkit-requirements), GPUStack sets `ASCEND_VISIBLE_DEVICES` without `/dev`
 nodes, so the runtime hook must mount the devices. Register the runtime under handler `ascend` (matching
-the chart's `RuntimeClass`), or set `deviceManager.createRuntimeClasses=false` and supply your own.
+the chart's `RuntimeClass`), or set `deviceManager.runtimeClasses.enabled=false` and supply your own.
 
 On Atlas A5 (`950`), install `ascend-docker-runtime` newer than `26.0.x`[^1]. Releases `7.3.x` and
 earlier support 910B and older generations only. On A5, an older runtime does not recognize
@@ -285,7 +285,7 @@ Checked against **ix-GPU-Operator v4.4.0** and **ix-Container-Toolkit v1.1.0**
 **Install before GPUStack** — install matching versions of the Iluvatar driver and
 ix-Container-Toolkit (for example, driver v4.4.0 with toolkit v1.1.0). Per
 [Container toolkit requirements](#container-toolkit-requirements), GPUStack sets `IX_VISIBLE_DEVICES` without `/dev` nodes.
-Register the runtime as `iluvatar`, or set `deviceManager.createRuntimeClasses=false` and supply your
+Register the runtime as `iluvatar`, or set `deviceManager.runtimeClasses.enabled=false` and supply your
 own `RuntimeClass`.
 
 **Vendor GPU Operator** — ix-GPU-Operator exposes one Helm value per component:
@@ -551,10 +551,11 @@ HGGCRT v3 (backward compatible with v2), and verify with `ppu-smi` and `hgcc --v
 ## External plugin reuse
 
 GPUStack's managed accelerator allocator (`deviceManager.allocator.accelerator.enabled: true`) stays
-the default and recommended mode because it provides logical slicing, sharing, hardware partitioning,
-and SSH `Instance` visibility. Clusters that already run a vendor Kubernetes device plugin (such as
-NVIDIA GPU Operator or AMD GPU Operator) can opt out of GPUStack's accelerator allocator to reuse
-the external plugin for whole-card scheduling.
+the default and recommended mode because it provides logical slicing and hardware partitioning.
+
+Clusters that already run a vendor device plugin (such as NVIDIA or MetaX GPU Operator) can opt out
+of GPUStack's allocator to reuse the external plugin, while unified `gpustack-sshd` provides
+accelerated SSH `Instance`s across both `Managed` and `External` pools.
 
 ### Allocator switches
 
@@ -571,15 +572,20 @@ deviceManager:
 global:
   manufacturers:
     nvidia:
-      allocatorEnabled: null  # null inherits cluster-wide; false uses external, true forces managed
+      allocator:
+        enabled: null  # null inherits cluster-wide; false uses external, true forces managed
+        external:
+          shared:
+            enabled: false
+            resourceName: ""
     ascend:
       resourceName: huawei.com/Ascend910  # override for external Ascend910 (Ascend310P uses huawei.com/Ascend310P)
 ```
 
-- **Per-manufacturer override**: `global.manufacturers.<mfr>.allocatorEnabled` accepts `true`,
+- **Per-manufacturer override**: `global.manufacturers.<mfr>.allocator.enabled` accepts `true`,
   `false`, or `null` (default, inherits `deviceManager.allocator.accelerator.enabled`), letting mixed
   clusters run one vendor in external mode and another in managed mode. To clear a prior override
-  back to `null` in Helm 3, pass `--reset-then-reuse-values --set global.manufacturers.<mfr>.allocatorEnabled=null`
+  back to `null` in Helm 3, pass `--reset-then-reuse-values --set global.manufacturers.<mfr>.allocator.enabled=null`
   (plain `--reuse-values --set ...=null` preserves the stored boolean override).
 - **Independent *RDMA* allocation**: `deviceManager.allocator.rdma.enabled` controls
   `device.gpustack.ai/rdma*` plugins separately from accelerator allocation.
@@ -590,25 +596,60 @@ global:
 - **CDI-only vendor operators**: On clusters where an external operator uses Container Device
   Interface (CDI) without a `RuntimeClass` handler (such as NVIDIA GPU Operator with
   `cdi.enabled: true`), set `global.manufacturers.<mfr>.runtimeInjectsDriver: false` and
-  `deviceManager.createRuntimeClasses: false` so `device-manager` omits `runtimeClassName` and the
-  chart does not create an unused `RuntimeClass`.
+  `deviceManager.runtimeClasses.enabled: false` so `device-manager` omits `runtimeClassName` and
+  the chart does not create an unused `RuntimeClass`.
+
+### External shared mapping
+
+When a manufacturer runs in external mode, set
+`global.manufacturers.<mfr>.allocator.external.shared.enabled=true` to borrow a vendor plugin
+configured for **10 shares per physical card** (`SharedResourceMaxSize = 10`, `160,000` credits).
+
+Setting `external.shared.enabled=true` while the manufacturer's effective mode is `Managed` fails
+Helm template validation, even when `deviceManager.enabled=false`.
+
+- **Pattern A (dedicated shared resource name)**: Set `allocator.external.shared.resourceName` to
+  the vendor shared key (NVIDIA `sharing.timeSlicing.renameByDefault: true` for
+  `nvidia.com/gpu.shared`, or MetaX `metax-tech.com/shared-gpu` with `shareNum: 10`). Exclusive
+  and shared nodes coexist; advertising both `<base> > 0` and `<sharedRes> > 0` on one `Node`
+  fails closed (`AmbiguousExternalResources`). See
+  [External NVIDIA GPU Operator Walkthrough](/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/index.md).
+- **Pattern B (same-name overcommit)**: Leave `allocator.external.shared.resourceName` empty (or
+  equal to `<base>`) for plugins advertising 10 shares under `<base>` (NVIDIA un-renamed
+  time-slicing, Ascend 310B/310P `--shareDevCount=10`, Cambricon `--mode=env-share`, Iluvatar
+  `timeSlicing`). Kueue maps `<base>` to `0.1` card (`160,000` credits), making external nodes
+  shared-only (`EX=0`, `SH=10 * physicalCards`).
+- **Workload request contract**: Standalone Kueue `Pod`s requesting `<base>.shared` are rewritten to
+  `<sharedRes>` (or `<base>` in Pattern B) at `Pod` creation. Because Kueue TAS evaluates `Job`,
+  `Deployment`, and other controller `Workload` templates before any `Pod` exists, those templates
+  must request `<sharedRes>` (Pattern A) or `<base>` (Pattern B) directly.
+- **Multi-share and capacity conditions**: Multi-share external requests (`qty > 1`) count total
+  free shares on a node and do not guarantee distinct-card spread (vendor plugins may place shares
+  on the same card). Advertising fewer than `10 * physicalCards` shares reports
+  `ExternalCapacityDegraded=True` (`PartialExternalSharedCapacity`); advertising more caps usable
+  shares at `10 * physicalCards` with `ExternalCapacityWarning=True`
+  (`ExternalSharedCapacityOverAdvertised`).
 
 ### External mode boundaries
 
-External mode reuses the vendor plugin's `<base>` extended resource for whole-card `Exclusive`
-allocations only:
+External mode supports whole-card `Exclusive` and (when opted in) 10-shares-per-card `Shared`
+allocations:
 
-- **Supported workloads**: Whole-card `Pod`s (including foreign non-Kueue `Pod`s), non-SSH
-  whole-card `Instance`s, `ModelDeployment`s (create, rollout, graceful retirement, Elastic *EP*),
-  `ModelDeploymentForger`, CPU-only SSH `Instance`s, and `accelerator: 0` SSH `Instance`s.
-- **Rejected capabilities**: Requests for `.sliced*`, `.shared` (including `.shared: 1`), and
-  `.partitioned*` are rejected at admission on `External` pools.
-- **Accelerated SSH `Instance`s**: Submissions with *`spec.sshPublicKey`* and `accelerator > 0` (or
-  unset) are rejected on `External` and `Mixed` pools because `sshd` requires narrow device-cgroup
-  visibility from GPUStack's managed allocator.
-- **Vendor slicing and MIG**: Vendor-side time-slicing and vendor-managed MIG resources
-  (`nvidia.com/mig-*`) are not modeled as GPUStack slicing or partitioning pools; whole-card
-  accounting caps at physical card count.
+- **Supported workloads**: Whole-card `Pod`s and external `.shared` / `<sharedRes>` `Pod`s (including
+  foreign non-Kueue `Pod`s), `Instance`s (with or without SSH), `ModelDeployment`s (create, rollout,
+  graceful retirement, Elastic *EP*), and `ModelDeploymentForger`.
+- **Rejected capabilities**: Requests for `.sliced*` and `.partitioned*` are rejected at admission
+  on `External` pools.
+- **Shared vs exclusive pool boundaries**: Requests for `.shared` / `<sharedRes>` are rejected on
+  External `Exclusive`-only pools (`SH == 0`). Whole-card `Exclusive` submissions (`Pod`, `Instance`,
+  `ModelDeployment`, and `ModelDeploymentForger`) are rejected on External `Shared`-only pools
+  (`EX == 0 && SH > 0`).
+- **Unified SSH support**: Newly created SSH-enabled `Instance`s run static `gpustack-sshd` inside
+  `main`, so accelerated SSH `Instance`s work on `External`, `Mixed`, and `Managed` pools alike. The
+  legacy `device.gpustack.ai/<mfr>.visibility` resource is deprecated for two releases (tracked in
+  [gpustack/gpustack-operator#1043](https://github.com/gpustack/gpustack-operator/issues/1043)).
+- **Vendor MIG**: Vendor-managed MIG resources (`nvidia.com/mig-*`) are not modeled as GPUStack
+  partitioning pools.
 
 ### Mode switching runbook
 
@@ -616,18 +657,29 @@ Same-node, same-manufacturer `Managed` and `External` plugins cannot share kubel
 Live hot-swap without draining is unsupported because kubelet does not transfer live device leases
 between device plugins, and un-drained `Pod`s fail `Devices` reconciliation closed:
 
-1. Cordon the target `Node`: `kubectl cordon <node>`.
-2. Drain live accelerated `Pod`s off the node:
+1. Cordon every `Node` of the switched manufacturer: `kubectl cordon <node>`.
+2. Drain live accelerated `Pod`s off those nodes:
    `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`.
 3. Update Helm values (`deviceManager.allocator.accelerator.enabled` or
-   `global.manufacturers.<mfr>.allocatorEnabled`) and start or stop the external vendor plugin, then
+   `global.manufacturers.<mfr>.allocator.enabled`) and start or stop the external vendor plugin, then
    wait until `Node.status.allocatable` reflects the target plugin.
-4. Uncordon the `Node`: `kubectl uncordon <node>`.
+4. Uncordon the `Node`s: `kubectl uncordon <node>`.
 
-Because `device-manager` uses `RollingUpdate` (`maxUnavailable: 1`), drain every node of that
-manufacturer before `helm upgrade`, or temporarily set `OnDelete` for node-by-node migration. On
-clusters with pre-installed NVIDIA drivers, verify nodes omit `nvidia.com/gpu.deploy.operands=false`
-when reusing NVIDIA GPU Operator's device plugin.
+Because the chart hardcodes `RollingUpdate` (`maxUnavailable: 1`) on `device-manager` `DaemonSet`s
+with no `updateStrategy` value, a `helm upgrade` rolls every node of that manufacturer together —
+drain all of them before upgrading. On clusters with pre-installed NVIDIA drivers, verify nodes
+omit `nvidia.com/gpu.deploy.operands=false` when reusing NVIDIA GPU Operator's device plugin.
+
+When switching a manufacturer that used a custom Pattern A `allocator.external.shared.resourceName`
+(such as `metax-tech.com/shared-gpu`) back to `Managed` mode, keep `resourceName` set while setting
+`allocator.external.shared.enabled=false` during the transition upgrade so `device-manager` catches
+any un-drained external shared `Pod`s with `DrainRequired`.
+
+When switching a Pattern B manufacturer (`allocator.external.shared.resourceName` empty or equal to
+`<base>`) back to whole-card external mode, drain active GPU `Pod`s and revert the vendor device
+plugin to `replicas: 1` before or alongside setting `allocator.external.shared.enabled=false`.
+Leaving `replicas: 10` active under `<base>` while `external.shared.enabled=false` makes GPUStack
+treat `<base>` as whole cards and flag `ExternalCapacityWarning`.
 
 ## Shared cluster requirements
 

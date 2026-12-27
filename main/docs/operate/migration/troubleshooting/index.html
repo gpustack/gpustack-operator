@@ -178,7 +178,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -206,6 +211,16 @@
         
         
           <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
           
           
         
@@ -1406,7 +1421,7 @@ different GPUStack server), execute these four steps in order:</p>
 </span></span><span class="line"><span class="cl"><span class="c1"># 1. Stop the worker so it stops re-registering APIServices:</span>
 </span></span><span class="line"><span class="cl">kubectl -n <span class="s2">&#34;</span><span class="nv">$NS</span><span class="s2">&#34;</span> scale deploy/gpustack-operator-worker --replicas<span class="o">=</span><span class="m">0</span>
 </span></span><span class="line"><span class="cl">
-</span></span><span class="line"><span class="cl"><span class="c1"># 2. Run the chart cleanup script (or helm uninstall with cleanupOnUninstall=true in chart mode):</span>
+</span></span><span class="line"><span class="cl"><span class="c1"># 2. Run the chart cleanup script (or helm uninstall with cleanup.enabled=true in chart mode):</span>
 </span></span><span class="line"><span class="cl">bash deploy/gpustack-operator/chart/files/cleanup.sh <span class="s2">&#34;</span><span class="nv">$NS</span><span class="s2">&#34;</span>
 </span></span><span class="line"><span class="cl">
 </span></span><span class="line"><span class="cl"><span class="c1"># 3. Confirm zero APIServices still target the namespace (expect empty output):</span>

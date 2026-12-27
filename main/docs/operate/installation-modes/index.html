@@ -178,7 +178,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -206,6 +211,16 @@
         
         
           <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
           
           
         
@@ -1329,7 +1344,9 @@ to deploy them. Listing the same application in both flags fails validation unle
 <code>--disable-applications=*</code> is used.</p>
 <p>Image mode also accepts <code>--disable-accelerator-allocator</code> and <code>--disable-rdma-allocator</code> to render
 <code>deviceManager.allocator.accelerator.enabled: false</code> and <code>deviceManager.allocator.rdma.enabled: false</code>
-into the runtime overlay.</p>
+into the runtime overlay. Setting <code>GPUSTACK_&lt;MFR&gt;_EXTERNAL_SHARED_ENABLED=true</code> on the worker
+propagates <code>global.manufacturers.&lt;mfr&gt;.allocator.external.shared</code> into that overlay and requires
+<code>--disable-accelerator-allocator</code>.</p>
 <p>Two components sit outside <code>--disable-applications</code>:</p>
 <ul>
 <li><strong><code>gpustack-cpu-info</code></strong>: the worker always applies this <code>NodeFeatureRule</code>, including when
@@ -1353,7 +1370,7 @@ both modes creates identically named objects, and Helm rejects adoption with
 installs). With <code>worker.disableApplications: [&quot;*&quot;]</code>, the worker does not install them at runtime.</li>
 <li><strong><code>deviceManager.allocator.accelerator.enabled=false</code></strong>: disables GPUStack&rsquo;s accelerator device
 plugins cluster-wide to reuse external vendor plugins (or set
-<code>global.manufacturers.&lt;mfr&gt;.allocatorEnabled</code> per vendor; see
+<code>global.manufacturers.&lt;mfr&gt;.allocator.enabled</code> per vendor; see
 <a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#external-plugin-reuse">External plugin reuse</a>
 ).</li>
 <li><strong><code>deviceManager.allocator.rdma.enabled=false</code></strong>: disables GPUStack&rsquo;s <em>RDMA</em> device plugins
@@ -1370,6 +1387,116 @@ admin-owned; see <a href="/gpustack-operator/main/docs/modules/model-delivery/re
 <li><strong><code>worker.enabled=false</code></strong>: deploys only node and subchart components (used by image mode&rsquo;s runtime
 overlay).</li>
 </ul>
+<h3 id="component-defaults">Component defaults</h3>
+<p>Every optional or toggleable operator component and subchart switch with its default state:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Component</th>
+					<th>Chart value</th>
+					<th>Default</th>
+					<th>Image-mode control</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Control plane worker</td>
+					<td><code>worker.enabled</code></td>
+					<td><code>true</code></td>
+					<td>External worker process</td>
+			</tr>
+			<tr>
+					<td>Device Manager (<code>DaemonSet</code>s)</td>
+					<td><code>deviceManager.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--disable-applications=device-manager</code></td>
+			</tr>
+			<tr>
+					<td>Accelerator allocator</td>
+					<td><code>deviceManager.allocator.accelerator.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--disable-accelerator-allocator</code></td>
+			</tr>
+			<tr>
+					<td>Per-vendor allocator override</td>
+					<td><code>global.manufacturers.&lt;mfr&gt;.allocator.enabled</code></td>
+					<td><code>null</code></td>
+					<td>Inherits cluster-wide flag</td>
+			</tr>
+			<tr>
+					<td>External shared pooling</td>
+					<td><code>global.manufacturers.&lt;mfr&gt;.allocator.external.shared.enabled</code></td>
+					<td><code>false</code></td>
+					<td><code>GPUSTACK_&lt;MFR&gt;_EXTERNAL_SHARED_ENABLED</code></td>
+			</tr>
+			<tr>
+					<td><em>RDMA</em> allocator</td>
+					<td><code>deviceManager.allocator.rdma.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--disable-rdma-allocator</code></td>
+			</tr>
+			<tr>
+					<td>Vendor <code>RuntimeClass</code>es</td>
+					<td><code>deviceManager.runtimeClasses.enabled</code></td>
+					<td><code>true</code></td>
+					<td>Chart overlay default</td>
+			</tr>
+			<tr>
+					<td>Host root read-only mount</td>
+					<td><code>deviceManager.hostRootMount.enabled</code></td>
+					<td><code>true</code></td>
+					<td>Chart overlay default</td>
+			</tr>
+			<tr>
+					<td>Model Manager CSI cache</td>
+					<td><code>modelManager.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--disable-applications=model-manager</code></td>
+			</tr>
+			<tr>
+					<td>Model Transfer remote source</td>
+					<td><code>modelTransfer.enabled</code></td>
+					<td><code>false</code></td>
+					<td><code>--enable-applications=model-transfer</code></td>
+			</tr>
+			<tr>
+					<td>Kueue subchart</td>
+					<td><code>kueue.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--disable-applications=kueue</code></td>
+			</tr>
+			<tr>
+					<td>NFD subchart</td>
+					<td><code>node-feature-discovery.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--disable-applications=node-feature-discovery</code></td>
+			</tr>
+			<tr>
+					<td>NFS / S3 CSI subcharts</td>
+					<td><code>csi-driver-nfs.enabled</code>, <code>csi-driver-s3.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--disable-applications=csi-driver-nfs,csi-driver-s3</code></td>
+			</tr>
+			<tr>
+					<td>Topograph subchart</td>
+					<td><code>topograph.enabled</code></td>
+					<td><code>false</code></td>
+					<td>Chart mode only</td>
+			</tr>
+			<tr>
+					<td>Standalone Prometheus / Grafana</td>
+					<td><code>observability.standaloneMonitoring.enabled</code></td>
+					<td><code>false</code></td>
+					<td>Chart mode only</td>
+			</tr>
+			<tr>
+					<td>Post-delete cleanup hook</td>
+					<td><code>cleanup.enabled</code></td>
+					<td><code>false</code></td>
+					<td>Chart mode only</td>
+			</tr>
+	</tbody>
+</table>
 <h2 id="settings-and-precedence">Settings and precedence</h2>
 <p>Runtime <code>Setting</code> objects (<code>gpustack.ai/v1</code>, short name <code>set</code>, backed by <code>Secret/gpustack-settings</code> in
 <code>gpustack-system</code>) can be patched live with
@@ -1511,7 +1638,11 @@ control-plane configuration)</li><li><a href="/gpustack-operator/main/docs/modul
     <li><a href="#prerequisites">Prerequisites</a></li>
     <li><a href="#chart-and-image-modes">Chart and image modes</a></li>
     <li><a href="#installation-ownership-conflicts">Installation ownership conflicts</a></li>
-    <li><a href="#configuration">Configuration</a></li>
+    <li><a href="#configuration">Configuration</a>
+      <ul>
+        <li><a href="#component-defaults">Component defaults</a></li>
+      </ul>
+    </li>
     <li><a href="#settings-and-precedence">Settings and precedence</a>
       <ul>
         <li><a href="#reverted-setting-after-restart">Reverted setting after restart</a></li>

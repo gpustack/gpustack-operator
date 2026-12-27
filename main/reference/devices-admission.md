@@ -52,6 +52,15 @@ The divisor is the pool's per-card memory, resolved from an operator-owned `Acce
 `MutatingWebhookConfiguration` sorts before `kueue-mutating-webhook-configuration`, so the fold precedes
 Kueue's resource hash.
 
+When `global.manufacturers.<mfr>.allocator.external.shared.enabled` is `true`, `pkg/nodefeature`
+classifies Pattern A custom `sharedRes` (such as `metax-tech.com/shared-gpu`) and Pattern B
+`<base>` as `ResourceFamilyShared`.
+
+`PodWebhook.Default` rewrites `<base>.shared` to `<sharedRes>` (or `<base>` in Pattern B) on
+standalone `Pod`s and skips distinct-card `pinSharedCardCount` on External `Shared` pools. `Job`
+and `Deployment` templates must request that target key directly so Kueue evaluates quota before
+any `Pod` exists.
+
 For Kueue-queued `Pod`s requesting RDMA (`device.gpustack.ai/rdma`, `device.gpustack.ai/rdma.shared`,
 or `device.gpustack.ai/rdma.partitioned`), the `Pod` webhook also applies two mutations:
 
@@ -90,12 +99,14 @@ for shared, a free placement of the profile for a partition.
 
 It rebuilds that ledger from the `Pod`s bound to the node, one uncached read, with
 `Node.status.allocatable` (falling back to `Node.status.capacity`) supplied so `External` groups
-synthesize whole-card `Exclusive` occupancy for all bound `<base>` `Pod`s (including foreign
-non-Kueue `Pod`s).
+synthesize `Exclusive` or `Shared` (`10` shares/card, `160,000` units/share) occupancy for all
+bound `Pod`s (including foreign non-Kueue `Pod`s).
 
-In `External` mode, `cardLedger.servesFamily` restricts cards to `Exclusive` demands, preventing
-Gate 3 and `NodeFitLabelReconciler` from admitting or advertising non-exclusive modes on `External`
-nodes, and bound terminated `External` `Pod`s remain `podCharged=true` for inflight deduplication.
+In `External` mode, `cardLedger.servesFamily` routes `ExternalResourceModeExclusive` cards to
+`Exclusive` demands and `ExternalResourceModeShared` cards to `Shared` demands (and `podCharged`
+accounts for Pattern A/B bound External `Shared` `Pod`s without double-counting in `inflightDemands`).
+In `fitSharedDemand`, External `Shared` nodes are evaluated by total free shares (`sum(freeShares) >= need.cards`),
+while `Managed` nodes preserve distinct-card spread.
 
 **A `Workload` answered `Ready` holds its accelerators before its `Pod`s do.** The ledger moves only when
 `Allocate` records a `Pod`, after Kueue admits the `Workload`, the scheduler binds its `Pod`s and the kubelet
@@ -269,9 +280,11 @@ a credits fold-down:
 
 Each accelerator feeds **exactly one** group, by the capability it reports and never its scalar ledger:
 `EX`/`SH`/`SL` count unpartitioned `Managed` accelerators, `PT` partitioned `Managed` ones.
-`External` groups compute `EX` from the whole-card ledger and are excluded from `SH`, `SL`, `PT`,
-and *`status.detail.slicedDetail`*, with *`status.detail.allocatorMode`* set to `Managed`,
-`External`, or `Mixed`.
+
+`External` `Exclusive` groups feed `EX` only, while `External` `Shared` groups feed `SH` only
+(counting `rem / sharedUnit`, including degraded `Mode=None` cards, with `OnceMaxRequest` set to
+the largest single node's free shares). *`status.detail.allocatorMode`* is `Managed`, `External`, or
+`Mixed`.
 
 A partition-only pool thus reads `0/0 0/0 0/0` for the first three, a logical-only pool `0/0` for
 `PT`, and an exclusive tenant is never shown capacity a partitioned accelerator could not serve.
@@ -349,13 +362,14 @@ edit touches only the `InstanceType`, never a `Node` or the `ClusterQueue` notes
   `schedule.gpustack.ai/queue-entrance` (the `LocalQueue` name format); descriptors enriched
   from a matching `ResourceFlavor`; and when awareness is on, that flavor's `cpuDetail` note folded into
   *`spec.cpu`* (generic) or *`spec.accelerator.cpu`* (accelerated).
-- **`Pod`, `ModelDeployment`, and `ModelDeploymentForger` external-mode gates** — reject `.shared`
-  (including `.shared: 1`), `.sliced*`, and `.partitioned*` requests against `External` pools with an
-  actionable opt-in error while keeping `!detail.AcceleratorReady()` retryable.
-- **`Instance` external-mode SSH gate** — rejects Create and Start-from-Stopped when
-  `instType.Spec.Acceleratable`, `sshPublicKey` is set, `accelerator > 0` (or unset), and
-  *`status.detail.allocatorMode`* is `External` or `Mixed`. CPU-only SSH, `accelerator: 0` SSH,
-  non-SSH whole-card `Instance`s, and `Stop`/`Delete` remain allowed.
+- **`Pod`, `Instance`, `ModelDeployment`, and `ModelDeploymentForger` external-mode gates** — reject
+  `.sliced*` and `.partitioned*` requests against `External` pools, and reject `.shared` or
+  `<sharedRes>` against External `Exclusive`-only pools (`SH == 0`).
+
+  They also reject whole-card `Exclusive` requests (`Pod`, `Instance`, `ModelDeployment`, and
+  `ModelDeploymentForger` including nil/whole-card `sandbox.resources`) against External
+  `Shared`-only pools (`EX == 0 && SH > 0`), while keeping `!detail.AcceleratorReady()` retryable.
+  Unified single-container SSH `Instance`s are allowed on `External`, `Mixed`, and `Managed` pools.
 - **`Instance` validating** — enforces the unit spec on **Create and Update**: a submission's RAM must not
   exceed `unitRAM × count`, its local storage not the `InstanceType`'s `LocalStorage`. Creating a new
   `Instance` or starting a stopped `Instance` on an `InstanceType` with `spec.inactive: true` is refused.

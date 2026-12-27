@@ -149,7 +149,7 @@ NS=gpustack-system
 # 1. Stop the worker so it stops re-registering APIServices:
 kubectl -n "$NS" scale deploy/gpustack-operator-worker --replicas=0
 
-# 2. Run the chart cleanup script (or helm uninstall with cleanupOnUninstall=true in chart mode):
+# 2. Run the chart cleanup script (or helm uninstall with cleanup.enabled=true in chart mode):
 bash deploy/gpustack-operator/chart/files/cleanup.sh "$NS"
 
 # 3. Confirm zero APIServices still target the namespace (expect empty output):

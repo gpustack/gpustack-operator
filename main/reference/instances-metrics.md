@@ -70,9 +70,9 @@ see [One entry per grant](#one-entry-per-grant).
 
 Two caveats come with the pairs:
 
-- **A percentage can exceed 100.** The `sshd` sidecar of an SSH-enabled `Instance` declares no CPU
-  or memory of its own but does consume some, while the totals count only what was declared. The
-  denominator is deliberately what the user asked for.
+- **A percentage can exceed 100.** An SSH-enabled `Instance` runs `gpustack-sshd` inside `main`
+  without extra container limits (and the `stage-ssh-server` `initContainer` is excluded from
+  totals), so daemon or session usage counts against what the user declared.
 - ***`storageTotalMiB`* is not exactly the eviction point.** Kubernetes counts writable layers,
   logs and disk-backed `emptyDir` toward the `Pod`'s ephemeral-storage limit, but does not enforce
   it on every filesystem layout, counts tmpfs-backed `emptyDir` as memory instead, and can evict
@@ -100,7 +100,7 @@ metadata:
 sample:
   accelerators:
     - id: <device-id>  # Partitioned grants use the partition's own ID, such as a MIG UUID.
-      mode: Exclusive  # Exclusive, Shared, Sliced, Partitioned or Visibility; also the exporter label.
+      mode: Exclusive  # Exclusive, Shared, Sliced, Partitioned or legacy Visibility; also the exporter label.
       memoryTotalMiB: 8192  # Granted memory, MiB: device, slice quota or partition capacity.
       memoryUsedMiB: 1024  # Measured memory held from the grant, MiB.
       memoryUtilizationPercent: 12  # Used over total, percent.
@@ -583,4 +583,4 @@ it is accepted and never enforced, so the port stays open.
 
 **See also** — [Observability](../docs/operate/observability/index.md) (dashboards, standalone stack, and external scraping) · [Architecture](../docs/getting-started/architecture/index.md) · [Device
 Discovery](devices-discovery.md) for how the Device Manager samples accelerators ·
-[Internals](https://github.com/gpustack/gpustack-operator/blob/deae68544d6bb0081bfeef9a101415718c6284ed/docs/contribute/internals.md) for the Device Manager's subcommands and flags.
+[Internals](https://github.com/gpustack/gpustack-operator/blob/f5a8cbffbfbfbbc22caec863f7ba0bae2ac12970/docs/contribute/internals.md) for the Device Manager's subcommands and flags.

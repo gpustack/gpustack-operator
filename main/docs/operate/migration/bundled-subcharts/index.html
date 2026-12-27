@@ -178,7 +178,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -206,6 +211,16 @@
         
         
           <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
           
           
         
@@ -1405,7 +1420,7 @@ read one identity map:</p>
 under <code>global.manufacturers</code> and delete the old key so Device Managers do not fall back to defaults.</p>
 <p>The chart creates <code>RuntimeClass</code> objects only where <code>runtimeInjectsDriver</code> or <code>runtimeInjectsDevices</code>
 is true (<code>ascend</code>, <code>iluvatar</code>, <code>mthreads</code>, <code>nvidia</code>, and no longer <code>amd</code>). Set
-<code>deviceManager.createRuntimeClasses=false</code> to opt out.</p>
+<code>deviceManager.runtimeClasses.enabled=false</code> to opt out.</p>
 <h3 id="certificate-configuration">Certificate configuration</h3>
 <p><code>worker.certmanager</code> moved to <code>global.certmanager</code> (default <code>enabled: auto</code>) and now governs both the
 worker and bundled Kueue:</p>

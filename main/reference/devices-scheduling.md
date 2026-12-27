@@ -141,9 +141,12 @@ node's accelerators. Two labels per accelerator model say what one accelerator c
 | `sliced-max-free-units.fit.gpustack.ai/<aKey>` | the largest free `units` on any one accelerator of the model that can serve a logical slice and still has a free slot for one |
 | `shared-free-cards.fit.gpustack.ai/<aKey>` | how many accelerators of the model can still grant an ownership share |
 
-- Both values use Gate 3's own per-accelerator predicates. For a single `Pod` asking for one
-  accelerator, a label admits a node exactly when [Gate 3](devices-admission.md#gate-3-per-accelerator-admissioncheck)
-  would.
+- Both values use Gate 3's own per-accelerator predicates. On `Managed` nodes,
+  `shared-free-cards.fit.gpustack.ai/<aKey>` counts distinct accelerators with a free share; on
+  `External` `Shared` groups, it publishes total free shares (`sum(card.freeShares())`) because
+  external vendor plugins may place multiple shares on one physical card. For a single `Pod` asking
+  for one accelerator, a label admits a node exactly when
+  [Gate 3](devices-admission.md#gate-3-per-accelerator-admissioncheck) would.
 - A value is `0` when every accelerator of that population is full. A label disappears when the model
   has no accelerator of that population, and when the node stops being managed.
 - An accelerator hosting its full *`logicalSliced.count`* of slices is full for the sliced label, however

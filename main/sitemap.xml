@@ -104,6 +104,8 @@
   </url><url>
     <loc>https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/</loc>
   </url><url>
+    <loc>https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/</loc>
+  </url><url>
     <loc>https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/devices/scheduling/</loc>
   </url><url>
     <loc>https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/kv-cache/shared-cache/</loc>

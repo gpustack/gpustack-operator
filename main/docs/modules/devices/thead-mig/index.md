@@ -94,8 +94,9 @@ spec:
   shared control nodes, `/dev/alixpu_ppu<ordinal>` (built from the **card ordinal**, never the driver
   minor number `ordinal + 1` which points to the next PPU), and `/dev/alixpu-caps/alixpu-cap<minor>`
   read live from `/proc/driver/alixpu/capabilities/ppu<N>/mig/gi<G>{,/ci<C>}/access`.
-- **Packing, SSH visibility, and reclaim**: Follow the same fungible-token, sidecar-isolation, and
-  reclaim rules as [NVIDIA MIG Operations](/gpustack-operator/main/docs/modules/devices/nvidia-mig/index.md#partition-requests).
+- **Packing, SSH isolation, and reclaim**: Follow the same fungible-token, `main`-cgroup SSH
+  isolation (legacy `.visibility` sidecar deprecated for two releases), and reclaim rules as
+  [NVIDIA MIG Operations](/gpustack-operator/main/docs/modules/devices/nvidia-mig/index.md#partition-requests).
 
 ## Operations
 

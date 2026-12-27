@@ -133,7 +133,7 @@ under `global.manufacturers` and delete the old key so Device Managers do not fa
 
 The chart creates `RuntimeClass` objects only where `runtimeInjectsDriver` or `runtimeInjectsDevices`
 is true (`ascend`, `iluvatar`, `mthreads`, `nvidia`, and no longer `amd`). Set
-`deviceManager.createRuntimeClasses=false` to opt out.
+`deviceManager.runtimeClasses.enabled=false` to opt out.
 
 ### Certificate configuration
 

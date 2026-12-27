@@ -178,7 +178,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -206,6 +211,16 @@
         
         
           <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
           
           
         
@@ -1332,8 +1347,8 @@ pinning, SSH or registry credentials, and workspace or model volumes.</p>
 <li><strong>RDMA interfaces</strong>: Set <em><code>spec.resources.interface</code></em> to a non-negative whole number on any
 <code>InstanceType</code> (validated even when <code>spec.stop: true</code>, editable while stopped). Positive values
 request <code>device.gpustack.ai/rdma.shared</code> on <code>main</code>, add <code>IPC_LOCK</code> and <code>SYS_RESOURCE</code> when
-unprivileged (incompatible with <code>baseline</code>/<code>restricted</code> Pod Security Standards; never on <code>sshd</code>),
-and pin <code>rdma.count &gt; N-1</code> at <code>&gt;= 2</code>. <code>Instance</code>s keep <code>shareProcessNamespace: true</code> (no <code>hostPID</code>).</li>
+unprivileged (incompatible with <code>baseline</code>/<code>restricted</code> Pod Security Standards; retained in SSH
+sessions via <code>--keep-caps</code>), and pin <code>rdma.count &gt; N-1</code> at <code>&gt;= 2</code>.</li>
 <li><strong>Privileged gate</strong>: Requesting <code>spec.privileged: true</code> requires the <code>instance-privileged-allowed</code>
 <code>Setting</code> (<code>false</code> by default). Already-privileged <code>Instance</code>s stay editable if the <code>Setting</code> is
 disabled later.</li>
@@ -1387,7 +1402,7 @@ later removed, is admitted and leaves the <code>Pod</code> <code>Pending</code>.
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span>- -<span class="l">f</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="l">/dev/null</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">sshPublicKey</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">workspace-key </span><span class="w"> </span><span class="c"># mounts authorized_keys and adds sshd sidecar</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">workspace-key </span><span class="w"> </span><span class="c"># mounts authorized_keys and runs gpustack-sshd in main</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">resources</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">acceleratorSlicedMemoryPercentage</span><span class="p">:</span><span class="w"> </span><span class="m">20</span><span class="w">
@@ -1396,17 +1411,27 @@ later removed, is admitted and leaves the <code>Pod</code> <code>Pending</code>.
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">ephemeral</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">capacity</span><span class="p">:</span><span class="w"> </span><span class="l">1Gi</span></span></span></code></pre></div>
 </div>
-<p>When <em><code>spec.sshPublicKey</code></em> is set, the operator adds an <code>sshd</code> sidecar (<code>instance-ssh-server-image</code>
-<code>Setting</code>) that enters <code>main</code>&rsquo;s namespaces. On accelerated workspaces, <code>sshd</code> requests
-<code>device.gpustack.ai/&lt;manufacturer&gt;.visibility</code> matching <code>main</code>&rsquo;s card count so the device plugin
-grants narrow cgroup access to <code>main</code>&rsquo;s allocated device or partition without extra quota
-(<a href="/gpustack-operator/main/docs/modules/devices/requests/#pod-request-examples">Pod request examples</a>
-).</p>
-<p>Each session enters <code>main</code>&rsquo;s namespaces and root filesystem and runs the image&rsquo;s own login
-shell — <code>bash</code> or <code>zsh</code> if the image provides one, else <code>/bin/sh</code> — with every Linux capability
-dropped first; device access still comes from the allocated device-cgroup grant. The image needs
-nothing beyond a shell: BusyBox-only images such as plain Alpine work, and so do images without
-<code>util-linux</code>.</p>
+<p>When <em><code>spec.sshPublicKey</code></em> is set, the <code>stage-ssh-server</code> <code>initContainer</code> (<code>instance-ssh-server-image</code>
+<code>Setting</code>, default <code>gpustack/ssh-server:v2.0.0</code>) stages the static <code>gpustack-sshd</code> binary and an
+ephemeral host key into a <code>64Mi</code> <code>emptyDir</code> mounted read-only at <code>/var/run/gpustack/ssh</code>. The
+<code>main</code> container launches <code>gpustack-sshd serve --daemonize</code> on port <code>22</code> via <code>lifecycle.postStart</code>,
+guarded by TCP <code>:22</code> startup, readiness, and liveness probes.</p>
+<p>Because <code>gpustack-sshd</code> runs inside <code>main</code>&rsquo;s own container and device cgroup, newly created
+<code>Instance</code>s require no <code>sshd</code> sidecar, no <code>shareProcessNamespace</code>, and no <code>.visibility</code> grant. SSH
+works uniformly across CPU-only, <code>Managed</code> (whole-card, sliced, partitioned), and <code>External</code>
+(whole-card and Pattern A coexisting) pools. Shared <code>.shared</code> / <code>&lt;sharedRes&gt;</code> claims are consumed by
+<code>Pod</code>, <code>Job</code>, and <code>Deployment</code> workloads rather than <code>Instance</code>s.</p>
+<p>Sessions enter <code>main</code>&rsquo;s root filesystem and run <code>bash</code> or <code>zsh</code> if present, else <code>/bin/sh</code> (while
+SFTP and port forwarding also work on shell-less images). Non-privileged sessions drop capabilities
+(<code>CapEff=0</code>, <code>CapBnd=0</code>, <code>mknod</code> denied); <em>RDMA</em> <code>Instance</code>s retain <code>IPC_LOCK</code> and <code>SYS_RESOURCE</code>,
+and <code>spec.privileged: true</code> skips capability dropping.</p>
+<p>Missing <code>CAP_SETPCAP</code> is tolerated only when non-kept bounding capabilities are already empty (for
+example <code>drop: [&quot;ALL&quot;]</code> with <code>net.ipv4.ip_unprivileged_port_start &lt;= 22</code>). Runtimes or policies
+that keep non-empty bounding capabilities without <code>CAP_SETPCAP</code> (such as default CRI-O profiles)
+must grant <code>CAP_SETPCAP</code>.</p>
+<p>Workload images must not already bind port <code>22</code> (and <code>spec.command</code> may be omitted on long-running
+default-entrypoint images). If cluster policy drops <code>CAP_NET_BIND_SERVICE</code> while
+<code>net.ipv4.ip_unprivileged_port_start</code> exceeds <code>22</code>, binding port <code>22</code> fails unless allowed.</p>
 <p>Once <code>PHASE</code> is <code>Ready</code>, forward port <code>22</code> and connect as <code>root</code>:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>

@@ -178,7 +178,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -206,6 +211,16 @@
         
         
           <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
           
           
         
@@ -1355,8 +1370,9 @@ on a Kueue-labeled <code>Pod</code>, or set <em><code>acceleratorPartitionedProf
 shared control nodes, <code>/dev/alixpu_ppu&lt;ordinal&gt;</code> (built from the <strong>card ordinal</strong>, never the driver
 minor number <code>ordinal + 1</code> which points to the next PPU), and <code>/dev/alixpu-caps/alixpu-cap&lt;minor&gt;</code>
 read live from <code>/proc/driver/alixpu/capabilities/ppu&lt;N&gt;/mig/gi&lt;G&gt;{,/ci&lt;C&gt;}/access</code>.</li>
-<li><strong>Packing, SSH visibility, and reclaim</strong>: Follow the same fungible-token, sidecar-isolation, and
-reclaim rules as <a href="/gpustack-operator/main/docs/modules/devices/nvidia-mig/#partition-requests">NVIDIA MIG Operations</a>
+<li><strong>Packing, SSH isolation, and reclaim</strong>: Follow the same fungible-token, <code>main</code>-cgroup SSH
+isolation (legacy <code>.visibility</code> sidecar deprecated for two releases), and reclaim rules as
+<a href="/gpustack-operator/main/docs/modules/devices/nvidia-mig/#partition-requests">NVIDIA MIG Operations</a>
 .</li>
 </ul>
 <h2 id="operations">Operations</h2>

@@ -42,7 +42,8 @@ tables, raw captures and deterministic simulations; public guides own operator p
 | `spec.unitResources`, `instance-type-derived-from-node` | API field | [Instance Type Unit Resources Reference](instance-type-unit-resources.md#preset-scope) |
 | `ascend-docker-runtime`, `hccl-ranktable`, `/etc/hccl_rootinfo.json`, `/lib/route.conf`, `/etc/hixlep` | Ascend A5 | [Ascend A5 Matrix](ascend-a5-matrix.md#conditional-host-mounts) |
 | `ASCEND_LOCAL_COMM_RES`, `ASCEND_GLOBAL_RESOURCE_CONFIG`, `roce:host`, `ub_ctp`, `ub_rtp:device`, `uboe:device` | Ascend A5 | [Ascend A5 Matrix](ascend-a5-matrix.md#modeldeployment-matrix) |
-| `Devices`, `gpustack-cpu-info`, `LogicalSliced`, `GetPreferredAllocation` | API / Ledger | [Device Discovery](devices-discovery.md#stage-2-device-manager-dm) |
+| `Devices`, `gpustack-cpu-info`, `LogicalSliced`, `GetPreferredAllocation`, `ExternalResourceMode` | API / Ledger | [Device Discovery](devices-discovery.md#stage-2-device-manager-dm) |
+| `ExternalResourceReady`, `AmbiguousExternalResources`, `ExternalCapacityDegraded`, `PartialExternalSharedCapacity`, `ExternalCapacityWarning`, `ExternalSharedCapacityOverAdvertised` | Condition / Reason | [Device Discovery](devices-discovery.md#devices-ledger) |
 | `device.gpustack.ai/accelerator.preferred-id`, `device.gpustack.ai/accelerator.preferred-index` | Placement | [Device Discovery](devices-discovery.md#preferred-card-annotations) |
 | `AcceleratorType`, `InstanceType`, `ResourceFlavor`, `ClusterQueue`, `LocalQueue` | Scheduling | [Scheduling Chain](devices-scheduling.md#stage-4-kueue-chain) |
 | `gpustack-node-devices`, `OnceMaxRequest`, `EX` / `SH` / `SL` / `PT` | Admission | [Admission](devices-admission.md#four-view-status) |
@@ -85,6 +86,7 @@ tables, raw captures and deterministic simulations; public guides own operator p
 | `Tokenize role exclusion` | Scaling | [Scaling Internals](model-deployment-scaling-internals.md#tokenize-role-exclusion) |
 | `Proportional`, `TokenThroughput`, `Predictive` | Simulation | [Model Deployment Scaling Simulation](model-deployment-scaling-simulation.md#fixture-and-provenance) |
 | `instances/<name>/metrics`, `gpustack_instance_*` | Subresource | [Instance Metrics Reference](instances-metrics.md#subresource) |
+| `gpustack-sshd`, `stage-ssh-server` | SSH Runtime | [Device Discovery](devices-discovery.md#ssh-instances-and-visibility) |
 
 ## Evidence labels
 

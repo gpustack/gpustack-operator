@@ -178,7 +178,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -206,6 +211,16 @@
         
         
           <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
           
           
         
@@ -1264,8 +1279,8 @@
         
   <h1 id="gpu-instances">GPU Instances</h1>
 <p>An <code>Instance</code> runs an interactive container workspace in a Kubernetes <code>Pod</code> on whole, sliced, or
-partitioned accelerators, or on CPU-only capacity. When you attach an <code>InstanceSSHPublicKey</code>, the
-operator adds an SSH sidecar that enters the workload container.</p>
+partitioned accelerators, or on CPU-only capacity. When you attach an <code>InstanceSSHPublicKey</code>,
+the operator stages a static SSH server inside the workspace container.</p>
 <h2 id="contents">Contents</h2>
 <ul>
 <li><a href="#overview">Overview</a>
