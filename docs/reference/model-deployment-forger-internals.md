@@ -701,7 +701,7 @@ already active), `RepromotionRejected`, `PromotionStarted`, `GenerationPromoted`
 - **Live leader-gated gauges**: Registered by `ModelDeploymentForgerCollector` and emitted only on
   the elected worker leader (`isLeader == true`, zero HTTP I/O in `Collect()`). All live series use
   `forger_namespace` (leaving `honor_labels: false` safe) and closed label allowlists (`op_family`
-  clamped to the 18 canonical families else `other`; `artifact_format` clamped to `python_source`,
+  clamped to the 20 canonical families else `other`; `artifact_format` clamped to `python_source`,
   `device_aot`, or `other`):
   - Identity and phase: `gpustack_forger_role_info`, `gpustack_forger_cold_start`,
     `gpustack_forger_role_phase`, `gpustack_forger_sandbox_runner_phase`,
