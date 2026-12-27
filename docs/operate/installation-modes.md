@@ -55,7 +55,9 @@ to deploy them. Listing the same application in both flags fails validation unle
 
 Image mode also accepts `--disable-accelerator-allocator` and `--disable-rdma-allocator` to render
 `deviceManager.allocator.accelerator.enabled: false` and `deviceManager.allocator.rdma.enabled: false`
-into the runtime overlay.
+into the runtime overlay. Setting `GPUSTACK_<MFR>_EXTERNAL_SHARED_ENABLED=true` on the worker
+propagates `global.manufacturers.<mfr>.allocator.external.shared` into that overlay and requires
+`--disable-accelerator-allocator`.
 
 Two components sit outside `--disable-applications`:
 
@@ -83,7 +85,7 @@ Use these chart switches to scope what chart mode deploys:
   installs). With `worker.disableApplications: ["*"]`, the worker does not install them at runtime.
 - **`deviceManager.allocator.accelerator.enabled=false`**: disables GPUStack's accelerator device
   plugins cluster-wide to reuse external vendor plugins (or set
-  `global.manufacturers.<mfr>.allocatorEnabled` per vendor; see
+  `global.manufacturers.<mfr>.allocator.enabled` per vendor; see
   [External plugin reuse](../getting-started/vendor-prerequisites.md#external-plugin-reuse)).
 - **`deviceManager.allocator.rdma.enabled=false`**: disables GPUStack's *RDMA* device plugins
   independently of accelerator allocation.
@@ -96,6 +98,29 @@ Use these chart switches to scope what chart mode deploys:
   admin-owned; see [Remote Weight Delivery](../modules/model-delivery/remote.md#configuration)).
 - **`worker.enabled=false`**: deploys only node and subchart components (used by image mode's runtime
   overlay).
+
+### Component defaults
+
+Every optional or toggleable operator component and subchart switch with its default state:
+
+| Component | Chart value | Default | Image-mode control |
+|---|---|---|---|
+| Control plane worker | `worker.enabled` | `true` | External worker process |
+| Device Manager (`DaemonSet`s) | `deviceManager.enabled` | `true` | `--disable-applications=device-manager` |
+| Accelerator allocator | `deviceManager.allocator.accelerator.enabled` | `true` | `--disable-accelerator-allocator` |
+| Per-vendor allocator override | `global.manufacturers.<mfr>.allocator.enabled` | `null` | Inherits cluster-wide flag |
+| External shared pooling | `global.manufacturers.<mfr>.allocator.external.shared.enabled` | `false` | `GPUSTACK_<MFR>_EXTERNAL_SHARED_ENABLED` |
+| *RDMA* allocator | `deviceManager.allocator.rdma.enabled` | `true` | `--disable-rdma-allocator` |
+| Vendor `RuntimeClass`es | `deviceManager.runtimeClasses.enabled` | `true` | Chart overlay default |
+| Host root read-only mount | `deviceManager.hostRootMount.enabled` | `true` | Chart overlay default |
+| Model Manager CSI cache | `modelManager.enabled` | `true` | `--disable-applications=model-manager` |
+| Model Transfer remote source | `modelTransfer.enabled` | `false` | `--enable-applications=model-transfer` |
+| Kueue subchart | `kueue.enabled` | `true` | `--disable-applications=kueue` |
+| NFD subchart | `node-feature-discovery.enabled` | `true` | `--disable-applications=node-feature-discovery` |
+| NFS / S3 CSI subcharts | `csi-driver-nfs.enabled`, `csi-driver-s3.enabled` | `true` | `--disable-applications=csi-driver-nfs,csi-driver-s3` |
+| Topograph subchart | `topograph.enabled` | `false` | Chart mode only |
+| Standalone Prometheus / Grafana | `observability.standaloneMonitoring.enabled` | `false` | Chart mode only |
+| Post-delete cleanup hook | `cleanup.enabled` | `false` | Chart mode only |
 
 ## Settings and precedence
 

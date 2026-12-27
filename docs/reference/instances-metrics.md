@@ -70,9 +70,9 @@ see [One entry per grant](#one-entry-per-grant).
 
 Two caveats come with the pairs:
 
-- **A percentage can exceed 100.** The `sshd` sidecar of an SSH-enabled `Instance` declares no CPU
-  or memory of its own but does consume some, while the totals count only what was declared. The
-  denominator is deliberately what the user asked for.
+- **A percentage can exceed 100.** An SSH-enabled `Instance` runs `gpustack-sshd` inside `main`
+  without extra container limits (and the `stage-ssh-server` `initContainer` is excluded from
+  totals), so daemon or session usage counts against what the user declared.
 - ***`storageTotalMiB`* is not exactly the eviction point.** Kubernetes counts writable layers,
   logs and disk-backed `emptyDir` toward the `Pod`'s ephemeral-storage limit, but does not enforce
   it on every filesystem layout, counts tmpfs-backed `emptyDir` as memory instead, and can evict
@@ -100,7 +100,7 @@ metadata:
 sample:
   accelerators:
     - id: <device-id>  # Partitioned grants use the partition's own ID, such as a MIG UUID.
-      mode: Exclusive  # Exclusive, Shared, Sliced, Partitioned or Visibility; also the exporter label.
+      mode: Exclusive  # Exclusive, Shared, Sliced, Partitioned or legacy Visibility; also the exporter label.
       memoryTotalMiB: 8192  # Granted memory, MiB: device, slice quota or partition capacity.
       memoryUsedMiB: 1024  # Measured memory held from the grant, MiB.
       memoryUtilizationPercent: 12  # Used over total, percent.

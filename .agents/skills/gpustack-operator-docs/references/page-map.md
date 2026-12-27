@@ -621,6 +621,19 @@ supersession is recorded that way because it has no new spec to be recorded in. 
 when that file leaves the tree the name resolves to nothing, and leaving it alone preserves a pointer
 rather than a record.
 
+## `docs/walkthroughs/devices/external-gpu-operator.md`
+
+**Owns** — the end-to-end procedure and captured outputs for reusing NVIDIA GPU Operator's
+`nvidia-device-plugin` with GPUStack Operator (`deviceManager.enabled=true` plus
+`allocator.accelerator.enabled=false` or `global.manufacturers.nvidia.allocator.enabled=false`),
+including `nvidia.com/gpu.deploy.operands=false` removal, unified single-container SSH GPU
+`Instance` verification, Pattern A (`renameByDefault: true`) coexistence, and Pattern B
+shared-only switching.
+
+**Never** — the cross-vendor external-plugin contract or general mode-switching policy
+(`../../getting-started/vendor-prerequisites.md#external-plugin-reuse` owns those) or exhaustive
+chart-toggle reference (`../../operate/installation-modes.md`).
+
 ## `docs/walkthroughs/model-deployment/scaling.md`
 
 **Owns** — configuring and observing a `ModelDeploymentScaler`: Shadow then Active, algorithm

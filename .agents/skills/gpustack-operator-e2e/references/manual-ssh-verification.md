@@ -4,12 +4,13 @@
 port-forward automatically. Two things it cannot drive live in CI: a real **VS Code Remote-SSH** session
 (a GUI client that opens a workspace and lands an integrated terminal in `main`) and a real **`sshfs`**
 mount. This runbook is the manual pass for those two, on any cluster with an SSH-enabled Instance whose
-`sshd` sidecar runs the fixed image.
+`stage-ssh-server` initContainer stages `gpustack-sshd` (`gpustack/ssh-server:v2.0.0`) inside `main`.
 
-The SSH server the operator injects overrides every client request with `ForceCommand /chroot.sh`, which
-`nsenter`s into `main` and drops all capabilities. VS Code Remote-SSH needs the **exec channel** (its
-bootstrap command) and **TCP/socket forwarding**; `sshfs` needs the **SFTP subsystem**. All three must
-work through that ForceCommand for these steps to pass.
+The operator stages the static `gpustack-sshd` binary into `/var/run/gpustack/ssh` and launches it
+inside `main` via `lifecycle.postStart` on port `22`, stripping Linux capabilities in user sessions
+by default. VS Code Remote-SSH needs the **exec channel** (its bootstrap command) and
+**TCP/streamlocal forwarding**; `sshfs` needs the **SFTP subsystem**. All three are served natively
+by `gpustack-sshd` inside `main`'s container and device cgroup.
 
 ## 1. Prerequisites
 
@@ -48,12 +49,12 @@ EOF
 
 kubectl -n "$NS" wait --for=condition=Ready pod/inst-ssh --timeout=300s
 kubectl -n "$NS" get pod inst-ssh \
-  -o jsonpath='{range .spec.containers[*]}{.name}={.image}{"\n"}{end}'   # sshd must be the image under test
+  -o jsonpath='init={range .spec.initContainers[*]}{.name}={.image}{" "}{end}main={range .spec.containers[*]}{.name}={.image}{"\n"}{end}'   # stage-ssh-server must use the image under test
 ```
 
-## 3. Reach the sshd
+## 3. Reach gpustack-sshd
 
-Forward a local port to the sidecar (works from anywhere with cluster access):
+Forward a local port to the `main` container (works from anywhere with cluster access):
 
 ```bash
 kubectl -n "$NS" port-forward pod/inst-ssh 22022:22
@@ -88,12 +89,12 @@ Pass when:
 - port forwarding works — start any listener in the terminal (e.g. `python3 -m http.server 8000`), add
   it under the **Ports** panel, and open it from the local browser.
 
-If VS Code hangs at the bootstrap step, the exec channel is discarding the command (the regression
-`case-7.sh` guards); if the Ports panel cannot forward, TCP forwarding is disabled in `sshd_config`.
+If VS Code hangs at the bootstrap step, check `exec` channel output and `kubectl logs` for
+`gpustack-sshd`; if the Ports panel cannot forward, check TCP forwarding connectivity inside `main`.
 
 ## 5. sshfs mount
 
-`sshfs` rides the SFTP subsystem, which reaches the bundled sftp-server staged into `main`:
+`sshfs` rides the embedded SFTP subsystem served directly by `gpustack-sshd` inside `main`:
 
 ```bash
 mkdir -p /tmp/inst-mnt
@@ -106,7 +107,7 @@ ssh -p 22022 -i /tmp/inst-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no 
 ```
 
 Pass when the mount succeeds, the written file is listed under `/tmp/inst-mnt`, and the same bytes read
-back through an exec into `main` — proving the SFTP subsystem serves `main`'s filesystem, not the sidecar.
+back through an exec into `main` — proving the embedded SFTP subsystem serves `main`'s filesystem.
 
 ## 6. Cleanup
 

@@ -110,7 +110,7 @@ bash .claude/skills/_e2e-lib/scripts/deploy.sh "$NS" "$TAG" 2>&1 | tee "$RPT"/ra
 ```
 
 - The chart deploys everything in **one release** — the worker, the device-managers, and Kueue / NFD / the two CSI drivers as subcharts. `--set deviceManager.enabled=false` now only means "render no device-manager DaemonSets"; the worker installs nothing at runtime. The **version-critical path** (see `references/version-contract.md`) is CASE 6's image mode, not a flag on this install.
-- To exercise the gated pre-delete and post-delete hooks in-cluster, add `--set cleanupOnUninstall=true`.
+- To exercise the gated pre-delete and post-delete hooks in-cluster, add `--set cleanup.enabled=true`.
 
 **Phase 4 — Execute + analyze.** CASE 1 read-only (no prompt); pass the built `$TAG` so it also checks the deployed image tag. Optional CASE 3 (confirm) reproduces the version/warm-cache path — run it after the Phase 3 build so the cache is warm. Per the rendezvous rule, fan out specialists on each case's snapshot before the next mutating step.
 

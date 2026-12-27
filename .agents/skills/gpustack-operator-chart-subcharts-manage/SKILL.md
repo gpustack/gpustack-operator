@@ -170,7 +170,7 @@ strip CRs. Regenerate it with the commands above.
   them `Terminating` forever, failing every later install. Never drop `kueue` from a live release without the
   reap `files/migrate-pre.sh` performs: delete the webhook configurations **first**, because Kueue's
   validating webhook is `failurePolicy: Fail` and rejects the finalizer patch once its Service has no endpoints.
-- Only the `cleanupOnUninstall` post-delete Job deletes CRDs, and its patterns cover `gpustack`/`kueue`/`nfd`.
+- Only the `cleanup.enabled` post-delete Job deletes CRDs, and its patterns cover `gpustack`/`kueue`/`nfd`.
 
 ## Verification ladder
 
@@ -212,7 +212,7 @@ strip CRs. Regenerate it with the commands above.
    Needs a reachable Kubernetes cluster with **no conflicting release**: the chart templates cluster-scoped
    objects and Helm refuses any object carrying another release's ownership metadata. `hack/lib/helm.sh`
    passes the operator image (`CHART_TEST_IMAGE_REPOSITORY`:`CHART_TEST_IMAGE_TAG`, default
-   `gpustack/gpustack-operator:dev`) and `cleanupOnUninstall=true` through `--helm-extra-set-args`, so the
+   `gpustack/gpustack-operator:dev`) and `cleanup.enabled=true` through `--helm-extra-set-args`, so the
    leg needs network egress. The `dev` image is built from `main`: to test a chart change that needs a binary
    change, build the tree, load the image into the cluster, and name it in those two variables, as the Chart
    workflow does.

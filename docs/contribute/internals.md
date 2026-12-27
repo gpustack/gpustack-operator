@@ -81,7 +81,7 @@ with no repair loop and no way to report that.
 > - Helm never deletes CRDs on upgrade, and the operator's own come from Go rather than `crds/`;
 > - the migration hooks prune only what carries a legacy sub-release's Helm labels, which the worker's
 >   `APIService`s lack;
-> - `drain.sh`, `drain-kueue.sh` and `cleanup.sh` run only on uninstall, behind `cleanupOnUninstall`
+> - `drain.sh`, `drain-kueue.sh` and `cleanup.sh` run only on uninstall, behind `cleanup.enabled`
 >   (default false), as `pre-delete` and `post-delete` hooks. Neither event fires on an upgrade or a
 >   rollback, and an uninstall has no incoming replica to inherit anything.
 >

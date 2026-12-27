@@ -19,7 +19,11 @@ The `gpustack-operator` binary has these subcommands: `worker` (control plane, [
 ([cmd/gpustack-forge-step](../../../cmd/gpustack-forge-step/), backed by
 [pkg/modelforger/step](../../../pkg/modelforger/step/)), wraps `forge-runner` and
 `forge-verifier` with PID 1 signal forwarding (staged read-only in `External` mode and invoked
-directly from `/usr/bin/gpustack-forge-step` in `Mock` mode).
+directly from `/usr/bin/gpustack-forge-step` in `Mock` mode). A second static `CGO_ENABLED=0`
+binary, `gpustack-sshd` ([cmd/gpustack-sshd](../../../cmd/gpustack-sshd/), backed by
+[pkg/sshserver](../../../pkg/sshserver/)), ships in the minimal `FROM scratch` `ssh-server`
+staging image and runs inside SSH-enabled `Instance` `main` containers via `stage-ssh-server`
+`initContainer` staging and `lifecycle.postStart`.
 
 **Device chain.** NFD labels nodes. The Device Manager records accelerators and NICs in a per-node
 `Devices` ledger. The worker derives per-card capacity labels from it

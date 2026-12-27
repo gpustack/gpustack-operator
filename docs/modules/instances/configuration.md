@@ -60,8 +60,8 @@ spec:
 - **RDMA interfaces**: Set *`spec.resources.interface`* to a non-negative whole number on any
   `InstanceType` (validated even when `spec.stop: true`, editable while stopped). Positive values
   request `device.gpustack.ai/rdma.shared` on `main`, add `IPC_LOCK` and `SYS_RESOURCE` when
-  unprivileged (incompatible with `baseline`/`restricted` Pod Security Standards; never on `sshd`),
-  and pin `rdma.count > N-1` at `>= 2`. `Instance`s keep `shareProcessNamespace: true` (no `hostPID`).
+  unprivileged (incompatible with `baseline`/`restricted` Pod Security Standards; retained in SSH
+  sessions via `--keep-caps`), and pin `rdma.count > N-1` at `>= 2`.
 - **Privileged gate**: Requesting `spec.privileged: true` requires the `instance-privileged-allowed`
   `Setting` (`false` by default). Already-privileged `Instance`s stay editable if the `Setting` is
   disabled later.
@@ -119,7 +119,7 @@ spec:
     - -f
     - /dev/null
   sshPublicKey:
-    name: workspace-key  # mounts authorized_keys and adds sshd sidecar
+    name: workspace-key  # mounts authorized_keys and runs gpustack-sshd in main
   resources:
     accelerator: "1"
     acceleratorSlicedMemoryPercentage: 20
@@ -129,17 +129,31 @@ spec:
       capacity: 1Gi
 ```
 
-When *`spec.sshPublicKey`* is set, the operator adds an `sshd` sidecar (`instance-ssh-server-image`
-`Setting`) that enters `main`'s namespaces. On accelerated workspaces, `sshd` requests
-`device.gpustack.ai/<manufacturer>.visibility` matching `main`'s card count so the device plugin
-grants narrow cgroup access to `main`'s allocated device or partition without extra quota
-([Pod request examples](../devices/requests.md#pod-request-examples)).
+When *`spec.sshPublicKey`* is set, the `stage-ssh-server` `initContainer` (`instance-ssh-server-image`
+`Setting`, default `gpustack/ssh-server:v2.0.0`) stages the static `gpustack-sshd` binary and an
+ephemeral host key into a `64Mi` `emptyDir` mounted read-only at `/var/run/gpustack/ssh`. The
+`main` container launches `gpustack-sshd serve --daemonize` on port `22` via `lifecycle.postStart`,
+guarded by TCP `:22` startup, readiness, and liveness probes.
 
-Each session enters `main`'s namespaces and root filesystem and runs the image's own login
-shell — `bash` or `zsh` if the image provides one, else `/bin/sh` — with every Linux capability
-dropped first; device access still comes from the allocated device-cgroup grant. The image needs
-nothing beyond a shell: BusyBox-only images such as plain Alpine work, and so do images without
-`util-linux`.
+Because `gpustack-sshd` runs inside `main`'s own container and device cgroup, newly created
+`Instance`s require no `sshd` sidecar, no `shareProcessNamespace`, and no `.visibility` grant. SSH
+works uniformly across CPU-only, `Managed` (whole-card, sliced, partitioned), and `External`
+(whole-card and Pattern A coexisting) pools. Shared `.shared` / `<sharedRes>` claims are consumed by
+`Pod`, `Job`, and `Deployment` workloads rather than `Instance`s.
+
+Sessions enter `main`'s root filesystem and run `bash` or `zsh` if present, else `/bin/sh` (while
+SFTP and port forwarding also work on shell-less images). Non-privileged sessions drop capabilities
+(`CapEff=0`, `CapBnd=0`, `mknod` denied); *RDMA* `Instance`s retain `IPC_LOCK` and `SYS_RESOURCE`,
+and `spec.privileged: true` skips capability dropping.
+
+Missing `CAP_SETPCAP` is tolerated only when non-kept bounding capabilities are already empty (for
+example `drop: ["ALL"]` with `net.ipv4.ip_unprivileged_port_start <= 22`). Runtimes or policies
+that keep non-empty bounding capabilities without `CAP_SETPCAP` (such as default CRI-O profiles)
+must grant `CAP_SETPCAP`.
+
+Workload images must not already bind port `22` (and `spec.command` may be omitted on long-running
+default-entrypoint images). If cluster policy drops `CAP_NET_BIND_SERVICE` while
+`net.ipv4.ip_unprivileged_port_start` exceeds `22`, binding port `22` fails unless allowed.
 
 Once `PHASE` is `Ready`, forward port `22` and connect as `root`:
 

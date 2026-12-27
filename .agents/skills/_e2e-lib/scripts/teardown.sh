@@ -195,7 +195,7 @@ bash "$CLEANUP" "$NS" "$WORKER_CERT_SECRET" "$RELEASE" || {
 # Nothing removes them once the worker is uninstalled, so this JSON patch is the ONLY thing that
 #        clears them;
 #      - device-plugin-owned pool keys ("<vendor>.com/gpu.shared", "<vendor>.com/gpu.sliced",
-#        "<vendor>.com/gpu.partitioned", "device.gpustack.ai/<vendor>.visibility") only ZERO OUT when the
+#        "<vendor>.com/gpu.partitioned", legacy "device.gpustack.ai/<vendor>.visibility") only ZERO OUT when the
 #        plugin exits. The patch removes the entry, but the kubelet re-adds a zero-valued one on its next
 #        status sync — full removal needs a kubelet restart, which this script deliberately does not do.
 # So the sweep leaves the node clean for the next case, NOT provably key-free.

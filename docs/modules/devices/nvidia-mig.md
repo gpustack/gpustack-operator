@@ -102,9 +102,9 @@ spec:
 - **Packing and reclaim**: Device Manager bin-packs onto the most-occupied MIG GPU with a valid
   slot, keeping sibling GPUs free for wider profiles. On `Pod` exit, the reclaimer destroys the
   Compute Instance then the GPU Instance (retrying `NVML_ERROR_IN_USE` with bounded backoff).
-- **SSH sidecar isolation**: On SSH-enabled `Instance`s, the `sshd` sidecar verifies the on-disk
-  ownership marker and MIG UUID under the GPU lock and receives **only** `main`'s MIG instance,
-  never the parent GPU.
+- **SSH session isolation**: SSH-enabled `Instance`s run `gpustack-sshd` directly inside `main`,
+  inheriting only `main`'s carved MIG instance; legacy 2/2 `.visibility` sidecars also verify the
+  on-disk ownership marker and MIG UUID under the GPU lock for two releases during deprecation.
 
 ## Operations
 

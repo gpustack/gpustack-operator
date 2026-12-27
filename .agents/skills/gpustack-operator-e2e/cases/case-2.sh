@@ -707,8 +707,7 @@ else
   fi
 
   running_pin=""
-  want_ready="true true "
-  [ -z "$HAS_SSH" ] && want_ready="true "
+  want_ready="true "
   phase_pin=""
   readies_pin=""
   for _ in $(seq 1 60); do
@@ -756,16 +755,18 @@ additional-3:/mnt/host:true:"
     done
 
     if [ -n "$HAS_SSH" ]; then
-      sshd_extra="$(kubectl -n default get pod "$POD" \
-        -o jsonpath='{range .spec.containers[?(@.name=="sshd")].volumeMounts[*]}{.name}{"\n"}{end}' 2>/dev/null \
+      ssh_ctrs="$(kubectl -n default get pod "$POD" \
+        -o jsonpath='{range .spec.containers[*]}{.name}{" "}{end}' 2>/dev/null || true)"
+      stage_extra="$(kubectl -n default get pod "$POD" \
+        -o jsonpath='{range .spec.initContainers[?(@.name=="stage-ssh-server")].volumeMounts[*]}{.name}{"\n"}{end}' 2>/dev/null \
         | grep -c '^additional-' || true)"
-      if [ "${sshd_extra:-0}" -eq 0 ]; then
-        record PASS "sidecar spec untouched" "sshd carries 0 additional-* mounts"
+      if [ "$ssh_ctrs" = "main " ] && [ "${stage_extra:-0}" -eq 0 ]; then
+        record PASS "single-container SSH staging untouched" "1/1 main container; stage-ssh-server carries 0 additional-* mounts"
       else
-        record FAIL "sidecar spec untouched" "sshd carries ${sshd_extra} additional-* mount(s)"
+        record FAIL "single-container SSH staging untouched" "containers='${ssh_ctrs}' stage_extra=${stage_extra}"
       fi
     else
-      record SKIP "sidecar spec untouched" "no ssh client tools on runner"
+      record SKIP "single-container SSH staging untouched" "no ssh client tools on runner"
     fi
 
     exec_main() { kubectl -n default exec "$POD" -c main -- sh -c "$1" 2>/dev/null; }

@@ -76,7 +76,7 @@ helm uninstall gpustack-operator --namespace gpustack-system
 Removing the bundled Kueue chart also removes its CRDs and the queues and workloads stored in
 them. To use a separately managed Kueue installation, install GPUStack with
 `--set kueue.enabled=false`. To remove resources created by the worker during uninstall, set
-`cleanupOnUninstall=true` when installing the chart.
+`cleanup.enabled=true` when installing the chart.
 
 ## Usage
 
