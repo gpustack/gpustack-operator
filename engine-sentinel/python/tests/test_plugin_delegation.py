@@ -2271,3 +2271,241 @@ def test_probe_manager_passes_max_subgraph_nodes_and_preserves_plugin_extensions
         "schemaVersion": "gpustack-forge-structural-profile/v1",
         "compilerState": {"maxGraphCaptureTokens": 256},
     }
+
+
+def test_plugin_adapter_admits_verified_python_source_with_checksum_metering_and_report(
+    tmp_path: Path,
+) -> None:
+    """PluginDeviceLauncherAdapter admits checksum-verified python_source overrides cleanly.
+
+    Verifies:
+    - Unchecksummed python_source entries (empty library_sha256) are rejected by list_keys/get_override.
+    - Verified python_source entries are exposed via build_callable (not build_launcher / build_inplace_callable).
+    - wraps(inner, updated=()) preserves inspect.signature without leaking inner.__dict__ attributes.
+    - defer_metering=True leaves terminal hit/fallback attribution to the plugin hook.
+    - LAUNCH_NO_BUCKET exceptions never increment runtime_fallbacks.
+    - Integrated status.to_report() with a shared-adapter plugin handle reports exact 1x eager_hits
+      (never phantom compiled_hits, never 2x double-counted, never CUDAGraph capture inflated).
+    - Tampered content, symlinks, and ELF bytes fail closed in load_callable().
+    """
+    import hashlib
+    import inspect
+    import types
+
+    from gpustack_engine_sentinel.kernel_loader import (
+        KernelDispatchRegistry,
+        KernelLoadStatus,
+        LoadedKernelOverride,
+        _get_capture_stack,
+    )
+
+    key = "vllm/0.36/nvidia/sm_90/moe_grouped_gemm/091343f6fe56c605"
+    kernel_py = tmp_path / "kernel.py"
+    kernel_py.write_text(
+        "def run(x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, expert_map):\n"
+        "    if x == 'boom':\n"
+        "        raise RuntimeError('kernel_failed')\n"
+        "    if x == 'no_bucket':\n"
+        "        raise RuntimeError('LAUNCH_NO_BUCKET:64')\n"
+        "    return ('forged', x, expert_map)\n"
+        "run.launch_table = 'spoofed_attr'\n",
+        encoding="utf-8",
+    )
+    digest = f"sha256:{hashlib.sha256(kernel_py.read_bytes()).hexdigest()}"
+
+    # 1. Unchecksummed python_source override MUST be rejected by PluginDeviceLauncherAdapter.
+    unverified_ov = LoadedKernelOverride(
+        local_kernel_key=key,
+        op_family="moe_grouped_gemm",
+        definition="moe_grouped_gemm_091343f6fe56c605",
+        library_path=kernel_py,
+        entrypoint="run",
+        dispatchable=True,
+        artifact_format="python_source",
+        library_sha256="",
+    )
+    reg_unv = KernelDispatchRegistry()
+    st_unv = KernelLoadStatus(
+        configured=True,
+        loaded_kernel_keys=[key],
+        overrides={key: unverified_ov},
+    )
+    reg_unv._status = st_unv
+    ad_unv = PluginDeviceLauncherAdapter(reg_unv, st_unv)
+    assert ad_unv.list_keys() == []
+    assert ad_unv.get_override(key) is None
+    with pytest.raises(ValueError, match="No verified dispatchable kernel override"):
+        ad_unv.build_callable(key)
+
+    # 2. Checksum-verified python_source override is admitted via build_callable only.
+    ov = LoadedKernelOverride(
+        local_kernel_key=key,
+        op_family="moe_grouped_gemm",
+        definition="moe_grouped_gemm_091343f6fe56c605",
+        library_path=kernel_py,
+        entrypoint="run",
+        dispatchable=True,
+        artifact_format="python_source",
+        library_sha256=digest,
+    )
+    reg = KernelDispatchRegistry()
+    status = KernelLoadStatus(
+        configured=True,
+        dispatch_manifest_digest="sha256:manifest123",
+        loaded_kernel_keys=[key],
+        overrides={key: ov},
+        key_artifact_formats={key: "python_source"},
+    )
+    reg._status = status
+    adapter = PluginDeviceLauncherAdapter(reg, status)
+
+    assert adapter.list_keys() == [key]
+    assert adapter.get_override(key) is ov
+    with pytest.raises(ValueError, match="device_aot"):
+        adapter.build_launcher(key)
+    assert adapter.build_inplace_callable(key) is None
+
+    bound_graph = types.SimpleNamespace(_gpustack_bound_kernels=[])
+    cap_state = {"capturing": False}
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_current_stream_capturing=lambda: cap_state["capturing"],
+        )
+    )
+
+    fallback_calls: list[tuple[Any, ...]] = []
+
+    def _stock(*args: Any, **kwargs: Any) -> Any:
+        del kwargs
+        fallback_calls.append(args)
+        return ("stock", args[0])
+
+    fn = adapter.build_callable(key, stock_fallback=_stock, torch_module=fake_torch)
+    assert getattr(fn, "_gpustack_metered_callable", False) is True
+    assert getattr(fn, "_gpustack_artifact_format", None) == "python_source"
+    # updated=() prevents arbitrary inner.__dict__ attributes from spoofing device_aot launchers.
+    assert not hasattr(fn, "launch_table")
+    assert tuple(inspect.signature(fn).parameters.keys()) == (
+        "x",
+        "w1",
+        "w2",
+        "w1_scale",
+        "w2_scale",
+        "topk_weights",
+        "topk_ids",
+        "expert_map",
+    )
+
+    # 3. Eager hit + CUDAGraph capture + LAUNCH_NO_BUCKET passthrough + real error.
+    assert fn("in1", 1, 2, 3, 4, 5, 6, "emap0") == ("forged", "in1", "emap0")
+    st = reg._stats[key]
+    assert st.applicable_invocations == 1
+    assert st.eager_hits == 1
+    assert st.compiled_hits == 0
+    assert st.graph_captures == 0
+
+    cap_state["capturing"] = True
+    cap_stack = _get_capture_stack()
+    cap_stack.append(bound_graph)
+    try:
+        assert fn("in2", 1, 2, 3, 4, 5, 6, "emap1") == ("forged", "in2", "emap1")
+    finally:
+        cap_stack.pop()
+        cap_state["capturing"] = False
+    assert st.graph_captures == 1
+    assert st.applicable_invocations == 1  # unchanged during capture
+    assert bound_graph._gpustack_bound_kernels == [(key, "sha256:manifest123", True)]
+
+    # LAUNCH_NO_BUCKET must NEVER increment runtime_fallbacks.
+    assert fn("no_bucket", 1, 2, 3, 4, 5, 6, "emap_nb") == ("stock", "no_bucket")
+    assert st.runtime_fallbacks == 0
+
+    # Integrated status.to_report() with a shared-adapter plugin handle: zero double-counting,
+    # zero phantom compiled_hits!
+    class _SharedPluginHandle:
+        def __init__(self) -> None:
+            self._device_launcher_adapter = adapter
+
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "perKey": {
+                    key: {
+                        "applicableInvocations": 1,
+                        "forgedExecutions": 1,
+                        "fallbackExecutions": 0,
+                    }
+                }
+            }
+
+    status.plugin_dispatch_handles.append(_SharedPluginHandle())
+    rep = status.to_report()
+    kstats = rep["kernel_dispatch_stats"][key]
+    assert kstats["applicable_invocations"] == 1
+    assert kstats["eager_hits"] == 1
+    assert kstats["compiled_hits"] == 0
+    assert kstats["graph_captures"] == 1
+    assert kstats["runtime_fallbacks"] == 0
+    assert rep["kernel_dispatch_by_format"]["python_source"]["eager_hits"] == 1
+    assert rep["kernel_dispatch_by_format"]["python_source"]["compiled_hits"] == 0
+
+    # 4. defer_metering=True defers hit/fallback accounting to caller while enforcing disable guard.
+    fn_deferred = adapter.build_callable(
+        key, torch_module=fake_torch, defer_metering=True
+    )
+    assert getattr(fn_deferred, "_gpustack_metered_callable", True) is False
+    assert fn_deferred("in_def", 1, 2, 3, 4, 5, 6, "emap_d") == (
+        "forged",
+        "in_def",
+        "emap_d",
+    )
+    assert st.eager_hits == 1  # unchanged until caller commits outcome
+    with pytest.raises(RuntimeError, match="kernel_failed"):
+        fn_deferred("boom", 1, 2, 3, 4, 5, 6, "emap_d2")
+    assert st.runtime_fallbacks == 0  # unchanged until caller commits outcome
+
+    # 5. Real error on metered callable + disabled override both record runtime_fallbacks.
+    assert fn("boom", 1, 2, 3, 4, 5, 6, "emap2") == ("stock", "boom")
+    assert st.runtime_fallbacks == 1
+    reg.record_runtime_error(key)
+    assert adapter.list_keys() == []
+    assert adapter.get_override(key) is None
+    assert fn("in3", 1, 2, 3, 4, 5, 6, "emap3") == ("stock", "in3")
+    assert st.runtime_fallbacks == 2
+
+    # 6. Post-manifest tampering, symlinks, and ELF bytes all fail closed at load_callable().
+    kernel_py.write_text("def run(*a): return 'tampered'\n", encoding="utf-8")
+    with pytest.raises(ImportError, match="Checksum mismatch"):
+        ov.load_callable()
+
+    sym_py = tmp_path / "link.py"
+    sym_py.symlink_to(kernel_py)
+    sym_ov = LoadedKernelOverride(
+        local_kernel_key=key,
+        op_family="moe_grouped_gemm",
+        definition="sym",
+        library_path=sym_py,
+        entrypoint="run",
+        dispatchable=True,
+        artifact_format="python_source",
+        library_sha256=digest,
+    )
+    with pytest.raises(ImportError, match="non-regular or symlink"):
+        sym_ov.load_callable()
+
+    elf_py = tmp_path / "elf_smuggle.py"
+    elf_py.write_bytes(b"\x7fELF\x02\x01\x01\x00")
+    elf_sha = f"sha256:{hashlib.sha256(elf_py.read_bytes()).hexdigest()}"
+    bad_key = "vllm/0.36/nvidia/sm_90/moe_grouped_gemm/deadbeefcafebabe"
+    bad_ov = LoadedKernelOverride(
+        local_kernel_key=bad_key,
+        op_family="moe_grouped_gemm",
+        definition="bad",
+        library_path=elf_py,
+        entrypoint="run",
+        dispatchable=True,
+        artifact_format="python_source",
+        library_sha256=elf_sha,
+    )
+    status.overrides[bad_key] = bad_ov
+    with pytest.raises(ImportError, match="non-Python or ELF"):
+        adapter.build_callable(bad_key)
