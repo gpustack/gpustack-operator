@@ -1011,11 +1011,11 @@ func desiredExternalConditions(
 			}
 			continue
 		}
+		if divergentMfrs.Has(mfr) {
+			modeMismatch = append(modeMismatch, fmt.Sprintf("%s (divergent spec externalResourceMode)", mfr))
+			continue
+		}
 		if nodefeature.IsExternalSharedEnabled(mfr) && !nodefeature.IsExternalSharedPatternB(mfr) {
-			if divergentMfrs.Has(mfr) {
-				modeMismatch = append(modeMismatch, fmt.Sprintf("%s (divergent spec externalResourceMode)", mfr))
-				continue
-			}
 			if specMode := specModeByMfr[mfr]; specMode != "" && specMode != cls.Mode {
 				modeMismatch = append(modeMismatch, fmt.Sprintf("%s (spec=%s, node=%s)", mfr, specMode, cls.Mode))
 				continue
