@@ -1551,3 +1551,554 @@ func TestVerifyKubeletAllocations_UnDrainedManagedToExternalAndEmptySpec(t *test
 		assert.Equal(t, meta.ConditionTrue, requireCond(RDMASelectionResolvedConditionType).Status)
 	})
 }
+
+func TestBuildDesiredStatus_ExternalSharedMultiShareLedger(t *testing.T) {
+	const (
+		node      = "node-ext-shared-ledger"
+		shareUnit = int32(nodefeature.ResourceMaxUnits / nodefeature.SharedResourceMaxSize)
+		full      = int32(nodefeature.ResourceMaxUnits)
+	)
+	nvBase := nvidiaBaseResource()
+	nvShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
+	metaxShared := core.ResourceName("metax-tech.com/shared-gpu")
+
+	externalSharedDevices := func(mfr string, mode workercore.ExternalResourceMode, cardIDs ...string) *workercore.Devices {
+		accs := make([]workercore.Accelerator, 0, len(cardIDs))
+		for i, id := range cardIDs {
+			accs = append(accs, workercore.Accelerator{ID: id, Index: uint32(i)})
+		}
+		return &workercore.Devices{
+			ObjectMeta: meta.ObjectMeta{Name: node, Generation: 4},
+			Spec: workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{{
+					ID:                   "grp-" + mfr,
+					Manufacturer:         mfr,
+					AllocatorMode:        workercore.DeviceAllocatorModeExternal,
+					ExternalResourceMode: mode,
+					Accelerators:         accs,
+				}},
+			},
+		}
+	}
+
+	type cardWant struct {
+		id        string
+		mode      workercore.DeviceAllocationMode
+		allocated int32
+		remaining int32
+	}
+
+	cases := []struct {
+		name      string
+		sharedCfg map[string]nodefeature.ExternalSharedConfig
+		devs      *workercore.Devices
+		pods      []core.Pod
+		opts      []BuildStatusOption
+		switchOff bool
+		wantCards []cardWant
+	}{
+		{
+			name: "Pattern A UUID attribution normalizes ::replica suffix and packs multiple shares on same card",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerNVIDIA, workercore.ExternalResourceModeShared, "GPU-0", "GPU-1"),
+			pods: []core.Pod{
+				*baseAcceleratorPod(node, "default", "p1", "uid-1", nvShared, 2),
+				*baseAcceleratorPod(node, "foreign", "p2", "uid-2", nvShared, 3),
+			},
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{nvShared: *resource.NewQuantity(20, resource.DecimalSI)}),
+				WithKubeletPodResources([]*podresources.PodResources{
+					kubeletPodResource("default", "p1", "main", nvShared, "GPU-1::0", "GPU-1::1"),
+					kubeletPodResource("foreign", "p2", "main", nvShared, "GPU-1::2"),
+				}),
+			},
+			wantCards: []cardWant{
+				// p2 has 2 unmatched shares that fall back to GPU-0 via Pass 2.
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeShared, allocated: 2 * shareUnit, remaining: 8 * shareUnit},
+				// GPU-1 gets 2 from p1 + 1 from p2 via Pass 1 UUID attribution.
+				{id: "GPU-1", mode: workercore.DeviceAllocationModeShared, allocated: 3 * shareUnit, remaining: 7 * shareUnit},
+			},
+		},
+		{
+			name: "Pattern A custom shared resource (MetaX) Pass 2 packs deterministically up to 10 shares per card",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerMetaX: {Enabled: true, ResourceName: metaxShared},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerMetaX, workercore.ExternalResourceModeShared, "MX-0", "MX-1"),
+			pods: []core.Pod{
+				*baseAcceleratorPod(node, "a", "pod-a", "uid-a", metaxShared, 6),
+				*baseAcceleratorPod(node, "b", "pod-b", "uid-b", metaxShared, 7),
+			},
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{metaxShared: *resource.NewQuantity(20, resource.DecimalSI)}),
+			},
+			wantCards: []cardWant{
+				{id: "MX-0", mode: workercore.DeviceAllocationModeShared, allocated: 10 * shareUnit, remaining: 0},
+				{id: "MX-1", mode: workercore.DeviceAllocationModeShared, allocated: 3 * shareUnit, remaining: 7 * shareUnit},
+			},
+		},
+		{
+			name: "Pattern B same-name overcommit accounts shares on base resource and clamps over-advertised capacity",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerNVIDIA, workercore.ExternalResourceModeShared, "GPU-0"),
+			pods: []core.Pod{
+				*baseAcceleratorPod(node, "default", "p1", "uid-1", nvBase, 4),
+			},
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{nvBase: *resource.NewQuantity(16, resource.DecimalSI)}),
+			},
+			wantCards: []cardWant{
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeShared, allocated: 4 * shareUnit, remaining: 6 * shareUnit},
+			},
+		},
+		{
+			name: "PartialExternalSharedCapacity reserves missing share deficit leaving Mode=None partial card",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerNVIDIA, workercore.ExternalResourceModeShared, "GPU-0", "GPU-1"),
+			pods: []core.Pod{
+				*baseAcceleratorPod(node, "default", "p1", "uid-1", nvShared, 2),
+			},
+			opts: []BuildStatusOption{
+				// Expected 20 shares, advertised 14 -> deficit of 6 shares reserved on GPU-1.
+				WithNodeCapacity(core.ResourceList{nvShared: *resource.NewQuantity(14, resource.DecimalSI)}),
+			},
+			wantCards: []cardWant{
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeShared, allocated: 2 * shareUnit, remaining: 8 * shareUnit},
+				{id: "GPU-1", mode: workercore.DeviceAllocationModeNone, allocated: 0, remaining: 4 * shareUnit},
+			},
+		},
+		{
+			name: "Pattern A ambiguous capacity fails closed at zero remaining",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerNVIDIA, "", "GPU-0", "GPU-1"),
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{
+					nvBase:   *resource.NewQuantity(2, resource.DecimalSI),
+					nvShared: *resource.NewQuantity(20, resource.DecimalSI),
+				}),
+			},
+			wantCards: []cardWant{
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeNone, allocated: 0, remaining: 0},
+				{id: "GPU-1", mode: workercore.DeviceAllocationModeNone, allocated: 0, remaining: 0},
+			},
+		},
+		{
+			name: "terminated external shared pod released when switch is on and retained when switch is off",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerNVIDIA, workercore.ExternalResourceModeShared, "GPU-0"),
+			pods: func() []core.Pod {
+				p := baseAcceleratorPod(node, "default", "done", "uid-done", nvShared, 3)
+				p.Status.Phase = core.PodSucceeded
+				return []core.Pod{*p}
+			}(),
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{nvShared: *resource.NewQuantity(10, resource.DecimalSI)}),
+			},
+			switchOff: false,
+			wantCards: []cardWant{
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeNone, allocated: 0, remaining: full},
+			},
+		},
+		{
+			name: "Pass 1 clamps single card at 10 shares and spills overflow cleanly to Pass 2 without underflow",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerNVIDIA, workercore.ExternalResourceModeShared, "GPU-0", "GPU-1"),
+			pods: []core.Pod{
+				*baseAcceleratorPod(node, "default", "overflow", "uid-ov", nvShared, 11),
+			},
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{nvShared: *resource.NewQuantity(20, resource.DecimalSI)}),
+				WithKubeletPodResources([]*podresources.PodResources{
+					kubeletPodResource("default", "overflow", "main", nvShared,
+						"GPU-0::0", "GPU-0::1", "GPU-0::2", "GPU-0::3", "GPU-0::4",
+						"GPU-0::5", "GPU-0::6", "GPU-0::7", "GPU-0::8", "GPU-0::9", "GPU-0::10"),
+				}),
+			},
+			wantCards: []cardWant{
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeShared, allocated: 10 * shareUnit, remaining: 0},
+				{id: "GPU-1", mode: workercore.DeviceAllocationModeShared, allocated: 1 * shareUnit, remaining: 9 * shareUnit},
+			},
+		},
+		{
+			name: "unhealthy card absorbs shared capacity deficit before healthy card",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			devs: func() *workercore.Devices {
+				d := externalSharedDevices(nodefeature.ManufacturerNVIDIA, workercore.ExternalResourceModeShared, "GPU-0", "GPU-1")
+				d.Spec.Groups[0].Accelerators[0].Status.Unhealthy = true
+				return d
+			}(),
+			pods: []core.Pod{
+				*baseAcceleratorPod(node, "default", "p1", "uid-1", nvShared, 3),
+			},
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{nvShared: *resource.NewQuantity(10, resource.DecimalSI)}),
+			},
+			wantCards: []cardWant{
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeNone, allocated: 0, remaining: 0},
+				{id: "GPU-1", mode: workercore.DeviceAllocationModeShared, allocated: 3 * shareUnit, remaining: 7 * shareUnit},
+			},
+		},
+		{
+			name: "terminated external shared pod retained when release switch is off",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerNVIDIA, workercore.ExternalResourceModeShared, "GPU-0"),
+			pods: func() []core.Pod {
+				p := baseAcceleratorPod(node, "default", "done", "uid-done", nvShared, 3)
+				p.Status.Phase = core.PodSucceeded
+				return []core.Pod{*p}
+			}(),
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{nvShared: *resource.NewQuantity(10, resource.DecimalSI)}),
+			},
+			switchOff: true,
+			wantCards: []cardWant{
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeShared, allocated: 3 * shareUnit, remaining: 7 * shareUnit},
+			},
+		},
+		{
+			name: "reverse rollout falls back to Exclusive base accounting when external sharing is disabled",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: false, ResourceName: nvShared},
+			},
+			devs: externalSharedDevices(nodefeature.ManufacturerNVIDIA, workercore.ExternalResourceModeShared, "GPU-0", "GPU-1"),
+			pods: []core.Pod{
+				*baseAcceleratorPod(node, "default", "p1", "uid-1", nvBase, 1),
+			},
+			opts: []BuildStatusOption{
+				WithNodeCapacity(core.ResourceList{nvBase: *resource.NewQuantity(2, resource.DecimalSI)}),
+			},
+			wantCards: []cardWant{
+				{id: "GPU-0", mode: workercore.DeviceAllocationModeExclusive, allocated: full, remaining: 0},
+				{id: "GPU-1", mode: workercore.DeviceAllocationModeNone, allocated: 0, remaining: full},
+			},
+		},
+	}
+
+	t.Run("divergent ExternalResourceMode across same-manufacturer groups fails closed", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+		}))
+		devs := &workercore.Devices{
+			ObjectMeta: meta.ObjectMeta{Name: node},
+			Spec: workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{
+					{
+						ID:                   "grp-a",
+						Manufacturer:         nodefeature.ManufacturerNVIDIA,
+						AllocatorMode:        workercore.DeviceAllocatorModeExternal,
+						ExternalResourceMode: workercore.ExternalResourceModeExclusive,
+						Accelerators:         []workercore.Accelerator{{ID: "GPU-0", Index: 0}},
+					},
+					{
+						ID:                   "grp-b",
+						Manufacturer:         nodefeature.ManufacturerNVIDIA,
+						AllocatorMode:        workercore.DeviceAllocatorModeExternal,
+						ExternalResourceMode: workercore.ExternalResourceModeShared,
+						Accelerators:         []workercore.Accelerator{{ID: "GPU-1", Index: 0}},
+					},
+				},
+			},
+		}
+		status, _, err := BuildDesiredStatusStrict(logr.Discard(), devs, &core.PodList{},
+			WithNodeCapacity(core.ResourceList{nvShared: resource.MustParse("20")}))
+		require.NoError(t, err)
+		require.Len(t, status.Groups, 2)
+		assert.Equal(t, int32(0), status.Groups[0].Accelerators[0].Remaining)
+		assert.Equal(t, int32(0), status.Groups[1].Accelerators[0].Remaining)
+	})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(tc.sharedCfg))
+			setReleaseSwitch(t, tc.switchOff)
+			podList := &core.PodList{Items: tc.pods}
+			status, live := BuildDesiredStatus(logr.Discard(), tc.devs, podList, tc.opts...)
+			strictStatus, strictLive, err := BuildDesiredStatusStrict(logr.Discard(), tc.devs, podList, tc.opts...)
+			require.NoError(t, err)
+			assert.Equal(t, status, strictStatus)
+			assert.Equal(t, live, strictLive)
+			require.Len(t, status.Groups, 1)
+			require.Len(t, status.Groups[0].Accelerators, len(tc.wantCards))
+			for i, want := range tc.wantCards {
+				got := status.Groups[0].Accelerators[i]
+				assert.Equal(t, want.id, got.ID)
+				assert.Equal(t, want.mode, got.Mode, "card %s mode", want.id)
+				assert.Equal(t, want.allocated, got.Allocated, "card %s allocated", want.id)
+				assert.Equal(t, want.remaining, got.Remaining, "card %s remaining", want.id)
+			}
+		})
+	}
+}
+
+func TestDesiredExternalConditions_ExternalSharedAndGracePeriodAmbiguity(t *testing.T) {
+	const node = "node-ext-shared-conds"
+	nvBase := nvidiaBaseResource()
+	nvShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
+
+	findCond := func(t *testing.T, conds []apiv1.Condition, condType string) apiv1.Condition {
+		t.Helper()
+		for _, c := range conds {
+			if c.Type == condType {
+				return c
+			}
+		}
+		t.Fatalf("condition %q missing", condType)
+		return apiv1.Condition{}
+	}
+
+	cases := []struct {
+		name       string
+		sharedCfg  map[string]nodefeature.ExternalSharedConfig
+		node       *core.Node
+		wantReady  meta.ConditionStatus
+		wantReadyR string
+		wantDeg    meta.ConditionStatus
+		wantDegR   string
+		wantWarn   meta.ConditionStatus
+		wantWarnR  string
+	}{
+		{
+			name: "Pattern A shared aligned (20 == 2*10)",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			node: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: node},
+				Status: core.NodeStatus{
+					Capacity:    core.ResourceList{nvShared: resource.MustParse("20")},
+					Allocatable: core.ResourceList{nvShared: resource.MustParse("20")},
+				},
+			},
+			wantReady:  meta.ConditionTrue,
+			wantReadyR: "ExternalResourcesAvailable",
+			wantDeg:    meta.ConditionFalse,
+			wantDegR:   "FullExternalCapacity",
+			wantWarn:   meta.ConditionFalse,
+			wantWarnR:  "ExternalCapacityAligned",
+		},
+		{
+			name: "Pattern A shared partial degraded (12 < 20)",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			node: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: node},
+				Status: core.NodeStatus{
+					Capacity:    core.ResourceList{nvShared: resource.MustParse("20")},
+					Allocatable: core.ResourceList{nvShared: resource.MustParse("12")},
+				},
+			},
+			wantReady:  meta.ConditionTrue,
+			wantReadyR: "ExternalResourcesAvailable",
+			wantDeg:    meta.ConditionTrue,
+			wantDegR:   "PartialExternalSharedCapacity",
+			wantWarn:   meta.ConditionFalse,
+			wantWarnR:  "ExternalCapacityAligned",
+		},
+		{
+			name: "Pattern A shared over-advertised warning (30 > 20)",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			node: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: node},
+				Status: core.NodeStatus{
+					Capacity:    core.ResourceList{nvShared: resource.MustParse("30")},
+					Allocatable: core.ResourceList{nvShared: resource.MustParse("30")},
+				},
+			},
+			wantReady:  meta.ConditionTrue,
+			wantReadyR: "ExternalResourcesAvailable",
+			wantDeg:    meta.ConditionFalse,
+			wantDegR:   "FullExternalCapacity",
+			wantWarn:   meta.ConditionTrue,
+			wantWarnR:  "ExternalSharedCapacityOverAdvertised",
+		},
+		{
+			name: "Pattern A grace-period ambiguity (Capacity has both base and shared while Allocatable only has shared) fails closed",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			node: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: node},
+				Status: core.NodeStatus{
+					Capacity: core.ResourceList{
+						nvBase:   resource.MustParse("2"),
+						nvShared: resource.MustParse("20"),
+					},
+					Allocatable: core.ResourceList{
+						nvBase:   resource.MustParse("0"),
+						nvShared: resource.MustParse("20"),
+					},
+				},
+			},
+			wantReady:  meta.ConditionFalse,
+			wantReadyR: "AmbiguousExternalResources",
+			wantDeg:    meta.ConditionFalse,
+			wantDegR:   "FullExternalCapacity",
+			wantWarn:   meta.ConditionFalse,
+			wantWarnR:  "ExternalCapacityAligned",
+		},
+		{
+			name: "Pattern B degraded (10 < 20) emits PartialExternalSharedCapacity",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+			},
+			node: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: node},
+				Status: core.NodeStatus{
+					Capacity:    core.ResourceList{nvBase: resource.MustParse("10")},
+					Allocatable: core.ResourceList{nvBase: resource.MustParse("10")},
+				},
+			},
+			wantReady:  meta.ConditionTrue,
+			wantReadyR: "ExternalResourcesAvailable",
+			wantDeg:    meta.ConditionTrue,
+			wantDegR:   "PartialExternalSharedCapacity",
+			wantWarn:   meta.ConditionFalse,
+			wantWarnR:  "ExternalCapacityAligned",
+		},
+		{
+			name: "Pattern B over-advertised (40 > 20) emits ExternalSharedCapacityOverAdvertised",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+			},
+			node: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: node},
+				Status: core.NodeStatus{
+					Capacity:    core.ResourceList{nvBase: resource.MustParse("40")},
+					Allocatable: core.ResourceList{nvBase: resource.MustParse("40")},
+				},
+			},
+			wantReady:  meta.ConditionTrue,
+			wantReadyR: "ExternalResourcesAvailable",
+			wantDeg:    meta.ConditionFalse,
+			wantDegR:   "FullExternalCapacity",
+			wantWarn:   meta.ConditionTrue,
+			wantWarnR:  "ExternalSharedCapacityOverAdvertised",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(tc.sharedCfg))
+			devs := externalNvidiaDevices(node, "GPU-0", "GPU-1")
+			conds := desiredExternalConditions(devs, tc.node, nil)
+			ready := findCond(t, conds, workercore.DevicesConditionExternalResourceReady)
+			deg := findCond(t, conds, workercore.DevicesConditionExternalCapacityDegraded)
+			warn := findCond(t, conds, workercore.DevicesConditionExternalCapacityWarning)
+			assert.Equal(t, tc.wantReady, ready.Status)
+			assert.Equal(t, tc.wantReadyR, ready.Reason)
+			assert.Equal(t, tc.wantDeg, deg.Status)
+			assert.Equal(t, tc.wantDegR, deg.Reason)
+			assert.Equal(t, tc.wantWarn, warn.Status)
+			assert.Equal(t, tc.wantWarnR, warn.Reason)
+		})
+	}
+
+	t.Run("Reconcile fails closed on reverse grace-period ambiguity even when Allocatable only advertises base", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+		}))
+		devs := externalNvidiaDevices(node, "GPU-0", "GPU-1")
+		nodeObj := &core.Node{
+			ObjectMeta: meta.ObjectMeta{Name: node},
+			Status: core.NodeStatus{
+				Capacity: core.ResourceList{
+					nvBase:   resource.MustParse("2"),
+					nvShared: resource.MustParse("20"),
+				},
+				Allocatable: core.ResourceList{
+					nvBase:   resource.MustParse("2"),
+					nvShared: resource.MustParse("0"),
+				},
+			},
+		}
+		rec, _ := newLedgerReconciler(t, node, devs, nodeObj)
+		_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: node}})
+		require.NoError(t, err)
+
+		got := storedDevices(t, rec)
+		require.Len(t, got.Status.Groups, 1)
+		for _, acc := range got.Status.Groups[0].Accelerators {
+			assert.Equal(t, workercore.DeviceAllocationModeNone, acc.Mode)
+			assert.Equal(t, int32(0), acc.Remaining, "ambiguous node must fail closed at Remaining=0")
+		}
+		ready := findCond(t, got.Status.Conditions, workercore.DevicesConditionExternalResourceReady)
+		assert.Equal(t, meta.ConditionFalse, ready.Status)
+		assert.Equal(t, "AmbiguousExternalResources", ready.Reason)
+	})
+}
+
+func TestDevicesReconciler_PredicatesWatchExternalSharedResources(t *testing.T) {
+	const node = "node-shared-watch"
+	nvBase := nvidiaBaseResource()
+	nvShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
+	metaxShared := core.ResourceName("metax-tech.com/shared-gpu")
+
+	t.Run("Pattern A node and pod predicates watch custom and standard external shared resources", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			nodefeature.ManufacturerMetaX:  {Enabled: true, ResourceName: metaxShared},
+		}))
+
+		oldNode := &core.Node{
+			ObjectMeta: meta.ObjectMeta{Name: node},
+			Status: core.NodeStatus{
+				Capacity:    core.ResourceList{metaxShared: resource.MustParse("20")},
+				Allocatable: core.ResourceList{metaxShared: resource.MustParse("20")},
+			},
+		}
+		capChanged := oldNode.DeepCopy()
+		capChanged.Status.Capacity[metaxShared] = resource.MustParse("40")
+		assert.True(t, nodeExternalCapacityChanged(oldNode, capChanged), "Capacity change on custom sharedRes must trigger")
+
+		allocChanged := oldNode.DeepCopy()
+		allocChanged.Status.Allocatable[metaxShared] = resource.MustParse("10")
+		assert.True(t, nodeExternalCapacityChanged(oldNode, allocChanged), "Allocatable change on custom sharedRes must trigger")
+
+		rec := &DevicesReconciler{NodeName: node}
+		pred := rec.podLedgerEventPredicate()
+		metaxPod := baseAcceleratorPod(node, "default", "mx-shared", "uid-mx", metaxShared, 2)
+		nvSharedPod := baseAcceleratorPod(node, "default", "nv-shared", "uid-nvs", nvShared, 2)
+		assert.True(t, pred.Create(ctrlevent.CreateEvent{Object: metaxPod}))
+		assert.True(t, pred.Delete(ctrlevent.DeleteEvent{Object: metaxPod}))
+		assert.True(t, pred.Create(ctrlevent.CreateEvent{Object: nvSharedPod}))
+
+		donePod := metaxPod.DeepCopy()
+		donePod.Status.Phase = core.PodSucceeded
+		assert.True(t, podUpdateChangesLedger(ctrlevent.UpdateEvent{ObjectOld: metaxPod, ObjectNew: donePod}))
+	})
+
+	t.Run("Pattern B pod predicates still watch base resource classified as ResourceFamilyShared", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+		}))
+
+		rec := &DevicesReconciler{NodeName: node}
+		pred := rec.podLedgerEventPredicate()
+		patBPod := baseAcceleratorPod(node, "default", "patb", "uid-b", nvBase, 3)
+		assert.True(t, pred.Create(ctrlevent.CreateEvent{Object: patBPod}))
+		assert.True(t, pred.Delete(ctrlevent.DeleteEvent{Object: patBPod}))
+
+		donePod := patBPod.DeepCopy()
+		donePod.Status.Phase = core.PodSucceeded
+		assert.True(t, podUpdateChangesLedger(ctrlevent.UpdateEvent{ObjectOld: patBPod, ObjectNew: donePod}))
+	})
+}

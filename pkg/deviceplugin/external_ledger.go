@@ -52,21 +52,116 @@ func NodeExternalAdvertisedCapacity(node *core.Node) core.ResourceList {
 }
 
 type buildStatusConfig struct {
-	hasNodeCapacity     bool
-	nodeCapacity        core.ResourceList
-	kubeletPodResources []*podresources.PodResources
+	hasNodeCapacity           bool
+	nodeCapacity              core.ResourceList
+	hasNodeAdvertisedCapacity bool
+	nodeAdvertisedCapacity    core.ResourceList
+	kubeletPodResources       []*podresources.PodResources
 }
 
 // BuildStatusOption configures optional inputs for BuildDesiredStatus and BuildDesiredStatusStrict.
 type BuildStatusOption func(*buildStatusConfig)
 
-// WithNodeCapacity supplies the node's observed Status.Capacity for External-mode whole-card
-// accounting. Passing an empty or nil ResourceList still marks node capacity as known (zero),
-// distinguishing missing external plugin capacity from a caller that did not supply node capacity.
+// WithNodeCapacity supplies the node's observed live capacity (NodeExternalCapacity) for
+// External-mode accounting. Passing an empty or nil ResourceList still marks node capacity as
+// known (zero), distinguishing missing external plugin capacity from a caller that did not
+// supply node capacity.
 func WithNodeCapacity(capacity core.ResourceList) BuildStatusOption {
 	return func(cfg *buildStatusConfig) {
 		cfg.hasNodeCapacity = true
 		cfg.nodeCapacity = capacity
+	}
+}
+
+// WithNodeAdvertisedCapacity supplies the node's advertised capacity (NodeExternalAdvertisedCapacity,
+// preferring Status.Capacity) so External-mode accounting fails closed on Pattern A ambiguity
+// consistently with source-side NodeFeature gating and desiredExternalConditions across kubelet's
+// endpointStopGracePeriod.
+func WithNodeAdvertisedCapacity(capacity core.ResourceList) BuildStatusOption {
+	return func(cfg *buildStatusConfig) {
+		cfg.hasNodeAdvertisedCapacity = true
+		cfg.nodeAdvertisedCapacity = capacity
+	}
+}
+
+// ExternalResourceClassification summarizes the detected external resource mode for a single
+// manufacturer based on the node's advertised ResourceList (NodeExternalAdvertisedCapacity).
+type ExternalResourceClassification struct {
+	// Mode is ExternalResourceModeExclusive or ExternalResourceModeShared when the node
+	// unambiguously advertises a positive external resource, or empty when missing or ambiguous.
+	Mode workercore.ExternalResourceMode
+	// ResourceName is the active external extended resource name (<base> or <sharedRes>)
+	// when Mode is non-empty.
+	ResourceName core.ResourceName
+	// Ambiguous reports that a Pattern A node simultaneously advertises positive capacity
+	// for both <base> and <sharedRes> and must fail closed.
+	Ambiguous bool
+}
+
+// Ready reports whether the node unambiguously advertises positive external capacity.
+func (c ExternalResourceClassification) Ready() bool {
+	return !c.Ambiguous && c.Mode != "" && c.ResourceName != ""
+}
+
+func resourceQuantityValue(list core.ResourceList, name core.ResourceName) int64 {
+	if name == "" || len(list) == 0 {
+		return 0
+	}
+	if q, ok := list[name]; ok {
+		return max(q.Value(), 0)
+	}
+	return 0
+}
+
+// ClassifyExternalResource determines whether an External-mode manufacturer on a node operates
+// in Exclusive or Shared mode (or fails closed as missing or ambiguous) from the node's
+// advertised ResourceList (Status.Capacity with Status.Allocatable fallback). Both detector.go
+// and desiredExternalConditions use this helper so source-side NodeFeature gating and
+// Devices.Status.Conditions agree across kubelet's 5-minute endpointStopGracePeriod.
+func ClassifyExternalResource(manufacturer string, advertised core.ResourceList) ExternalResourceClassification {
+	baseRes := nodefeature.GetAcceleratableResourceName(manufacturer, workercore.DeviceAllocationModeExclusive)
+	if baseRes == "" {
+		return ExternalResourceClassification{}
+	}
+	baseCap := resourceQuantityValue(advertised, baseRes)
+
+	if !nodefeature.IsExternalSharedEnabled(manufacturer) {
+		if baseCap > 0 {
+			return ExternalResourceClassification{
+				Mode:         workercore.ExternalResourceModeExclusive,
+				ResourceName: baseRes,
+			}
+		}
+		return ExternalResourceClassification{}
+	}
+
+	if nodefeature.IsExternalSharedPatternB(manufacturer) {
+		if baseCap > 0 {
+			return ExternalResourceClassification{
+				Mode:         workercore.ExternalResourceModeShared,
+				ResourceName: baseRes,
+			}
+		}
+		return ExternalResourceClassification{}
+	}
+
+	sharedRes := nodefeature.GetExternalSharedResourceName(manufacturer)
+	sharedCap := resourceQuantityValue(advertised, sharedRes)
+	switch {
+	case baseCap > 0 && sharedCap > 0:
+		return ExternalResourceClassification{Ambiguous: true}
+	case baseCap > 0:
+		return ExternalResourceClassification{
+			Mode:         workercore.ExternalResourceModeExclusive,
+			ResourceName: baseRes,
+		}
+	case sharedCap > 0:
+		return ExternalResourceClassification{
+			Mode:         workercore.ExternalResourceModeShared,
+			ResourceName: sharedRes,
+		}
+	default:
+		return ExternalResourceClassification{}
 	}
 }
 
@@ -225,15 +320,19 @@ func preserveExistingExternalGroups(devs *workercore.Devices, desired *workercor
 	}
 }
 
+const externalShareUnit = int32(nodefeature.ResourceMaxUnits / nodefeature.SharedResourceMaxSize)
+
 type externalCardSlot struct {
-	groupIdx    int
-	accIdx      int
-	groupID     string
-	accID       string
-	index       uint32
-	unhealthy   bool
-	partitioned bool
-	occupied    bool
+	groupIdx          int
+	accIdx            int
+	groupID           string
+	accID             string
+	index             uint32
+	unhealthy         bool
+	partitioned       bool
+	occupied          bool
+	occupiedShares    int
+	unavailableShares int
 }
 
 func (s externalCardSlot) wholeCardHealthy() bool {
@@ -304,8 +403,8 @@ func undrainedManagedExternalManufacturers(
 	return blockedMfrs, false
 }
 
-// foldExternalGroups synthesizes whole-card Exclusive occupancy and capacity availability for
-// every External-mode group on devs. Managed groups are untouched.
+// foldExternalGroups synthesizes whole-card Exclusive or multi-share Shared occupancy and
+// capacity availability for every External-mode group on devs. Managed groups are untouched.
 func foldExternalGroups(
 	devs *workercore.Devices,
 	podList *core.PodList,
@@ -313,10 +412,19 @@ func foldExternalGroups(
 	cfg buildStatusConfig,
 ) {
 	slotsByMfr := make(map[string][]externalCardSlot)
+	specModeByMfr := make(map[string]workercore.ExternalResourceMode)
+	divergentMfrs := sets.New[string]()
 	for i := range devs.Spec.Groups {
 		specGrp := &devs.Spec.Groups[i]
 		if !specGrp.IsExternalAllocator() {
 			continue
+		}
+		if specGrp.ExternalResourceMode != "" {
+			if prev := specModeByMfr[specGrp.Manufacturer]; prev == "" {
+				specModeByMfr[specGrp.Manufacturer] = specGrp.ExternalResourceMode
+			} else if prev != specGrp.ExternalResourceMode {
+				divergentMfrs.Insert(specGrp.Manufacturer)
+			}
 		}
 		for j := range specGrp.Accelerators {
 			acc := &specGrp.Accelerators[j]
@@ -340,8 +448,7 @@ func foldExternalGroups(
 
 	for _, mfr := range slices.Sorted(maps.Keys(slotsByMfr)) {
 		slots := slotsByMfr[mfr]
-		physCount := len(slots)
-		if physCount == 0 {
+		if len(slots) == 0 {
 			continue
 		}
 		// Deterministic card order across single and multi-group same-manufacturer nodes.
@@ -355,146 +462,328 @@ func foldExternalGroups(
 			return cmp.Compare(a.accID, b.accID)
 		})
 
-		baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
-		effectiveCap := physCount
-		if cfg.hasNodeCapacity {
-			rawCap := 0
-			if baseRes != "" {
-				if q, ok := cfg.nodeCapacity[baseRes]; ok {
-					rawCap = max(int(q.Value()), 0)
-				}
-			}
-			effectiveCap = min(rawCap, physCount)
-		}
-		if blockAllExternal || blockedMfrs.Has(mfr) {
-			effectiveCap = 0
-		}
-
-		if effectiveCap == 0 {
-			for i := range slots {
-				dst := &desiredStatus.Groups[slots[i].groupIdx].Accelerators[slots[i].accIdx]
-				dst.Mode = workercore.DeviceAllocationModeNone
-				dst.Allocated = 0
-				dst.Remaining = 0
-			}
+		mode, resName, failClosed := resolveExternalGroupMode(mfr, specModeByMfr[mfr], cfg)
+		if failClosed || blockAllExternal || blockedMfrs.Has(mfr) || divergentMfrs.Has(mfr) {
+			zeroExternalSlots(slots, desiredStatus)
 			continue
 		}
 
-		// Collect bound charging Pods requesting baseRes.
-		var demands []externalPodDemand
-		if baseRes != "" && podList != nil {
-			for i := range podList.Items {
-				pod := &podList.Items[i]
-				if pod.Spec.NodeName == "" {
-					continue
-				}
-				if releaseTerminated && podTerminated(pod) {
-					continue
-				}
-				req := PodExternalAcceleratorRequest(pod, baseRes)
-				if req <= 0 {
-					continue
-				}
-				demands = append(demands, externalPodDemand{
-					namespace: pod.Namespace,
-					name:      pod.Name,
-					uid:       string(pod.UID),
-					remaining: req,
-				})
-			}
+		if mode == workercore.ExternalResourceModeShared {
+			foldExternalSharedSlots(slots, resName, podList, desiredStatus, cfg, releaseTerminated)
+		} else {
+			foldExternalExclusiveSlots(slots, resName, podList, desiredStatus, cfg, releaseTerminated)
 		}
-		slices.SortFunc(demands, func(a, b externalPodDemand) int {
-			if c := cmp.Compare(a.namespace, b.namespace); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(a.name, b.name); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.uid, b.uid)
+	}
+}
+
+func resolveExternalGroupMode(
+	mfr string,
+	specMode workercore.ExternalResourceMode,
+	cfg buildStatusConfig,
+) (mode workercore.ExternalResourceMode, resName core.ResourceName, failClosed bool) {
+	if cfg.hasNodeAdvertisedCapacity && ClassifyExternalResource(mfr, cfg.nodeAdvertisedCapacity).Ambiguous {
+		return "", "", true
+	}
+	if cfg.hasNodeCapacity && ClassifyExternalResource(mfr, cfg.nodeCapacity).Ambiguous {
+		return "", "", true
+	}
+
+	baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
+	if nodefeature.IsExternalSharedPatternB(mfr) {
+		return workercore.ExternalResourceModeShared, baseRes, false
+	}
+
+	switch specMode {
+	case workercore.ExternalResourceModeShared:
+		if !nodefeature.IsExternalSharedEnabled(mfr) {
+			return workercore.ExternalResourceModeExclusive, baseRes, false
+		}
+		sharedRes := nodefeature.GetExternalSharedResourceName(mfr)
+		if sharedRes == "" {
+			sharedRes = nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeShared)
+		}
+		return workercore.ExternalResourceModeShared, sharedRes, false
+	case workercore.ExternalResourceModeExclusive:
+		return workercore.ExternalResourceModeExclusive, baseRes, false
+	}
+
+	if nodefeature.IsExternalSharedEnabled(mfr) {
+		var cls ExternalResourceClassification
+		switch {
+		case cfg.hasNodeAdvertisedCapacity:
+			cls = ClassifyExternalResource(mfr, cfg.nodeAdvertisedCapacity)
+		case cfg.hasNodeCapacity:
+			cls = ClassifyExternalResource(mfr, cfg.nodeCapacity)
+		}
+		if cls.Ready() {
+			return cls.Mode, cls.ResourceName, false
+		}
+		if cfg.hasNodeAdvertisedCapacity || cfg.hasNodeCapacity {
+			return "", "", true
+		}
+	}
+
+	return workercore.ExternalResourceModeExclusive, baseRes, false
+}
+
+func zeroExternalSlots(slots []externalCardSlot, desiredStatus *workercore.DevicesStatus) {
+	for i := range slots {
+		dst := &desiredStatus.Groups[slots[i].groupIdx].Accelerators[slots[i].accIdx]
+		dst.Mode = workercore.DeviceAllocationModeNone
+		dst.Allocated = 0
+		dst.Remaining = 0
+	}
+}
+
+func collectExternalPodDemands(
+	podList *core.PodList, resName core.ResourceName, releaseTerminated bool,
+) []externalPodDemand {
+	if resName == "" || podList == nil {
+		return nil
+	}
+	var demands []externalPodDemand
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		if releaseTerminated && podTerminated(pod) {
+			continue
+		}
+		req := PodExternalAcceleratorRequest(pod, resName)
+		if req <= 0 {
+			continue
+		}
+		demands = append(demands, externalPodDemand{
+			namespace: pod.Namespace,
+			name:      pod.Name,
+			uid:       string(pod.UID),
+			remaining: req,
 		})
-
-		occupiedCount := 0
-		markOccupied := func(slotIdx int) {
-			slots[slotIdx].occupied = true
-			dst := &desiredStatus.Groups[slots[slotIdx].groupIdx].Accelerators[slots[slotIdx].accIdx]
-			dst.Mode = workercore.DeviceAllocationModeExclusive
-			dst.Allocated = nodefeature.ResourceMaxUnits
-			dst.Remaining = 0
-			occupiedCount++
+	}
+	slices.SortFunc(demands, func(a, b externalPodDemand) int {
+		if c := cmp.Compare(a.namespace, b.namespace); c != 0 {
+			return c
 		}
+		if c := cmp.Compare(a.name, b.name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.uid, b.uid)
+	})
+	return demands
+}
 
-		// Pass 1: attribute cards by exact hardware UUID from kubelet PodResources.
-		if len(demands) > 0 && len(cfg.kubeletPodResources) > 0 && baseRes != "" {
-			kubeletIDsByPod := kubeletDeviceIDsByPod(cfg.kubeletPodResources, string(baseRes))
-			slotByID := make(map[string]int, len(slots))
-			for i := range slots {
-				if _, exists := slotByID[slots[i].accID]; !exists {
-					slotByID[slots[i].accID] = i
-				}
+func foldExternalExclusiveSlots(
+	slots []externalCardSlot,
+	baseRes core.ResourceName,
+	podList *core.PodList,
+	desiredStatus *workercore.DevicesStatus,
+	cfg buildStatusConfig,
+	releaseTerminated bool,
+) {
+	physCount := len(slots)
+	effectiveCap := physCount
+	if cfg.hasNodeCapacity {
+		rawCap := int(resourceQuantityValue(cfg.nodeCapacity, baseRes))
+		effectiveCap = min(rawCap, physCount)
+	}
+	if effectiveCap == 0 {
+		zeroExternalSlots(slots, desiredStatus)
+		return
+	}
+
+	demands := collectExternalPodDemands(podList, baseRes, releaseTerminated)
+
+	occupiedCount := 0
+	markOccupied := func(slotIdx int) {
+		slots[slotIdx].occupied = true
+		dst := &desiredStatus.Groups[slots[slotIdx].groupIdx].Accelerators[slots[slotIdx].accIdx]
+		dst.Mode = workercore.DeviceAllocationModeExclusive
+		dst.Allocated = nodefeature.ResourceMaxUnits
+		dst.Remaining = 0
+		occupiedCount++
+	}
+
+	// Pass 1: attribute cards by exact hardware UUID from kubelet PodResources.
+	if len(demands) > 0 && len(cfg.kubeletPodResources) > 0 && baseRes != "" {
+		kubeletIDsByPod := kubeletDeviceIDsByPod(cfg.kubeletPodResources, string(baseRes))
+		slotByID := make(map[string]int, len(slots))
+		for i := range slots {
+			if _, exists := slotByID[slots[i].accID]; !exists {
+				slotByID[slots[i].accID] = i
 			}
-			for i := range demands {
-				if occupiedCount >= effectiveCap {
+		}
+		for i := range demands {
+			if occupiedCount >= effectiveCap {
+				break
+			}
+			key := types.NamespacedName{Namespace: demands[i].namespace, Name: demands[i].name}
+			for _, id := range kubeletIDsByPod[key] {
+				if demands[i].remaining <= 0 || occupiedCount >= effectiveCap {
 					break
 				}
-				key := types.NamespacedName{Namespace: demands[i].namespace, Name: demands[i].name}
-				for _, id := range kubeletIDsByPod[key] {
-					if demands[i].remaining <= 0 || occupiedCount >= effectiveCap {
-						break
-					}
-					if slotIdx, ok := slotByID[id]; ok && !slots[slotIdx].occupied {
-						markOccupied(slotIdx)
-						demands[i].remaining--
-					}
+				if slotIdx, ok := slotByID[id]; ok && !slots[slotIdx].occupied {
+					markOccupied(slotIdx)
+					demands[i].remaining--
 				}
 			}
 		}
+	}
 
-		// Pass 2: deterministic index-order fallback for remaining unmatched demand, clamped at
-		// effectiveCap. Prefer healthy whole-card slots first so unhealthy or MIG-partitioned cards
-		// never absorb Pod demand ahead of healthy cards and inflate downstream EX.Remaining.
-		assignPass2 := func(healthyOnly bool) {
-			nextFree := 0
-			for i := range demands {
-				for demands[i].remaining > 0 && occupiedCount < effectiveCap {
-					for nextFree < len(slots) &&
-						(slots[nextFree].occupied || (healthyOnly && !slots[nextFree].wholeCardHealthy())) {
-						nextFree++
-					}
-					if nextFree >= len(slots) {
-						return
-					}
-					markOccupied(nextFree)
-					demands[i].remaining--
+	// Pass 2: deterministic index-order fallback for remaining unmatched demand, clamped at
+	// effectiveCap. Prefer healthy whole-card slots first so unhealthy or MIG-partitioned cards
+	// never absorb Pod demand ahead of healthy cards and inflate downstream EX.Remaining.
+	assignPass2 := func(healthyOnly bool) {
+		nextFree := 0
+		for i := range demands {
+			for demands[i].remaining > 0 && occupiedCount < effectiveCap {
+				for nextFree < len(slots) &&
+					(slots[nextFree].occupied || (healthyOnly && !slots[nextFree].wholeCardHealthy())) {
 					nextFree++
 				}
+				if nextFree >= len(slots) {
+					return
+				}
+				markOccupied(nextFree)
+				demands[i].remaining--
+				nextFree++
 			}
 		}
-		assignPass2(true)
-		assignPass2(false)
+	}
+	assignPass2(true)
+	assignPass2(false)
 
-		// Partial capacity: mark excess (physCount - effectiveCap) uncharged cards unavailable.
-		// Consume already-unhealthy or MIG-partitioned cards first so healthy whole cards are not
-		// double-penalized, then mark remaining healthy cards from highest index down.
-		unavailNeeded := physCount - effectiveCap
-		markedUnavail := make([]bool, len(slots))
-		markUnavailPass := func(unhealthyOrPartitionedOnly bool) {
-			for i := len(slots) - 1; i >= 0 && unavailNeeded > 0; i-- {
-				if slots[i].occupied || markedUnavail[i] {
-					continue
-				}
-				if unhealthyOrPartitionedOnly && slots[i].wholeCardHealthy() {
-					continue
-				}
-				dst := &desiredStatus.Groups[slots[i].groupIdx].Accelerators[slots[i].accIdx]
-				dst.Mode = workercore.DeviceAllocationModeNone
-				dst.Allocated = 0
-				dst.Remaining = 0
-				markedUnavail[i] = true
-				unavailNeeded--
+	// Partial capacity: mark excess (physCount - effectiveCap) uncharged cards unavailable.
+	// Consume already-unhealthy or MIG-partitioned cards first so healthy whole cards are not
+	// double-penalized, then mark remaining healthy cards from highest index down.
+	unavailNeeded := physCount - effectiveCap
+	markedUnavail := make([]bool, len(slots))
+	markUnavailPass := func(unhealthyOrPartitionedOnly bool) {
+		for i := len(slots) - 1; i >= 0 && unavailNeeded > 0; i-- {
+			if slots[i].occupied || markedUnavail[i] {
+				continue
+			}
+			if unhealthyOrPartitionedOnly && slots[i].wholeCardHealthy() {
+				continue
+			}
+			dst := &desiredStatus.Groups[slots[i].groupIdx].Accelerators[slots[i].accIdx]
+			dst.Mode = workercore.DeviceAllocationModeNone
+			dst.Allocated = 0
+			dst.Remaining = 0
+			markedUnavail[i] = true
+			unavailNeeded--
+		}
+	}
+	markUnavailPass(true)
+	markUnavailPass(false)
+}
+
+func foldExternalSharedSlots(
+	slots []externalCardSlot,
+	sharedRes core.ResourceName,
+	podList *core.PodList,
+	desiredStatus *workercore.DevicesStatus,
+	cfg buildStatusConfig,
+	releaseTerminated bool,
+) {
+	const maxSharesPerCard = nodefeature.SharedResourceMaxSize
+	maxTotalShares := len(slots) * maxSharesPerCard
+	effectiveShares := maxTotalShares
+	if cfg.hasNodeCapacity {
+		rawCap := int(resourceQuantityValue(cfg.nodeCapacity, sharedRes))
+		effectiveShares = min(rawCap, maxTotalShares)
+	}
+	if effectiveShares == 0 {
+		zeroExternalSlots(slots, desiredStatus)
+		return
+	}
+
+	demands := collectExternalPodDemands(podList, sharedRes, releaseTerminated)
+
+	occupiedTotal := 0
+	// Pass 1: attribute shares by physical hardware UUID from kubelet PodResources, normalizing
+	// vendor time-slicing suffixes (e.g. "GPU-xxxx::0" -> "GPU-xxxx"). Overflow past 10 shares
+	// on one card stays in demands[i].remaining and spills cleanly into Pass 2.
+	if len(demands) > 0 && len(cfg.kubeletPodResources) > 0 && sharedRes != "" {
+		kubeletIDsByPod := kubeletDeviceIDsByPod(cfg.kubeletPodResources, string(sharedRes))
+		slotByID := make(map[string]int, len(slots))
+		for i := range slots {
+			if _, exists := slotByID[slots[i].accID]; !exists {
+				slotByID[slots[i].accID] = i
 			}
 		}
-		markUnavailPass(true)
-		markUnavailPass(false)
+		for i := range demands {
+			if occupiedTotal >= effectiveShares {
+				break
+			}
+			key := types.NamespacedName{Namespace: demands[i].namespace, Name: demands[i].name}
+			for _, rawID := range kubeletIDsByPod[key] {
+				if demands[i].remaining <= 0 || occupiedTotal >= effectiveShares {
+					break
+				}
+				cardID, _, _ := strings.Cut(rawID, "::")
+				if slotIdx, ok := slotByID[cardID]; ok && slots[slotIdx].occupiedShares < maxSharesPerCard {
+					slots[slotIdx].occupiedShares++
+					occupiedTotal++
+					demands[i].remaining--
+				}
+			}
+		}
+	}
+
+	// Pass 2: deterministic index-order share packing up to 10 shares per card, preferring healthy
+	// whole cards ahead of unhealthy or MIG-partitioned cards.
+	assignPass2 := func(healthyOnly bool) {
+		nextFree := 0
+		for i := range demands {
+			for demands[i].remaining > 0 && occupiedTotal < effectiveShares {
+				for nextFree < len(slots) &&
+					(slots[nextFree].occupiedShares >= maxSharesPerCard ||
+						(healthyOnly && !slots[nextFree].wholeCardHealthy())) {
+					nextFree++
+				}
+				if nextFree >= len(slots) {
+					return
+				}
+				slots[nextFree].occupiedShares++
+				occupiedTotal++
+				demands[i].remaining--
+			}
+		}
+	}
+	assignPass2(true)
+	assignPass2(false)
+
+	// Partial shared capacity: reserve missing share deficit (maxTotalShares - effectiveShares)
+	// as unavailable, preferring unhealthy/partitioned cards first, then highest index down.
+	unavailNeeded := maxTotalShares - effectiveShares
+	markUnavailPass := func(unhealthyOrPartitionedOnly bool) {
+		for i := len(slots) - 1; i >= 0 && unavailNeeded > 0; i-- {
+			if unhealthyOrPartitionedOnly && slots[i].wholeCardHealthy() {
+				continue
+			}
+			freeOnCard := maxSharesPerCard - slots[i].occupiedShares - slots[i].unavailableShares
+			if freeOnCard <= 0 {
+				continue
+			}
+			take := min(freeOnCard, unavailNeeded)
+			slots[i].unavailableShares += take
+			unavailNeeded -= take
+		}
+	}
+	markUnavailPass(true)
+	markUnavailPass(false)
+
+	for i := range slots {
+		dst := &desiredStatus.Groups[slots[i].groupIdx].Accelerators[slots[i].accIdx]
+		remShares := maxSharesPerCard - slots[i].occupiedShares - slots[i].unavailableShares
+		if slots[i].occupiedShares > 0 {
+			dst.Mode = workercore.DeviceAllocationModeShared
+		} else {
+			dst.Mode = workercore.DeviceAllocationModeNone
+		}
+		dst.Allocated = int32(slots[i].occupiedShares) * externalShareUnit
+		dst.Remaining = int32(remShares) * externalShareUnit
 	}
 }
 
@@ -521,24 +810,34 @@ func kubeletDeviceIDsByPod(listed []*podresources.PodResources, resourceName str
 	return out
 }
 
-var knownBaseAcceleratorResources = func() []core.ResourceName {
+// knownExternalAcceleratorResources returns all known accelerator base resource names plus
+// any configured external shared resource names. Computed dynamically so runtime and test
+// external-shared overrides take effect immediately.
+func knownExternalAcceleratorResources() []core.ResourceName {
 	mfrs := nodefeature.GetKnownAcceleratableManufacturers()
-	res := make([]core.ResourceName, 0, len(mfrs))
+	seen := sets.New[core.ResourceName]()
+	res := make([]core.ResourceName, 0, len(mfrs)*2)
 	for _, mfr := range mfrs {
-		if name := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive); name != "" {
-			res = append(res, name)
+		if base := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive); base != "" && !seen.Has(base) {
+			seen.Insert(base)
+			res = append(res, base)
+		}
+		if shared := nodefeature.GetExternalSharedResourceName(mfr); shared != "" && !seen.Has(shared) {
+			seen.Insert(shared)
+			res = append(res, shared)
 		}
 	}
 	return res
-}()
+}
 
 // nodeExternalCapacityChanged reports whether Status.Capacity or Status.Allocatable changed for
-// any known accelerator base resource name between oldNode and newNode.
+// any known external accelerator resource (base or configured external shared resource) between
+// oldNode and newNode.
 func nodeExternalCapacityChanged(oldNode, newNode *core.Node) bool {
 	if oldNode == nil || newNode == nil {
 		return oldNode != newNode
 	}
-	for _, resName := range knownBaseAcceleratorResources {
+	for _, resName := range knownExternalAcceleratorResources() {
 		oldCap := oldNode.Status.Capacity[resName]
 		newCap := newNode.Status.Capacity[resName]
 		if !oldCap.Equal(newCap) {
@@ -553,38 +852,53 @@ func nodeExternalCapacityChanged(oldNode, newNode *core.Node) bool {
 	return false
 }
 
-// podRequestsKnownBaseAccelerator reports whether any regular container or init container in pod
-// has a non-zero request or limit for any known base accelerator resource name.
-func podRequestsKnownBaseAccelerator(pod *core.Pod) bool {
+// podRequestsKnownExternalAccelerator reports whether any regular container or init container in
+// pod has a non-zero request or limit for any known external accelerator resource (base resource
+// across all modes including Pattern B, or configured Pattern A external shared resource).
+func podRequestsKnownExternalAccelerator(pod *core.Pod) bool {
 	if pod == nil {
 		return false
 	}
 	for i := range pod.Spec.InitContainers {
-		if containerRequestsKnownBaseAccelerator(&pod.Spec.InitContainers[i]) {
+		if containerRequestsKnownExternalAccelerator(&pod.Spec.InitContainers[i]) {
 			return true
 		}
 	}
 	for i := range pod.Spec.Containers {
-		if containerRequestsKnownBaseAccelerator(&pod.Spec.Containers[i]) {
+		if containerRequestsKnownExternalAccelerator(&pod.Spec.Containers[i]) {
 			return true
 		}
 	}
 	return false
 }
 
-func containerRequestsKnownBaseAccelerator(ctr *core.Container) bool {
+func containerRequestsKnownExternalAccelerator(ctr *core.Container) bool {
 	if ctr == nil {
 		return false
 	}
 	for name, q := range ctr.Resources.Limits {
-		if q.Sign() > 0 && nodefeature.ResourceFamilyOf(name) == nodefeature.ResourceFamilyExclusive {
+		if q.Sign() > 0 && isKnownExternalAcceleratorResource(name) {
 			return true
 		}
 	}
 	for name, q := range ctr.Resources.Requests {
-		if q.Sign() > 0 && nodefeature.ResourceFamilyOf(name) == nodefeature.ResourceFamilyExclusive {
+		if q.Sign() > 0 && isKnownExternalAcceleratorResource(name) {
 			return true
 		}
+	}
+	return false
+}
+
+func isKnownExternalAcceleratorResource(name core.ResourceName) bool {
+	mfr, ok := nodefeature.ManufacturerOfAcceleratableResource(name)
+	if !ok {
+		return false
+	}
+	if name == nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive) {
+		return true
+	}
+	if shared := nodefeature.GetExternalSharedResourceName(mfr); shared != "" && name == shared {
+		return true
 	}
 	return false
 }
@@ -646,26 +960,64 @@ func desiredExternalConditions(
 		}
 	}
 
-	var missing, degraded, overAdvertised []string
-	nodeRes := NodeExternalCapacity(node)
+	var (
+		ambiguous               []string
+		missing                 []string
+		degradedExclusive       []string
+		degradedShared          []string
+		overAdvertisedExclusive []string
+		overAdvertisedShared    []string
+	)
+	advRes := NodeExternalAdvertisedCapacity(node)
+	liveRes := NodeExternalCapacity(node)
 	for _, mfr := range slices.Sorted(maps.Keys(physByMfr)) {
 		phys := physByMfr[mfr]
 		baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
-		var capVal int64
-		if baseRes != "" {
-			if q, ok := nodeRes[baseRes]; ok {
-				capVal = q.Value()
-			}
+		sharedRes := nodefeature.GetExternalSharedResourceName(mfr)
+		cls := ClassifyExternalResource(mfr, advRes)
+
+		if cls.Ambiguous {
+			ambiguous = append(ambiguous, fmt.Sprintf("%s (%s and %s)", mfr, baseRes, sharedRes))
+			continue
 		}
+		if !cls.Ready() {
+			if nodefeature.IsExternalSharedEnabled(mfr) && !nodefeature.IsExternalSharedPatternB(mfr) && sharedRes != "" {
+				missing = append(missing, fmt.Sprintf("%s (%s or %s)", mfr, baseRes, sharedRes))
+			} else {
+				missing = append(missing, fmt.Sprintf("%s (%s)", mfr, baseRes))
+			}
+			continue
+		}
+
+		capVal := resourceQuantityValue(liveRes, cls.ResourceName)
+		if cls.Mode == workercore.ExternalResourceModeShared {
+			expectedShares := int64(phys) * nodefeature.SharedResourceMaxSize
+			switch {
+			case capVal <= 0:
+				missing = append(missing, fmt.Sprintf("%s (%s)", mfr, cls.ResourceName))
+			case capVal < expectedShares:
+				degradedShared = append(degradedShared, fmt.Sprintf(
+					"%s (%s: advertised %d, expected %d shares for %d physical)",
+					mfr, cls.ResourceName, capVal, expectedShares, phys,
+				))
+			case capVal > expectedShares:
+				overAdvertisedShared = append(overAdvertisedShared, fmt.Sprintf(
+					"%s (%s: advertised %d, expected %d shares for %d physical; shared accounting capped at %d)",
+					mfr, cls.ResourceName, capVal, expectedShares, phys, expectedShares,
+				))
+			}
+			continue
+		}
+
 		switch {
 		case capVal <= 0:
-			missing = append(missing, fmt.Sprintf("%s (%s)", mfr, baseRes))
+			missing = append(missing, fmt.Sprintf("%s (%s)", mfr, cls.ResourceName))
 		case capVal < int64(phys):
-			degraded = append(degraded, fmt.Sprintf("%s (%s: advertised %d, physical %d)", mfr, baseRes, capVal, phys))
+			degradedExclusive = append(degradedExclusive, fmt.Sprintf("%s (%s: advertised %d, physical %d)", mfr, cls.ResourceName, capVal, phys))
 		case capVal > int64(phys):
-			overAdvertised = append(overAdvertised, fmt.Sprintf(
+			overAdvertisedExclusive = append(overAdvertisedExclusive, fmt.Sprintf(
 				"%s (%s: advertised %d, physical %d; whole-card accounting capped at %d)",
-				mfr, baseRes, capVal, phys, phys,
+				mfr, cls.ResourceName, capVal, phys, phys,
 			))
 		}
 	}
@@ -677,7 +1029,15 @@ func desiredExternalConditions(
 		Message:            "all external accelerator resources are advertised on the node",
 		ObservedGeneration: gen,
 	}
-	if len(missing) > 0 {
+	switch {
+	case len(ambiguous) > 0:
+		readyCond.Status = meta.ConditionFalse
+		readyCond.Reason = "AmbiguousExternalResources"
+		readyCond.Message = "node simultaneously advertises both exclusive and shared external accelerator resources for: " + strings.Join(ambiguous, ", ")
+		if len(missing) > 0 {
+			readyCond.Message += "; missing: " + strings.Join(missing, ", ")
+		}
+	case len(missing) > 0:
 		readyCond.Status = meta.ConditionFalse
 		readyCond.Reason = "ExternalResourceMissing"
 		readyCond.Message = "missing external accelerator capacity on node for: " + strings.Join(missing, ", ")
@@ -690,10 +1050,17 @@ func desiredExternalConditions(
 		Message:            "external accelerator capacity is not partially degraded",
 		ObservedGeneration: gen,
 	}
-	if len(degraded) > 0 {
+	switch {
+	case len(degradedShared) > 0 && len(degradedExclusive) == 0:
+		degradedCond.Status = meta.ConditionTrue
+		degradedCond.Reason = "PartialExternalSharedCapacity"
+		degradedCond.Message = "external vendor plugin advertises fewer shared units than expected for detected physical cards: " +
+			strings.Join(degradedShared, ", ")
+	case len(degradedExclusive) > 0 || len(degradedShared) > 0:
 		degradedCond.Status = meta.ConditionTrue
 		degradedCond.Reason = "PartialExternalCapacity"
-		degradedCond.Message = "external vendor plugin advertises fewer cards than detected physically: " + strings.Join(degraded, ", ")
+		allDegraded := append(slices.Clone(degradedExclusive), degradedShared...)
+		degradedCond.Message = "external vendor plugin advertises fewer cards than detected physically: " + strings.Join(allDegraded, ", ")
 	}
 
 	warningCond := apiv1.Condition{
@@ -703,10 +1070,17 @@ func desiredExternalConditions(
 		Message:            "external accelerator capacity does not exceed detected physical cards",
 		ObservedGeneration: gen,
 	}
-	if len(overAdvertised) > 0 {
+	switch {
+	case len(overAdvertisedShared) > 0 && len(overAdvertisedExclusive) == 0:
+		warningCond.Status = meta.ConditionTrue
+		warningCond.Reason = "ExternalSharedCapacityOverAdvertised"
+		warningCond.Message = "external vendor plugin advertises more shared units than expected for detected physical cards: " +
+			strings.Join(overAdvertisedShared, ", ")
+	case len(overAdvertisedExclusive) > 0 || len(overAdvertisedShared) > 0:
 		warningCond.Status = meta.ConditionTrue
 		warningCond.Reason = "ExternalCapacityOverAdvertised"
-		warningCond.Message = "external vendor plugin advertises more cards than detected physically: " + strings.Join(overAdvertised, ", ")
+		allOver := append(slices.Clone(overAdvertisedExclusive), overAdvertisedShared...)
+		warningCond.Message = "external vendor plugin advertises more cards than detected physically: " + strings.Join(allOver, ", ")
 	}
 
 	return []apiv1.Condition{readyCond, degradedCond, warningCond}

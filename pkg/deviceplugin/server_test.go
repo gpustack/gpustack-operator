@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -2904,7 +2906,9 @@ func TestResourceServer_Allocate_Visibility(t *testing.T) {
 	reserveWorkload(rec, "pod-uid-v", visibilityReservation("dev-0"))
 
 	responder := &recordingResponder{}
+	var logged []string
 	s := &ResourceServer{
+		Logger:         funcr.New(func(_, args string) { logged = append(logged, args) }, funcr.Options{}),
 		Manufacturer:   nodefeature.ManufacturerNVIDIA,
 		AllocationMode: workercore.DeviceAllocationModeVisibility,
 		Reconciler:     rec,
@@ -2918,6 +2922,30 @@ func TestResourceServer_Allocate_Visibility(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Legacy visibility Allocate must succeed while emitting a deprecation warning once at Info.
+	var deprecationCount int
+	for _, line := range logged {
+		if strings.Contains(line, "deprecated") && strings.Contains(line, "gpustack/gpustack-operator#1043") {
+			deprecationCount++
+		}
+	}
+	assert.Equal(t, 1, deprecationCount, "visibility Allocate must log a deprecation warning once referencing gpustack/gpustack-operator#1043; got %v", logged)
+
+	// A second Allocate retry on the same ResourceServer must not repeat the Info warning.
+	_, err = s.Allocate(context.Background(), &AllocateRequest{
+		ContainerRequests: []*ContainerAllocateRequest{{
+			DevicesIds: []string{"visibility:0000"},
+		}},
+	})
+	require.NoError(t, err)
+	deprecationCount = 0
+	for _, line := range logged {
+		if strings.Contains(line, "deprecated") && strings.Contains(line, "gpustack/gpustack-operator#1043") {
+			deprecationCount++
+		}
+	}
+	assert.Equal(t, 1, deprecationCount, "subsequent visibility Allocate retries must not flood Info deprecation warnings; got %v", logged)
+
 	// The responder saw exactly main's reserved device.
 	require.Len(t, responder.gotAllocated, 1)
 	_, ok := responder.gotAllocated[Resource{Group: "grp-0", Device: "dev-0"}]
@@ -2928,6 +2956,24 @@ func TestResourceServer_Allocate_Visibility(t *testing.T) {
 	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(pod), got))
 	_, annotated := got.Annotations[AllocatedAcceleratorAnnoKey]
 	assert.False(t, annotated, "visibility must not patch the allocation annotation")
+
+	// When s.Logger is disabled at default verbosity (matching allocator's V(3) logger at -v=2),
+	// Allocate must still trip the once-guard and emit via klog.Warningf without panic.
+	disabledServer := &ResourceServer{
+		Logger:         funcr.New(func(_, _ string) {}, funcr.Options{Verbosity: -1}).V(3),
+		Manufacturer:   nodefeature.ManufacturerNVIDIA,
+		AllocationMode: workercore.DeviceAllocationModeVisibility,
+		Reconciler:     rec,
+		Responder:      responder,
+	}
+	assert.False(t, disabledServer.Logger.Enabled(), "fixture logger must be disabled to exercise klog.Warningf fallback")
+	_, err = disabledServer.Allocate(context.Background(), &AllocateRequest{
+		ContainerRequests: []*ContainerAllocateRequest{{
+			DevicesIds: []string{"visibility:0000"},
+		}},
+	})
+	require.NoError(t, err)
+	assert.True(t, disabledServer.visibilityDeprecationLogged.Load(), "deprecation warning once-guard must fire even when s.Logger is disabled")
 }
 
 // TestResourceServer_Allocate_Visibility_FailsClosed verifies the visibility Allocate errors

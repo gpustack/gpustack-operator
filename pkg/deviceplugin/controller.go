@@ -232,7 +232,10 @@ func (r *DevicesReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	var buildOpts []BuildStatusOption
 	if external {
 		if nodeErr == nil && node != nil {
-			buildOpts = append(buildOpts, WithNodeCapacity(NodeExternalCapacity(node)))
+			buildOpts = append(buildOpts,
+				WithNodeCapacity(NodeExternalCapacity(node)),
+				WithNodeAdvertisedCapacity(NodeExternalAdvertisedCapacity(node)),
+			)
 		} else {
 			// Fail closed when local Node capacity cannot be read rather than advertising full
 			// physical capacity; existing External status rows are preserved below if present.
@@ -725,12 +728,12 @@ func (r *DevicesReconciler) podLedgerEventPredicate() ctrlpredicate.Predicate {
 		CreateFunc: func(e ctrlevent.CreateEvent) bool {
 			pod, ok := e.Object.(*core.Pod)
 			return kubemeta.HasAnnotation(e.Object, AllocatedAcceleratorAnnoKey) ||
-				(ok && podRequestsKnownBaseAccelerator(pod))
+				(ok && podRequestsKnownExternalAccelerator(pod))
 		},
 		DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
 			pod, ok := e.Object.(*core.Pod)
 			return kubemeta.HasAnnotation(e.Object, AllocatedAcceleratorAnnoKey) ||
-				(ok && podRequestsKnownBaseAccelerator(pod))
+				(ok && podRequestsKnownExternalAccelerator(pod))
 		},
 		UpdateFunc: podUpdateChangesLedger,
 	}
