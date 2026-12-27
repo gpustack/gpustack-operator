@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/exp/maps"
 	core "k8s.io/api/core/v1"
@@ -137,23 +138,27 @@ const (
 	SlicedResourceMaxSize = 512
 )
 
+type externalSharedState struct {
+	enabled         map[string]bool
+	resName         map[string]core.ResourceName
+	customToBase    map[core.ResourceName]core.ResourceName
+	configuredRes   map[string]core.ResourceName
+	configuredToMfr map[core.ResourceName]string
+}
+
 var (
-	_ManufacturerPciVendorIDMap                map[string]string
-	_ManufacturerPciClassPrefixesMap           map[string][]string
-	_ManufacturerAcceleratableResourceNameMap  map[string]core.ResourceName
-	_ManufacturerAcceleratableRuntimeNameMap   map[string]string
-	_ManufacturerPartitionKindMap              map[string]string
-	_AcceleratableResourceNameSet              sets.Set[core.ResourceName]
-	_AcceleratableBaseToManufacturerMap        map[core.ResourceName]string
-	_ManufacturerExternalSharedEnabledMap      map[string]bool
-	_ManufacturerExternalSharedResourceNameMap map[string]core.ResourceName
-	_ExternalSharedResourceToBaseMap           map[core.ResourceName]core.ResourceName
-	_ConfiguredExternalSharedResourceNameMap   map[string]core.ResourceName
-	_ConfiguredExternalSharedToMfrMap          map[core.ResourceName]string
-	_PartitionedProfileResourceNamePrefixMap   map[string]string
-	_SlicedResourceSizes                       []int64
-	_SlicedResourceOperatedSizesSet            sets.Set[string]
-	_SlicedResourceUnitsPerSlice               map[int64]int64
+	_ManufacturerPciVendorIDMap               map[string]string
+	_ManufacturerPciClassPrefixesMap          map[string][]string
+	_ManufacturerAcceleratableResourceNameMap map[string]core.ResourceName
+	_ManufacturerAcceleratableRuntimeNameMap  map[string]string
+	_ManufacturerPartitionKindMap             map[string]string
+	_AcceleratableResourceNameSet             sets.Set[core.ResourceName]
+	_AcceleratableBaseToManufacturerMap       map[core.ResourceName]string
+	_ExternalSharedState                      atomic.Pointer[externalSharedState]
+	_PartitionedProfileResourceNamePrefixMap  map[string]string
+	_SlicedResourceSizes                      []int64
+	_SlicedResourceOperatedSizesSet           sets.Set[string]
+	_SlicedResourceUnitsPerSlice              map[int64]int64
 )
 
 // _AcceleratablePciClassPrefixes are the PCI device-class prefixes a device carrying an
@@ -272,14 +277,17 @@ func init() {
 	}
 
 	// Parse per-manufacturer external shared device-plugin overrides.
-	_ManufacturerExternalSharedEnabledMap,
-		_ManufacturerExternalSharedResourceNameMap,
-		_ExternalSharedResourceToBaseMap,
-		_ConfiguredExternalSharedResourceNameMap,
-		_ConfiguredExternalSharedToMfrMap = parseExternalSharedOverrides(
+	enabledMap, resMap, customToBase, configuredResMap, configuredToMfr := parseExternalSharedOverrides(
 		GetKnownAcceleratableManufacturers(),
 		os.LookupEnv,
 	)
+	_ExternalSharedState.Store(&externalSharedState{
+		enabled:         enabledMap,
+		resName:         resMap,
+		customToBase:    customToBase,
+		configuredRes:   configuredResMap,
+		configuredToMfr: configuredToMfr,
+	})
 
 	// Resolve the hardware partitioning names, which build on the resource names above.
 	_PartitionedProfileResourceNamePrefixMap = make(map[string]string, len(_ManufacturerPartitionKindMap))
@@ -471,24 +479,16 @@ func swapExternalSharedMaps(
 	configuredResMap map[string]core.ResourceName,
 	configuredToMfr map[core.ResourceName]string,
 ) func() {
-	prevEnabled := _ManufacturerExternalSharedEnabledMap
-	prevRes := _ManufacturerExternalSharedResourceNameMap
-	prevCustomToBase := _ExternalSharedResourceToBaseMap
-	prevConfiguredRes := _ConfiguredExternalSharedResourceNameMap
-	prevConfiguredToMfr := _ConfiguredExternalSharedToMfrMap
-
-	_ManufacturerExternalSharedEnabledMap = enabledMap
-	_ManufacturerExternalSharedResourceNameMap = resMap
-	_ExternalSharedResourceToBaseMap = customToBase
-	_ConfiguredExternalSharedResourceNameMap = configuredResMap
-	_ConfiguredExternalSharedToMfrMap = configuredToMfr
+	prev := _ExternalSharedState.Swap(&externalSharedState{
+		enabled:         enabledMap,
+		resName:         resMap,
+		customToBase:    customToBase,
+		configuredRes:   configuredResMap,
+		configuredToMfr: configuredToMfr,
+	})
 
 	return func() {
-		_ManufacturerExternalSharedEnabledMap = prevEnabled
-		_ManufacturerExternalSharedResourceNameMap = prevRes
-		_ExternalSharedResourceToBaseMap = prevCustomToBase
-		_ConfiguredExternalSharedResourceNameMap = prevConfiguredRes
-		_ConfiguredExternalSharedToMfrMap = prevConfiguredToMfr
+		_ExternalSharedState.Store(prev)
 	}
 }
 
@@ -504,14 +504,14 @@ func ApplyExternalSharedConfigForTest(overrides map[string]ExternalSharedConfig)
 // resource name for manufacturer regardless of whether external sharing is currently enabled.
 // This preserves custom shared resource names across External -> Managed upgrades for drain checks.
 func GetConfiguredExternalSharedResourceName(manufacturer string) core.ResourceName {
-	return _ConfiguredExternalSharedResourceNameMap[manufacturer]
+	return _ExternalSharedState.Load().configuredRes[manufacturer]
 }
 
 // ConfiguredExternalSharedManufacturer returns the owning manufacturer for a configured custom
 // external shared resource name distinct from GPUStack's built-in <base> and <base>.shared keys,
 // regardless of whether external sharing is currently enabled.
 func ConfiguredExternalSharedManufacturer(name core.ResourceName) (string, bool) {
-	mfr, ok := _ConfiguredExternalSharedToMfrMap[name]
+	mfr, ok := _ExternalSharedState.Load().configuredToMfr[name]
 	return mfr, ok
 }
 
@@ -529,20 +529,21 @@ func IsGroupExternalShared(g workercore.DevicesGroup) bool {
 // IsExternalSharedEnabled reports whether external vendor device-plugin sharing is enabled
 // for manufacturer.
 func IsExternalSharedEnabled(manufacturer string) bool {
-	return _ManufacturerExternalSharedEnabledMap[manufacturer]
+	return _ExternalSharedState.Load().enabled[manufacturer]
 }
 
 // IsExternalSharedPatternB reports whether manufacturer uses Pattern B external sharing
 // (same-name overcommit reusing its base extended resource as a 10-shares-per-card key).
 func IsExternalSharedPatternB(manufacturer string) bool {
-	if !IsExternalSharedEnabled(manufacturer) {
+	state := _ExternalSharedState.Load()
+	if !state.enabled[manufacturer] {
 		return false
 	}
 	base := _ManufacturerAcceleratableResourceNameMap[manufacturer]
 	if base == "" {
 		return false
 	}
-	res := _ManufacturerExternalSharedResourceNameMap[manufacturer]
+	res := state.resName[manufacturer]
 	return res == "" || res == base
 }
 
@@ -551,10 +552,11 @@ func IsExternalSharedPatternB(manufacturer string) bool {
 // override selects Pattern B (returning the manufacturer's base resource name); a distinct
 // name selects Pattern A (returning that dedicated shared resource name).
 func GetExternalSharedResourceName(manufacturer string) core.ResourceName {
-	if !IsExternalSharedEnabled(manufacturer) {
+	state := _ExternalSharedState.Load()
+	if !state.enabled[manufacturer] {
 		return ""
 	}
-	if res := _ManufacturerExternalSharedResourceNameMap[manufacturer]; res != "" {
+	if res := state.resName[manufacturer]; res != "" {
 		return res
 	}
 	return _ManufacturerAcceleratableResourceNameMap[manufacturer]
@@ -949,7 +951,7 @@ func ResourceFamilyOf(name core.ResourceName) ResourceFamily {
 		}
 	}
 
-	if _, ok := _ExternalSharedResourceToBaseMap[name]; ok {
+	if _, ok := _ExternalSharedState.Load().customToBase[name]; ok {
 		return ResourceFamilyShared
 	}
 
@@ -986,7 +988,7 @@ func BaseResourceOf(name core.ResourceName) (core.ResourceName, bool) {
 		}
 	}
 
-	if base, ok := _ExternalSharedResourceToBaseMap[name]; ok {
+	if base, ok := _ExternalSharedState.Load().customToBase[name]; ok {
 		return base, true
 	}
 
