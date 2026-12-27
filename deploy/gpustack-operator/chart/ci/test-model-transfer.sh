@@ -923,38 +923,38 @@ if ! grep -q '^            - --manufacturer=nvidia$' <<<"${dm_mixed_nvidia}" \
   exit 1
 fi
 
-if render --skip-schema-validation --set-string global.manufacturers.nvidia.allocator.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
-  echo 'device-manager: non-boolean string allocator.enabled must fail render' >&2
-  exit 1
-fi
-if render --skip-schema-validation --set-string deviceManager.allocator.accelerator.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
-  echo 'device-manager: non-boolean string allocator.accelerator.enabled must fail render' >&2
-  exit 1
-fi
-if render --skip-schema-validation --set-string deviceManager.allocator.rdma.enabled=false --show-only templates/device-manager/daemonset.yaml >/dev/null 2>&1; then
-  echo 'device-manager: non-boolean string allocator.rdma.enabled must fail render' >&2
-  exit 1
-fi
-if render --skip-schema-validation --set-string deviceManager.runtimeClasses.enabled=false >/dev/null 2>&1; then
-  echo 'device-manager: non-boolean string runtimeClasses.enabled must fail render' >&2
-  exit 1
-fi
-if render --skip-schema-validation --set-string deviceManager.mock.runtimeClasses.enabled=true >/dev/null 2>&1; then
-  echo 'device-manager: non-boolean string mock.runtimeClasses.enabled must fail render' >&2
-  exit 1
-fi
-if render --skip-schema-validation --set-string cleanup.enabled=true >/dev/null 2>&1; then
-  echo 'cleanup: non-boolean string cleanup.enabled must fail render' >&2
-  exit 1
-fi
-if render --skip-schema-validation --set-string global.manufacturers.nvidia.allocator.external.shared.enabled=true >/dev/null 2>&1; then
-  echo 'external.shared: non-boolean string enabled must fail render' >&2
-  exit 1
-fi
-if render --set deviceManager.enabled=false --set global.manufacturers.nvidia.allocator.external.shared.enabled=true >/dev/null 2>&1; then
-  echo 'external.shared: Managed mode with external.shared.enabled=true must fail even when deviceManager.enabled=false' >&2
-  exit 1
-fi
+expect_failure \
+  'device-manager: non-boolean string allocator.enabled' \
+  'global.manufacturers.nvidia.allocator.enabled must be a boolean or null' \
+  --skip-schema-validation --set-string global.manufacturers.nvidia.allocator.enabled=false --show-only templates/device-manager/daemonset.yaml
+expect_failure \
+  'device-manager: non-boolean string allocator.accelerator.enabled' \
+  'deviceManager.allocator.accelerator.enabled must be a boolean' \
+  --skip-schema-validation --set-string deviceManager.allocator.accelerator.enabled=false --show-only templates/device-manager/daemonset.yaml
+expect_failure \
+  'device-manager: non-boolean string allocator.rdma.enabled' \
+  'deviceManager.allocator.rdma.enabled must be a boolean' \
+  --skip-schema-validation --set-string deviceManager.allocator.rdma.enabled=false --show-only templates/device-manager/daemonset.yaml
+expect_failure \
+  'device-manager: non-boolean string runtimeClasses.enabled' \
+  'deviceManager.runtimeClasses.enabled must be a boolean' \
+  --skip-schema-validation --set-string deviceManager.runtimeClasses.enabled=false
+expect_failure \
+  'device-manager: non-boolean string mock.runtimeClasses.enabled' \
+  'deviceManager.mock.runtimeClasses.enabled must be a boolean' \
+  --skip-schema-validation --set-string deviceManager.mock.runtimeClasses.enabled=true
+expect_failure \
+  'cleanup: non-boolean string cleanup.enabled' \
+  'cleanup.enabled must be a boolean' \
+  --skip-schema-validation --set-string cleanup.enabled=true
+expect_failure \
+  'external.shared: non-boolean string enabled' \
+  'global.manufacturers.nvidia.allocator.external.shared.enabled must be a boolean' \
+  --skip-schema-validation --set-string global.manufacturers.nvidia.allocator.external.shared.enabled=true
+expect_failure \
+  'external.shared: Managed mode with external.shared.enabled=true fails even when deviceManager.enabled=false' \
+  'global.manufacturers.nvidia.allocator.external.shared.enabled=true requires external allocator mode' \
+  --set deviceManager.enabled=false --set global.manufacturers.nvidia.allocator.external.shared.enabled=true
 
 dm_mock="$(render --set deviceManager.mock.enabled=true --set deviceManager.mock.configMapName=mock-devices \
   --set deviceManager.allocator.accelerator.enabled=false \
