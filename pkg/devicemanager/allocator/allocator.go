@@ -19,6 +19,8 @@ var logger = klog.Background().WithName("allocator")
 type Allocator struct {
 	kubeSocket              string
 	hostRoot                string
+	noAcceleratorAllocator  bool
+	noRDMAAllocator         bool
 	noShared                bool
 	noSliced                bool
 	noPartitioned           bool
@@ -62,6 +64,8 @@ func New(c *Config) (*Allocator, error) {
 	return &Allocator{
 		kubeSocket:              c.KubeSocket,
 		hostRoot:                c.HostRoot,
+		noAcceleratorAllocator:  c.NoAcceleratorAllocator,
+		noRDMAAllocator:         c.NoRDMAAllocator,
 		noShared:                c.NoShared,
 		noSliced:                c.NoSliced,
 		noPartitioned:           c.NoPartitioned,
@@ -69,6 +73,16 @@ func New(c *Config) (*Allocator, error) {
 		allocatorCreators:       allocatorCreators,
 		rdmaCreator:             rdmaCreator,
 	}, nil
+}
+
+// NoAcceleratorAllocator reports whether vendor accelerator device-plugin allocators are disabled.
+func (a *Allocator) NoAcceleratorAllocator() bool {
+	return a.noAcceleratorAllocator
+}
+
+// NoRDMAAllocator reports whether RDMA device-plugin allocators are disabled.
+func (a *Allocator) NoRDMAAllocator() bool {
+	return a.noRDMAAllocator
 }
 
 func (a *Allocator) Start(ctx context.Context) error {
@@ -108,7 +122,7 @@ func (a *Allocator) Start(ctx context.Context) error {
 	// manufacturer, and a network interface belongs to the node rather than to a vendor. A
 	// platform that registers no creator starts none, which keeps a device manager that today
 	// starts no allocator at all from failing on a socket directory it does not have.
-	if a.rdmaCreator != nil {
+	if !a.noRDMAAllocator && a.rdmaCreator != nil {
 		allocator := a.rdmaCreator(createOpts)
 		gox.Go(func() {
 			reportErr("family", allocator.Name(), allocator.Start(sCtx))
@@ -126,6 +140,10 @@ func (a *Allocator) Start(ctx context.Context) error {
 		case manus, ok := <-detectedCh:
 			if !ok {
 				detectedCh = nil
+				continue
+			}
+			if a.noAcceleratorAllocator {
+				logger.V(3).Info("accelerator allocator disabled, ignoring detected manufacturers")
 				continue
 			}
 			logger.V(2).Info("received detected manufacturers")

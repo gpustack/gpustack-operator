@@ -816,12 +816,14 @@ func ValidateModelStoreDefaults() error {
 	); err != nil {
 		return fmt.Errorf("setting %s: %w", ModelArtifactDeliveryMode.Name(), err)
 	}
-	if err := setting.AllowEnum(
-		ModelArtifactRemoteDeliveryDisabled,
-		ModelArtifactRemoteDeliveryRequire,
-		ModelArtifactRemoteDeliveryPrefer,
-	)(ctx, "", ModelArtifactRemoteDeliveryPolicy.DefaultValue()); err != nil {
-		return fmt.Errorf("setting %s: %w", ModelArtifactRemoteDeliveryPolicy.Name(), err)
+	if val := ModelArtifactRemoteDeliveryPolicy.DefaultValue(); val != "" || !ModelArtifactRemoteDeliveryPolicy.Declared() {
+		if err := setting.AllowEnum(
+			ModelArtifactRemoteDeliveryDisabled,
+			ModelArtifactRemoteDeliveryRequire,
+			ModelArtifactRemoteDeliveryPrefer,
+		)(ctx, "", val); err != nil {
+			return fmt.Errorf("setting %s: %w", ModelArtifactRemoteDeliveryPolicy.Name(), err)
+		}
 	}
 	l, err := ModelStoreLayer(setting.Setting.DefaultValue)
 	if err != nil {

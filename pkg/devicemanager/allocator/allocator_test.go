@@ -26,6 +26,7 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/device"
 	allocatormock "gpustack.ai/gpustack/pkg/devicemanager/allocator/mock"
 	"gpustack.ai/gpustack/pkg/devicemanager/mockspec"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
@@ -403,5 +404,147 @@ rdmaDevices:
 		assert.ErrorIs(t, startErr, context.Canceled)
 	case <-time.After(10 * time.Second):
 		t.Fatal("Allocator.Start did not return after context cancellation")
+	}
+}
+
+type stubAllocator struct {
+	name      string
+	startedCh chan struct{}
+	stoppedCh chan struct{}
+}
+
+func (s *stubAllocator) Name() string { return s.name }
+
+func (s *stubAllocator) Start(ctx context.Context) error {
+	close(s.startedCh)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *stubAllocator) Stop() {
+	select {
+	case <-s.stoppedCh:
+	default:
+		close(s.stoppedCh)
+	}
+}
+
+func TestAllocator_OptOutFlagsControlStart(t *testing.T) {
+	cases := []struct {
+		name                   string
+		noAcceleratorAllocator bool
+		noRDMAAllocator        bool
+		wantVendorStarted      bool
+		wantRDMAStarted        bool
+	}{
+		{
+			name:                   "both enabled starts RDMA and vendor creators",
+			noAcceleratorAllocator: false,
+			noRDMAAllocator:        false,
+			wantVendorStarted:      true,
+			wantRDMAStarted:        true,
+		},
+		{
+			name:                   "no-accelerator-allocator skips vendor creators while starting RDMA and draining detectedCh",
+			noAcceleratorAllocator: true,
+			noRDMAAllocator:        false,
+			wantVendorStarted:      false,
+			wantRDMAStarted:        true,
+		},
+		{
+			name:                   "no-rdma-allocator skips RDMA creator while starting vendor creators",
+			noAcceleratorAllocator: false,
+			noRDMAAllocator:        true,
+			wantVendorStarted:      true,
+			wantRDMAStarted:        false,
+		},
+		{
+			name:                   "both disabled starts neither creator and drains detectedCh cleanly",
+			noAcceleratorAllocator: true,
+			noRDMAAllocator:        true,
+			wantVendorStarted:      false,
+			wantRDMAStarted:        false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manusCh := make(chan sets.Set[string], 1)
+			vendorStub := &stubAllocator{
+				name:      "nvidia",
+				startedCh: make(chan struct{}),
+				stoppedCh: make(chan struct{}),
+			}
+			rdmaStub := &stubAllocator{
+				name:      "rdma",
+				startedCh: make(chan struct{}),
+				stoppedCh: make(chan struct{}),
+			}
+
+			alc, err := New(&Config{
+				NoAcceleratorAllocator:  tc.noAcceleratorAllocator,
+				NoRDMAAllocator:         tc.noRDMAAllocator,
+				DetectedManufacturersCh: manusCh,
+			})
+			require.NoError(t, err)
+			alc.allocatorCreators = map[string]func(device.AllocatorOptions) device.Allocator{
+				"nvidia": func(device.AllocatorOptions) device.Allocator { return vendorStub },
+			}
+			alc.rdmaCreator = func(device.AllocatorOptions) device.Allocator { return rdmaStub }
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- alc.Start(ctx)
+			}()
+
+			// Send more sets than manusCh buffer (1) to prove Start drains detectedManufacturersCh
+			// without blocking even when accelerator allocation is disabled.
+			for range 4 {
+				select {
+				case manusCh <- sets.New("nvidia"):
+				case <-time.After(5 * time.Second):
+					t.Fatal("detectedManufacturersCh blocked; Allocator.Start must drain it")
+				}
+			}
+
+			if tc.wantRDMAStarted {
+				select {
+				case <-rdmaStub.startedCh:
+				case <-time.After(5 * time.Second):
+					t.Fatal("expected RDMA allocator to start")
+				}
+			} else {
+				select {
+				case <-rdmaStub.startedCh:
+					t.Fatal("RDMA allocator must not start when NoRDMAAllocator is true")
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+
+			if tc.wantVendorStarted {
+				select {
+				case <-vendorStub.startedCh:
+				case <-time.After(5 * time.Second):
+					t.Fatal("expected vendor allocator to start")
+				}
+			} else {
+				select {
+				case <-vendorStub.startedCh:
+					t.Fatal("vendor allocator must not start when NoAcceleratorAllocator is true")
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+
+			cancel()
+			select {
+			case startErr := <-errCh:
+				assert.ErrorIs(t, startErr, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Allocator.Start did not return after cancel")
+			}
+		})
 	}
 }

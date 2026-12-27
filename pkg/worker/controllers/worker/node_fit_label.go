@@ -117,16 +117,21 @@ func desiredFitLabels(nd *core.Node, devs *workercore.Devices) map[string]string
 // slices is full for the sliced key however much memory it has left, since it takes no further slice.
 func fitLabelsOf(devs *workercore.Devices) map[string]string {
 	capByID := make(map[string]workercore.AcceleratorStatus)
+	externalByGroup := make(map[ledgerGroupKey]bool)
 	for gi := range devs.Spec.Groups {
-		accs := devs.Spec.Groups[gi].Accelerators
-		for ai := range accs {
-			capByID[accs[ai].ID] = accs[ai].Status
+		sg := &devs.Spec.Groups[gi]
+		if sg.IsExternalAllocator() {
+			externalByGroup[ledgerGroupKey{manufacturer: sg.Manufacturer, id: sg.ID}] = true
+		}
+		for ai := range sg.Accelerators {
+			capByID[sg.Accelerators[ai].ID] = sg.Accelerators[ai].Status
 		}
 	}
 
 	out := make(map[string]string)
 	for gi := range devs.Status.Groups {
 		g := &devs.Status.Groups[gi]
+		external := externalByGroup[ledgerGroupKey{manufacturer: g.Manufacturer, id: g.ID}]
 		var (
 			sliceable, shareable bool
 			maxFreeUnits         int32
@@ -135,6 +140,7 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 		for ai := range g.Accelerators {
 			acc := &g.Accelerators[ai]
 			card := cardLedger{
+				external:   external,
 				capability: capByID[acc.ID], mode: acc.Mode, remaining: acc.Remaining,
 				allocatedSlices: acc.AllocatedSlices,
 			}

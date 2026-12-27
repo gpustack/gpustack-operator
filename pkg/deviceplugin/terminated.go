@@ -81,22 +81,41 @@ func heldAfterTermination(manufacturer string, acc *workercore.AcceleratorAlloca
 }
 
 // podUpdateChangesLedger reports whether a Pod update changes what the ledger rebuilt from it
-// charges: its allocation record changed, its deletion started or moved, or it reached a terminal
-// phase while holding a record.
+// charges: its allocation record changed, its deletion started or moved, it reached a terminal
+// phase while holding a record, or a base-accelerator-requesting Pod changed node binding,
+// terminal phase, or deletion timestamp.
 func podUpdateChangesLedger(e ctrlevent.UpdateEvent) bool {
-	oldPod, newPod := e.ObjectOld, e.ObjectNew
+	oldPod, okOld := e.ObjectOld.(*core.Pod)
+	newPod, okNew := e.ObjectNew.(*core.Pod)
+	if !okOld || !okNew {
+		return false
+	}
 	if kubemeta.HasAnnotation(newPod, AllocatedAcceleratorAnnoKey) &&
-		podTerminated(newPod.(*core.Pod)) && !podTerminated(oldPod.(*core.Pod)) {
+		podTerminated(newPod) && !podTerminated(oldPod) {
 		return true
 	}
 	if newPod.GetDeletionTimestamp() == nil {
-		return !mapx.EqualWithKey(oldPod.GetAnnotations(), newPod.GetAnnotations(), AllocatedAcceleratorAnnoKey)
-	}
-	if kubemeta.HasAnnotation(oldPod, AllocatedAcceleratorAnnoKey) {
-		if oldPod.GetDeletionTimestamp() == nil {
+		if !mapx.EqualWithKey(oldPod.GetAnnotations(), newPod.GetAnnotations(), AllocatedAcceleratorAnnoKey) {
 			return true
 		}
-		return !oldPod.GetDeletionTimestamp().Equal(newPod.GetDeletionTimestamp())
+	} else if kubemeta.HasAnnotation(oldPod, AllocatedAcceleratorAnnoKey) {
+		if oldPod.GetDeletionTimestamp() == nil || !oldPod.GetDeletionTimestamp().Equal(newPod.GetDeletionTimestamp()) {
+			return true
+		}
+	}
+	if podRequestsKnownBaseAccelerator(newPod) || podRequestsKnownBaseAccelerator(oldPod) {
+		if podTerminated(newPod) != podTerminated(oldPod) {
+			return true
+		}
+		if oldPod.Status.Phase == core.PodPending && newPod.Status.Phase == core.PodRunning {
+			return true
+		}
+		if oldPod.Spec.NodeName != newPod.Spec.NodeName {
+			return true
+		}
+		if !oldPod.GetDeletionTimestamp().Equal(newPod.GetDeletionTimestamp()) {
+			return true
+		}
 	}
 	return false
 }

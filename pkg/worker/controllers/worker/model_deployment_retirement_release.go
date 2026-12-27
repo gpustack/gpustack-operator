@@ -18,6 +18,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
@@ -63,10 +64,15 @@ type modelDeploymentRetirementRelease struct {
 }
 
 type modelDeploymentRetirementReleaseNode struct {
-	NodeName    string                                 `json:"nodeName"`
-	DevicesName string                                 `json:"devicesName"`
-	DevicesUID  types.UID                              `json:"devicesUID"`
-	Cards       []modelDeploymentRetirementReleaseCard `json:"cards"`
+	NodeName      string                                 `json:"nodeName"`
+	DevicesName   string                                 `json:"devicesName"`
+	DevicesUID    types.UID                              `json:"devicesUID"`
+	AllocatorMode workercore.DeviceAllocatorMode         `json:"allocatorMode,omitempty"`
+	Cards         []modelDeploymentRetirementReleaseCard `json:"cards"`
+	// ExternalManufacturers lists the External-mode manufacturers captured on this node. For
+	// External groups, Settling compares aggregate whole-card occupancy per (node, manufacturer)
+	// rather than per-card UUID identity.
+	ExternalManufacturers []string `json:"externalManufacturers,omitempty"`
 	// Inventory is the node's inventory and its slicing capabilities as they read at capture time.
 	// A card can keep its identity and change what it can offer, and a release is only meaningful
 	// against the capabilities the target was actually carved from.
@@ -80,6 +86,11 @@ const (
 	modelDeploymentRetirementClaimCard = "card"
 )
 
+type modelDeploymentRetirementExternalRequest struct {
+	Manufacturer string `json:"manufacturer"`
+	Count        int    `json:"count"`
+}
+
 type modelDeploymentRetirementReleaseMember struct {
 	PodUID    types.UID `json:"podUID"`
 	Namespace string    `json:"namespace"`
@@ -88,8 +99,10 @@ type modelDeploymentRetirementReleaseMember struct {
 	// AcceleratorClaim states what the member itself asked for, read with the production
 	// classifier. It is a named value rather than a flag because a missing field and an explicit
 	// "none" are different facts, and only the second one is evidence that this member was read.
-	AcceleratorClaim string                                 `json:"acceleratorClaim"`
-	Cards            []modelDeploymentRetirementReleaseCard `json:"cards"`
+	AcceleratorClaim string                                     `json:"acceleratorClaim"`
+	AllocatorMode    workercore.DeviceAllocatorMode             `json:"allocatorMode,omitempty"`
+	Cards            []modelDeploymentRetirementReleaseCard     `json:"cards"`
+	ExternalRequests []modelDeploymentRetirementExternalRequest `json:"externalRequests,omitempty"`
 	// Claim is the allocation the member was recorded as holding, kept as the producer wrote it. A
 	// card's identity survives a change of mode or units, so the identities above do not by
 	// themselves say the member still holds what it held.
@@ -212,6 +225,7 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentRetirementRelease(
 		memberUIDs = append(memberUIDs, uid)
 	}
 	slices.Sort(memberUIDs)
+	devicesByNode := make(map[string]*workercore.Devices)
 	for _, memberUID := range memberUIDs {
 		uid := memberUID
 		pod, present := byUID[uid]
@@ -225,17 +239,53 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentRetirementRelease(
 		if err != nil {
 			return nil, fmt.Errorf("read member %q's allocation: %w", memberUID, err)
 		}
-		// A member that asks for a card and carries no readable record has not been read; it is not
-		// a member that asked for none. Reading an absent record as CPU is how a GPU requester
-		// would be recorded as holding nothing.
-		if requests && len(cards) == 0 {
-			return nil, fmt.Errorf(
-				"target member %q requests an accelerator but carries no readable allocation record", memberUID,
-			)
-		}
 		if pod.Spec.NodeName == "" && len(cards) > 0 {
 			return nil, fmt.Errorf("target member %q holds accelerators but is not on a node", memberUID)
 		}
+
+		var (
+			allocatorMode    workercore.DeviceAllocatorMode
+			externalRequests []modelDeploymentRetirementExternalRequest
+		)
+		if requests {
+			if pod.Spec.NodeName == "" {
+				return nil, fmt.Errorf(
+					"target member %q requests an accelerator but carries no readable allocation record", memberUID,
+				)
+			}
+			devices, cached := devicesByNode[pod.Spec.NodeName]
+			if !cached {
+				devices = new(workercore.Devices)
+				if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: pod.Spec.NodeName}, devices); err != nil {
+					if len(cards) == 0 {
+						return nil, fmt.Errorf("read the node's ledger: %w", err)
+					}
+					devices = nil
+				} else {
+					devicesByNode[pod.Spec.NodeName] = devices
+				}
+			}
+			if devices != nil {
+				extReqs, isExternal, extErr := releaseExternalRequestsOf(pod, devices)
+				if extErr != nil {
+					return nil, fmt.Errorf("read member %q's external allocation: %w", memberUID, extErr)
+				}
+				if isExternal {
+					allocatorMode = workercore.DeviceAllocatorModeExternal
+					externalRequests = extReqs
+					cards = nil
+				}
+			}
+			// A Managed member that asks for a card and carries no readable record has not been
+			// read; it is not a member that asked for none. Reading an absent record as CPU is how
+			// a GPU requester would be recorded as holding nothing.
+			if allocatorMode != workercore.DeviceAllocatorModeExternal && len(cards) == 0 {
+				return nil, fmt.Errorf(
+					"target member %q requests an accelerator but carries no readable allocation record", memberUID,
+				)
+			}
+		}
+
 		claim := modelDeploymentRetirementClaimNone
 		if requests {
 			claim = modelDeploymentRetirementClaimCard
@@ -247,7 +297,9 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentRetirementRelease(
 			Name:             pod.Name,
 			NodeName:         pod.Spec.NodeName,
 			AcceleratorClaim: claim,
+			AllocatorMode:    allocatorMode,
 			Cards:            cards,
+			ExternalRequests: externalRequests,
 		})
 	}
 	slices.SortFunc(record.Members, func(a, b modelDeploymentRetirementReleaseMember) int {
@@ -278,6 +330,17 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentRetirementRelease(
 					card.DeviceID, card.GroupID)
 			}
 		}
+		extMfrs := devicesExternalManufacturers(devices)
+		for _, mfr := range node.ExternalManufacturers {
+			if !extMfrs.Has(mfr) {
+				return nil, fmt.Errorf("external manufacturer %q is not in node %q's external inventory",
+					mfr, node.NodeName)
+			}
+		}
+		kubeNode, opts, err := r.releaseBuildStatusOptions(ctx, devices, node.NodeName)
+		if err != nil {
+			return nil, err
+		}
 		// The target's own allocation is read STRICTLY before the record is written. A malformed
 		// claim, a claim for a card that is not in this inventory, or a mode conflict between two
 		// holders is discovered here, while the target still exists to be asked about, rather than
@@ -288,7 +351,7 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentRetirementRelease(
 			return nil, fmt.Errorf("list the node's pods: %w", err)
 		}
 		if _, _, err := deviceplugin.BuildDesiredStatusStrict(
-			ctrllog.FromContext(ctx), devices, onNode,
+			ctrllog.FromContext(ctx), devices, onNode, opts...,
 		); err != nil {
 			return nil, fmt.Errorf("the target's allocation cannot be read strictly: %w", err)
 		}
@@ -316,13 +379,25 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentRetirementRelease(
 			return nil, fmt.Errorf("the inventory on node %q changed while its release was being captured",
 				node.NodeName)
 		}
+		if kubeNode != nil {
+			kubeNodeAfter := new(core.Node)
+			if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: node.NodeName}, kubeNodeAfter); err != nil {
+				return nil, fmt.Errorf("re-read node %q capacity: %w", node.NodeName, err)
+			}
+			if !sameNodeExternalCapacity(devices, kubeNode, kubeNodeAfter) {
+				return nil, fmt.Errorf("external accelerator capacity on node %q changed while its release was being captured",
+					node.NodeName)
+			}
+		}
 
 		record.Nodes = append(record.Nodes, modelDeploymentRetirementReleaseNode{
-			NodeName:    node.NodeName,
-			DevicesName: node.NodeName,
-			DevicesUID:  devices.UID,
-			Cards:       node.Cards,
-			Inventory:   projection,
+			NodeName:              node.NodeName,
+			DevicesName:           node.NodeName,
+			DevicesUID:            devices.UID,
+			AllocatorMode:         node.AllocatorMode,
+			Cards:                 node.Cards,
+			ExternalManufacturers: node.ExternalManufacturers,
+			Inventory:             projection,
 		})
 	}
 	slices.SortFunc(record.Nodes, func(a, b modelDeploymentRetirementReleaseNode) int {
@@ -336,6 +411,11 @@ func (r *ModelDeploymentReconciler) captureModelDeploymentRetirementRelease(
 // with the production classifier the allocator itself uses. A CPU-only pod is not an error here; it
 // is the case whose applicability has to be recorded explicitly.
 func podRequestsAccelerator(pod *core.Pod) bool {
+	for i := range pod.Spec.InitContainers {
+		if requestsCard(&pod.Spec.InitContainers[i]) {
+			return true
+		}
+	}
 	for i := range pod.Spec.Containers {
 		if requestsCard(&pod.Spec.Containers[i]) {
 			return true
@@ -379,16 +459,41 @@ func validateReleaseFacts(record *modelDeploymentRetirementRelease) error {
 		// member asked for, which is not the same as a member that asked for nothing.
 		switch member.AcceleratorClaim {
 		case modelDeploymentRetirementClaimNone:
-			if len(member.Cards) != 0 {
-				return fmt.Errorf("member %q claims no accelerator but records %d cards",
-					member.Name, len(member.Cards))
+			if len(member.Cards) != 0 || len(member.ExternalRequests) != 0 ||
+				member.AllocatorMode == workercore.DeviceAllocatorModeExternal {
+				return fmt.Errorf("member %q claims no accelerator but records accelerator facts",
+					member.Name)
 			}
 		case modelDeploymentRetirementClaimCard:
-			if len(member.Cards) == 0 {
-				return fmt.Errorf("member %q claims an accelerator but records no card", member.Name)
-			}
-			if member.Claim == "" {
-				return fmt.Errorf("member %q claims an accelerator but records no allocation", member.Name)
+			if member.AllocatorMode == workercore.DeviceAllocatorModeExternal {
+				if len(member.Cards) != 0 {
+					return fmt.Errorf("external member %q must not mix managed card identities", member.Name)
+				}
+				if len(member.ExternalRequests) == 0 {
+					return fmt.Errorf("external member %q claims an accelerator but records no external request",
+						member.Name)
+				}
+				seenMfrs := make(map[string]struct{}, len(member.ExternalRequests))
+				for _, req := range member.ExternalRequests {
+					if req.Manufacturer == "" || req.Count <= 0 {
+						return fmt.Errorf("external member %q records an invalid external request", member.Name)
+					}
+					if _, dup := seenMfrs[req.Manufacturer]; dup {
+						return fmt.Errorf("external member %q records manufacturer %q twice",
+							member.Name, req.Manufacturer)
+					}
+					seenMfrs[req.Manufacturer] = struct{}{}
+				}
+			} else {
+				if len(member.ExternalRequests) != 0 {
+					return fmt.Errorf("managed member %q must not record external requests", member.Name)
+				}
+				if len(member.Cards) == 0 {
+					return fmt.Errorf("member %q claims an accelerator but records no card", member.Name)
+				}
+				if member.Claim == "" {
+					return fmt.Errorf("member %q claims an accelerator but records no allocation", member.Name)
+				}
 			}
 		default:
 			return fmt.Errorf("member %q states accelerator applicability %q, which is not a recorded answer",
@@ -411,9 +516,11 @@ func validateReleaseFacts(record *modelDeploymentRetirementRelease) error {
 		}
 	}
 
-	// A member that held cards has to have a node entry, and that entry has to carry the same cards.
-	// A card recorded on a member and absent from the node facts is a release nobody can read.
+	// A member that held cards or external accelerators has to have a node entry carrying the same
+	// facts. Anything recorded on a member and absent from the node facts is a release nobody can
+	// verify.
 	byNode := make(map[string]map[string]struct{}, len(record.Nodes))
+	byNodeExt := make(map[string]sets.Set[string], len(record.Nodes))
 	for i := range record.Nodes {
 		node := &record.Nodes[i]
 		if node.NodeName == "" || node.DevicesUID == "" {
@@ -426,24 +533,50 @@ func validateReleaseFacts(record *modelDeploymentRetirementRelease) error {
 		for _, card := range node.Cards {
 			byNode[node.NodeName][releaseCardKey(card)] = struct{}{}
 		}
+		extSet := sets.New[string]()
+		for _, mfr := range node.ExternalManufacturers {
+			if mfr == "" {
+				return fmt.Errorf("node %q records an empty external manufacturer", node.NodeName)
+			}
+			if extSet.Has(mfr) {
+				return fmt.Errorf("node %q records external manufacturer %q twice", node.NodeName, mfr)
+			}
+			extSet.Insert(mfr)
+		}
+		byNodeExt[node.NodeName] = extSet
 	}
 	for i := range record.Members {
 		member := &record.Members[i]
-		if len(member.Cards) == 0 {
-			continue
+		if len(member.Cards) > 0 {
+			if member.NodeName == "" {
+				return fmt.Errorf("member %q holds cards but records no node", member.Name)
+			}
+			node, present := byNode[member.NodeName]
+			if !present {
+				return fmt.Errorf("member %q holds cards on node %q, which has no ledger facts",
+					member.Name, member.NodeName)
+			}
+			for _, card := range member.Cards {
+				if _, present := node[releaseCardKey(card)]; !present {
+					return fmt.Errorf("card %q held by member %q is missing from node %q's facts",
+						card.DeviceID, member.Name, member.NodeName)
+				}
+			}
 		}
-		if member.NodeName == "" {
-			return fmt.Errorf("member %q holds cards but records no node", member.Name)
-		}
-		node, present := byNode[member.NodeName]
-		if !present {
-			return fmt.Errorf("member %q holds cards on node %q, which has no ledger facts",
-				member.Name, member.NodeName)
-		}
-		for _, card := range member.Cards {
-			if _, present := node[releaseCardKey(card)]; !present {
-				return fmt.Errorf("card %q held by member %q is missing from node %q's facts",
-					card.DeviceID, member.Name, member.NodeName)
+		if len(member.ExternalRequests) > 0 {
+			if member.NodeName == "" {
+				return fmt.Errorf("external member %q holds accelerators but records no node", member.Name)
+			}
+			extSet, present := byNodeExt[member.NodeName]
+			if !present {
+				return fmt.Errorf("external member %q holds accelerators on node %q, which has no ledger facts",
+					member.Name, member.NodeName)
+			}
+			for _, req := range member.ExternalRequests {
+				if !extSet.Has(req.Manufacturer) {
+					return fmt.Errorf("external manufacturer %q held by member %q is missing from node %q's facts",
+						req.Manufacturer, member.Name, member.NodeName)
+				}
 			}
 		}
 	}
@@ -507,6 +640,22 @@ func (r *ModelDeploymentReconciler) releaseMembersUnchanged(
 		if !present {
 			return fmt.Sprintf("member %q left while its release was being captured", captured.Name), false
 		}
+		if captured.AllocatorMode == workercore.DeviceAllocatorModeExternal {
+			if pod.Spec.NodeName != captured.NodeName {
+				return fmt.Sprintf("member %q moved nodes while its release was being captured", captured.Name), false
+			}
+			if pod.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] != captured.Claim {
+				return fmt.Sprintf("member %q now records a different allocation", captured.Name), false
+			}
+			if podRequestsAccelerator(pod) != (captured.AcceleratorClaim == modelDeploymentRetirementClaimCard) {
+				return fmt.Sprintf("member %q now requests a different set of accelerators", captured.Name), false
+			}
+			reqs, err := podExclusiveRequests(pod)
+			if err != nil || !slices.Equal(reqs, captured.ExternalRequests) {
+				return fmt.Sprintf("member %q now requests different external accelerators", captured.Name), false
+			}
+			continue
+		}
 		cards, err := releaseCardsOf(pod)
 		if err != nil {
 			return fmt.Sprintf("re-read member %q's allocation: %v", captured.Name, err), false
@@ -545,24 +694,61 @@ func sameCardSet(a, b []modelDeploymentRetirementReleaseCard) bool {
 
 // recordNodesOf collapses the members onto the nodes whose ledgers have to be compared.
 func recordNodesOf(record *modelDeploymentRetirementRelease) []modelDeploymentRetirementReleaseNode {
-	byNode := map[string][]modelDeploymentRetirementReleaseCard{}
+	type nodeFacts struct {
+		cards   []modelDeploymentRetirementReleaseCard
+		extMfrs sets.Set[string]
+	}
+	byNode := map[string]*nodeFacts{}
+	ensure := func(name string) *nodeFacts {
+		f, ok := byNode[name]
+		if !ok {
+			f = &nodeFacts{extMfrs: sets.New[string]()}
+			byNode[name] = f
+		}
+		return f
+	}
 	for i := range record.Members {
 		member := &record.Members[i]
-		if len(member.Cards) == 0 || member.NodeName == "" {
+		if member.NodeName == "" {
 			continue
 		}
-		byNode[member.NodeName] = append(byNode[member.NodeName], member.Cards...)
+		if len(member.Cards) > 0 {
+			f := ensure(member.NodeName)
+			f.cards = append(f.cards, member.Cards...)
+		}
+		if len(member.ExternalRequests) > 0 {
+			f := ensure(member.NodeName)
+			for _, req := range member.ExternalRequests {
+				f.extMfrs.Insert(req.Manufacturer)
+			}
+		}
 	}
 	nodes := make([]modelDeploymentRetirementReleaseNode, 0, len(byNode))
-	for name, cards := range byNode {
-		slices.SortFunc(cards, func(a, b modelDeploymentRetirementReleaseCard) int {
+	for name, f := range byNode {
+		slices.SortFunc(f.cards, func(a, b modelDeploymentRetirementReleaseCard) int {
 			if a.GroupID != b.GroupID {
 				return strings.Compare(a.GroupID, b.GroupID)
 			}
 
 			return strings.Compare(a.DeviceID, b.DeviceID)
 		})
-		nodes = append(nodes, modelDeploymentRetirementReleaseNode{NodeName: name, Cards: cards})
+		var extList []string
+		if f.extMfrs.Len() > 0 {
+			extList = sets.List(f.extMfrs)
+		}
+		var mode workercore.DeviceAllocatorMode
+		switch {
+		case len(extList) > 0 && len(f.cards) > 0:
+			mode = workercore.DeviceAllocatorModeMixed
+		case len(extList) > 0:
+			mode = workercore.DeviceAllocatorModeExternal
+		}
+		nodes = append(nodes, modelDeploymentRetirementReleaseNode{
+			NodeName:              name,
+			AllocatorMode:         mode,
+			Cards:                 f.cards,
+			ExternalManufacturers: extList,
+		})
 	}
 	slices.SortFunc(nodes, func(a, b modelDeploymentRetirementReleaseNode) int {
 		return strings.Compare(a.NodeName, b.NodeName)
@@ -1081,6 +1267,19 @@ func (r *ModelDeploymentReconciler) observeReleaseAcceleratorsReturned(
 				), false
 			}
 		}
+		extMfrs := devicesExternalManufacturers(devices)
+		for _, mfr := range node.ExternalManufacturers {
+			if !extMfrs.Has(mfr) {
+				return fmt.Sprintf(
+					"external manufacturer %q is no longer in external allocator mode on node %q",
+					mfr, node.NodeName,
+				), false
+			}
+		}
+		kubeNode, opts, err := r.releaseBuildStatusOptions(ctx, devices, node.NodeName)
+		if err != nil {
+			return err.Error(), false
+		}
 
 		// Every pod on the node, in every namespace. A pod in another namespace can hold the card
 		// this target released, and a namespace filter would miss exactly the holder that decides
@@ -1093,13 +1292,20 @@ func (r *ModelDeploymentReconciler) observeReleaseAcceleratorsReturned(
 		}
 
 		rebuilt, _, err := deviceplugin.BuildDesiredStatusStrict(
-			ctrllog.FromContext(ctx), devices, onNode,
+			ctrllog.FromContext(ctx), devices, onNode, opts...,
 		)
 		if err != nil {
 			return fmt.Sprintf("the node's allocation cannot be read strictly: %v", err), false
 		}
-		if reason, ok := releaseCardsAgree(node.Cards, rebuilt, devices.Status); !ok {
-			return reason, false
+		if len(node.Cards) > 0 {
+			if reason, ok := releaseCardsAgree(node.Cards, rebuilt, devices.Status); !ok {
+				return reason, false
+			}
+		}
+		for _, mfr := range node.ExternalManufacturers {
+			if reason, ok := releaseExternalManufacturerAgrees(devices, mfr, rebuilt, devices.Status); !ok {
+				return reason, false
+			}
 		}
 
 		// The node's inputs are bookended rather than read once. The projection above was built from
@@ -1135,6 +1341,16 @@ func (r *ModelDeploymentReconciler) observeReleaseAcceleratorsReturned(
 			return fmt.Sprintf("the inventory on node %q is not the one the target was carved from",
 				node.NodeName), false
 		}
+		if kubeNode != nil {
+			kubeNodeAfter := new(core.Node)
+			if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: node.NodeName}, kubeNodeAfter); err != nil {
+				return fmt.Sprintf("re-reading node %q capacity: %v", node.NodeName, err), false
+			}
+			if !sameNodeExternalCapacity(devices, kubeNode, kubeNodeAfter) {
+				return fmt.Sprintf("external accelerator capacity on node %q changed while its release was being read",
+					node.NodeName), false
+			}
+		}
 	}
 
 	return "", true
@@ -1158,6 +1374,7 @@ func devicesInventoryProjection(devices *workercore.Devices) string {
 		slices.Sort(profiles)
 		groupLine := strings.Join([]string{
 			group.ID, group.Manufacturer, group.Name,
+			string(group.EffectiveAllocatorMode()),
 			strconv.FormatUint(group.Memory, 10),
 			strconv.FormatUint(uint64(group.Cores), 10),
 			group.ComputeCapability, group.Family, group.DriverVersion, group.RuntimeVersion,
@@ -1370,4 +1587,352 @@ func findPublishedCard(
 	}
 
 	return found
+}
+
+// devicesHasExternalGroups reports whether any group in devices is owned by an external vendor
+// device plugin.
+func devicesHasExternalGroups(devices *workercore.Devices) bool {
+	if devices == nil {
+		return false
+	}
+	for i := range devices.Spec.Groups {
+		if devices.Spec.Groups[i].IsExternalAllocator() {
+			return true
+		}
+	}
+	return false
+}
+
+// devicesExternalManufacturers returns the set of manufacturers backed by at least one External
+// group carrying physical accelerators on devices.
+func devicesExternalManufacturers(devices *workercore.Devices) sets.Set[string] {
+	out := sets.New[string]()
+	if devices == nil {
+		return out
+	}
+	for i := range devices.Spec.Groups {
+		group := &devices.Spec.Groups[i]
+		if group.IsExternalAllocator() && len(group.Accelerators) > 0 {
+			out.Insert(group.Manufacturer)
+		}
+	}
+	return out
+}
+
+// acceleratorResourceManufacturer maps a known accelerator resource key to its manufacturer and
+// resource family.
+func acceleratorResourceManufacturer(name core.ResourceName) (string, nodefeature.ResourceFamily) {
+	family := nodefeature.ResourceFamilyOf(name)
+	switch family {
+	case nodefeature.ResourceFamilyExclusive, nodefeature.ResourceFamilyShared,
+		nodefeature.ResourceFamilySliced, nodefeature.ResourceFamilyPartitioned:
+	default:
+		return "", nodefeature.ResourceFamilyNone
+	}
+	matchedMfr := ""
+	matchedLen := 0
+	for _, mfr := range nodefeature.GetKnownAcceleratableManufacturers() {
+		base := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
+		if base == "" {
+			continue
+		}
+		if name == base {
+			return mfr, family
+		}
+		prefix := string(base) + "."
+		if strings.HasPrefix(string(name), prefix) && len(prefix) > matchedLen {
+			matchedMfr = mfr
+			matchedLen = len(prefix)
+		}
+	}
+	return matchedMfr, family
+}
+
+// podExclusiveRequests returns the sorted list of whole-card exclusive requests across pod's
+// containers and initContainers, rejecting any non-exclusive accelerator family request.
+func podExclusiveRequests(pod *core.Pod) ([]modelDeploymentRetirementExternalRequest, error) {
+	if pod == nil {
+		return nil, nil
+	}
+	mfrs := sets.New[string]()
+	scan := func(ctrs []core.Container) error {
+		for i := range ctrs {
+			for name, qty := range mergedContainerResources(&ctrs[i]) {
+				if qty.Value() <= 0 {
+					continue
+				}
+				mfr, family := acceleratorResourceManufacturer(name)
+				if family == nodefeature.ResourceFamilyNone {
+					continue
+				}
+				if family != nodefeature.ResourceFamilyExclusive {
+					return fmt.Errorf("pod %q requests non-exclusive accelerator resource %q", pod.Name, name)
+				}
+				if mfr != "" {
+					mfrs.Insert(mfr)
+				}
+			}
+		}
+		return nil
+	}
+	if err := scan(pod.Spec.InitContainers); err != nil {
+		return nil, err
+	}
+	if err := scan(pod.Spec.Containers); err != nil {
+		return nil, err
+	}
+	if mfrs.Len() == 0 {
+		return nil, nil
+	}
+	reqs := make([]modelDeploymentRetirementExternalRequest, 0, mfrs.Len())
+	for _, mfr := range sets.List(mfrs) {
+		baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
+		count := deviceplugin.PodExternalAcceleratorRequest(pod, baseRes)
+		if count <= 0 {
+			return nil, fmt.Errorf("pod %q requests zero whole cards for manufacturer %q", pod.Name, mfr)
+		}
+		reqs = append(reqs, modelDeploymentRetirementExternalRequest{
+			Manufacturer: mfr,
+			Count:        count,
+		})
+	}
+	return reqs, nil
+}
+
+// releaseExternalRequestsOf determines whether pod's accelerator requests target External-mode
+// groups on devices. It returns isExternal=false when pod targets only Managed groups.
+func releaseExternalRequestsOf(
+	pod *core.Pod, devices *workercore.Devices,
+) ([]modelDeploymentRetirementExternalRequest, bool, error) {
+	extMfrs := devicesExternalManufacturers(devices)
+	if extMfrs.Len() == 0 {
+		return nil, false, nil
+	}
+	requestedExt := sets.New[string]()
+	hasManaged := false
+	scan := func(ctrs []core.Container) error {
+		for i := range ctrs {
+			for name, qty := range mergedContainerResources(&ctrs[i]) {
+				if qty.Value() <= 0 {
+					continue
+				}
+				mfr, family := acceleratorResourceManufacturer(name)
+				if family == nodefeature.ResourceFamilyNone {
+					continue
+				}
+				if extMfrs.Has(mfr) {
+					if family != nodefeature.ResourceFamilyExclusive {
+						return fmt.Errorf(
+							"pod %q requests non-exclusive accelerator resource %q on external manufacturer %q",
+							pod.Name, name, mfr,
+						)
+					}
+					requestedExt.Insert(mfr)
+				} else if isCardKey(name, family) {
+					hasManaged = true
+				}
+			}
+		}
+		return nil
+	}
+	if err := scan(pod.Spec.InitContainers); err != nil {
+		return nil, false, err
+	}
+	if err := scan(pod.Spec.Containers); err != nil {
+		return nil, false, err
+	}
+	if requestedExt.Len() == 0 {
+		return nil, false, nil
+	}
+	if hasManaged {
+		return nil, false, fmt.Errorf("pod %q mixes managed and external accelerator requests", pod.Name)
+	}
+	reqs := make([]modelDeploymentRetirementExternalRequest, 0, requestedExt.Len())
+	for _, mfr := range sets.List(requestedExt) {
+		baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
+		count := deviceplugin.PodExternalAcceleratorRequest(pod, baseRes)
+		if count <= 0 {
+			return nil, false, fmt.Errorf("pod %q requests zero whole cards for external manufacturer %q", pod.Name, mfr)
+		}
+		reqs = append(reqs, modelDeploymentRetirementExternalRequest{
+			Manufacturer: mfr,
+			Count:        count,
+		})
+	}
+	return reqs, true, nil
+}
+
+// releaseBuildStatusOptions fetches the core.Node and returns WithNodeCapacity when devices has
+// External groups. Managed-only nodes return nil without issuing any Node Get so existing read
+// budgets and Managed-only fixtures remain untouched.
+func (r *ModelDeploymentReconciler) releaseBuildStatusOptions(
+	ctx context.Context, devices *workercore.Devices, nodeName string,
+) (*core.Node, []deviceplugin.BuildStatusOption, error) {
+	if !devicesHasExternalGroups(devices) {
+		return nil, nil, nil
+	}
+	kubeNode := new(core.Node)
+	if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: nodeName}, kubeNode); err != nil {
+		return nil, nil, fmt.Errorf("read node %q external capacity: %w", nodeName, err)
+	}
+	return kubeNode, []deviceplugin.BuildStatusOption{
+		deviceplugin.WithNodeCapacity(deviceplugin.NodeExternalCapacity(kubeNode)),
+	}, nil
+}
+
+// sameNodeExternalCapacity reports whether the effective external capacity for every External
+// manufacturer on devices is identical between before and after.
+func sameNodeExternalCapacity(devices *workercore.Devices, before, after *core.Node) bool {
+	left := deviceplugin.NodeExternalCapacity(before)
+	right := deviceplugin.NodeExternalCapacity(after)
+	for _, mfr := range sets.List(devicesExternalManufacturers(devices)) {
+		baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
+		if baseRes == "" {
+			continue
+		}
+		lq := left[baseRes]
+		rq := right[baseRes]
+		if !lq.Equal(rq) {
+			return false
+		}
+	}
+	return true
+}
+
+// externalManufacturerAggregate tallies the 3-state whole-card encoding across all External groups
+// of mfr on devices:
+//   - Occupied: Mode == Exclusive, Allocated == ResourceMaxUnits, Remaining == 0
+//   - Free: Mode == None, Allocated == 0, Remaining == ResourceMaxUnits
+//   - Unavailable: Mode == None, Allocated == 0, Remaining == 0
+//
+// Any missing group, duplicate group, mismatched accelerator count, or non-external row state
+// returns ok=false so callers fail closed.
+func externalManufacturerAggregate(
+	devices *workercore.Devices, mfr string, status workercore.DevicesStatus,
+) (occupied, free, unavailable int, ok bool) {
+	expectedGroups := make(map[string]int)
+	expectedTotal := 0
+	for i := range devices.Spec.Groups {
+		group := &devices.Spec.Groups[i]
+		if group.Manufacturer != mfr || !group.IsExternalAllocator() {
+			continue
+		}
+		expectedGroups[group.ID] = len(group.Accelerators)
+		expectedTotal += len(group.Accelerators)
+	}
+	if len(expectedGroups) == 0 || expectedTotal == 0 {
+		return 0, 0, 0, false
+	}
+
+	seenGroups := make(map[string]struct{}, len(expectedGroups))
+	for i := range status.Groups {
+		group := &status.Groups[i]
+		if group.Manufacturer != mfr {
+			continue
+		}
+		wantCards, isExt := expectedGroups[group.ID]
+		if !isExt {
+			continue
+		}
+		if _, dup := seenGroups[group.ID]; dup {
+			return 0, 0, 0, false
+		}
+		if len(group.Accelerators) != wantCards {
+			return 0, 0, 0, false
+		}
+		seenGroups[group.ID] = struct{}{}
+		for j := range group.Accelerators {
+			acc := &group.Accelerators[j]
+			switch {
+			case acc.Mode == workercore.DeviceAllocationModeExclusive &&
+				acc.Allocated == nodefeature.ResourceMaxUnits && acc.Remaining == 0:
+				occupied++
+			case acc.Mode == workercore.DeviceAllocationModeNone &&
+				acc.Allocated == 0 && acc.Remaining == nodefeature.ResourceMaxUnits:
+				free++
+			case acc.Mode == workercore.DeviceAllocationModeNone &&
+				acc.Allocated == 0 && acc.Remaining == 0:
+				unavailable++
+			default:
+				return 0, 0, 0, false
+			}
+		}
+	}
+	if len(seenGroups) != len(expectedGroups) {
+		return 0, 0, 0, false
+	}
+	return occupied, free, unavailable, true
+}
+
+// releaseExternalManufacturerAgrees compares published and strictly rebuilt aggregate whole-card
+// counts for one (node, manufacturer) across all External groups on devices.
+func releaseExternalManufacturerAgrees(
+	devices *workercore.Devices, mfr string,
+	rebuilt, published workercore.DevicesStatus,
+) (string, bool) {
+	rebuiltOcc, rebuiltFree, rebuiltUnavail, okRebuilt := externalManufacturerAggregate(devices, mfr, rebuilt)
+	if !okRebuilt {
+		return fmt.Sprintf(
+			"external manufacturer %q on node %q has incomplete rebuilt accounting",
+			mfr, devices.Name,
+		), false
+	}
+	pubOcc, pubFree, pubUnavail, okPub := externalManufacturerAggregate(devices, mfr, published)
+	if !okPub {
+		return fmt.Sprintf(
+			"external manufacturer %q on node %q has incomplete or non-external published accounting",
+			mfr, devices.Name,
+		), false
+	}
+	if pubOcc != rebuiltOcc || pubFree != rebuiltFree || pubUnavail != rebuiltUnavail {
+		return fmt.Sprintf(
+			"external manufacturer %q on node %q has not settled: "+
+				"published %d occupied / %d free (%d unavailable), "+
+				"the node's records say %d occupied / %d free (%d unavailable)",
+			mfr, devices.Name, pubOcc, pubFree, pubUnavail, rebuiltOcc, rebuiltFree, rebuiltUnavail,
+		), false
+	}
+	return "", true
+}
+
+// externalManufacturerOccupiedAtLeast verifies that the strictly rebuilt external ledger accounts
+// for at least minOccupied occupied cards for mfr on devices, preventing a zero-capacity or
+// degraded node from falsely reporting seated External members as allocated.
+func externalManufacturerOccupiedAtLeast(
+	devices *workercore.Devices, mfr string,
+	rebuilt workercore.DevicesStatus, minOccupied int,
+) (string, bool) {
+	occupied, _, _, ok := externalManufacturerAggregate(devices, mfr, rebuilt)
+	if !ok {
+		return fmt.Sprintf(
+			"external manufacturer %q on node %q has incomplete rebuilt accounting",
+			mfr, devices.Name,
+		), false
+	}
+	if occupied < minOccupied {
+		return fmt.Sprintf(
+			"external manufacturer %q on node %q accounts for %d occupied cards where seated members require at least %d",
+			mfr, devices.Name, occupied, minOccupied,
+		), false
+	}
+	return "", true
+}
+
+// releaseMemberMatchesPod verifies whether a live Pod still matches a captured release member's
+// identity and allocation ownership claim.
+func releaseMemberMatchesPod(member *modelDeploymentRetirementReleaseMember, pod *core.Pod) bool {
+	if member.PodUID != pod.UID || member.Name != pod.Name {
+		return false
+	}
+	if member.AllocatorMode == workercore.DeviceAllocatorModeExternal {
+		if member.NodeName != pod.Spec.NodeName {
+			return false
+		}
+		if member.Claim != pod.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] {
+			return false
+		}
+		reqs, err := podExclusiveRequests(pod)
+		return err == nil && slices.Equal(reqs, member.ExternalRequests)
+	}
+	return member.Claim == pod.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey]
 }

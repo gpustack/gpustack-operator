@@ -12,6 +12,8 @@ import (
 type Config struct {
 	KubeSocket              string
 	HostRoot                string
+	NoAcceleratorAllocator  bool
+	NoRDMAAllocator         bool
 	NoShared                bool
 	NoSliced                bool
 	NoPartitioned           bool

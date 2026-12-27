@@ -120,6 +120,11 @@ type RDMASelectionObserver struct {
 	// unhealthy and new grants carry nothing until the resolution recovers.
 	Reconciler *DevicesReconciler
 
+	// Disabled turns this observer into a no-op when RDMA allocation is disabled: SetupController
+	// registers no controller or watches, Notify drops wakeups, and Reconcile returns without
+	// touching Devices.Status.
+	Disabled bool
+
 	// events wakes this observer when the detector records a local RDMA interface snapshot
 	// change between resync ticks.
 	events chan ctrlevent.GenericEvent
@@ -131,6 +136,9 @@ type RDMASelectionObserver struct {
 // local wake-up channel. The watches ride the manager's shared cache — which CacheByObject has
 // narrowed to this node's own Devices and Node — and setup contacts no API server.
 func (r *RDMASelectionObserver) SetupController(_ context.Context, opts controller.SetupOptions) error {
+	if r.Disabled {
+		return nil
+	}
 	r.NodeName = osx.Getenv("KUBERNETES_NODE_NAME")
 	r.Client = opts.Manager.GetClient()
 	r.APIReader = opts.Manager.GetAPIReader()
@@ -173,7 +181,7 @@ func (r *RDMASelectionObserver) SetupController(_ context.Context, opts controll
 
 // Notify enqueues a reconcile pass for this node's Devices without blocking.
 func (r *RDMASelectionObserver) Notify() {
-	if r == nil || r.events == nil {
+	if r == nil || r.Disabled || r.events == nil {
 		return
 	}
 	select {
@@ -233,6 +241,9 @@ func (r *RDMASelectionObserver) nodeEventPredicate() ctrlpredicate.Predicate {
 // resolved selection is applied to it before status publication, so local advertisement and
 // grant enforcement never fail open when a status write fails.
 func (r *RDMASelectionObserver) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.Disabled {
+		return ctrl.Result{}, nil
+	}
 	nodeName := req.Name
 	logger := ctrllog.FromContext(ctx).WithValues("node", nodeName)
 

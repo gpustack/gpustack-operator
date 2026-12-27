@@ -31,7 +31,7 @@ import (
 // It validates every pod's record before merging any of it, so a single bad record fails the whole
 // rebuild instead of quietly removing one holder from the ledger.
 func BuildDesiredStatusStrict(
-	logger logr.Logger, devs *workercore.Devices, podList *core.PodList,
+	logger logr.Logger, devs *workercore.Devices, podList *core.PodList, opts ...BuildStatusOption,
 ) (workercore.DevicesStatus, []string, error) {
 	// The inventory is the other half of the input and it is validated once, up front: a duplicate
 	// or self-inconsistent card identity makes every later comparison ambiguous, and an arithmetic
@@ -48,7 +48,7 @@ func BuildDesiredStatusStrict(
 
 	// The reducer's own errors come from the same arithmetic the ordinary rebuild runs, returned
 	// rather than logged.
-	desired, livePodUIDs, err := mergePodAllocationsStrict(devs, podList)
+	desired, livePodUIDs, err := mergePodAllocationsStrict(devs, podList, applyBuildStatusOptions(opts))
 	if err != nil {
 		return workercore.DevicesStatus{}, nil, err
 	}

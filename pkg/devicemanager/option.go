@@ -132,6 +132,7 @@ func (o *Options) Complete(ctx context.Context) (*Config, error) {
 			NoInterfaceMetrics:   detConfig.NoInterfaceMetrics,
 		},
 	}
+	cfg.wireAllocatorMode()
 	if err := cfg.wireMockStores(); err != nil {
 		return nil, err
 	}

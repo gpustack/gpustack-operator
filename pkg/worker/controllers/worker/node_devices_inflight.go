@@ -18,6 +18,7 @@ import (
 	kueueadmissioncheck "sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	kueueworkload "sigs.k8s.io/kueue/pkg/workload"
 
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 )
@@ -80,7 +81,9 @@ func (r *NodeDevicesAdmissionReconciler) chargeLedgers(
 		if err := r.APIReader.List(ctx, pods, ctrlcli.MatchingFields{_podNodeNameField: sd.devices.Name}); err != nil {
 			return ledgerCharges{}, err
 		}
-		sd.devices.Status, _ = deviceplugin.BuildDesiredStatus(logger, &sd.devices, pods)
+		sd.devices.Status, _ = deviceplugin.BuildDesiredStatus(
+			logger, &sd.devices, pods, deviceplugin.WithNodeCapacity(sd.nodeCapacity),
+		)
 		if sd.hostname == "" {
 			continue
 		}
@@ -88,7 +91,7 @@ func (r *NodeDevicesAdmissionReconciler) chargeLedgers(
 		for j := range pods.Items {
 			pod := &pods.Items[j]
 			name := pod.Annotations[kueue.WorkloadAnnotation]
-			if name == "" || !podCharged(pod) {
+			if name == "" || !podCharged(pod, &sd.devices) {
 				continue
 			}
 			key := chargedKey{
@@ -103,26 +106,64 @@ func (r *NodeDevicesAdmissionReconciler) chargeLedgers(
 	return charges, nil
 }
 
-// podCharged reports whether the Pod's allocation record holds every container that requests an
-// accelerator card, so the ledger rebuilt from it carries the Pod's whole demand. A Pod partly
-// allocated is not charged: its demand is then counted whole as inflight, on top of the part the
-// ledger holds, which overstates the node's use rather than understating it. A record that cannot be
-// read is not charged either, because the rebuild skips it too.
-func podCharged(pod *core.Pod) bool {
-	allocations, err := deviceplugin.AllocatedAcceleratorsOf(pod)
-	if err != nil || len(allocations) == 0 {
-		return false
-	}
+// podCharged reports whether the rebuilt ledger holds the Pod's whole accelerator demand,
+// evaluated per container and per manufacturer ownership on devs:
+//   - For a container requesting an exclusive base resource owned by an External-mode manufacturer
+//     on devs, BuildDesiredStatus charges bound Pods directly (no AllocatedAcceleratorAnnoKey
+//     required). Bound terminal Pods (Succeeded/Failed) still return true so inflightDemands never
+//     double-counts a finished Pod of an active multi-Pod Workload.
+//   - For a container requesting a Managed-mode manufacturer or any non-exclusive family, the
+//     container must appear in the Pod's AllocatedAcceleratorAnnoKey record.
+//   - For a mixed-vendor Pod, both external and managed requirements must be satisfied.
+func podCharged(pod *core.Pod, devs *workercore.Devices) bool {
+	extBases := externalBaseResourceSet(devs)
+	var (
+		hasExternalCard bool
+		managedCtrs     []string
+	)
 	containers := slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers)
 	for i := range containers {
-		if !requestsCard(&containers[i]) {
-			continue
+		ctr := &containers[i]
+		needsManaged := false
+		for name, qty := range mergedContainerResources(ctr) {
+			family := nodefeature.ResourceFamilyOf(name)
+			switch family {
+			case nodefeature.ResourceFamilyExclusive, nodefeature.ResourceFamilyShared,
+				nodefeature.ResourceFamilySliced, nodefeature.ResourceFamilyPartitioned:
+				if !isCardKey(name, family) || qty.Value() <= 0 {
+					continue
+				}
+				if family == nodefeature.ResourceFamilyExclusive && extBases.Has(name) {
+					hasExternalCard = true
+				} else {
+					needsManaged = true
+				}
+			}
 		}
-		if _, ok := allocations[containers[i].Name]; !ok {
-			return false
+		if needsManaged {
+			managedCtrs = append(managedCtrs, ctr.Name)
 		}
 	}
-	return true
+
+	if len(managedCtrs) > 0 {
+		allocations, err := deviceplugin.AllocatedAcceleratorsOf(pod)
+		if err != nil || len(allocations) == 0 {
+			return false
+		}
+		for _, name := range managedCtrs {
+			if _, ok := allocations[name]; !ok {
+				return false
+			}
+		}
+		return !hasExternalCard || pod.Spec.NodeName != ""
+	}
+
+	if hasExternalCard {
+		return pod.Spec.NodeName != ""
+	}
+
+	allocations, err := deviceplugin.AllocatedAcceleratorsOf(pod)
+	return err == nil && len(allocations) > 0
 }
 
 // requestsCard reports whether the container asks for a card of any accelerator family.
@@ -138,6 +179,37 @@ func requestsCard(ctr *core.Container) bool {
 		}
 	}
 	return false
+}
+
+// externalBaseResourceSet returns the exclusive base accelerator resource names owned by
+// External-mode manufacturers on devs.
+func externalBaseResourceSet(devs *workercore.Devices) sets.Set[core.ResourceName] {
+	if devs == nil {
+		return nil
+	}
+	hasExt := sets.New[string]()
+	hasManaged := sets.New[string]()
+	for i := range devs.Spec.Groups {
+		g := &devs.Spec.Groups[i]
+		if g.IsExternalAllocator() {
+			hasExt.Insert(g.Manufacturer)
+		} else {
+			hasManaged.Insert(g.Manufacturer)
+		}
+	}
+	var out sets.Set[core.ResourceName]
+	for mfr := range hasExt {
+		if hasManaged.Has(mfr) {
+			continue
+		}
+		if base := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive); base != "" {
+			if out == nil {
+				out = sets.New[core.ResourceName]()
+			}
+			out.Insert(base)
+		}
+	}
+	return out
 }
 
 // inflightDemands returns the demands of the inflight Pods on the nodes whose ledger was rebuilt:

@@ -3348,7 +3348,12 @@ func validateRoleResourcesAgainstAcceleratorType(
 	case ress.AcceleratorSlicedMemoryPercentage != 0 || ress.AcceleratorSlicedCoresPercentage != 0:
 		// A pool with no logically sliceable card cannot serve the request at all: admitted, such a
 		// role stays Pending forever rather than being reshaped into a whole-card one.
-		if !accType.Status.Detail.IsLogicallySliceable() {
+		if accType.Status.Detail.IsExternalAllocator() {
+			errs = append(errs, field.Forbidden(
+				ressPath.Child("acceleratorSlicedMemoryPercentage"),
+				externalAllocatorModeRejectionMessage("accelerator type", accType.Name, "logical slicing"),
+			))
+		} else if !accType.Status.Detail.IsLogicallySliceable() {
 			errs = append(errs, field.Forbidden(
 				ressPath.Child("acceleratorSlicedMemoryPercentage"),
 				fmt.Sprintf("accelerator type %s does not offer logical slicing", accType.Name),
@@ -3441,6 +3446,11 @@ func validateRolePartitionProfileOffered(
 	ressPath *field.Path,
 ) field.ErrorList {
 	profilePath := ressPath.Child("acceleratorPartitionedProfile")
+
+	if accType.Status.Detail.IsExternalAllocator() {
+		return field.ErrorList{field.Forbidden(profilePath,
+			externalAllocatorModeRejectionMessage("accelerator type", accType.Name, "hardware partitioning"))}
+	}
 
 	if !accType.Status.Detail.IsPhysicallySliceable() {
 		return field.ErrorList{field.Forbidden(profilePath,

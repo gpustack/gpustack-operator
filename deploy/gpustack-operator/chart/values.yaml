@@ -157,6 +157,11 @@ global:
   # configured. A class the vendor's own operator created is still used; this chart just never
   # conjures one.
   #
+  # The optional `allocatorEnabled` override (`null` by default) controls whether GPUStack's
+  # device-manager registers accelerator device-plugin servers for that manufacturer (`null` or
+  # omitted inherits `deviceManager.allocator.accelerator.enabled`, `false` reuses an external
+  # vendor device plugin for whole-card scheduling, `true` forces GPUStack managed allocation).
+  #
   # The keys are the manufacturer list: they become the worker's `--manufacturer` flag (which
   # is where the `gpustack-cpu-info` NodeFeatureRule's vendor IDs come from, since the worker
   # renders that rule itself), one device-manager DaemonSet each, and Kueue's credits mapping.
@@ -174,51 +179,95 @@ global:
       pciVendorID: "1002"
       resourceName: amd.com/gpu
       runtimeName: amd
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     ascend:
       pciVendorID: "19e5"
       resourceName: huawei.com/npu
       runtimeName: ascend
       runtimeInjectsDevices: true
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     cambricon:
       pciVendorID: "cabc"
       resourceName: cambricon.com/mlu
       runtimeName: cambricon
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     denglin:
       pciVendorID: "1e27"
       resourceName: denglinai.com/gpu
       runtimeName: dlrt
       runtimeInjectsDriver: true
       runtimeInjectsDevices: true
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     hygon:
       pciVendorID: "1d94"
       resourceName: hygon.com/dcu
       partitionKind: mig
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     iluvatar:
       pciVendorID: "1e3e"
       resourceName: iluvatar.com/gpu
       runtimeName: iluvatar
       runtimeInjectsDevices: true
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     intel:
       pciVendorID: "8086"
       resourceName: intel.com/gpu
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     metax:
       pciVendorID: "9999"
       resourceName: metax-tech.com/gpu
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     mthreads:
       pciVendorID: "1ed5"
       resourceName: mthreads.com/gpu
       runtimeName: mthreads
       runtimeInjectsDriver: true
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     nvidia:
       pciVendorID: "10de"
       resourceName: nvidia.com/gpu
       runtimeName: nvidia
       runtimeInjectsDriver: true
       partitionKind: mig
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
     thead:
       pciVendorID: "1ded"
       resourceName: alibabacloud.com/ppu
       partitionKind: mig
+      # @schema
+      # type: [boolean, null]
+      # @schema
+      allocatorEnabled: null
 
 # -- Override the chart name used in resource names.
 nameOverride: ""
@@ -390,8 +439,8 @@ deviceManager:
   stageLibs:
     # -- Per-initContainer image overrides (`repository`/`tag`/`pullPolicy`) for the
     # `stage-libs` initContainer that stages `/etc/gpustack/lib` (logical-slicing preload
-    # libraries and `engine-sentinel`) onto the host; unset keys fall back to the chart-level
-    # `image` (independent of `deviceManager.image`). Any override image must ship
+    # libraries, `engine-sentinel`, and the `gpustack_model_transfer` wheel) onto the host;
+    # unset keys fall back to the chart-level `image` (independent of `deviceManager.image`). Any override image must ship
     # `/usr/bin/copy-dir.sh` and the `/etc/gpustack/lib` staging tree, or `stage-libs`
     # fails and blocks the DaemonSet rollout.
     image: {}
@@ -471,6 +520,17 @@ deviceManager:
   topology:
     # -- Enable single-node accelerator interconnect topology and GPU/NPU-to-RDMA affinity detection.
     enabled: true
+  allocator:
+    accelerator:
+      # -- Enable GPUStack managed accelerator device-plugin allocation across nodes (`--no-accelerator-allocator`
+      # when false). Set to false to reuse external vendor Kubernetes device plugins for whole-card
+      # scheduling while keeping discovery, topology, metrics, and RDMA allocation active; individual
+      # manufacturers can override this via `global.manufacturers.<mfr>.allocatorEnabled`.
+      enabled: true
+    rdma:
+      # -- Enable GPUStack RDMA device-plugin allocation across nodes (`--no-rdma-allocator` when false),
+      # independent of accelerator allocation.
+      enabled: true
   mock:
     # -- Deploy a single CPU-only mock device-manager DaemonSet instead of per-PCI-vendor
     # hardware DaemonSets. Strictly disabled by default; enable only on CPU-only test clusters
@@ -584,24 +644,32 @@ modelManager:
   # -- Extra command-line arguments appended to the model-manager container args.
   extraArgs: []
 
-# -- Remote weight delivery (model-transfer): the source runtime's identity,
-# the per-manufacturer broker+worker DaemonSets, their serving certificates and
-# headless Services. Remote delivery policy defaults to `Prefer` via the
-# worker's built-in `model-artifact-remote-delivery-policy` Setting — a cluster
-# without a prepared `ModelPrefetch` source keeps every Pod, condition and
-# status field unchanged, and preparing a source enables remote delivery with
-# local fallback.
+# -- Remote weight delivery (model-transfer): opt-in source runtime's identity,
+# per-manufacturer broker+worker DaemonSets, serving certificates, and headless
+# Services. Disabled by default (`modelTransfer.enabled: false`), which declares
+# `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker; enable
+# with `modelTransfer.enabled=true` when using remote weight delivery from prepared
+# `ModelPrefetch` sources.
 modelTransfer:
-  # -- Deploy the remote delivery source runtime: a ServiceAccount and the minimal RBAC
-  # a source broker runs under, one broker+worker DaemonSet per manufacturer named in
-  # `images`, the session serving certificate each broker's TLS-only listener serves
+  # -- Deploy the opt-in remote delivery source runtime: a ServiceAccount and minimal
+  # RBAC a source broker runs under, one broker+worker DaemonSet per manufacturer named
+  # in `images`, the session serving certificate each broker's TLS-only listener serves
   # under, and a headless Service per manufacturer an engine resolves exact source
   # endpoints through. Nothing here grants a device, a cache path, or a tenant secret,
-  # and a disk-only warm-up Pod never uses this identity. With `images` empty the
-  # identity ships and no source runtime does; with `enabled=false` none of it renders
-  # and the chart declares `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on
-  # the worker.
-  enabled: true
+  # and a disk-only warm-up Pod never uses this identity. Disabled by default (`false`),
+  # declaring `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY=Disabled` on the worker;
+  # with `enabled=true` and `images` empty the identity ships without source DaemonSets.
+  enabled: false
+  # @schema
+  # type: string
+  # enum: ["", Prefer, Require]
+  # @schema
+  # -- Remote weight delivery policy declared on the worker when `modelTransfer.enabled`
+  # is true: `"Prefer"` (default) uses remote delivery when a prepared source is
+  # available with identity-preserving fallback; `"Require"` waits for a prepared source
+  # without falling back; `""` omits `GPUSTACK_MODEL_ARTIFACT_REMOTE_DELIVERY_POLICY` so
+  # the runtime `Setting` remains administrator-owned. Ignored when `enabled` is false.
+  policy: "Prefer"
   # -- The source workers' ServiceAccount name; an empty name derives
   # `<fullname>-model-transfer`.
   serviceAccount:

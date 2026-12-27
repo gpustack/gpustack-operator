@@ -395,18 +395,37 @@ func TestNodeDevicesAdmission_CountsReadyTheCacheHasNotShown(t *testing.T) {
 // TestPodCharged pins when a Pod's allocation record counts as holding the Pod's whole demand.
 func TestPodCharged(t *testing.T) {
 	f := newInflightFixture()
-	devs := devicesWithRemaining(nodefeature.ResourceMaxUnits)
+	managedDevs := devicesWithRemaining(nodefeature.ResourceMaxUnits)
+	extDevs := devicesWithRemaining(nodefeature.ResourceMaxUnits)
+	extDevs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+
+	hygonBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerHygon, workercore.DeviceAllocationModeExclusive)
+	mixedDevs := devicesWithRemaining(nodefeature.ResourceMaxUnits)
+	mixedDevs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	mixedDevs.Spec.Groups = append(mixedDevs.Spec.Groups, workercore.DevicesGroup{
+		ID: "dcu", Manufacturer: nodefeature.ManufacturerHygon,
+		AllocatorMode: workercore.DeviceAllocatorModeManaged,
+		Accelerators:  []workercore.Accelerator{{ID: "dcu-0", Index: 0}},
+	})
+	mixedDevs.Status.Groups = append(mixedDevs.Status.Groups, workercore.DevicesAllocationGroup{
+		ID: "dcu", Manufacturer: nodefeature.ManufacturerHygon,
+		Accelerators: []workercore.AcceleratorAllocation{{ID: "dcu-0", Index: 0, Remaining: nodefeature.ResourceMaxUnits}},
+	})
+
 	card := core.ResourceList{f.base: resource.MustParse("1")}
+	hygonCard := core.ResourceList{hygonBase: resource.MustParse("1")}
 
 	cases := []struct {
 		name string
+		devs *workercore.Devices
 		pod  func() *core.Pod
 		want bool
 	}{
 		{
-			name: "every container asking a card is recorded",
+			name: "managed: every container asking a card is recorded",
+			devs: &managedDevs,
 			pod: func() *core.Pod {
-				p := allocatedPod("p", "node", &devs, workercore.DeviceAllocationModeExclusive, map[string]int32{"gpu-0": nodefeature.ResourceMaxUnits})
+				p := allocatedPod("p", "node", &managedDevs, workercore.DeviceAllocationModeExclusive, map[string]int32{"gpu-0": nodefeature.ResourceMaxUnits})
 				p.Spec.Containers[0].Resources.Limits = card
 				p.Spec.Containers = append(p.Spec.Containers, core.Container{Name: "sidecar"})
 				return p
@@ -414,36 +433,164 @@ func TestPodCharged(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "a container asking a card is not recorded",
+			name: "managed: a container asking a card is not recorded",
+			devs: &managedDevs,
 			pod: func() *core.Pod {
-				p := allocatedPod("p", "node", &devs, workercore.DeviceAllocationModeExclusive, map[string]int32{"gpu-0": nodefeature.ResourceMaxUnits})
+				p := allocatedPod("p", "node", &managedDevs, workercore.DeviceAllocationModeExclusive, map[string]int32{"gpu-0": nodefeature.ResourceMaxUnits})
 				p.Spec.InitContainers = []core.Container{{Name: "init", Resources: core.ResourceRequirements{Limits: card}}}
 				return p
 			},
 			want: false,
 		},
 		{
-			name: "an unreadable record",
+			name: "managed: an unreadable record",
+			devs: &managedDevs,
 			pod: func() *core.Pod {
-				p := allocatedPod("p", "node", &devs, workercore.DeviceAllocationModeExclusive, nil)
+				p := allocatedPod("p", "node", &managedDevs, workercore.DeviceAllocationModeExclusive, nil)
 				p.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey] = "{"
 				return p
 			},
 			want: false,
 		},
 		{
-			name: "no record",
+			name: "managed: no record",
+			devs: &managedDevs,
 			pod: func() *core.Pod {
-				return &core.Pod{Spec: core.PodSpec{Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: card}}}}}
+				return &core.Pod{Spec: core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: card}}}}}
 			},
 			want: false,
+		},
+		{
+			name: "external: bound active Pod requesting base resource is charged without annotation",
+			devs: &extDevs,
+			pod: func() *core.Pod {
+				return &core.Pod{
+					Spec:   core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: card}}}},
+					Status: core.PodStatus{Phase: core.PodRunning},
+				}
+			},
+			want: true,
+		},
+		{
+			name: "external: bound Succeeded Pod stays charged so inflightDemands does not double-count",
+			devs: &extDevs,
+			pod: func() *core.Pod {
+				return &core.Pod{
+					Spec:   core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: card}}}},
+					Status: core.PodStatus{Phase: core.PodSucceeded},
+				}
+			},
+			want: true,
+		},
+		{
+			name: "external: bound Failed Pod stays charged so inflightDemands does not double-count",
+			devs: &extDevs,
+			pod: func() *core.Pod {
+				return &core.Pod{
+					Spec:   core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: card}}}},
+					Status: core.PodStatus{Phase: core.PodFailed},
+				}
+			},
+			want: true,
+		},
+		{
+			name: "external: unbound Pod is not charged",
+			devs: &extDevs,
+			pod: func() *core.Pod {
+				return &core.Pod{
+					Spec: core.PodSpec{Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: card}}}},
+				}
+			},
+			want: false,
+		},
+		{
+			name: "external: non-exclusive sliced request still requires annotation",
+			devs: &extDevs,
+			pod: func() *core.Pod {
+				return &core.Pod{
+					Spec: core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: f.slice(nodefeature.ResourceMaxUnits / 2)}}}},
+				}
+			},
+			want: false,
+		},
+		{
+			name: "mixed-vendor Pod: external container charged but managed container unannotated returns false",
+			devs: &mixedDevs,
+			pod: func() *core.Pod {
+				return &core.Pod{
+					Spec: core.PodSpec{
+						NodeName: "node",
+						Containers: []core.Container{
+							{Name: "ext-c", Resources: core.ResourceRequirements{Limits: card}},
+							{Name: "mgr-c", Resources: core.ResourceRequirements{Limits: hygonCard}},
+						},
+					},
+				}
+			},
+			want: false,
+		},
+		{
+			name: "mixed-vendor Pod: external container plus annotated managed container returns true",
+			devs: &mixedDevs,
+			pod: func() *core.Pod {
+				p := allocatedPod("p", "node", &mixedDevs, workercore.DeviceAllocationModeExclusive, map[string]int32{"dcu-0": nodefeature.ResourceMaxUnits})
+				p.Spec.Containers = []core.Container{
+					{Name: "ext-c", Resources: core.ResourceRequirements{Limits: card}},
+					{Name: "c", Resources: core.ResourceRequirements{Limits: hygonCard}},
+				}
+				return p
+			},
+			want: true,
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			assert.Equal(t, c.want, podCharged(c.pod()))
+			assert.Equal(t, c.want, podCharged(c.pod(), c.devs))
 		})
 	}
+}
+
+func TestNodeDevicesAdmission_ExternalTerminatedPodNotDoubleCountedInflight(t *testing.T) {
+	f := newInflightFixture()
+	whole := int32(nodefeature.ResourceMaxUnits)
+
+	// Node has 2 external GPUs. Active 2-Pod Workload "other" has Pod-1 already Succeeded (card
+	// released) and Pod-2 still Running (holding 1 card). That leaves 1 card genuinely free, so
+	// Workload "self" asking for 1 card MUST be Ready (not Retry from double-counting Pod-1).
+	devs, nd := f.node("ext", devicesWithRemaining(whole, whole))
+	devs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+	nd.Status.Capacity = core.ResourceList{f.base: resource.MustParse("2")}
+	nd.Status.Allocatable = nd.Status.Capacity.DeepCopy()
+
+	oneCard := core.ResourceList{f.base: resource.MustParse("1")}
+	other := f.workload("other", "host-ext", 2, oneCard, kueue.CheckStateReady)
+	pod1 := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace:   "default",
+			Name:        "other-pod-1",
+			Annotations: map[string]string{kueue.WorkloadAnnotation: "other"},
+			Labels:      map[string]string{kueueconstants.PodSetLabel: "main"},
+		},
+		Spec:   core.PodSpec{NodeName: nd.Name, Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: oneCard}}}},
+		Status: core.PodStatus{Phase: core.PodSucceeded},
+	}
+	pod2 := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace:   "default",
+			Name:        "other-pod-2",
+			Annotations: map[string]string{kueue.WorkloadAnnotation: "other"},
+			Labels:      map[string]string{kueueconstants.PodSetLabel: "main"},
+		},
+		Spec:   core.PodSpec{NodeName: nd.Name, Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: oneCard}}}},
+		Status: core.PodStatus{Phase: core.PodRunning},
+	}
+	self := f.workload("self", "host-ext", 1, oneCard, kueue.CheckStatePending)
+
+	cli := f.client(devs, nd, other, pod1, pod2, self)
+	r := &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}
+
+	state, msg := judge(t, r, cli, "self")
+	assert.Equal(t, kueue.CheckStateReady, state, msg)
 }
 
 // TestNodeDevicesAdmission_HoldsBehindAnInflightFlavorItCannotResolve pins the hold for an inflight

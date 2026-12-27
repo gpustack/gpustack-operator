@@ -66,10 +66,19 @@ func (c *Config) wireMockStores() error {
 	return nil
 }
 
+func (c *Config) wireAllocatorMode() {
+	if c.DetectorConfig == nil || c.AllocatorConfig == nil {
+		return
+	}
+	c.DetectorConfig.ExternalAcceleratorAllocator = c.DetectorConfig.ExternalAcceleratorAllocator ||
+		c.AllocatorConfig.NoAcceleratorAllocator
+}
+
 func (c *Config) Apply(ctx context.Context) (*Manager, error) {
 	if err := c.wireMockStores(); err != nil {
 		return nil, err
 	}
+	c.wireAllocatorMode()
 	srv, err := c.ServerConfig.Apply(ctx)
 	if err != nil {
 		return nil, err

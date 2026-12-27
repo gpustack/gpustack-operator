@@ -1168,3 +1168,459 @@ func TestObserveModelDeploymentElasticAllocation_WideGroupingHoldsAtTheProfileMa
 	assert.Equal(t, 1+width+4, reader.reads())
 	t.Logf("width %d: %d uncached reads in %s", width, reader.reads(), elapsed)
 }
+
+func externalElasticMember(
+	t *testing.T, md *workercore.ModelDeployment, name, uid string, ordinal int, gpus string,
+	mutate ...func(*core.Pod),
+) *core.Pod {
+	t.Helper()
+	baseRes := nodefeature.GetAcceleratableResourceName(
+		nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+	)
+	return allocationMember(t, md, name, uid, ordinal, func(pod *core.Pod) {
+		pod.Annotations = nil
+		pod.Spec.Containers[0].Resources = core.ResourceRequirements{
+			Requests: core.ResourceList{baseRes: resource.MustParse(gpus)},
+			Limits:   core.ResourceList{baseRes: resource.MustParse(gpus)},
+		}
+		pod.Status.ContainerStatuses = []core.ContainerStatus{{
+			Name:  modelDeploymentMainContainerName,
+			State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+		}}
+		for _, m := range mutate {
+			m(pod)
+		}
+	})
+}
+
+func TestObserveModelDeploymentElasticAllocation_ExternalMode(t *testing.T) {
+	cases := []struct {
+		name                string
+		devices             func() *workercore.Devices
+		node                func() *core.Node
+		member              func(*testing.T, *workercore.ModelDeployment) *core.Pod
+		published           workercore.DevicesStatus
+		midReadFlip         bool
+		midReadStatusChange bool
+		wantAdmitted        elasticLayer
+		wantAllocated       elasticLayer
+	}{
+		{
+			name:    "seated external member without annotation succeeds under UUID-vs-index divergence",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+			},
+			// Published puts occupied on GPU-1; worker rebuild puts it on GPU-0.
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{
+						{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+						{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+					},
+				}},
+			},
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: knownLayer(1),
+		},
+		{
+			name: "multi-group same-manufacturer external node succeeds under cross-group divergence",
+			devices: func() *workercore.Devices {
+				return &workercore.Devices{
+					ObjectMeta: meta.ObjectMeta{Name: releaseNode, UID: "ext-devices-uid"},
+					Spec: workercore.DevicesSpec{
+						Groups: []workercore.DevicesGroup{
+							{
+								ID: "grp-a", Manufacturer: nodefeature.ManufacturerNVIDIA, Name: "H20",
+								AllocatorMode: workercore.DeviceAllocatorModeExternal,
+								Accelerators:  []workercore.Accelerator{{ID: "GPU-0", Index: 0}},
+							},
+							{
+								ID: "grp-b", Manufacturer: nodefeature.ManufacturerNVIDIA, Name: "H20",
+								AllocatorMode: workercore.DeviceAllocatorModeExternal,
+								Accelerators:  []workercore.Accelerator{{ID: "GPU-1", Index: 1}},
+							},
+						},
+					},
+				}
+			},
+			node: func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+			},
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{
+					{
+						ID: "grp-a", Manufacturer: nodefeature.ManufacturerNVIDIA,
+						Accelerators: []workercore.AcceleratorAllocation{
+							{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+						},
+					},
+					{
+						ID: "grp-b", Manufacturer: nodefeature.ManufacturerNVIDIA,
+						Accelerators: []workercore.AcceleratorAllocation{
+							{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+						},
+					},
+				},
+			},
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: knownLayer(1),
+		},
+		{
+			name:    "pending external member counts as known zero",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1", func(p *core.Pod) {
+					p.Status.Phase = core.PodPending
+				})
+			},
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: knownLayer(0),
+		},
+		{
+			name:    "TP count mismatch on main container fails closed",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "2")
+			},
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: unknownLayer("requires exactly 1"),
+		},
+		{
+			name:    "sibling container external request fails closed",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				baseRes := nodefeature.GetAcceleratableResourceName(
+					nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+				)
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1", func(p *core.Pod) {
+					p.Spec.Containers = append(p.Spec.Containers, core.Container{
+						Name: "sidecar",
+						Resources: core.ResourceRequirements{
+							Requests: core.ResourceList{baseRes: resource.MustParse("1")},
+						},
+					})
+				})
+			},
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: unknownLayer("sibling container"),
+		},
+		{
+			name:    "missing Node fails closed for external device",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    nil,
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+			},
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: unknownLayer("node"),
+		},
+		{
+			name:    "zero external capacity fails closed even when published matches rebuilt",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "0") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+			},
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{
+						{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: 0},
+						{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: 0},
+					},
+				}},
+			},
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: unknownLayer("occupied"),
+		},
+		{
+			name:    "stale published external ledger fails closed",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+			},
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{
+						{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+						{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+					},
+				}},
+			},
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: unknownLayer("has not settled"),
+		},
+		{
+			name:    "mid-read AllocatorMode flip External to Managed fails closed",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+			},
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{
+						{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+						{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+					},
+				}},
+			},
+			midReadFlip:   true,
+			wantAdmitted:  knownLayer(1),
+			wantAllocated: unknownLayer("inventory on node"),
+		},
+		{
+			name:    "mid-read Devices.Status.Groups republish fails closed",
+			devices: func() *workercore.Devices { return externalReleaseDevices() },
+			node:    func() *core.Node { return externalReleaseNode(releaseNode, "2") },
+			member: func(t *testing.T, md *workercore.ModelDeployment) *core.Pod {
+				return externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+			},
+			published: workercore.DevicesStatus{
+				Groups: []workercore.DevicesAllocationGroup{{
+					ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+					Accelerators: []workercore.AcceleratorAllocation{
+						{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+						{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+					},
+				}},
+			},
+			midReadStatusChange: true,
+			wantAdmitted:        knownLayer(1),
+			wantAllocated:       unknownLayer("published ledger on node"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := allocationDeployment()
+			devs := tc.devices()
+			devs.Status = tc.published
+			member := tc.member(t, md)
+			wl := allocationWorkload("wl-1", "wl-uid-1", "m1", "uid-1")
+			objs := []ctrlcli.Object{md, devs, wl, member}
+			if tc.node != nil {
+				objs = append(objs, tc.node())
+			}
+			cli := newModelDeploymentClient(objs...)
+			var reader ctrlcli.Reader = cli
+			if tc.midReadFlip || tc.midReadStatusChange {
+				mutated := false
+				podLists := 0
+				reader = &uncachedReadCounter{
+					Reader: cli,
+					beforeRead: func(_ int, obj any) {
+						if _, ok := obj.(*core.PodList); !ok {
+							return
+						}
+						podLists++
+						if mutated || podLists != 2 {
+							return
+						}
+						mutated = true
+						d := new(workercore.Devices)
+						require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, d))
+						if tc.midReadFlip {
+							d.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeManaged
+							require.NoError(t, cli.Update(context.Background(), d))
+						} else {
+							d.Status.Groups[0].Accelerators[0] = workercore.AcceleratorAllocation{
+								ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits,
+							}
+							require.NoError(t, cli.Status().Update(context.Background(), d))
+						}
+					},
+				}
+			}
+			r := &ModelDeploymentReconciler{Client: cli, APIReader: reader}
+			admitted, allocated := r.observeModelDeploymentElasticAllocation(
+				context.Background(), md, []core.Pod{*member},
+			)
+			assertLayer(t, "admitted", admitted, tc.wantAdmitted)
+			assertLayer(t, "allocated", allocated, tc.wantAllocated)
+		})
+	}
+}
+
+func TestCaptureModelDeploymentElasticRelease_ExternalMode(t *testing.T) {
+	md := allocationDeployment()
+	devs := externalReleaseDevices()
+	node := externalReleaseNode(releaseNode, "2")
+	member := externalElasticMember(t, md, "m1", "uid-1", 1, "1")
+	keeper := externalElasticMember(t, md, "m0", "uid-0", 0, "1")
+	wl := allocationWorkload("wl-1", "wl-uid-1", "m1", "uid-1")
+	devs.Status = workercore.DevicesStatus{
+		Groups: []workercore.DevicesAllocationGroup{{
+			ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+			Accelerators: []workercore.AcceleratorAllocation{
+				{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+				{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+			},
+		}},
+	}
+	cli := newModelDeploymentClient(md, devs, node, member, keeper, wl)
+	r := allocationReconciler(cli)
+
+	record, err := r.captureModelDeploymentElasticRelease(context.Background(), md, []core.Pod{*member})
+	require.NoError(t, err)
+	require.Len(t, record.Members, 1)
+	require.Len(t, record.Nodes, 1)
+
+	// Delete retiring member and workload; publish keeper on GPU-1 (UUID-vs-index divergence).
+	require.NoError(t, cli.Delete(context.Background(), member))
+	require.NoError(t, cli.Delete(context.Background(), wl))
+
+	// Stale ledger still showing 2 occupied holds.
+	_, ok := r.observeReleaseAcceleratorsReturned(context.Background(), record)
+	assert.False(t, ok)
+
+	// Converged ledger with GPU-1 occupied (index fallback puts keeper on GPU-0) succeeds.
+	pub := new(workercore.Devices)
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: releaseNode}, pub))
+	pub.Status = workercore.DevicesStatus{
+		Groups: []workercore.DevicesAllocationGroup{{
+			ID: "gpu-0", Manufacturer: nodefeature.ManufacturerNVIDIA,
+			Accelerators: []workercore.AcceleratorAllocation{
+				{ID: "GPU-0", Index: 0, Mode: workercore.DeviceAllocationModeNone, Remaining: nodefeature.ResourceMaxUnits},
+				{ID: "GPU-1", Index: 1, Mode: workercore.DeviceAllocationModeExclusive, Allocated: nodefeature.ResourceMaxUnits},
+			},
+		}},
+	}
+	require.NoError(t, cli.Status().Update(context.Background(), pub))
+
+	reason, ok := r.observeReleaseAcceleratorsReturned(context.Background(), record)
+	assert.True(t, ok, "external elastic release must observe return cleanly, reason=%s", reason)
+
+	// External capture refusals: TP mismatch, non-running pod, non-exclusive request, init container request,
+	// missing main container, and mixed managed+external requests.
+	refusals := []struct {
+		name   string
+		mutate func(*core.Pod)
+		want   string
+	}{
+		{
+			name: "TP count mismatch refuses external capture",
+			mutate: func(p *core.Pod) {
+				baseRes := nodefeature.GetAcceleratableResourceName(
+					nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+				)
+				p.Spec.Containers[0].Resources.Requests[baseRes] = resource.MustParse("2")
+				p.Spec.Containers[0].Resources.Limits[baseRes] = resource.MustParse("2")
+			},
+			want: "requires exactly 1",
+		},
+		{
+			name: "non-running external pod refuses capture",
+			mutate: func(p *core.Pod) {
+				p.Status.Phase = core.PodPending
+			},
+			want: "not running",
+		},
+		{
+			name: "PodUnknown with stale Running container status refuses external capture",
+			mutate: func(p *core.Pod) {
+				p.Status.Phase = core.PodUnknown
+				p.Status.ContainerStatuses = []core.ContainerStatus{{
+					Name:  modelDeploymentMainContainerName,
+					State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+				}}
+			},
+			want: "not running",
+		},
+		{
+			name: "empty Pod phase with stale Running container status refuses external capture",
+			mutate: func(p *core.Pod) {
+				p.Status.Phase = ""
+				p.Status.ContainerStatuses = []core.ContainerStatus{{
+					Name:  modelDeploymentMainContainerName,
+					State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+				}}
+			},
+			want: "not running",
+		},
+		{
+			name: "Running phase with missing main container status refuses external capture",
+			mutate: func(p *core.Pod) {
+				p.Status.Phase = core.PodRunning
+				p.Status.ContainerStatuses = nil
+			},
+			want: "not running",
+		},
+		{
+			name: "non-exclusive sliced request refuses external capture",
+			mutate: func(p *core.Pod) {
+				slicedRes := nodefeature.GetAcceleratableResourceName(
+					nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeSliced,
+				)
+				p.Spec.Containers[0].Resources.Requests = core.ResourceList{slicedRes: resource.MustParse("1")}
+				p.Spec.Containers[0].Resources.Limits = core.ResourceList{slicedRes: resource.MustParse("1")}
+			},
+			want: "non-exclusive",
+		},
+		{
+			name: "init container external request refuses capture",
+			mutate: func(p *core.Pod) {
+				baseRes := nodefeature.GetAcceleratableResourceName(
+					nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive,
+				)
+				p.Spec.InitContainers = []core.Container{{
+					Name: "init-gpu",
+					Resources: core.ResourceRequirements{
+						Requests: core.ResourceList{baseRes: resource.MustParse("1")},
+					},
+				}}
+			},
+			want: "sibling container",
+		},
+		{
+			name: "zero external request on main refuses capture",
+			mutate: func(p *core.Pod) {
+				p.Spec.Containers[0].Resources = core.ResourceRequirements{}
+			},
+			want: "requests 0 external",
+		},
+		{
+			name: "missing main container refuses external capture",
+			mutate: func(p *core.Pod) {
+				p.Spec.Containers[0].Name = "other"
+			},
+			want: "sibling container",
+		},
+		{
+			name: "mixed managed and external requests refuse external capture",
+			mutate: func(p *core.Pod) {
+				amdRes := nodefeature.GetAcceleratableResourceName(
+					nodefeature.ManufacturerAMD, workercore.DeviceAllocationModeExclusive,
+				)
+				p.Spec.Containers[0].Resources.Requests[amdRes] = resource.MustParse("1")
+				p.Spec.Containers[0].Resources.Limits[amdRes] = resource.MustParse("1")
+			},
+			want: "mixes managed and external",
+		},
+	}
+	for _, tc := range refusals {
+		t.Run(tc.name, func(t *testing.T) {
+			md2 := allocationDeployment()
+			devs2 := externalReleaseDevices()
+			node2 := externalReleaseNode(releaseNode, "2")
+			m := externalElasticMember(t, md2, "m2", "uid-2", 2, "1", tc.mutate)
+			wl2 := allocationWorkload("wl-2", "wl-uid-2", "m2", "uid-2")
+			cli2 := newModelDeploymentClient(md2, devs2, node2, m, wl2)
+			_, err := allocationReconciler(cli2).captureModelDeploymentElasticRelease(
+				context.Background(), md2, []core.Pod{*m},
+			)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+}

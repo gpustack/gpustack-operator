@@ -199,7 +199,12 @@ owned_output_bytes: 4294967296 # 4 GiB default ceiling for one owned output tens
 
 When a managed `ModelDeployment` role sets `--load-format=modelexpress` (or `mx`) on a Hugging Face
 artifact, the operator creates `<md-name>-modelexpress` (shortened for long names) and injects the
-following defaults (user *`roles[].env`* overrides any entry):
+following defaults (user *`roles[].env`* overrides any entry).
+
+`device-manager`'s `stage-libs` initContainer stages the pure-Python `gpustack_model_transfer` wheel
+onto `/var/lib/gpustack/operator/lib/model-transfer` even when `modelTransfer.enabled: false`
+(`model-transfer`'s `stage-libs` runs only as a fallback when `deviceManager.enabled: false`; if
+both are disabled, pre-install `gpustack_model_transfer` in the engine image or host path):
 
 ```yaml
 apiVersion: v1

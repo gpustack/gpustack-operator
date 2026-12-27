@@ -7799,6 +7799,14 @@ func schema_gpustack_api_worker_v1alpha1_DevicesGroup(ref common.ReferenceCallba
 							Ref:         ref(v1alpha1.AcceleratorSlicedDetail{}.OpenAPIModelName()),
 						},
 					},
+					"allocatorMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllocatorMode identifies whether GPUStack's managed device plugin or an external vendor device plugin allocates the accelerators in this group. Absent means Managed for backward compatibility with records written before this field existed.\n\n\nPossible enum values:\n - `\"External\"` indicates an external vendor Kubernetes device plugin allocates the accelerators as whole cards while GPUStack provides discovery, topology, metrics, and whole-card scheduling accounting.\n - `\"Managed\"` indicates GPUStack's own device-manager allocates the accelerators via its kubelet device plugin. An absent allocatorMode on a legacy record defaults to Managed.\n - `\"Mixed\"` indicates an aggregated pool contains both Managed and External nodes. It is reported only at the pool level (InstanceType and AcceleratorType status) and is never set on a single node's DevicesGroup.",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"External", "Managed", "Mixed"},
+						},
+					},
 				},
 				Required: []string{"id", "manufacturer", "name", "memory"},
 			},
@@ -8265,7 +8273,7 @@ func schema_gpustack_api_worker_v1alpha1_DevicesStatus(ref common.ReferenceCallb
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Conditions is the observed condition set, keyed by type. RDMASelectionResolved is the RDMA selection's single condition: it reports whether the node resolved a selection — including the no-policy default, whose resolved state carries no policyRef — and its message names the cause whenever the resolution failed. A missing reference alone is neither success nor default, and an absent condition is unreported, not satisfied.",
+							Description: "Conditions is the observed condition set, keyed by type. RDMASelectionResolved reports whether the node resolved its RDMA selection — including the no-policy default, whose resolved state carries no policyRef — and names the cause whenever resolution failed. ExternalResourceReady, ExternalCapacityDegraded, and ExternalCapacityWarning report the availability and capacity alignment of external vendor device plugins for External-mode groups. A missing reference alone is neither success nor default, and an absent condition is unreported, not satisfied.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -9329,6 +9337,14 @@ func schema_gpustack_api_worker_v1alpha1_InstanceTypeAcceleratorDetail(ref commo
 							Ref:         ref(v1alpha1.InstanceTypeAcceleratorCPU{}.OpenAPIModelName()),
 						},
 					},
+					"allocatorMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllocatorMode summarizes who owns accelerator allocation across the nodes backing this pool: Managed when every node uses GPUStack's allocator, External when every node reuses an external vendor device plugin, or Mixed when both coexist in the pool. Absent on a ready accelerated pool defaults to Managed for backward compatibility.\n\n\nPossible enum values:\n - `\"External\"` indicates an external vendor Kubernetes device plugin allocates the accelerators as whole cards while GPUStack provides discovery, topology, metrics, and whole-card scheduling accounting.\n - `\"Managed\"` indicates GPUStack's own device-manager allocates the accelerators via its kubelet device plugin. An absent allocatorMode on a legacy record defaults to Managed.\n - `\"Mixed\"` indicates an aggregated pool contains both Managed and External nodes. It is reported only at the pool level (InstanceType and AcceleratorType status) and is never set on a single node's DevicesGroup.",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"External", "Managed", "Mixed"},
+						},
+					},
 				},
 			},
 		},
@@ -9592,6 +9608,14 @@ func schema_gpustack_api_worker_v1alpha1_InstanceTypeDetail(ref common.Reference
 							Description: "CPU describes the CPU information of the accelerator.",
 							Default:     map[string]interface{}{},
 							Ref:         ref(v1alpha1.InstanceTypeAcceleratorCPU{}.OpenAPIModelName()),
+						},
+					},
+					"allocatorMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllocatorMode summarizes who owns accelerator allocation across the nodes backing this pool: Managed when every node uses GPUStack's allocator, External when every node reuses an external vendor device plugin, or Mixed when both coexist in the pool. Absent on a ready accelerated pool defaults to Managed for backward compatibility.\n\n\nPossible enum values:\n - `\"External\"` indicates an external vendor Kubernetes device plugin allocates the accelerators as whole cards while GPUStack provides discovery, topology, metrics, and whole-card scheduling accounting.\n - `\"Managed\"` indicates GPUStack's own device-manager allocates the accelerators via its kubelet device plugin. An absent allocatorMode on a legacy record defaults to Managed.\n - `\"Mixed\"` indicates an aggregated pool contains both Managed and External nodes. It is reported only at the pool level (InstanceType and AcceleratorType status) and is never set on a single node's DevicesGroup.",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"External", "Managed", "Mixed"},
 						},
 					},
 				},

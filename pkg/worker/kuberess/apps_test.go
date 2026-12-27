@@ -86,3 +86,9 @@ func Test_predecessorHasStopped(t *testing.T) {
 		})
 	}
 }
+
+func Test_EnableApplicationNames(t *testing.T) {
+	assert.Equal(t, []string{
+		"model-transfer",
+	}, EnableApplicationNames())
+}

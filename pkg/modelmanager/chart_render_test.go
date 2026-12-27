@@ -4,6 +4,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -60,9 +61,67 @@ func TestHelmChartRendersModelManagerIngestAndRBAC(t *testing.T) {
 		assert.NotContains(t, doc, "--ingest-service-account=gpustack-operator-worker")
 	})
 
+	t.Run("default render disables model-transfer integration on model-manager and CSIDriver", func(t *testing.T) {
+		dsDoc := render(t, "--show-only", "templates/model-manager/daemonset.yaml")
+		assert.NotContains(t, dsDoc, "--model-transfer-state-root")
+		assert.NotContains(t, dsDoc, "/var/lib/gpustack/model-transfer")
+		assert.NotContains(t, dsDoc, "model-transfer-state")
+
+		csiDoc := render(t, "--show-only", "templates/model-manager/csidriver.yaml")
+		assert.NotContains(t, csiDoc, "requiresRepublish")
+		assert.NotContains(t, csiDoc, "tokenRequests")
+		assert.NotContains(t, csiDoc, "gpustack-model-transfer")
+
+		rbacDoc := render(t,
+			"--set", "modelManager.port=0",
+			"--show-only", "templates/model-manager/serviceaccount.yaml",
+		)
+		var clusterRole rbac.ClusterRole
+		for _, object := range splitDocs(rbacDoc) {
+			if strings.Contains(object, "kind: ClusterRole\n") {
+				require.NoError(t, yaml.Unmarshal([]byte(object), &clusterRole))
+			}
+		}
+		require.NotEmpty(t, clusterRole.Name)
+		for _, r := range clusterRole.Rules {
+			assert.NotContains(t, r.Resources, "configmaps", "ClusterRole must omit configmaps when modelTransfer is disabled")
+		}
+	})
+
+	t.Run("opt-in modelTransfer.enabled=true enables state root, CSI tokenRequests, and configmap read", func(t *testing.T) {
+		dsDoc := render(t, "--set", "modelTransfer.enabled=true", "--show-only", "templates/model-manager/daemonset.yaml")
+		assert.Contains(t, dsDoc, "--model-transfer-state-root=/var/lib/gpustack/model-transfer")
+		assert.Contains(t, dsDoc, "mountPath: /var/lib/gpustack/model-transfer")
+		assert.Contains(t, dsDoc, "name: model-transfer-state")
+
+		csiDoc := render(t, "--set", "modelTransfer.enabled=true", "--show-only", "templates/model-manager/csidriver.yaml")
+		assert.Contains(t, csiDoc, "requiresRepublish: true")
+		assert.Contains(t, csiDoc, "tokenRequests:")
+		assert.Contains(t, csiDoc, "audience: gpustack-model-transfer")
+
+		rbacDoc := render(t,
+			"--set", "modelTransfer.enabled=true",
+			"--set", "modelManager.port=0",
+			"--show-only", "templates/model-manager/serviceaccount.yaml",
+		)
+		var clusterRole rbac.ClusterRole
+		for _, object := range splitDocs(rbacDoc) {
+			if strings.Contains(object, "kind: ClusterRole\n") {
+				require.NoError(t, yaml.Unmarshal([]byte(object), &clusterRole))
+			}
+		}
+		require.NotEmpty(t, clusterRole.Name)
+		var hasConfigMaps bool
+		for _, r := range clusterRole.Rules {
+			if slices.Contains(r.Resources, "configmaps") {
+				hasConfigMaps = true
+			}
+		}
+		assert.True(t, hasConfigMaps, "ClusterRole must include configmaps when modelTransfer is enabled")
+	})
+
 	t.Run("model-manager ClusterRole grants pods tokenreviews modelkernelartifacts and modeldeploymentforgers unconditionally", func(t *testing.T) {
 		doc := render(t,
-			"--set", "modelTransfer.enabled=false",
 			"--set", "modelManager.port=0",
 			"--show-only", "templates/model-manager/serviceaccount.yaml",
 		)
@@ -75,7 +134,6 @@ func TestHelmChartRendersModelManagerIngestAndRBAC(t *testing.T) {
 
 	t.Run("default chart renders no secrets rule on model-manager Role or ClusterRole", func(t *testing.T) {
 		doc := render(t,
-			"--set", "modelTransfer.enabled=false",
 			"--set", "modelManager.port=0",
 			"--show-only", "templates/model-manager/serviceaccount.yaml",
 		)

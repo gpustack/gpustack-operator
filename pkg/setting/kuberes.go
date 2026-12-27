@@ -193,6 +193,9 @@ func (s Setting) desiredValue(tracked sets.Set[string]) (value, rule string) {
 	if s.declared {
 		return s.defVal, "env-declared"
 	}
+	if s.forcedDefault {
+		return s.defVal, "default-forced"
+	}
 	if tracked.Has(s.name) {
 		return s.defVal, "default-tracked"
 	}

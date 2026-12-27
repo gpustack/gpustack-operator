@@ -12,18 +12,19 @@ import (
 )
 
 type Config struct {
-	ReportCardFault         device.CardFaultReporter
-	NoPCICheck              bool
-	Manufacturers           sets.Set[string]
-	NoFastFailed            bool
-	NoAcceleratorMetrics    bool
-	NoInterfaceMetrics      bool
-	NoTopology              bool
-	MonitorPeriod           time.Duration
-	DetectedManufacturersCh chan<- sets.Set[string]
-	MockDevicesFile         string
-	MockSpecStore           *mockspec.Store
-	MockPartitionProvider   detectormock.PartitionProvider
+	ReportCardFault              device.CardFaultReporter
+	NoPCICheck                   bool
+	Manufacturers                sets.Set[string]
+	NoFastFailed                 bool
+	NoAcceleratorMetrics         bool
+	NoInterfaceMetrics           bool
+	NoTopology                   bool
+	ExternalAcceleratorAllocator bool
+	MonitorPeriod                time.Duration
+	DetectedManufacturersCh      chan<- sets.Set[string]
+	MockDevicesFile              string
+	MockSpecStore                *mockspec.Store
+	MockPartitionProvider        detectormock.PartitionProvider
 }
 
 func (c *Config) Apply(_ context.Context) (*Detector, error) {

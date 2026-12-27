@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -92,4 +95,92 @@ func TestExtensionAdmissionSyncWithoutPolicyAPIs(t *testing.T) {
 			t.Errorf("webhook admission informer %T must remain active and synced", webhook)
 		}
 	}
+}
+
+func TestOptionsValidateApplications(t *testing.T) {
+	cases := []struct {
+		name        string
+		disableApps []string
+		enableApps  []string
+		wantErr     string
+	}{
+		{
+			name:       "default empty switches",
+			enableApps: nil,
+		},
+		{
+			name:       "valid opt-in model-transfer",
+			enableApps: []string{"model-transfer"},
+		},
+		{
+			name:       "invalid unknown application in enable-applications",
+			enableApps: []string{"unknown-app"},
+			wantErr:    "--enable-applications",
+		},
+		{
+			name:       "opt-out application rejected in enable-applications",
+			enableApps: []string{"kueue"},
+			wantErr:    "--enable-applications",
+		},
+		{
+			name:       "wildcard rejected in enable-applications",
+			enableApps: []string{"*"},
+			wantErr:    "--enable-applications",
+		},
+		{
+			name:        "overlap between enable-applications and disable-applications fails",
+			disableApps: []string{"model-transfer"},
+			enableApps:  []string{"model-transfer"},
+			wantErr:     "conflicts with --disable-applications",
+		},
+		{
+			name:        "wildcard in disable-applications does not conflict with enable-applications",
+			disableApps: []string{"*"},
+			enableApps:  []string{"model-transfer"},
+		},
+		{
+			name:        "explicit overlap alongside wildcard still fails",
+			disableApps: []string{"*", "model-transfer"},
+			enableApps:  []string{"model-transfer"},
+			wantErr:     "conflicts with --disable-applications",
+		},
+		{
+			name:        "disjoint disable-applications and enable-applications succeed",
+			disableApps: []string{"csi-driver-nfs"},
+			enableApps:  []string{"model-transfer"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.DisableApplications = tc.disableApps
+			opts.EnableApplications = tc.enableApps
+
+			err := opts.Validate(t.Context())
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestOptionsAddFlags(t *testing.T) {
+	opts := NewOptions()
+	fs := pflag.NewFlagSet("worker", pflag.ContinueOnError)
+	opts.AddFlags(fs)
+
+	err := fs.Parse([]string{
+		"--enable-applications=model-transfer",
+		"--disable-accelerator-allocator",
+		"--disable-rdma-allocator",
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"model-transfer"}, opts.EnableApplications)
+	assert.True(t, opts.DisableAcceleratorAllocator)
+	assert.True(t, opts.DisableRDMAAllocator)
 }

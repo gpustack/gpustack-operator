@@ -90,6 +90,102 @@ func TestInitializerDeclarationSource(t *testing.T) {
 	}
 }
 
+func TestSettingsSetDefaultIfUndeclared(t *testing.T) {
+	const envName = "GPUSTACK_TEST_OVERRIDE_SETTING"
+
+	declaredVal := "Require"
+	emptyVal := ""
+	cases := []struct {
+		name          string
+		envValue      *string
+		targetName    string
+		newDefVal     string
+		forceOverride bool
+		wantChanged   bool
+		wantDefVal    string
+		wantDesired   string
+		wantRule      string
+	}{
+		{
+			name:          "overrides undeclared setting default without force",
+			targetName:    "test-override-setting",
+			newDefVal:     "Disabled",
+			forceOverride: false,
+			wantChanged:   true,
+			wantDefVal:    "Disabled",
+			wantDesired:   "",
+			wantRule:      "",
+		},
+		{
+			name:          "overrides undeclared setting default with startup force",
+			targetName:    "test-override-setting",
+			newDefVal:     "Disabled",
+			forceOverride: true,
+			wantChanged:   true,
+			wantDefVal:    "Disabled",
+			wantDesired:   "Disabled",
+			wantRule:      "default-forced",
+		},
+		{
+			name:          "preserves explicitly declared env value",
+			envValue:      &declaredVal,
+			targetName:    "test-override-setting",
+			newDefVal:     "Disabled",
+			forceOverride: true,
+			wantChanged:   false,
+			wantDefVal:    declaredVal,
+			wantDesired:   declaredVal,
+			wantRule:      "env-declared",
+		},
+		{
+			name:          "preserves explicitly declared empty env value",
+			envValue:      &emptyVal,
+			targetName:    "test-override-setting",
+			newDefVal:     "Disabled",
+			forceOverride: true,
+			wantChanged:   false,
+			wantDefVal:    "",
+			wantDesired:   "",
+			wantRule:      "",
+		},
+		{
+			name:          "no-op for unknown setting",
+			targetName:    "unknown-setting",
+			newDefVal:     "Disabled",
+			forceOverride: true,
+			wantChanged:   false,
+			wantDefVal:    "Prefer",
+			wantDesired:   "",
+			wantRule:      "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envValue == nil {
+				require.NoError(t, os.Unsetenv(envName))
+			} else {
+				t.Setenv(envName, *tc.envValue)
+			}
+
+			reg := Settings{}
+			reg.NewEditable("test-override-setting", "", InitializeFromEnv("Prefer"))
+
+			updated, changed := reg.SetDefaultIfUndeclared(tc.targetName, tc.newDefVal, tc.forceOverride)
+			assert.Equal(t, tc.wantChanged, changed)
+			stored, ok := reg.Index("test-override-setting")
+			require.True(t, ok)
+			assert.Equal(t, tc.wantDefVal, stored.DefaultValue())
+			gotDesired, gotRule := stored.desiredValue(nil)
+			assert.Equal(t, tc.wantDesired, gotDesired)
+			assert.Equal(t, tc.wantRule, gotRule)
+			if tc.wantChanged {
+				assert.Equal(t, tc.wantDefVal, updated.DefaultValue())
+			}
+		})
+	}
+}
+
 // TestSettingValueBool pins what a bool Setting reads as. A read that fails, or finds no stored
 // value, yields the setting's default together with the error, so ShouldValueBool, which drops the
 // error, still returns the default: a setting that defaults to on must not turn off because one read

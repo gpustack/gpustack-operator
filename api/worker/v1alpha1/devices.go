@@ -82,11 +82,13 @@ type DevicesStatus struct {
 	// +optional
 	Interfaces *DevicesInterfacesStatus `json:"interfaces,omitempty" yaml:"interfaces,omitempty" protobuf:"bytes,2,opt,name=interfaces"`
 
-	// Conditions is the observed condition set, keyed by type. RDMASelectionResolved is the
-	// RDMA selection's single condition: it reports whether the node resolved a selection —
-	// including the no-policy default, whose resolved state carries no policyRef — and its
-	// message names the cause whenever the resolution failed. A missing reference alone is
-	// neither success nor default, and an absent condition is unreported, not satisfied.
+	// Conditions is the observed condition set, keyed by type. RDMASelectionResolved reports
+	// whether the node resolved its RDMA selection — including the no-policy default, whose
+	// resolved state carries no policyRef — and names the cause whenever resolution failed.
+	// ExternalResourceReady, ExternalCapacityDegraded, and ExternalCapacityWarning report the
+	// availability and capacity alignment of external vendor device plugins for External-mode
+	// groups. A missing reference alone is neither success nor default, and an absent condition
+	// is unreported, not satisfied.
 	//
 	// +patchMergeKey=type
 	// +patchStrategy=merge
@@ -94,6 +96,23 @@ type DevicesStatus struct {
 	// +listMapKey=type
 	Conditions []gpustack.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,3,rep,name=conditions"` // nolint: lll
 }
+
+// Devices condition types reported on Devices.status.conditions.
+const (
+	// DevicesConditionExternalResourceReady reports whether the external vendor device plugin
+	// advertises the expected base extended resource on the node for External-mode groups.
+	DevicesConditionExternalResourceReady = "ExternalResourceReady"
+
+	// DevicesConditionExternalCapacityDegraded reports that an external vendor device plugin
+	// advertises fewer base extended resources than the physical accelerators detected on the
+	// node.
+	DevicesConditionExternalCapacityDegraded = "ExternalCapacityDegraded"
+
+	// DevicesConditionExternalCapacityWarning reports that an external vendor device plugin
+	// advertises more base extended resources than the physical accelerators detected on the
+	// node, such as under vendor time-slicing.
+	DevicesConditionExternalCapacityWarning = "ExternalCapacityWarning"
+)
 
 type (
 	// DevicesGroup is a group of devices with the same metadata.
@@ -134,6 +153,14 @@ type (
 		// AcceleratorSlicedDetail is the group's slicing capability, aggregated from its
 		// accelerators' per-accelerator slicing status.
 		AcceleratorSlicedDetail AcceleratorSlicedDetail `json:"acceleratorSlicedDetail,omitempty" yaml:"acceleratorSlicedDetail,omitempty" protobuf:"bytes,11,opt,name=acceleratorSlicedDetail"` // nolint: lll
+
+		// AllocatorMode identifies whether GPUStack's managed device plugin or an external vendor
+		// device plugin allocates the accelerators in this group. Absent means Managed for
+		// backward compatibility with records written before this field existed.
+		//
+		// +optional
+		// +k8s:validation:enum=["Managed","External"]
+		AllocatorMode DeviceAllocatorMode `json:"allocatorMode,omitempty" yaml:"allocatorMode,omitempty" protobuf:"bytes,12,opt,name=allocatorMode,casttype=DeviceAllocatorMode"` // nolint: lll
 	}
 
 	// DeviceTopology describes the topology information of the device.
@@ -578,6 +605,43 @@ type (
 		Accelerators []AcceleratorAllocation `json:"accelerators,omitempty" yaml:"accelerators,omitempty" protobuf:"bytes,3,opt,name=accelerators"`
 	}
 )
+
+// DeviceAllocatorMode identifies who owns kubelet device-plugin allocation for a device group
+// or an aggregated hardware pool.
+// +enum
+type DeviceAllocatorMode string
+
+const (
+	// DeviceAllocatorModeManaged indicates GPUStack's own device-manager allocates the
+	// accelerators via its kubelet device plugin. An absent allocatorMode on a legacy record
+	// defaults to Managed.
+	DeviceAllocatorModeManaged DeviceAllocatorMode = "Managed"
+
+	// DeviceAllocatorModeExternal indicates an external vendor Kubernetes device plugin
+	// allocates the accelerators as whole cards while GPUStack provides discovery, topology,
+	// metrics, and whole-card scheduling accounting.
+	DeviceAllocatorModeExternal DeviceAllocatorMode = "External"
+
+	// DeviceAllocatorModeMixed indicates an aggregated pool contains both Managed and External
+	// nodes. It is reported only at the pool level (InstanceType and AcceleratorType status)
+	// and is never set on a single node's DevicesGroup.
+	DeviceAllocatorModeMixed DeviceAllocatorMode = "Mixed"
+)
+
+// EffectiveAllocatorMode returns the group's allocation ownership mode, treating an empty
+// value as Managed for backward compatibility with records written before AllocatorMode existed.
+func (g DevicesGroup) EffectiveAllocatorMode() DeviceAllocatorMode {
+	if g.AllocatorMode == "" {
+		return DeviceAllocatorModeManaged
+	}
+	return g.AllocatorMode
+}
+
+// IsExternalAllocator reports whether an external vendor device plugin owns allocation for
+// this device group.
+func (g DevicesGroup) IsExternalAllocator() bool {
+	return g.AllocatorMode == DeviceAllocatorModeExternal
+}
 
 // DeviceInterfaceLinkState is the outcome of an interface's RDMA link verification.
 //

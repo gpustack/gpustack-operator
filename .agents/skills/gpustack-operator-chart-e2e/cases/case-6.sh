@@ -14,23 +14,30 @@
 #              same fullnameOverride, so a worker installing its own release is refused the objects
 #              a chart release already owns, and never starts.
 #              Needs the TAG image loaded on the cluster's nodes (build-load.sh). No GPU.
-# Inputs:      A deliberately minimal worker: ServiceAccount + cluster-admin binding + Service +
+# Inputs:      Phase 1 deploys a minimal worker: ServiceAccount + cluster-admin binding + Service +
 #              Deployment at THREE replicas, standing in for whatever deploys the worker when this
 #              chart does not. cluster-admin is an E2E shortcut, not the chart's fine-grained role.
-#              The worker gets NO --disable-applications, which is what puts it in charge of
-#              installing — and the install runs before leader election, so all three drive Helm at
-#              once. One manufacturer keeps the DaemonSet set small. Nothing else mocked — the chart
-#              it installs is the real tgz inside the real image.
-# Expected:    - a Helm release gpustack-operator-device-manager reaches "deployed";
-#              - exactly one such release, at revision 1, with no replica having restarted:
-#                three concurrent installers converge on one instead of racing;
-#              - its chart version equals the running binary's version (the tgz resolved);
-#              - Kueue, NFD, the CSI drivers and the device-manager and model-manager DaemonSets all
-#                belong to THAT release (Helm's ownership annotation), not to a chart release and
-#                not to releases of their own;
-#              - the device-manager and the model-manager run the same image as the worker, which is
-#                how a node component can never drift from the operator that manages it;
-#              - the worker's own Deployment is absent from the release (it is already running).
+#              The worker gets NO --disable-applications and NO --enable-applications, which puts
+#              it in charge of installing default components — and the install runs before leader
+#              election, so all three drive Helm at once. One manufacturer keeps the DaemonSet set
+#              small. Nothing else mocked — the chart it installs is the real tgz inside the image.
+#              Phase 2 patches the worker Deployment args to append --enable-applications=model-transfer
+#              and verifies the release upgrades cleanly to deploy model-transfer.
+# Expected:    - Phase 1 (default image mode):
+#                * a Helm release gpustack-operator-device-manager reaches "deployed" at revision 1,
+#                  with no replica having restarted (three concurrent installers converge on one);
+#                * its chart version equals the running binary's version (the tgz resolved);
+#                * Kueue, NFD, the CSI drivers and the device-manager and model-manager DaemonSets
+#                  all belong to THAT release (Helm's ownership annotation), not to a chart release
+#                  and not to releases of their own;
+#                * the device-manager and the model-manager run the same image as the worker;
+#                * the worker's own Deployment is absent from the release (it is already running);
+#                * daemonset/gpustack-operator-model-transfer-<mfr> is ABSENT (opt-in default).
+#              - Phase 2 (opt-in model-transfer):
+#                * patching deploy args with --enable-applications=model-transfer rolls out cleanly
+#                  and advances the Helm release to "deployed" at a higher revision;
+#                * daemonset/gpustack-operator-model-transfer-<mfr> exists, belongs to THAT release,
+#                  and runs the worker's image in its broker container.
 # Cleanup:     A trap deletes the hand-rolled worker and its cluster-admin binding, then runs the
 #              shared teardown (which uninstalls that release, its CRDs, finalizers, APIServices and
 #              webhooks). A teardown that ends INCOMPLETE fails the case. Idempotent and safe to
@@ -259,7 +266,8 @@ else
     "binary [$ver] != installed chart [${chart:-none}] — the bundled tgz name and the computed version disagree"
 fi
 
-# Everything the release brought belongs to the release, and the worker is not in it.
+# Everything the release brought belongs to the release, and the worker and opt-in model-transfer
+# are absent by default.
 for entry in \
   "deploy/kueue-controller-manager|required" \
   "deploy/node-feature-discovery-master|required" \
@@ -267,8 +275,7 @@ for entry in \
   "deploy/csi-nfs-controller|required" \
   "deploy/csi-s3-controller|required" \
   "daemonset/gpustack-operator-device-manager-${MANUFACTURER}|required" \
-  "daemonset/gpustack-operator-model-manager|required" \
-  "daemonset/gpustack-operator-model-transfer-${MANUFACTURER}|required"; do
+  "daemonset/gpustack-operator-model-manager|required"; do
   obj="${entry%|*}"
   if ! kubectl -n "$NS" get "$obj" >/dev/null 2>&1; then
     record FAIL "in the worker's own release" "$obj missing"
@@ -283,6 +290,14 @@ for entry in \
     record FAIL "in the worker's own release" "$obj owner=[${owner:-none}], wanted ${RELEASE}"
   fi
 done
+
+if kubectl -n "$NS" get "daemonset/gpustack-operator-model-transfer-${MANUFACTURER}" >/dev/null 2>&1; then
+  record FAIL "model-transfer absent by default" \
+    "daemonset/gpustack-operator-model-transfer-${MANUFACTURER} exists — opt-in default violated"
+else
+  record PASS "model-transfer absent by default" \
+    "daemonset/gpustack-operator-model-transfer-${MANUFACTURER} absent"
+fi
 
 if kubectl -n "$NS" get deploy/gpustack-operator-worker >/dev/null 2>&1; then
   record FAIL "release deploys no worker" "deploy/gpustack-operator-worker exists — worker.enabled was not forced off"
@@ -305,13 +320,6 @@ if [ "$mm_img" = "$IMAGE" ]; then
   record PASS "model-manager image == worker image" "$mm_img"
 else
   record FAIL "model-manager image == worker image" "model-manager [${mm_img:-none}] != worker [${IMAGE}]"
-fi
-mt_img=$(kubectl -n "$NS" get "daemonset/gpustack-operator-model-transfer-${MANUFACTURER}" \
-           -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)
-if [ "$mt_img" = "$IMAGE" ]; then
-  record PASS "model-transfer broker image == worker image" "$mt_img"
-else
-  record FAIL "model-transfer broker image == worker image" "model-transfer broker [${mt_img:-none}] != worker [${IMAGE}]"
 fi
 
 # And it stayed one release: no per-application releases came back alongside it.
@@ -345,6 +353,65 @@ if [ "$running" -eq 3 ] && [ -z "$restarted" ]; then
   record PASS "every replica converged" "3 Running, no restarts"
 else
   record FAIL "every replica converged" "${running} Running; ${restarted:-no restarts}"
+fi
+
+echo
+echo "== Phase 2: opt-in model-transfer via --enable-applications=model-transfer =="
+if ! kubectl -n "$NS" patch deploy "$WORKER" --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--enable-applications=model-transfer"}]' >/dev/null 2>&1; then
+  record FAIL "patch worker with --enable-applications=model-transfer" "kubectl patch failed"
+else
+  record PASS "patch worker with --enable-applications=model-transfer" "deploy/${WORKER}"
+  if ! kubectl -n "$NS" rollout status "deploy/${WORKER}" --timeout=300s >/dev/null 2>&1; then
+    record FAIL "opt-in worker rollout" "deploy/${WORKER} not Available"
+  else
+    record PASS "opt-in worker rollout" "deploy/${WORKER} Available"
+  fi
+
+  opt_in_deployed=""
+  opt_in_rev=""
+  for _ in $(seq 1 120); do
+    rel_info=$("$HELM" list -n "$NS" -f "^${RELEASE}\$" -o json 2>/dev/null \
+                 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[0]["status"], d[0]["revision"]) if d else print("")' 2>/dev/null \
+                 || true)
+    rel_status="${rel_info%% *}"
+    rel_rev="${rel_info#* }"
+    if [ "$rel_status" = "deployed" ] && [ -n "$rel_rev" ] && [ "$rel_rev" -gt 1 ] 2>/dev/null; then
+      opt_in_deployed=1
+      opt_in_rev="$rel_rev"
+      break
+    fi
+    sleep 5
+  done
+  if [ -n "$opt_in_deployed" ]; then
+    record PASS "opt-in release upgraded" "release ${RELEASE} deployed at revision ${opt_in_rev}"
+  else
+    st=$("$HELM" status "$RELEASE" -n "$NS" -o json 2>/dev/null | grep -o '"status":"[a-z]*"' | head -1)
+    record FAIL "opt-in release upgraded" "release ${RELEASE} ${st:-absent} (revision did not advance to deployed)"
+    echo
+    echo "-- worker log (opt-in upgrade runs during startup) --"
+    kubectl -n "$NS" logs "deploy/${WORKER}" --tail=30 2>&1 | tail -30
+    kubectl -n "$NS" logs "deploy/${WORKER}" --previous --tail=30 2>/dev/null | tail -30
+  fi
+
+  mt_obj="daemonset/gpustack-operator-model-transfer-${MANUFACTURER}"
+  if ! kubectl -n "$NS" get "$mt_obj" >/dev/null 2>&1; then
+    record FAIL "model-transfer opt-in deployed" "$mt_obj missing"
+  else
+    mt_owner=$(kubectl -n "$NS" get "$mt_obj" -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}' 2>/dev/null)
+    if [ "$mt_owner" = "$RELEASE" ]; then
+      record PASS "model-transfer opt-in owned by release" "$mt_obj"
+    else
+      record FAIL "model-transfer opt-in owned by release" "$mt_obj owner=[${mt_owner:-none}], wanted ${RELEASE}"
+    fi
+    mt_img=$(kubectl -n "$NS" get "$mt_obj" \
+               -o jsonpath='{.spec.template.spec.containers[?(@.name=="broker")].image}' 2>/dev/null)
+    if [ "$mt_img" = "$IMAGE" ]; then
+      record PASS "model-transfer broker image == worker image" "$mt_img"
+    else
+      record FAIL "model-transfer broker image == worker image" "model-transfer broker [${mt_img:-none}] != worker [${IMAGE}]"
+    fi
+  fi
 fi
 
 report

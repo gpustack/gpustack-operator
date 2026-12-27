@@ -513,3 +513,85 @@ func TestDeviceAllocationModeString(t *testing.T) {
 	// by a build that knew more modes is not mistaken for one this build understands.
 	assert.Equal(t, "None", DeviceAllocationMode(99).String())
 }
+
+func TestDevicesGroupAllocatorMode(t *testing.T) {
+	cases := []struct {
+		name           string
+		mode           DeviceAllocatorMode
+		wantEffective  DeviceAllocatorMode
+		wantIsExternal bool
+		wantJSONKey    bool
+	}{
+		{
+			name:           "empty defaults to managed for rolling upgrades",
+			mode:           "",
+			wantEffective:  DeviceAllocatorModeManaged,
+			wantIsExternal: false,
+			wantJSONKey:    false,
+		},
+		{
+			name:           "explicit managed mode",
+			mode:           DeviceAllocatorModeManaged,
+			wantEffective:  DeviceAllocatorModeManaged,
+			wantIsExternal: false,
+			wantJSONKey:    true,
+		},
+		{
+			name:           "explicit external mode",
+			mode:           DeviceAllocatorModeExternal,
+			wantEffective:  DeviceAllocatorModeExternal,
+			wantIsExternal: true,
+			wantJSONKey:    true,
+		},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			group := DevicesGroup{
+				ID:            "nvidia-a100",
+				Manufacturer:  "nvidia",
+				Name:          "A100",
+				Memory:        81920,
+				AllocatorMode: c.mode,
+			}
+
+			assert.Equal(t, c.wantEffective, group.EffectiveAllocatorMode())
+			assert.Equal(t, c.wantIsExternal, group.IsExternalAllocator())
+
+			raw, err := json.Marshal(&group)
+			require.NoError(t, err)
+			if c.wantJSONKey {
+				assert.Contains(t, string(raw), `"allocatorMode":"`+string(c.mode)+`"`)
+			} else {
+				assert.NotContains(t, string(raw), `"allocatorMode"`)
+			}
+
+			var fromJSON DevicesGroup
+			require.NoError(t, json.Unmarshal(raw, &fromJSON))
+			assert.Equal(t, c.mode, fromJSON.AllocatorMode)
+			assert.Equal(t, c.wantEffective, fromJSON.EffectiveAllocatorMode())
+
+			obj := &Devices{Spec: DevicesSpec{Groups: []DevicesGroup{group}}}
+			copied := obj.DeepCopy()
+			assert.Equal(t, c.mode, copied.Spec.Groups[0].AllocatorMode)
+
+			protoRaw, err := obj.Marshal()
+			require.NoError(t, err)
+			fromProto := &Devices{}
+			require.NoError(t, fromProto.Unmarshal(protoRaw))
+			require.Len(t, fromProto.Spec.Groups, 1)
+			assert.Equal(t, c.mode, fromProto.Spec.Groups[0].AllocatorMode)
+		})
+	}
+
+	groupSchema := devicesObjectSchema(t, "spec", "groups", "[]")
+	assert.Contains(t, groupSchema.Properties, "allocatorMode")
+	assert.NotContains(t, groupSchema.Required, "allocatorMode")
+	modeSchema := groupSchema.Properties["allocatorMode"]
+	values := make([]string, 0, len(modeSchema.Enum))
+	for _, value := range modeSchema.Enum {
+		values = append(values, string(value.Raw))
+	}
+	assert.ElementsMatch(t, []string{`"Managed"`, `"External"`}, values)
+}

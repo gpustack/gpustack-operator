@@ -83,6 +83,9 @@ connection; see [Settings](settings.md) for what is configured through the `Sett
 |---|---|---|
 | `--manufacturer` | all manufacturers | which manufacturers to detect |
 | `--disable-applications` | none | applications to skip installing, or `*` for all. See [Installation Modes](../operate/installation-modes.md) |
+| `--enable-applications` | none | optional opt-in applications to enable (`model-transfer`). Conflicts with `--disable-applications` for the same name (except `*`) |
+| `--disable-accelerator-allocator` | `false` | disable GPUStack's accelerator device-plugin allocator in image mode so nodes can reuse external vendor device plugins |
+| `--disable-rdma-allocator` | `false` | disable GPUStack's *RDMA* device-plugin allocator in image mode |
 | `--secure-port` | `31443` | the HTTPS port |
 | `--bind-address` | `0.0.0.0` | the address to serve on |
 | `--cert-dir` | — | where `tls.crt` and `tls.key` are |
@@ -132,6 +135,8 @@ subset of the allocation modes its hardware would otherwise offer.
 | Flag | Default | Effect |
 |---|---|---|
 | `--manufacturer` | all manufacturers | which manufacturers to detect |
+| `--no-accelerator-allocator` | `false` | disable vendor accelerator device-plugin allocators so nodes can reuse external vendor device plugins |
+| `--no-rdma-allocator` | `false` | disable *RDMA* device-plugin allocators |
 | `--no-sliced` | `false` | do not create logically sliced devices |
 | `--no-partitioned` | `false` | do not create hardware-partitioned devices |
 | `--no-shared` | `false` | do not create shared devices |
@@ -142,7 +147,7 @@ subset of the allocation modes its hardware would otherwise offer.
 | `--no-topology` | `false` | disable single-node accelerator interconnect topology and GPU/NPU-to-RDMA affinity probing |
 | `--monitor-period` | `15s` | how often utilization is sampled; only the latest sample is kept |
 | `--mock-devices-file` | `$GPUSTACK_MOCK_DEVICES_FILE` | path to a YAML or JSON mock hardware specification for CPU-only testing; see [Local Cluster Setup](../contribute/local-cluster-setup.md#mock-device-manager) |
-| `--kube-socket` | `/var/lib/kubelet/device-plugins/kubelet.sock` | the kubelet socket to register on |
+| `--kube-socket` | `/var/lib/kubelet/device-plugins/kubelet.sock` | the kubelet socket to register on; existence validation is skipped when both `--no-accelerator-allocator` and `--no-rdma-allocator` are set |
 | `--secure-port` | `32443` | the HTTPS port |
 | `--bind-address`, `--cert-dir`, `--kube-conn-*`, `--informer-cache-resync-period`, `--gopool-worker-factor` | as `worker` | serving, client and cache tuning |
 

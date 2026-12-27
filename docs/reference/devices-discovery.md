@@ -197,7 +197,15 @@ container. An accelerator hosts at most its *`logicalSliced.count`* of them — 
 
 The Device Manager re-detects whenever the device set or health changes, and the worker syncs the
 `gpustack.ai/managed` mark from the `Node` onto the same-named `Devices`, so the per-node Device
-Manager never asserts a node-management decision it does not own.
+Manager never asserts a node-management decision it does not own. Each `Devices.spec.groups[]` entry
+carries *`allocatorMode`* (`Managed` or `External`; empty treated as `Managed`), merged per
+manufacturer across multi-vendor `DaemonSet`s.
+
+When an `External` group sees `Node.status.capacity[<base>] <= 0`, the detector still publishes
+`Devices.spec.groups` and `feature.gpustack.ai/acceleratable=true` while pruning
+`acceleratable.feature.gpustack.ai/<mfr>-<id>*` labels (using `Capacity` avoids label flapping during
+vendor plugin restarts, while `Devices.status` and Gate 3 read `Allocatable`). Un-drained
+`Managed <-> External` switches report `ExternalResourceReady=False` (`DrainRequired`) on `Devices`.
 
 > **A pass that failed is not a manufacturer with no accelerators** — a detector answers an absent
 > driver (with no matching PCI devices) or a clean empty bus with an empty list and no error. A
@@ -314,6 +322,11 @@ The Denglin allocator serves whole-card exclusive, shared, and visibility modes,
 Alongside detection the Device Manager runs the **device-plugin allocator**: it registers per-mode
 resources (exclusive / shared / sliced / partitioned) with the kubelet and, on allocation, returns
 the container injection and records the allocation into the `Devices` ledger.
+
+Passing `--no-accelerator-allocator` (from `deviceManager.allocator.accelerator.enabled: false` or
+`global.manufacturers.<mfr>.allocatorEnabled: false`) skips vendor accelerator device-plugin servers
+and stateful reclaim loops so external vendor plugins can serve whole-card `<base>` allocations,
+while `--no-rdma-allocator` independently skips *RDMA* device-plugin servers.
 
 An accelerator serves only the family its reported capability can back. An unpartitioned one
 advertises the exclusive, shared and logical-sliced token pools; one in a hardware partitioning mode
@@ -664,8 +677,9 @@ error.
 
 ### Preload library sources
 
-The preload libraries are compiled into the operator image per runtime version and staged onto the
-host (`/var/lib/gpustack/operator/lib`) by a Device Manager **init container**.
+The preload libraries, `engine-sentinel`, and the `gpustack_model_transfer` wheel are baked into
+the operator image under `/etc/gpustack/lib` and staged onto `/var/lib/gpustack/operator/lib` by
+`device-manager`'s `stage-libs` initContainer (even when `--no-accelerator-allocator` is set).
 
 The allocator mounts the matching library plus a per-pod working directory into each sliced
 container, reclaiming those directories once their `Pod`s are gone.

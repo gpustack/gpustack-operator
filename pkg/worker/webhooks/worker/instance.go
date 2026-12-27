@@ -114,6 +114,15 @@ func (r *InstanceWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 			field.NewPath("spec.type"), fmt.Sprintf("instance type %s is inactive", instType.Name),
 		))
 	}
+	if instType != nil {
+		sshErr, err := validateAcceleratedSSHAllocatorMode(instType, inst)
+		if err != nil {
+			return nil, err
+		}
+		if sshErr != nil {
+			errs = append(errs, sshErr)
+		}
+	}
 	if instRess := inst.Spec.Resources; instType != nil && instRess != nil {
 		// A slice request whose accelerator Detail is not yet computed cannot be validated;
 		// reject it with a transient (retryable) error, never a permanent Invalid, so the same
@@ -307,6 +316,15 @@ func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 			errs = append(errs, field.Forbidden(
 				field.NewPath("spec.type"), fmt.Sprintf("instance type %s is inactive", instType.Name),
 			))
+		}
+		if instType != nil {
+			sshErr, err := validateAcceleratedSSHAllocatorMode(instType, inst)
+			if err != nil {
+				return nil, err
+			}
+			if sshErr != nil {
+				errs = append(errs, sshErr)
+			}
 		}
 		// The node pin is deliberately NOT re-validated here: it is checked once, on create, and a
 		// node that has since gone away makes the Pod stay Pending with the scheduler's own reason
@@ -854,6 +872,61 @@ func sizeAcceleratorUnitByPercent(
 	return nil
 }
 
+// instanceRequestsAcceleratedSSH reports whether an Instance running on instType requests
+// both SSH access and at least one accelerator (treating nil Resources/Accelerator as 1,
+// matching Default, and treating slicing or partitioning requests as requiring 1 card).
+func instanceRequestsAcceleratedSSH(instType *worker.InstanceType, inst *workercore.Instance) bool {
+	if instType == nil || !instType.Spec.Acceleratable || inst == nil {
+		return false
+	}
+	if inst.Spec.SSHPublicKey == nil || inst.Spec.SSHPublicKey.Name == "" {
+		return false
+	}
+	ress := inst.Spec.Resources
+	if ress == nil {
+		return true
+	}
+	if ress.AcceleratorPartitionedProfile != "" ||
+		ress.AcceleratorSlicedMemoryPercentage != 0 ||
+		ress.AcceleratorSlicedCoresPercentage != 0 {
+		return true
+	}
+	return ress.Accelerator == nil || ress.Accelerator.Sign() > 0
+}
+
+// validateAcceleratedSSHAllocatorMode rejects accelerated SSH Instances on External or Mixed
+// pools because sshd requires GPUStack's managed device-cgroup visibility resource.
+func validateAcceleratedSSHAllocatorMode(
+	instType *worker.InstanceType, inst *workercore.Instance,
+) (*field.Error, error) {
+	if !instanceRequestsAcceleratedSSH(instType, inst) {
+		return nil, nil
+	}
+	if !instType.Status.Detail.AcceleratorReady() {
+		return nil, kerrors.NewInternalError(fmt.Errorf("instance type %s is not ready yet; retry", instType.Name))
+	}
+	if instType.Status.Detail.IsExternalAllocator() || instType.Status.Detail.IsMixedAllocator() {
+		visRes := nodefeature.GetAcceleratableResourceName(
+			instType.Status.Detail.Manufacturer, workercore.DeviceAllocationModeVisibility,
+		)
+		if visRes == "" {
+			visRes = "device.gpustack.ai/<mfr>.visibility"
+		}
+		return field.Forbidden(
+			field.NewPath("spec.sshPublicKey"),
+			fmt.Sprintf(
+				"accelerated SSH instances require GPUStack's managed accelerator allocator (%s) "+
+					"and cannot run on instance type %s (allocatorMode=%s); "+
+					"enable GPUStack's managed accelerator allocator (deviceManager.allocator.accelerator.enabled=true "+
+					"or per-manufacturer global.manufacturers.<mfr>.allocatorEnabled=true), "+
+					"or remove spec.sshPublicKey or set spec.resources.accelerator to 0",
+				visRes, instType.Name, instType.Status.Detail.AllocatorMode,
+			),
+		), nil
+	}
+	return nil, nil
+}
+
 // slicingRequestNotReady reports whether the request asks for a share of a card — a logical slice
 // (a non-zero memory or compute percentage) or a hardware partition (a non-empty profile) — of an
 // accelerated InstanceType whose observed accelerator Detail has not been computed yet.
@@ -896,6 +969,13 @@ func validateResourceRequests(instType *worker.InstanceType, instRess *workercor
 			// the request at all — on an all-partitioned pool it would otherwise be admitted
 			// and then stay Pending forever — so it is rejected here rather than reshaped
 			// into a whole-card request.
+			if instType.Status.Detail.IsExternalAllocator() {
+				errs = append(errs, field.Forbidden(
+					field.NewPath("spec.resources.acceleratorSlicedMemoryPercentage"),
+					externalAllocatorModeRejectionMessage("instance type", instType.Name, "logical slicing"),
+				))
+				break
+			}
 			if !instType.Status.Detail.IsLogicallySliceable() {
 				errs = append(errs, field.Forbidden(
 					field.NewPath("spec.resources.acceleratorSlicedMemoryPercentage"),
@@ -1036,6 +1116,12 @@ func validatePartitionedAcceleratorRequest(
 		errs = append(errs, field.Forbidden(profilePath,
 			"a hardware partition and a logical slice percentage are mutually exclusive; "+
 				"clear acceleratorSlicedMemoryPercentage and acceleratorSlicedCoresPercentage"))
+	}
+
+	if instType.Status.Detail.IsExternalAllocator() {
+		errs = append(errs, field.Forbidden(profilePath,
+			externalAllocatorModeRejectionMessage("instance type", instType.Name, "hardware partitioning")))
+		return errs
 	}
 
 	manufacturer := instType.Status.Detail.Manufacturer

@@ -23,11 +23,13 @@ type DevicesStatusApplyConfiguration struct {
 	// application.
 	//
 	Interfaces *DevicesInterfacesStatusApplyConfiguration `json:"interfaces,omitempty"`
-	// Conditions is the observed condition set, keyed by type. RDMASelectionResolved is the
-	// RDMA selection's single condition: it reports whether the node resolved a selection —
-	// including the no-policy default, whose resolved state carries no policyRef — and its
-	// message names the cause whenever the resolution failed. A missing reference alone is
-	// neither success nor default, and an absent condition is unreported, not satisfied.
+	// Conditions is the observed condition set, keyed by type. RDMASelectionResolved reports
+	// whether the node resolved its RDMA selection — including the no-policy default, whose
+	// resolved state carries no policyRef — and names the cause whenever resolution failed.
+	// ExternalResourceReady, ExternalCapacityDegraded, and ExternalCapacityWarning report the
+	// availability and capacity alignment of external vendor device plugins for External-mode
+	// groups. A missing reference alone is neither success nor default, and an absent condition
+	// is unreported, not satisfied.
 	//
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 }

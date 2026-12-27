@@ -94,9 +94,11 @@ func (m *Manager) Start(ctx context.Context) error {
 	// SetupController has armed the observer's event channel.
 	obs := controllers.Get[*deviceplugin.RDMASelectionObserver]()
 	rec := controllers.Get[*deviceplugin.DevicesReconciler]()
+	obs.Disabled = m.Allocator != nil && m.Allocator.NoRDMAAllocator()
 	obs.RDMAInterfaceInventory = m.Detector.RDMAInterfaceSnapshot
 	obs.Reconciler = rec
 	rec.RDMAInterfaceInventory = m.Detector.RDMAInterfaceSnapshot
+	rec.OnExternalCapacityChanged = m.Detector.NotifyExternalCapacityChanged
 	m.Detector.OnRDMAInterfacesChanged = obs.Notify
 	err := controllers.Setup(ctx, cm)
 	if err != nil {
