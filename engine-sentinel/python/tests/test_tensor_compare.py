@@ -530,6 +530,44 @@ def test_uniform_large_tensor_uses_true_rms_across_pure_python_and_vectorized_pa
     assert ok_q_off is False
     assert ok_q_on is True
 
+    # 4. Vectorized torch path scales quantized-tier atol by ref_rms on high-RMS stress profiles
+    #    while keeping max_rel_l2 degeneracy guard active and strict tiers capped at 1.0.
+    from gpustack_engine_sentinel.dtype_quant_registry import TIER_QUANT_8BIT
+
+    hi_ref = [
+        0.0 if i < 15 else (1800.0 if i % 2 == 0 else -1800.0) for i in range(100)
+    ]
+    hi_cand = [
+        25.0 if i < 15 else (hi_ref[i] + (25.0 if i % 3 == 0 else -20.0))
+        for i in range(100)
+    ]
+    ok_hi_q, max_abs_hi_q, max_rel_hi_q = compare_outputs(
+        _VecTensor(hi_cand, dtype="bfloat16"),
+        _VecTensor(hi_ref, dtype="bfloat16"),
+        precision_tier=TIER_QUANT_8BIT,
+    )
+    assert ok_hi_q is True
+    assert max_abs_hi_q == pytest.approx(25.0)
+    assert max_rel_hi_q == pytest.approx(0.0)
+
+    # Systematic drift inside upscaled elementwise tol still trips max_rel_l2.
+    hi_drift = [0.0 if i < 15 else (hi_ref[i] + 200.0) for i in range(100)]
+    ok_hi_drift, _, max_rel_hi_drift = compare_outputs(
+        _VecTensor(hi_drift, dtype="bfloat16"),
+        _VecTensor(hi_ref, dtype="bfloat16"),
+        precision_tier=TIER_QUANT_8BIT,
+    )
+    assert ok_hi_drift is False
+    assert max_rel_hi_drift > 0.10
+
+    ok_hi_strict, _, _ = compare_outputs(
+        _VecTensor(hi_cand, dtype="bfloat16"),
+        _VecTensor(hi_ref, dtype="bfloat16"),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    assert ok_hi_strict is False
+
 
 def _build_h200_w8a8_profile(
     n: int = 4096,
@@ -1806,3 +1844,112 @@ def test_dtype_quant_registry_non_numeric_leaf_and_numpy_like_swizzle_fallback()
     )
     assert isinstance(unswiz, list) and len(unswiz) == 4 and len(unswiz[0]) == 5
     assert [v for row in unswiz for v in row] == [float(i) for i in range(20)]
+
+
+def test_quantized_tier_rms_atol_scales_for_high_rms_stress_profiles() -> None:
+    """Quantized tiers scale atol linearly with ref_rms while strict tiers stay capped at 1.0."""
+    from gpustack_engine_sentinel.dtype_quant_registry import TIER_QUANT_8BIT
+    from gpustack_engine_sentinel.tensor_compare import _effective_rms_atol
+
+    assert _effective_rms_atol(
+        0.10,
+        scale_atol_by_rms=True,
+        ref_norm=16110.0,
+        finite_count=100,
+        cand_dtype="bfloat16",
+        allow_rms_upscale=False,
+    ) == pytest.approx(0.10)
+    assert _effective_rms_atol(
+        0.10,
+        scale_atol_by_rms=True,
+        ref_norm=16110.0,
+        finite_count=100,
+        cand_dtype="bfloat16",
+        allow_rms_upscale=True,
+    ) == pytest.approx(161.1)
+
+    ref_vals = [
+        0.0 if i < 15 else (1800.0 if i % 2 == 0 else -1800.0) for i in range(100)
+    ]
+    cand_vals = [
+        25.0 if i < 15 else (ref_vals[i] + (25.0 if i % 3 == 0 else -20.0))
+        for i in range(100)
+    ]
+    ref_t = _FakeTensor(ref_vals, (100,), dtype="bfloat16")
+    cand_t = _FakeTensor(cand_vals, (100,), dtype="bfloat16")
+
+    ok_q, max_abs_q, max_rel_q = compare_outputs(
+        cand_t, ref_t, precision_tier=TIER_QUANT_8BIT
+    )
+    assert ok_q is True
+    assert max_abs_q == pytest.approx(25.0)
+    assert max_rel_q == pytest.approx(0.0)
+
+    # Non-finite base_atol/ref_norm and float64 overflow fail closed (never return inf/nan).
+    assert (
+        _effective_rms_atol(
+            float("inf"),
+            scale_atol_by_rms=True,
+            ref_norm=100.0,
+            finite_count=100,
+            allow_rms_upscale=True,
+        )
+        == 0.0
+    )
+    assert (
+        _effective_rms_atol(
+            0.10,
+            scale_atol_by_rms=True,
+            ref_norm=float("inf"),
+            finite_count=100,
+            allow_rms_upscale=True,
+        )
+        == 0.0
+    )
+    assert (
+        _effective_rms_atol(
+            0.10,
+            scale_atol_by_rms=True,
+            ref_norm=float("nan"),
+            finite_count=100,
+            allow_rms_upscale=True,
+        )
+        == 0.0
+    )
+    assert _effective_rms_atol(
+        1e200,
+        scale_atol_by_rms=True,
+        ref_norm=1e200,
+        finite_count=1,
+        allow_rms_upscale=True,
+    ) == pytest.approx(1e200)
+
+    # Overflowing finite float64 ref norm with opposite-sign candidate fails closed.
+    ok_ovf, _, _ = compare_outputs(
+        _FakeTensor([-1e308] * 4, (4,), dtype="float64"),
+        _FakeTensor([1e308] * 4, (4,), dtype="float64"),
+        precision_tier=TIER_QUANT_8BIT,
+    )
+    assert ok_ovf is False
+
+    # Systematic drift inside upscaled elementwise tol still fails max_rel_l2.
+    drift_vals = [0.0 if i < 15 else (ref_vals[i] + 200.0) for i in range(100)]
+    ok_drift, _, max_rel_drift = compare_outputs(
+        _FakeTensor(drift_vals, (100,), dtype="bfloat16"),
+        ref_t,
+        precision_tier=TIER_QUANT_8BIT,
+    )
+    assert ok_drift is False
+    assert max_rel_drift > 0.10
+
+    bad_vals = [ref_vals[i] + 350.0 for i in range(100)]
+    ok_bad, _, max_rel_bad = compare_outputs(
+        _FakeTensor(bad_vals, (100,), dtype="bfloat16"),
+        ref_t,
+        precision_tier=TIER_QUANT_8BIT,
+    )
+    assert ok_bad is False
+    assert max_rel_bad > 0.10
+
+    ok_strict, _, _ = compare_outputs(cand_t, ref_t, atol=1e-2, rtol=1e-2)
+    assert ok_strict is False
