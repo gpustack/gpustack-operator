@@ -5,8 +5,8 @@ accelerators (GPU/NPU/TPU), built on Node Feature Discovery (NFD) + Kueue.
 
 ## Project Structure
 
-- `cmd/` — `gpustack-operator` binary entrypoint (the cobra subcommands) and static `gpustack-forge-step` ForgeSandbox step wrapper.
-- `pkg/` — implementation: `worker` (control plane), `devicemanager` (per-node DaemonSet), `nodefeature` (label algebra), `modelforger` (kernel sandbox schemas, builders, and helpers), `modelkernelkey` (single-GPU `LocalKernelKey` algebra), `modelmanager` (node cache and CSI), `modeltransfer` (per-node remote-weight source broker), and supporting packages.
+- `cmd/` — `gpustack-operator` binary entrypoint (the cobra subcommands), static `gpustack-forge-step` ForgeSandbox step wrapper, and static `gpustack-sshd` Instance SSH server.
+- `pkg/` — implementation: `worker` (control plane), `devicemanager` (per-node DaemonSet), `nodefeature` (label algebra), `modelforger` (kernel sandbox schemas, builders, and helpers), `modelkernelkey` (single-GPU `LocalKernelKey` algebra), `modelmanager` (node cache and CSI), `modeltransfer` (per-node remote-weight source broker), `sshserver` (in-container static SSH server for Instances), and supporting packages.
 - `api/` — API types: CRDs + aggregated extension APIs.
 - `model-transfer/` — shared transfer contracts and portable Python `gpustack_model_transfer` package.
 - `engine-sentinel/` — zero-intrusion pure-Python `gpustack_engine_sentinel` package staged read-only for online runtime control, probes, pause, and PreStop drain.

@@ -1,43 +1,27 @@
 #!/usr/bin/env bash
-# pack/ssh-server/test.sh - the runtime contract of the SSH server image.
+# pack/ssh-server/test.sh - the runtime contract of the static Go gpustack-sshd staging image.
 #
-# The image is not a shell in a box. It is an SSH server that runs beside a workload container
-# and serves THAT container: the session is forced through /chroot.sh, which finds the workload
-# process in the shared PID namespace and enters its mount, network, UTS, IPC and PID namespaces
-# before dropping every capability. The SFTP server is a Go program that runs inside the
-# workload's filesystem, reached through an inherited descriptor, so it serves the workload's
-# files rather than the sidecar's.
+# The image is a FROM scratch staging image carrying /gpustack-sshd. An initContainer runs
+# `gpustack-sshd stage --dest /var/run/gpustack/ssh` into a Pod-private emptyDir volume, and
+# the workload container mounts that volume read-only and starts
+# `/var/run/gpustack/ssh/gpustack-sshd serve --daemonize` via lifecycle.postStart.
 #
-# A container that answers an SSH login proves none of that. A login that returns the workload's
-# filesystem, an SFTP transfer that lands in the workload's /tmp, and a forwarded connection that
-# reaches the workload's listener on the shared Pod network namespace do. Those are the assertions
-# here, and they run against the image's own entrypoint, sshd configuration and scripts: the
-# contract is what the product does, so the recipe uses the product and never relaxes it.
+# What this contract covers:
 #
-# What the recipe covers:
-#
-#   image        the runtime version, the sshd version, and the image's architecture
-#   sshd config  the effective configuration, including the keywords the image overrides
-#   login        an authenticated session that lands in the workload container
-#   env          the session keeps the workload's own environment (the GPU variables ride this path)
-#   caps         the login shell's effective and bounding capability sets are empty
-#   busybox      the same login lands in the workload when the workload image provides only
-#                BusyBox applets, and again with that workload's setpriv and chroot removed
-#   denial       an invalid key is refused
-#   sftp         a byte-exact round trip that lands in the workload container
-#   forwarding   a forwarded connection that reaches the workload's listener on the shared Pod
-#                network namespace
-#   users        the existing user and permission behavior of the entrypoint
-#   readiness    every wait for something this recipe started stops on its own, and a wait that
-#                gives up names what it waited for
-#
-# The Go build information of the bundled SFTP binary is NOT checked here. The runtime image
-# carries no Go, so reading it needs a tool chain from outside the image, and a smoke recipe
-# that needs one stops being a recipe that runs anywhere. It is a recorded validation of the
-# build, not a property of the runtime, and it belongs beside the build command.
-#
-# Everything it creates is named after one unique prefix and removed at the end. It writes no
-# configuration, no image and no persistent file.
+#   image        version output, architecture match, and FROM scratch staging behavior
+#   stage        atomic binary (0555) and ephemeral Ed25519 host key (0600) staging
+#   daemonize    postStart-style ExecSync exits promptly without hanging on stdio pipes
+#   exec         zero banner, workload filesystem, env preservation & filtering, stdin EOF
+#   shell        PTY shell (ANSI clear + banner) and non-PTY heredoc shell (banner, no clear)
+#   caps         CapEff=0, CapBnd=0, and mknod EPERM in standard sessions
+#   busybox      Alpine BusyBox-only workload without setpriv or chroot
+#   shell-less   distroless/shell-less container fails exec cleanly while SFTP keeps working
+#   rdma-caps    --keep-caps IPC_LOCK,SYS_RESOURCE retains only those two capabilities
+#   privileged   --privileged skips capdrop inside privileged containers
+#   denial       invalid public key is refused
+#   hot-reload   atomic symlink swap rotates authorized_keys without daemon restart
+#   sftp         byte-exact round trip inside the workload container
+#   forwarding   local TCP (-L) and Unix-domain socket (streamlocal) forwarding
 #
 # Usage: bash pack/ssh-server/test.sh <image-reference>
 set -euo pipefail
@@ -49,34 +33,23 @@ fi
 
 IMAGE="$1"
 
-# The waits live in their own file so they can be tested without a container topology.
 # shellcheck source=lib.sh
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${script_dir}/lib.sh"
 
-# The runtime and the SSH daemon the image is expected to carry. Both are the point of the
-# upgrade, so both are asserted rather than reported: a recipe that only prints them proves
-# nothing. They are overridable so that the same recipe can be run against the image this one
-# replaces, which is how the upgrade is shown not to have changed the behavior.
-EXPECTED_ALPINE="${EXPECTED_ALPINE:-3.24.3}"
-EXPECTED_OPENSSH="${EXPECTED_OPENSSH:-OpenSSH_10.3}"
-
-# The workload flavor whose session must not depend on the workload's own tools: a plain
-# Alpine with no util-linux, whose setpriv is the BusyBox applet that rejects the options
-# the entry chain passes. The sidecar's own static capdrop performs the drop instead.
-BUSYBOX_WORKLOAD="${BUSYBOX_WORKLOAD:-alpine:${EXPECTED_ALPINE}}"
+UBUNTU_WORKLOAD="${UBUNTU_WORKLOAD:-ubuntu:24.04}"
+ALPINE_WORKLOAD="${ALPINE_WORKLOAD:-alpine:3.24.3}"
 
 fails=0
-pass() {
+function pass() {
   printf 'PASS  %s\n' "$1"
 }
-fail() {
+function fail() {
   printf 'FAIL  %s\n' "$1"
   fails=$((fails + 1))
 }
 
-# check <description> <expected> <actual>
 function check() {
   if [[ "$2" == "$3" ]]; then
     pass "$1"
@@ -85,12 +58,19 @@ function check() {
   fi
 }
 
-# check_contains <description> <needle> <haystack>
 function check_contains() {
   if [[ "$3" == *"$2"* ]]; then
     pass "$1"
   else
     fail "$1 (want to contain [$2], got [$3])"
+  fi
+}
+
+function check_not_contains() {
+  if [[ "$3" != *"$2"* ]]; then
+    pass "$1"
+  else
+    fail "$1 (want not to contain [$2], got [$3])"
   fi
 }
 
@@ -101,7 +81,6 @@ function require_tool() {
   fi
 }
 
-# sha256_of <file>: one digest for one file, on a host whose tool is named differently.
 function sha256_of() {
   if command -v sha256sum > /dev/null 2>&1; then
     sha256sum "$1" | cut -d' ' -f1
@@ -110,8 +89,6 @@ function sha256_of() {
   fi
 }
 
-# free_local_port: a local port for the forwarded listener. The kernel picks it while holding
-# the socket, so it cannot be a port another process is already using.
 function free_local_port() {
   local port
   port="$(python3 -c 'import socket
@@ -125,165 +102,56 @@ s.close()' 2> /dev/null || true)"
   printf '%s' "$port"
 }
 
-# The body the forwarded connection returned. The wait that fetches it is a predicate, so the
-# helper needs a yes or a no; the body is what the assertion reports.
 forward_payload=""
-
-# forward_reaches_listener: whether a request through the forward reaches the workload's
-# listener and returns its body. The listener serves one request at a time and is started
-# again in a loop, so a request that did not reach it consumed nothing, and the request that
-# reaches it carries the body that the assertion then reports.
+forward_port=""
 function forward_reaches_listener() {
   forward_payload="$(curl -s --max-time 10 "http://127.0.0.1:${forward_port}/" 2>&1 || true)"
   [[ "$forward_payload" == *"WORKLOAD!"* ]]
+}
+
+stream_payload=""
+stream_port=""
+function streamlocal_reaches_listener() {
+  stream_payload="$(curl -s --max-time 10 "http://127.0.0.1:${stream_port}/" 2>&1 || true)"
+  [[ "$stream_payload" == *"UNIX_OK!"* ]]
 }
 
 for tool in docker ssh ssh-keygen sftp curl; do
   require_tool "$tool"
 done
 
-# One prefix for every resource this run creates, so the cleanup can name exactly what it made
-# and nothing that existed before it.
-PREFIX="gpustack-ssh-smoke-$$-$(date +%s)"
-PAUSE="${PREFIX}-pause"
-TARGET="${PREFIX}-target"
-SIDECAR="${PREFIX}-ssh"
-AUTHCMD="${PREFIX}-authcmd"
-PREEXISTING="${PREFIX}-preexisting"
-BUSYBOX_PAUSE="${PREFIX}-busybox-pause"
-BUSYBOX_TARGET="${PREFIX}-busybox-target"
-BUSYBOX_SIDECAR="${PREFIX}-busybox-ssh"
+PREFIX="gpustack-sshd-contract-$$-$(date +%s)"
+UBUNTU_C="${PREFIX}-ubuntu"
+ALPINE_C="${PREFIX}-alpine"
+SHELLLESS_C="${PREFIX}-shellless"
+RDMA_C="${PREFIX}-rdma"
+PRIV_C="${PREFIX}-priv"
+DROPALL_C="${PREFIX}-dropall"
+NOSETPCAP_C="${PREFIX}-nosetpcap"
+STAGE_VOL="${PREFIX}-stage"
 WORK="$(mktemp -d)"
 FORWARD_PID=""
-forward_port=""
+STREAM_PID=""
 
-# The workload's marker file. It exists only in the workload container, so reading it from a
-# session proves the session landed in the workload rather than in the sidecar.
 MARKER_NAME="gpustack-ssh-smoke-marker.txt"
 MARKER_PATH="/${MARKER_NAME}"
 MARKER_CONTENT="GPUSTACK_SSH_SMOKE_WORKLOAD_MARKER"
 
 function cleanup() {
   local rc=$?
-  if [[ -n "$FORWARD_PID" ]]; then
-    kill "$FORWARD_PID" > /dev/null 2>&1 || true
-    wait "$FORWARD_PID" 2> /dev/null || true
-  fi
-  # Only the containers this run created. The image itself is the input and is left alone.
-  docker rm -f "$PAUSE" "$TARGET" "$SIDECAR" "$AUTHCMD" "$PREEXISTING" \
-    "$BUSYBOX_PAUSE" "$BUSYBOX_TARGET" "$BUSYBOX_SIDECAR" > /dev/null 2>&1 || true
+  for pid in "$FORWARD_PID" "$STREAM_PID"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" > /dev/null 2>&1 || true
+      wait "$pid" 2> /dev/null || true
+    fi
+  done
+  docker rm -f "$UBUNTU_C" "$ALPINE_C" "$SHELLLESS_C" "$RDMA_C" "$PRIV_C" "$DROPALL_C" "$NOSETPCAP_C" > /dev/null 2>&1 || true
+  docker volume rm -f "$STAGE_VOL" > /dev/null 2>&1 || true
   rm -rf "$WORK"
   return $rc
 }
 trap cleanup EXIT
 
-echo "== the image under test =="
-check "an image reference was given" "yes" "$([ -n "$IMAGE" ] && echo yes || echo no)"
-
-image_id="$(docker image inspect "$IMAGE" --format '{{.Id}}' 2> /dev/null || true)"
-if [[ -z "$image_id" ]]; then
-  echo "no local image named [$IMAGE]" >&2
-  exit 1
-fi
-image_platform="$(docker image inspect "$IMAGE" --format '{{.Os}}/{{.Architecture}}')"
-host_platform="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')"
-echo "image:   $IMAGE"
-echo "id:      $image_id"
-echo "platform: $image_platform (docker server: $host_platform)"
-
-alpine_release="$(docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'cat /etc/alpine-release')"
-check "the runtime is Alpine ${EXPECTED_ALPINE}" "$EXPECTED_ALPINE" "$alpine_release"
-
-sshd_version="$(docker run --rm --entrypoint /bin/sh "$IMAGE" -c '/usr/sbin/sshd -V 2>&1 | head -1')"
-check_contains "sshd is ${EXPECTED_OPENSSH}" "$EXPECTED_OPENSSH" "$sshd_version"
-
-# The image is loaded for one platform, so the architecture it was built for has to be the one
-# it is about to be run on. A cross-loaded image would fail here rather than in a later check.
-check "the image architecture matches the docker server" "$host_platform" "$image_platform"
-
-echo
-echo "== the sshd configuration the image ships =="
-# The configuration is read from a container that runs the image's own entrypoint, so the
-# AuthorizedKeysCommand the entrypoint adds is part of what is read.
-authkeys="${WORK}/authorized_keys"
-ssh-keygen -q -t ed25519 -N '' -f "${WORK}/id" <<< y > /dev/null 2>&1
-cp "${WORK}/id.pub" "$authkeys"
-chmod 600 "$authkeys"
-
-docker run -d --name "$AUTHCMD" -e SSH_PUBLIC_KEY="$(cat "$authkeys")" "$IMAGE" > /dev/null
-# There is nothing to wait for here. The configuration this container is read for is the
-# image's own, written when the image was built, and the host keys it is read with were
-# generated when the image was built. The entrypoint writes the key into the container, and
-# nothing asserted here reads it, so a fixed wait would only be a fixed wait.
-
-sshd_config="$(docker exec "$AUTHCMD" cat /etc/ssh/sshd_config 2> /dev/null || true)"
-check_contains "the image enables TCP forwarding" "AllowTcpForwarding yes" "$sshd_config"
-check_contains "the image pins the SFTP subsystem" "Subsystem sftp /usr/lib/ssh/sftp-server" "$sshd_config"
-check_contains "the image forces the session through the workload" "ForceCommand /chroot.sh" "$sshd_config"
-
-# sshd honours the first value of a keyword and rejects a duplicate Subsystem, so the shipped
-# configuration must carry exactly one of each. A second one is a startup failure, not a warning.
-subsystem_count="$(printf '%s\n' "$sshd_config" | grep -cE '^[[:space:]]*Subsystem[[:space:]]+sftp' || true)"
-check "exactly one SFTP subsystem is configured" "1" "$subsystem_count"
-
-# The effective configuration is what sshd will act on, which is not the same as the file.
-effective="$(docker exec "$AUTHCMD" /usr/sbin/sshd -T 2> /dev/null || true)"
-check_contains "password authentication is off" "passwordauthentication no" "$effective"
-check_contains "root login by key is allowed" "permitrootlogin yes" "$effective"
-check_contains "TCP forwarding is on" "allowtcpforwarding yes" "$effective"
-check_contains "stream-local forwarding is on" "allowstreamlocalforwarding yes" "$effective"
-check_contains "the session is forced through the workload" "forcecommand /chroot.sh" "$effective"
-check_contains "the SFTP subsystem is pinned" "subsystem sftp /usr/lib/ssh/sftp-server" "$effective"
-check_contains "the server listens on every interface" "listenaddress 0.0.0.0:22" "$effective"
-check_contains "host keys are generated" "hostkey /etc/ssh/ssh_host_ed25519_key" "$effective"
-
-echo
-echo "== the topology the image is built for =="
-# A pod's containers share a PID namespace and a network namespace. Docker expresses that with
-# one container that holds the namespaces and two that join them: the first joined container is
-# the workload, the second is the SSH sidecar.
-#
-# The pause container holds the namespaces AND publishes the port, because the port has to be
-# published by the container that owns the network namespace the sidecar ends up in.
-#
-# The sidecar is given SYS_ADMIN and nothing else. It needs it to cross the namespaces, and
-# chroot.sh drops the whole capability set before the workload program starts.
-# The marker file exists only in the workload container, so reading it from a session proves
-# the session landed in the workload rather than in the sidecar.
-printf '%s\n' "$MARKER_CONTENT" > "${WORK}/${MARKER_NAME}"
-
-docker run -d --name "$PAUSE" -p 127.0.0.1::22 --entrypoint /bin/sh "$IMAGE" -c 'exec sleep 3600' > /dev/null
-sleep 1
-docker run -d --name "$TARGET" \
-  --pid="container:$PAUSE" \
-  --network="container:$PAUSE" \
-  -v "${WORK}/${MARKER_NAME}:${MARKER_PATH}:ro" \
-  -e GPUSTACK_SSH_SMOKE_ENV=preserved-6837 \
-  --entrypoint /bin/sh "$IMAGE" -c 'exec sleep 3600' > /dev/null
-docker run -d --name "$SIDECAR" \
-  --pid="container:$PAUSE" \
-  --network="container:$PAUSE" \
-  --cap-add SYS_ADMIN \
-  -e SSH_PUBLIC_KEY="$(cat "$authkeys")" \
-  "$IMAGE" > /dev/null
-
-SSH_PORT="$(docker port "$PAUSE" 22/tcp 2> /dev/null | head -1 | sed 's/.*://')"
-if [[ -z "$SSH_PORT" ]]; then
-  echo "the published SSH port could not be read" >&2
-  exit 1
-fi
-echo "ssh port: 127.0.0.1:${SSH_PORT}"
-
-# The sidecar is not ready until it accepts a connection, and that wait is bounded. A sidecar
-# that never listens is reported as a sidecar that never listened, because everything after
-# this point depends on it and would otherwise fail as an authentication or contract error.
-if ! wait_for "the SSH sidecar to accept a connection on port ${SSH_PORT}" 30 \
-  port_accepts "$SSH_PORT"; then
-  exit 1
-fi
-
-# IdentitiesOnly keeps the client from offering every key it owns: sshd allows a limited
-# number of attempts, and an agent full of keys would fail before the right one is offered.
 SSH_OPTS=(
   -o StrictHostKeyChecking=no
   -o UserKnownHostsFile=/dev/null
@@ -293,230 +161,401 @@ SSH_OPTS=(
   -o ConnectTimeout=10
 )
 
-echo
-echo "== an authenticated session lands in the workload container =="
-login_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$SSH_PORT" root@127.0.0.1 \
-  'cat /'"$MARKER_NAME"'; echo "---"; cat /etc/alpine-release; echo "---"; ls /proc | grep -c "^[0-9]"; echo "---"; echo "env=$GPUSTACK_SSH_SMOKE_ENV"' 2>&1 || true)"
-check_contains "the session reads the workload's own file" "$MARKER_CONTENT" "$login_out"
-check_contains "the session runs in the workload's Alpine" "$EXPECTED_ALPINE" "$login_out"
-check_contains "the session sees the workload's environment" "env=preserved-6837" "$login_out"
-session_rc=0
-ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$SSH_PORT" root@127.0.0.1 true > /dev/null 2>&1 || session_rc=$?
-check "the session succeeds" "0" "$session_rc"
-
-echo
-echo "== the login shell is capability-confined =="
-# The entry chain drops every capability before the workload program starts, so the shell
-# that serves the request reports an empty effective set. The bounding set is what keeps a
-# setuid or file-capability binary in the workload image from regaining what the effective
-# set lost, so both registers are asserted.
-caps_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$SSH_PORT" root@127.0.0.1 \
-  'awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
-check_contains "the login shell has an empty effective capability set" \
-  "CapEff: 0000000000000000" "$caps_out"
-check_contains "the login shell has an empty bounding capability set" \
-  "CapBnd: 0000000000000000" "$caps_out"
-
-echo
-echo "== the same login works when the workload provides only BusyBox applets =="
-# A plain Alpine workload ships the BusyBox applets, not util-linux: its setpriv has
-# no --clear-groups and no --bounding-set, and an image may ship no setpriv or chroot
-# at all. The entry chain must resolve nothing but the workload's own shell from the
-# workload image: it enters the namespaces and root with its own static binaries,
-# reached through inherited descriptors, and never executes a workload file before
-# the capability drop. This topology repeats the login with exactly such a workload.
-docker run -d --name "$BUSYBOX_PAUSE" -p 127.0.0.1::22 --entrypoint /bin/sh "$IMAGE" -c 'exec sleep 3600' > /dev/null
-sleep 1
-docker run -d --name "$BUSYBOX_TARGET" \
-  --pid="container:$BUSYBOX_PAUSE" \
-  --network="container:$BUSYBOX_PAUSE" \
-  -v "${WORK}/${MARKER_NAME}:${MARKER_PATH}:ro" \
-  --entrypoint /bin/sh "$BUSYBOX_WORKLOAD" -c 'exec sleep 3600' > /dev/null
-docker run -d --name "$BUSYBOX_SIDECAR" \
-  --pid="container:$BUSYBOX_PAUSE" \
-  --network="container:$BUSYBOX_PAUSE" \
-  --cap-add SYS_ADMIN \
-  -e SSH_PUBLIC_KEY="$(cat "$authkeys")" \
-  "$IMAGE" > /dev/null
-
-BUSYBOX_PORT="$(docker port "$BUSYBOX_PAUSE" 22/tcp 2>/dev/null | head -1 | sed 's/.*://')"
-if [[ -z "$BUSYBOX_PORT" ]]; then
-  echo "the published BusyBox workload SSH port could not be read" >&2
+echo "== image inspection and staging =="
+image_id="$(docker image inspect "$IMAGE" --format '{{.Id}}' 2> /dev/null || true)"
+if [[ -z "$image_id" ]]; then
+  echo "no local image named [$IMAGE]" >&2
   exit 1
 fi
-if ! wait_for "the BusyBox workload sidecar to accept a connection on port ${BUSYBOX_PORT}" 30 \
-  port_accepts "$BUSYBOX_PORT"; then
-  exit 1
-fi
+image_platform="$(docker image inspect "$IMAGE" --format '{{.Os}}/{{.Architecture}}')"
+host_platform="$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')"
+echo "image:    $IMAGE"
+echo "id:       $image_id"
+echo "platform: $image_platform (docker server: $host_platform)"
 
-busybox_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$BUSYBOX_PORT" root@127.0.0.1 \
-  'cat /'"$MARKER_NAME"'; echo ---; awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
-check_contains "the BusyBox workload session reads the workload's own file" \
-  "$MARKER_CONTENT" "$busybox_out"
+check "the image architecture matches the docker server" "$host_platform" "$image_platform"
 
-# The workload image must be able to lack setpriv and chroot altogether: the entry
-# chain reaches its own binaries through inherited descriptors, so no path is looked
-# up in the workload's filesystem before the drop. The removal runs between
-# sessions — a removal still running while a session opens could be picked as the
-# target process, which is why this runs after the checks above.
-docker exec "$BUSYBOX_TARGET" sh -c 'rm -f "$(command -v chroot)" "$(command -v setpriv)"' > /dev/null 2>&1 || true
-notool_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$BUSYBOX_PORT" root@127.0.0.1 \
-  'cat /'"$MARKER_NAME"'; echo ---; awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
-check_contains "the session survives a workload without setpriv and chroot" \
-  "$MARKER_CONTENT" "$notool_out"
-check_contains "the setpriv-less workload shell has an empty effective capability set" \
-  "CapEff: 0000000000000000" "$notool_out"
-check_contains "the setpriv-less workload shell has an empty bounding capability set" \
-  "CapBnd: 0000000000000000" "$notool_out"
-check_contains "the BusyBox workload login shell has an empty effective capability set" \
-  "CapEff: 0000000000000000" "$busybox_out"
-check_contains "the BusyBox workload login shell has an empty bounding capability set" \
-  "CapBnd: 0000000000000000" "$busybox_out"
+version_out="$(docker run --rm "$IMAGE" --version 2>&1 || true)"
+check_contains "the image reports gpustack-sshd version" "gpustack-sshd " "$version_out"
 
-echo
-echo "== an invalid key is refused =="
+docker volume create "$STAGE_VOL" > /dev/null
+stage_rc=0
+docker run --rm -v "${STAGE_VOL}:/var/run/gpustack/ssh" "$IMAGE" \
+  stage --dest /var/run/gpustack/ssh > /dev/null 2>&1 || stage_rc=$?
+check "initContainer stage command succeeds" "0" "$stage_rc"
+
+# Prepare Kubernetes Secret-style atomic symlink projection for authorized_keys.
+ssh-keygen -q -t ed25519 -N '' -f "${WORK}/id_a" <<< y > /dev/null 2>&1
+ssh-keygen -q -t ed25519 -N '' -f "${WORK}/id_b" <<< y > /dev/null 2>&1
 ssh-keygen -q -t ed25519 -N '' -f "${WORK}/wrong" <<< y > /dev/null 2>&1
-denied_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/wrong" -p "$SSH_PORT" root@127.0.0.1 'echo SHOULD_NOT_RUN' 2>&1 || true)"
-denied_rc=0
-ssh "${SSH_OPTS[@]}" -i "${WORK}/wrong" -p "$SSH_PORT" root@127.0.0.1 'echo SHOULD_NOT_RUN' > /dev/null 2>&1 || denied_rc=$?
-check "the invalid key is refused" "nonzero" "$([ "$denied_rc" -ne 0 ] && echo nonzero || echo zero)"
-check_contains "the refusal is reported as a permission failure" "Permission denied" "$denied_out"
-if [[ "$denied_out" == *"SHOULD_NOT_RUN"* ]]; then
-  fail "the refused session still ran the command"
-else
-  pass "the refused session ran nothing"
-fi
+
+auth_root="${WORK}/auth"
+mkdir -p "${auth_root}/..data_a" "${auth_root}/..data_b" "${WORK}/workspace"
+cp "${WORK}/id_a.pub" "${auth_root}/..data_a/authorized_keys"
+cp "${WORK}/id_b.pub" "${auth_root}/..data_b/authorized_keys"
+# When test.sh runs under a non-root host UID, a --cap-drop ALL container (UID 0 without
+# CAP_DAC_OVERRIDE) cannot read host-owned 0600 files; make the fixture world-readable to
+# match Kubernetes Secret mounts owned by the container UID.
+chmod 755 "${WORK}" "${auth_root}" "${auth_root}/..data_a" "${auth_root}/..data_b"
+chmod 644 "${auth_root}/..data_a/authorized_keys" "${auth_root}/..data_b/authorized_keys"
+ln -s "..data_a" "${auth_root}/..data"
+ln -s "..data/authorized_keys" "${auth_root}/authorized_keys"
+
+printf '%s\n' "$MARKER_CONTENT" > "${WORK}/${MARKER_NAME}"
 
 echo
-echo "== an SFTP round trip is byte exact and lands in the workload =="
+echo "== Ubuntu single-container workload: daemonize, exec, shell, caps, SFTP, forwarding, hot-reload =="
+docker run -d --name "$UBUNTU_C" \
+  -p 127.0.0.1::22 \
+  -v "${STAGE_VOL}:/var/run/gpustack/ssh:ro" \
+  -v "${auth_root}:/var/run/sshd-authorized-keys:ro" \
+  -v "${WORK}/workspace:/workspace" \
+  -v "${WORK}/${MARKER_NAME}:${MARKER_PATH}:ro" \
+  -e MASTER_ADDR=10.0.0.10 \
+  -e MASTER_PORT=29500 \
+  -e CUDA_VISIBLE_DEVICES=0,1 \
+  -e KUBERNETES_SERVICE_HOST=10.96.0.1 \
+  -e SSH_PUBLIC_KEY=should-be-filtered \
+  -e WORKLOAD_POD_NAME=should-be-filtered \
+  "$UBUNTU_WORKLOAD" sleep 3600 > /dev/null
+
+# Verify staged permissions from inside the workload container.
+stage_perms="$(docker exec "$UBUNTU_C" stat -c '%a %n' /var/run/gpustack/ssh/gpustack-sshd /var/run/gpustack/ssh/host_key 2> /dev/null || true)"
+check_contains "staged binary has 0555 permissions" "555 /var/run/gpustack/ssh/gpustack-sshd" "$stage_perms"
+check_contains "staged host key has 0600 permissions" "600 /var/run/gpustack/ssh/host_key" "$stage_perms"
+
+# Simulate CRI postStart ExecSync: command must exit 0 promptly without hanging on stdio pipes.
+start_ts=$SECONDS
+poststart_rc=0
+docker exec "$UBUNTU_C" /var/run/gpustack/ssh/gpustack-sshd serve \
+  --daemonize \
+  --workspace /workspace > "${WORK}/poststart.out" 2> "${WORK}/poststart.err" || poststart_rc=$?
+poststart_elapsed=$((SECONDS - start_ts))
+check "postStart daemonize exits 0" "0" "$poststart_rc"
+if ((poststart_elapsed <= 5)); then
+  pass "postStart daemonize closed stdio pipes promptly (${poststart_elapsed}s)"
+else
+  fail "postStart daemonize took too long (${poststart_elapsed}s)"
+fi
+
+UBUNTU_PORT="$(docker port "$UBUNTU_C" 22/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+if [[ -z "$UBUNTU_PORT" ]]; then
+  echo "could not read published SSH port for $UBUNTU_C" >&2
+  exit 1
+fi
+if ! wait_for "Ubuntu gpustack-sshd to accept connections on ${UBUNTU_PORT}" 15 port_accepts "$UBUNTU_PORT"; then
+  exit 1
+fi
+
+# Zero-banner exec, env sanitization, stdout/stderr drain, and stdin EOF.
+exec_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_a" -p "$UBUNTU_PORT" root@127.0.0.1 \
+  'cat /'"$MARKER_NAME"'; printf "MASTER=%s:%s CUDA=%s KUBE=%s SSH=%s POD=%s PWD=%s\n" "$MASTER_ADDR" "$MASTER_PORT" "$CUDA_VISIBLE_DEVICES" "${KUBERNETES_SERVICE_HOST:-}" "${SSH_PUBLIC_KEY:-}" "${WORKLOAD_POD_NAME:-}" "$PWD"' 2>&1 || true)"
+check_contains "exec reads workload marker" "$MARKER_CONTENT" "$exec_out"
+check_contains "exec preserves workload and accelerator env" "MASTER=10.0.0.10:29500 CUDA=0,1" "$exec_out"
+check_contains "exec filters KUBE/SSH/POD env and enters workspace" "KUBE= SSH= POD= PWD=/workspace" "$exec_out"
+check_not_contains "exec emits zero welcome banner" "System information as of" "$exec_out"
+
+eof_out="$(printf 'stdin-eof-payload\n' | ssh "${SSH_OPTS[@]}" -i "${WORK}/id_a" -p "$UBUNTU_PORT" root@127.0.0.1 'cat' 2>&1 || true)"
+check "exec propagates stdin EOF to child" "stdin-eof-payload" "$eof_out"
+
+# Non-PTY heredoc shell prints welcome banner without ANSI clear.
+heredoc_out="$(ssh "${SSH_OPTS[@]}" -T -i "${WORK}/id_a" -p "$UBUNTU_PORT" root@127.0.0.1 <<'CMDS' 2>&1 || true
+echo HEREDOC_SHELL_OK
+exit 0
+CMDS
+)"
+check_contains "non-PTY heredoc shell prints banner" "System information as of" "$heredoc_out"
+check_contains "non-PTY heredoc shell runs commands" "HEREDOC_SHELL_OK" "$heredoc_out"
+check_not_contains "non-PTY heredoc shell omits ANSI clear" $'\033[2J' "$heredoc_out"
+
+# PTY shell prints ANSI clear + banner and runs commands (split marker so PTY echo cannot pass vacuously).
+pty_out="$(printf 'echo PTY_SHELL_%s\nexit 0\n' 'OK' | ssh "${SSH_OPTS[@]}" -tt -i "${WORK}/id_a" -p "$UBUNTU_PORT" root@127.0.0.1 2>&1 || true)"
+check_contains "PTY shell emits ANSI clear" $'\033[2J' "$pty_out"
+check_contains "PTY shell prints welcome banner" "System information as of" "$pty_out"
+check_contains "PTY shell executes commands" "PTY_SHELL_OK" "$pty_out"
+
+# Capability confinement: CapEff=0, CapBnd=0, mknod EPERM.
+caps_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_a" -p "$UBUNTU_PORT" root@127.0.0.1 \
+  'awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
+check_contains "standard session has empty CapEff" "CapEff: 0000000000000000" "$caps_out"
+check_contains "standard session has empty CapBnd" "CapBnd: 0000000000000000" "$caps_out"
+
+mknod_rc=0
+mknod_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_a" -p "$UBUNTU_PORT" root@127.0.0.1 \
+  'mknod /tmp/gpustack-deny-test c 1 3' 2>&1)" || mknod_rc=$?
+check "mknod is denied in standard session" "nonzero" "$([ "$mknod_rc" -ne 0 ] && echo nonzero || echo zero)"
+check_contains "mknod fails with Operation not permitted" "Operation not permitted" "$mknod_out"
+
+# Invalid key refusal.
+denied_rc=0
+denied_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/wrong" -p "$UBUNTU_PORT" root@127.0.0.1 'echo NOPE' 2>&1)" || denied_rc=$?
+check "invalid key is refused" "nonzero" "$([ "$denied_rc" -ne 0 ] && echo nonzero || echo zero)"
+check_contains "invalid key refusal reports Permission denied" "Permission denied" "$denied_out"
+
+# Embedded SFTP round trip.
 payload="${WORK}/payload.bin"
 head -c 200000 /dev/urandom > "$payload"
 payload_sha="$(sha256_of "$payload")"
-remote_file="/tmp/gpustack-ssh-smoke-payload.bin"
-
-batch="${WORK}/batch.txt"
-printf 'put %s %s\n' "$payload" "$remote_file" > "$batch"
-printf 'get %s %s\n' "$remote_file" "${WORK}/roundtrip.bin" >> "$batch"
-sftp "${SSH_OPTS[@]}" -i "${WORK}/id" -P "$SSH_PORT" -b "$batch" root@127.0.0.1 > /dev/null 2>&1 || true
-
+batch="${WORK}/sftp_batch.txt"
+printf 'put %s /tmp/gpustack-sftp-test.bin\nget /tmp/gpustack-sftp-test.bin %s\n' \
+  "$payload" "${WORK}/roundtrip.bin" > "$batch"
+sftp "${SSH_OPTS[@]}" -i "${WORK}/id_a" -P "$UBUNTU_PORT" -b "$batch" root@127.0.0.1 > /dev/null 2>&1 || true
 if [[ -f "${WORK}/roundtrip.bin" ]]; then
-  check "the round trip is byte exact" "$payload_sha" "$(sha256_of "${WORK}/roundtrip.bin")"
-  if cmp -s "$payload" "${WORK}/roundtrip.bin"; then
-    pass "the round trip bytes compare equal"
+  check "SFTP round trip is byte exact" "$payload_sha" "$(sha256_of "${WORK}/roundtrip.bin")"
+else
+  fail "SFTP round trip produced no file"
+fi
+
+# Legacy SCP (-O) and optional rsync over exec channel.
+if command -v scp > /dev/null 2>&1; then
+  scp_src="${WORK}/scp_src.txt"
+  scp_dst="${WORK}/scp_dst.txt"
+  printf 'gpustack-scp-payload\n' > "$scp_src"
+  if scp -O "${SSH_OPTS[@]}" -i "${WORK}/id_a" -P "$UBUNTU_PORT" \
+    "$scp_src" "root@127.0.0.1:/tmp/gpustack-scp-test.txt" > /dev/null 2>&1 \
+    && scp -O "${SSH_OPTS[@]}" -i "${WORK}/id_a" -P "$UBUNTU_PORT" \
+      "root@127.0.0.1:/tmp/gpustack-scp-test.txt" "$scp_dst" > /dev/null 2>&1; then
+    check "scp -O round trip is byte exact" "$(sha256_of "$scp_src")" "$(sha256_of "$scp_dst")"
   else
-    fail "the round trip bytes differ"
+    # Ubuntu minimal image may lack /usr/bin/scp on the remote side; verify only when remote scp exists.
+    if docker exec "$UBUNTU_C" sh -c 'command -v scp >/dev/null 2>&1'; then
+      fail "scp -O round trip failed"
+    else
+      pass "scp -O skipped (remote workload image has no scp binary)"
+    fi
   fi
-else
-  fail "the round trip returned no file"
+fi
+if command -v rsync > /dev/null 2>&1 && docker exec "$UBUNTU_C" sh -c 'command -v rsync >/dev/null 2>&1'; then
+  rsync_src="${WORK}/rsync_src.txt"
+  rsync_dst="${WORK}/rsync_dst.txt"
+  printf 'gpustack-rsync-payload\n' > "$rsync_src"
+  rsync_rsh="ssh ${SSH_OPTS[*]} -i ${WORK}/id_a -p ${UBUNTU_PORT}"
+  if rsync -e "$rsync_rsh" "$rsync_src" "root@127.0.0.1:/tmp/gpustack-rsync-test.txt" > /dev/null 2>&1 \
+    && rsync -e "$rsync_rsh" "root@127.0.0.1:/tmp/gpustack-rsync-test.txt" "$rsync_dst" > /dev/null 2>&1; then
+    check "rsync round trip is byte exact" "$(sha256_of "$rsync_src")" "$(sha256_of "$rsync_dst")"
+  else
+    fail "rsync round trip failed"
+  fi
 fi
 
-# The file has to be in the workload container, not in the sidecar. The copy is read with
-# docker cp rather than a command inside the container: a command would be a process in the
-# shared PID namespace, and the workload detection in chroot.sh picks the first such process
-# that is not the SSH daemon, so it could be chosen as the session's target instead of the
-# workload. The copy has no such effect.
-if docker cp "${TARGET}:${remote_file}" "${WORK}/from-workload.bin" > /dev/null 2>&1; then
-  check "the file landed in the workload container" "$payload_sha" "$(sha256_of "${WORK}/from-workload.bin")"
+# Local TCP forwarding (-L) and Unix-domain socket forwarding (streamlocal).
+docker exec -d "$UBUNTU_C" /bin/sh -c '
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c "
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header(\"Content-Length\", \"9\"); self.end_headers(); self.wfile.write(b\"WORKLOAD!\")
+    def log_message(self, *a): pass
+socketserver.TCPServer((\"127.0.0.1\", 9000), H).serve_forever()
+"
 else
-  fail "the file did not land in the workload container"
+  exec perl -MIO::Socket::INET -e "
+my \$s = IO::Socket::INET->new(LocalAddr=>\"127.0.0.1:9000\", Listen=>5, ReuseAddr=>1) or die \$!;
+while (my \$c = \$s->accept) { <\$c>; print \$c \"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nWORKLOAD!\"; close \$c; }
+"
 fi
-if docker cp "${SIDECAR}:${remote_file}" "${WORK}/from-sidecar.bin" > /dev/null 2>&1; then
-  fail "the file landed in the sidecar container as well"
-else
-  pass "the file did not land in the sidecar container"
-fi
-
-# The entry path writes nothing into either filesystem: the SFTP server is reached
-# through an inherited descriptor and runs inside the workload, so no staged file is
-# left behind. Which server served the transfer is proven by where the bytes land,
-# which the checks above assert.
-if docker cp "${TARGET}:/tmp/.gpustack-sftp-server" "${WORK}/staged-server" > /dev/null 2>&1 \
-  || docker cp "${TARGET}:/tmp/.gpustack-capdrop" "${WORK}/staged-capdrop" > /dev/null 2>&1; then
-  fail "the session left a staged file in the workload container"
-else
-  pass "the session left no staged file in the workload container"
-fi
-
-echo
-echo "== a forwarded connection reaches the workload's listener on the shared Pod network =="
-# The listener runs in the workload container. The forwarding channel is opened by the SSH
-# daemon in the sidecar, and both containers live in the pod's shared network namespace, so
-# the forward reaches the workload's listener on the loopback address of that namespace. The
-# workload's namespace and the sidecar's are one namespace here, so what the forward proves
-# is that the channel reaches the workload's listener.
-listener_port=9000
-docker exec -d "$TARGET" /bin/sh -c \
-  "while true; do printf 'HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nWORKLOAD!' | nc -l -p ${listener_port} -s 0.0.0.0 2> /dev/null; done" > /dev/null 2>&1 || true
-
-# The listener binds after the detached exec returns, so it is waited for. A listener that
-# never bound is its own failure and is reported as one, because otherwise it is read as a
-# failure of the forwarding below, which is the behaviour this section is here to prove.
-if ! wait_for "the workload's listener to bind port ${listener_port}" 30 \
-  container_listens_on "$TARGET" "$listener_port"; then
-  exit 1
-fi
+' > /dev/null 2>&1 || true
 
 forward_port="$(free_local_port)"
-ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$SSH_PORT" -N \
-  -L "127.0.0.1:${forward_port}:127.0.0.1:${listener_port}" root@127.0.0.1 > /dev/null 2>&1 &
+ssh "${SSH_OPTS[@]}" -i "${WORK}/id_a" -p "$UBUNTU_PORT" -N \
+  -L "127.0.0.1:${forward_port}:127.0.0.1:9000" root@127.0.0.1 > /dev/null 2>&1 &
 FORWARD_PID=$!
-
-# The forward opens after the client is forked, so the request is retried until it arrives
-# rather than slept for. The workload's listener serves one request at a time and is started
-# again in a loop, so a request that never reached it consumed nothing, and the request that
-# reaches it carries the body, which makes that same request the assertion.
-if ! wait_for "the forwarded connection to reach the workload's listener" 30 \
-  forward_reaches_listener; then
-  exit 1
+if wait_for "TCP forward to reach workload listener" 20 forward_reaches_listener; then
+  check_contains "TCP forward returns workload payload" "WORKLOAD!" "$forward_payload"
+else
+  fail "TCP forward did not reach workload listener"
 fi
-check_contains "the forwarded connection reaches the workload's listener" "WORKLOAD!" "$forward_payload"
-
 kill "$FORWARD_PID" > /dev/null 2>&1 || true
 wait "$FORWARD_PID" 2> /dev/null || true
 FORWARD_PID=""
 
+docker exec -d "$UBUNTU_C" /bin/sh -c '
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c "
+import os, socket
+p = \"/tmp/gpustack-stream.sock\"
+if os.path.exists(p): os.unlink(p)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p); s.listen(5)
+while True:
+    c, _ = s.accept()
+    c.recv(1024)
+    c.sendall(b\"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nUNIX_OK!\")
+    c.close()
+"
+else
+  exec perl -MIO::Socket::UNIX -e "
+my \$p = \"/tmp/gpustack-stream.sock\"; unlink \$p;
+my \$s = IO::Socket::UNIX->new(Local=>\$p, Type=>SOCK_STREAM, Listen=>5) or die \$!;
+while (my \$c = \$s->accept) { <\$c>; print \$c \"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nUNIX_OK!\"; close \$c; }
+"
+fi
+' > /dev/null 2>&1 || true
+
+stream_port="$(free_local_port)"
+ssh "${SSH_OPTS[@]}" -i "${WORK}/id_a" -p "$UBUNTU_PORT" -N \
+  -L "127.0.0.1:${stream_port}:/tmp/gpustack-stream.sock" root@127.0.0.1 > /dev/null 2>&1 &
+STREAM_PID=$!
+if wait_for "streamlocal forward to reach unix socket listener" 20 streamlocal_reaches_listener; then
+  check_contains "streamlocal forward returns unix payload" "UNIX_OK!" "$stream_payload"
+else
+  fail "streamlocal forward did not reach unix socket listener"
+fi
+kill "$STREAM_PID" > /dev/null 2>&1 || true
+wait "$STREAM_PID" 2> /dev/null || true
+STREAM_PID=""
+
+# Atomic symlink swap hot-reloads authorized_keys with zero daemon restart.
+ln -s "..data_b" "${auth_root}/..data_tmp"
+if command -v python3 > /dev/null 2>&1; then
+  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' \
+    "${auth_root}/..data_tmp" "${auth_root}/..data"
+else
+  mv -Tf "${auth_root}/..data_tmp" "${auth_root}/..data"
+fi
+old_rc=0
+ssh "${SSH_OPTS[@]}" -i "${WORK}/id_a" -p "$UBUNTU_PORT" root@127.0.0.1 true > /dev/null 2>&1 || old_rc=$?
+new_rc=0
+ssh "${SSH_OPTS[@]}" -i "${WORK}/id_b" -p "$UBUNTU_PORT" root@127.0.0.1 true > /dev/null 2>&1 || new_rc=$?
+check "atomic symlink swap revokes previous key" "nonzero" "$([ "$old_rc" -ne 0 ] && echo nonzero || echo zero)"
+check "atomic symlink swap activates rotated key" "0" "$new_rc"
+
+start_daemonize() {
+  local ctr="$1"
+  local label="$2"
+  shift 2
+  local rc=0 out=""
+  out="$(docker exec "$ctr" /var/run/gpustack/ssh/gpustack-sshd serve --daemonize "$@" 2>&1)" || rc=$?
+  check "${label} serve --daemonize exits 0" "0" "$rc"
+  if [[ "$rc" -ne 0 ]]; then
+    echo "  daemonize output (${label}): ${out}" >&2
+  fi
+}
+
 echo
-echo "== the existing user and permission behavior =="
-# The entrypoint writes the key from the environment. The key itself is private to its owner,
-# and root's home is private to root. The directory that holds the key is left at the mode
-# mkdir gives it, which is not asserted: the home directory above it is what makes the path
-# unreachable to anyone else.
-perms="$(docker exec "$SIDECAR" stat -c '%a %n' /root /root/.ssh /root/.ssh/authorized_keys 2> /dev/null || true)"
-check_contains "root's home is private to its owner" "700 /root" "$perms"
-check_contains "the authorized key is readable by its owner only" "600 /root/.ssh/authorized_keys" "$perms"
+echo "== Alpine BusyBox-only workload (without setpriv/chroot) =="
+docker run -d --name "$ALPINE_C" \
+  -p 127.0.0.1::22 \
+  -v "${STAGE_VOL}:/var/run/gpustack/ssh:ro" \
+  -v "${auth_root}:/var/run/sshd-authorized-keys:ro" \
+  -v "${WORK}/${MARKER_NAME}:${MARKER_PATH}:ro" \
+  "$ALPINE_WORKLOAD" sleep 3600 > /dev/null
+docker exec "$ALPINE_C" sh -c 'rm -f "$(command -v setpriv || true)" "$(command -v chroot || true)"' > /dev/null 2>&1 || true
+start_daemonize "$ALPINE_C" "Alpine"
 
-# A key that is already there wins over the environment, and the entrypoint says so.
-docker run -d --name "$PREEXISTING" \
-  -e SSH_PUBLIC_KEY="$(cat "${WORK}/wrong.pub")" \
-  -v "${authkeys}:/root/.ssh/authorized_keys:ro" \
-  "$IMAGE" > /dev/null
-# The entrypoint reports the key that is already there after the container starts, so the
-# report is waited for rather than slept for. What it says is checked by the assertion below.
-if ! wait_for "the entrypoint to report the key that is already there" 30 \
-  container_has_output "$PREEXISTING"; then
+ALPINE_PORT="$(docker port "$ALPINE_C" 22/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+if ! wait_for "Alpine gpustack-sshd on ${ALPINE_PORT}" 15 port_accepts "$ALPINE_PORT"; then
   exit 1
 fi
-preexisting_logs="$(docker logs "$PREEXISTING" 2>&1 || true)"
-check_contains "a key that is already there wins over the environment" "already exists" "$preexisting_logs"
+alpine_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_b" -p "$ALPINE_PORT" root@127.0.0.1 \
+  'cat /'"$MARKER_NAME"'; awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
+check_contains "Alpine BusyBox workload reads marker" "$MARKER_CONTENT" "$alpine_out"
+check_contains "Alpine BusyBox session has empty CapEff" "CapEff: 0000000000000000" "$alpine_out"
+check_contains "Alpine BusyBox session has empty CapBnd" "CapBnd: 0000000000000000" "$alpine_out"
 
-# The AuthorizedKeysCommand path: the key comes from the mounted file instead of the
-# environment, and the entrypoint points sshd at the script that reads it.
-docker rm -f "$AUTHCMD" > /dev/null 2>&1 || true
-docker run -d --name "$AUTHCMD" \
-  -v "${authkeys}:/var/run/sshd-authorized-keys/authorized_keys:ro" \
-  "$IMAGE" > /dev/null
-# The entrypoint appends the two AuthorizedKeysCommand lines to the configuration after the
-# container starts, so the configuration is waited for rather than slept for. What the lines
-# say is checked by the assertions below.
-if ! wait_for "the entrypoint to point sshd at the authorized keys command" 30 \
-  container_has_output "$AUTHCMD"; then
+echo
+echo "== Shell-less (distroless-equivalent) workload =="
+docker run -d --name "$SHELLLESS_C" \
+  -p 127.0.0.1::22 \
+  -v "${STAGE_VOL}:/var/run/gpustack/ssh:ro" \
+  -v "${auth_root}:/var/run/sshd-authorized-keys:ro" \
+  "$ALPINE_WORKLOAD" sleep 3600 > /dev/null
+start_daemonize "$SHELLLESS_C" "shell-less"
+docker exec "$SHELLLESS_C" sh -c 'rm -f /bin/sh /bin/ash /bin/bash /usr/bin/bash /bin/zsh /usr/bin/zsh' > /dev/null 2>&1 || true
+
+SHELLLESS_PORT="$(docker port "$SHELLLESS_C" 22/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+if ! wait_for "shell-less gpustack-sshd on ${SHELLLESS_PORT}" 15 port_accepts "$SHELLLESS_PORT"; then
   exit 1
 fi
-cmd_effective="$(docker exec "$AUTHCMD" /usr/sbin/sshd -T 2> /dev/null || true)"
-check_contains "the entrypoint points sshd at the authorized keys command" \
-  "authorizedkeyscommand /get-authorized-keys.sh" "$cmd_effective"
-check_contains "the authorized keys command runs as root" \
-  "authorizedkeyscommanduser root" "$cmd_effective"
+shellless_rc=0
+shellless_err="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_b" -p "$SHELLLESS_PORT" root@127.0.0.1 'echo hi' 2>&1)" || shellless_rc=$?
+check "shell-less exec fails cleanly" "nonzero" "$([ "$shellless_rc" -ne 0 ] && echo nonzero || echo zero)"
+check_contains "shell-less exec reports missing shell" "no executable shell" "$shellless_err"
+
+sftp_shellless_rc=0
+printf 'put %s /tmp/shellless.bin\n' "$payload" > "${WORK}/sftp_shellless.txt"
+sftp "${SSH_OPTS[@]}" -i "${WORK}/id_b" -P "$SHELLLESS_PORT" -b "${WORK}/sftp_shellless.txt" root@127.0.0.1 > /dev/null 2>&1 || sftp_shellless_rc=$?
+check "SFTP still works on shell-less container" "0" "$sftp_shellless_rc"
+
+echo
+echo "== RDMA --keep-caps IPC_LOCK,SYS_RESOURCE and --privileged modes =="
+docker run -d --name "$RDMA_C" \
+  -p 127.0.0.1::22 \
+  --cap-add IPC_LOCK \
+  --cap-add SYS_RESOURCE \
+  -v "${STAGE_VOL}:/var/run/gpustack/ssh:ro" \
+  -v "${auth_root}:/var/run/sshd-authorized-keys:ro" \
+  "$ALPINE_WORKLOAD" sleep 3600 > /dev/null
+start_daemonize "$RDMA_C" "RDMA" --keep-caps IPC_LOCK,SYS_RESOURCE
+
+RDMA_PORT="$(docker port "$RDMA_C" 22/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+if ! wait_for "RDMA gpustack-sshd on ${RDMA_PORT}" 15 port_accepts "$RDMA_PORT"; then
+  exit 1
+fi
+rdma_caps="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_b" -p "$RDMA_PORT" root@127.0.0.1 \
+  'awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
+# IPC_LOCK (bit 14 = 0x4000) | SYS_RESOURCE (bit 24 = 0x01000000) = 0000000001004000.
+check_contains "RDMA session retains only IPC_LOCK and SYS_RESOURCE in CapEff" "CapEff: 0000000001004000" "$rdma_caps"
+check_contains "RDMA session retains only IPC_LOCK and SYS_RESOURCE in CapBnd" "CapBnd: 0000000001004000" "$rdma_caps"
+
+docker run -d --name "$PRIV_C" \
+  -p 127.0.0.1::22 \
+  --privileged \
+  -v "${STAGE_VOL}:/var/run/gpustack/ssh:ro" \
+  -v "${auth_root}:/var/run/sshd-authorized-keys:ro" \
+  "$ALPINE_WORKLOAD" sleep 3600 > /dev/null
+start_daemonize "$PRIV_C" "privileged" --privileged
+
+PRIV_PORT="$(docker port "$PRIV_C" 22/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+if ! wait_for "privileged gpustack-sshd on ${PRIV_PORT}" 15 port_accepts "$PRIV_PORT"; then
+  exit 1
+fi
+priv_caps="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_b" -p "$PRIV_PORT" root@127.0.0.1 \
+  'awk "/^CapEff/{print \$2}" /proc/self/status' 2>&1 || true)"
+check "privileged session retains non-zero capabilities" "nonzero" \
+  "$([[ -n "$priv_caps" && "$priv_caps" != "0000000000000000" ]] && echo nonzero || echo zero)"
+
+echo
+echo "== Restricted PSA (--cap-drop ALL) and fail-closed (--cap-drop SETPCAP) =="
+# (a) Container with --cap-drop ALL (and unprivileged port :2222): CAP_SETPCAP and CAP_SETGID
+# are absent while CapBnd is already 0, so SSH must succeed with CapEff=0, CapBnd=0.
+docker run -d --name "$DROPALL_C" \
+  -p 127.0.0.1::2222 \
+  --cap-drop ALL \
+  -v "${STAGE_VOL}:/var/run/gpustack/ssh:ro" \
+  -v "${auth_root}:/var/run/sshd-authorized-keys:ro" \
+  "$ALPINE_WORKLOAD" sleep 3600 > /dev/null
+start_daemonize "$DROPALL_C" "cap-drop ALL" --listen :2222
+
+DROPALL_PORT="$(docker port "$DROPALL_C" 2222/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+if ! wait_for "cap-drop ALL gpustack-sshd on ${DROPALL_PORT}" 15 port_accepts "$DROPALL_PORT"; then
+  exit 1
+fi
+dropall_caps="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_b" -p "$DROPALL_PORT" root@127.0.0.1 \
+  'awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
+check_contains "cap-drop ALL session succeeds with empty CapEff" "CapEff: 0000000000000000" "$dropall_caps"
+check_contains "cap-drop ALL session succeeds with empty CapBnd" "CapBnd: 0000000000000000" "$dropall_caps"
+
+# (b) Container with --cap-drop SETPCAP retaining default CapBnd bits: capdrop must fail closed.
+docker run -d --name "$NOSETPCAP_C" \
+  -p 127.0.0.1::22 \
+  --cap-drop SETPCAP \
+  -v "${STAGE_VOL}:/var/run/gpustack/ssh:ro" \
+  -v "${auth_root}:/var/run/sshd-authorized-keys:ro" \
+  "$ALPINE_WORKLOAD" sleep 3600 > /dev/null
+start_daemonize "$NOSETPCAP_C" "cap-drop SETPCAP"
+
+NOSETPCAP_PORT="$(docker port "$NOSETPCAP_C" 22/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+if ! wait_for "cap-drop SETPCAP gpustack-sshd on ${NOSETPCAP_PORT}" 15 port_accepts "$NOSETPCAP_PORT"; then
+  exit 1
+fi
+nosetpcap_rc=0
+nosetpcap_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id_b" -p "$NOSETPCAP_PORT" root@127.0.0.1 \
+  'echo SHOULD_NOT_RUN' 2>&1)" || nosetpcap_rc=$?
+check "cap-drop SETPCAP with non-empty CapBnd fails closed" "nonzero" "$([ "$nosetpcap_rc" -ne 0 ] && echo nonzero || echo zero)"
+check_contains "cap-drop SETPCAP reports missing CAP_SETPCAP" "CAP_SETPCAP" "$nosetpcap_out"
+check_not_contains "cap-drop SETPCAP does not run command" "SHOULD_NOT_RUN" "$nosetpcap_out"
 
 echo
 if [[ $fails -gt 0 ]]; then
