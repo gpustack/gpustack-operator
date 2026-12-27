@@ -2846,7 +2846,17 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		}
 		var stalledMoEFusedBlockKeys []string
 		var stalledMoERunnerFP string
-		if exitCode == 1 && !isRunnerBudgetExhausted(runnerTerm) {
+		budgetExhausted := isRunnerBudgetExhausted(runnerTerm)
+		if budgetExhausted {
+			var fpErr error
+			stalledMoERunnerFP, fpErr = r.tryForgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
+			if fpErr != nil {
+				return ctrl.Result{}, fpErr
+			}
+			for prevKey := range r.resolveStalledMoEFusedBlockKeys(mdf.UID, roleSpec.Name, stalledMoERunnerFP, rs) {
+				stalledMoEFusedBlockKeys = append(stalledMoEFusedBlockKeys, prevKey)
+			}
+		} else if exitCode == 1 {
 			var readErr error
 			stalledMoEFusedBlockKeys, readErr = r.readSandboxTargetMoEFusedBlockKeys(ctx, mdf.Namespace, sb.ConfigMapName)
 			if readErr != nil {
@@ -2864,7 +2874,21 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultFailed)
-		if isRunnerBudgetExhausted(runnerTerm) {
+		if budgetExhausted {
+			if len(stalledMoEFusedBlockKeys) > 0 {
+				gen := rs.ActiveGeneration
+				if gen < 1 {
+					gen = 1
+				}
+				mergedKeys := r.rememberStalledMoEFusedBlockKeys(
+					mdf.UID, roleSpec.Name, stalledMoERunnerFP, stalledMoEFusedBlockKeys,
+				)
+				r.replaceGenerationClauseByPrefix(
+					mdf.UID, roleSpec.Name, gen,
+					forgerMoEFusedBlockFallbackClausePrefix,
+					forgerMoEFusedBlockFallbackClause(stalledMoERunnerFP, mergedKeys),
+				)
+			}
 			r.recordSkippedGeneration(mdf, rs, workercore.ModelDeploymentForgerReasonBudgetExhausted, msg, startedAt, now)
 			fp := r.forgerSandboxFingerprint(ctx, mdf)
 			block.record(workercore.ModelDeploymentForgerReasonBudgetExhausted, forgerBudgetExhaustedMessage(fp, trimmed))
@@ -3109,6 +3133,11 @@ func parseForgerMoEFusedBlockFallbackClause(message string) (string, []string, b
 	return "", nil, false
 }
 
+func isForgerMoEFusedBlockFallbackReason(reason string) bool {
+	return reason == forgerReasonRunnerNoKernel ||
+		reason == workercore.ModelDeploymentForgerReasonBudgetExhausted
+}
+
 func (r *ModelDeploymentForgerReconciler) resolveStalledMoEFusedBlockKeys(
 	forgerUID types.UID,
 	roleName string,
@@ -3122,7 +3151,7 @@ func (r *ModelDeploymentForgerReconciler) resolveStalledMoEFusedBlockKeys(
 	if rs != nil && len(rs.Generations) > 0 {
 		lastGen := &rs.Generations[len(rs.Generations)-1]
 		if lastGen.Outcome == workercore.ModelDeploymentForgerGenerationOutcomeSkipped &&
-			lastGen.Reason == forgerReasonRunnerNoKernel {
+			isForgerMoEFusedBlockFallbackReason(lastGen.Reason) {
 			if clauseFP, clauseKeys, ok := parseForgerMoEFusedBlockFallbackClause(lastGen.Message); ok &&
 				clauseFP == runnerFingerprint {
 				for _, k := range clauseKeys {
@@ -4053,10 +4082,16 @@ func (r *ModelDeploymentForgerReconciler) readSandboxForgeRequest(
 		return nil, nil
 	}
 	var freq modelforger.ForgeRequest
-	if unmarshalErr := json.Unmarshal([]byte(rawReq), &freq); unmarshalErr == nil {
-		return &freq, nil
+	if unmarshalErr := json.Unmarshal([]byte(rawReq), &freq); unmarshalErr != nil {
+		ctrl.LoggerFrom(ctx).Error(
+			unmarshalErr,
+			"failed to unmarshal sandbox forge request",
+			"namespace", namespace,
+			"configMap", cmName,
+		)
+		return nil, nil
 	}
-	return nil, nil
+	return &freq, nil
 }
 
 func (r *ModelDeploymentForgerReconciler) readSandboxTargetMoEFusedBlockKeys(
@@ -5990,11 +6025,12 @@ func (r *ModelDeploymentForgerReconciler) commitGenerationOutcome(
 	}
 	if mdf != nil && rs != nil {
 		// Keep in-memory stalled moe_fused_block state strictly isomorphic with rs.Generations[0]:
-		// any outcome without a RunnerNoKernel fallback clause clears the in-memory entry,
-		// including Promoted so a subsequent SLO reopen re-evaluates moe_fused_block cleanly.
+		// any outcome without a RunnerNoKernel/BudgetExhausted fallback clause clears the
+		// in-memory entry, including Promoted so a subsequent SLO reopen re-evaluates
+		// moe_fused_block cleanly.
 		_, _, hasFallback := parseForgerMoEFusedBlockFallbackClause(entry.Message)
 		if entry.Outcome != workercore.ModelDeploymentForgerGenerationOutcomeSkipped ||
-			entry.Reason != forgerReasonRunnerNoKernel ||
+			!isForgerMoEFusedBlockFallbackReason(entry.Reason) ||
 			!hasFallback {
 			r.forgetStalledMoEFusedBlockKeys(mdf.UID, rs.Name)
 		}
