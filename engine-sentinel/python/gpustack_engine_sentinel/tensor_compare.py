@@ -285,16 +285,27 @@ def _effective_rms_atol(
     ref_norm: float,
     finite_count: int,
     cand_dtype: str = "",
+    allow_rms_upscale: bool = False,
 ) -> float:
-    """Scale ``atol`` by ``min(1.0, RMS(ref))`` with zero slack on zero-ref and subnormal-ULP floor on nonzero-ref."""
+    """Scale ``atol`` by ``RMS(ref)`` with zero slack on zero-ref and subnormal-ULP floor.
+
+    For strict non-quantized tiers (``allow_rms_upscale=False``), scales by ``min(1.0, RMS(ref))``
+    so ``atol`` never inflates above ``base_atol``. For quantized tiers (``allow_rms_upscale=True``,
+    guarded jointly by ``max_rel_l2`` and ``min_cos``), scales linearly with ``RMS(ref)`` so
+    scale-invariant stress profiles (e.g. ``outliers``, ``amp_4x``, ``near_max``) do not trip
+    near-zero element mismatches from irreducible quantization rounding noise.
+    """
     if not scale_atol_by_rms or finite_count <= 0:
         return base_atol
-    if ref_norm <= 0.0:
+    if not math.isfinite(base_atol) or base_atol <= 0.0:
+        return 0.0
+    if not math.isfinite(ref_norm) or ref_norm <= 0.0:
         return 0.0
     ref_rms = ref_norm / math.sqrt(float(finite_count))
-    scaled = base_atol * min(1.0, ref_rms)
-    if base_atol <= 0.0:
-        return 0.0
+    rms_factor = ref_rms if allow_rms_upscale else min(1.0, ref_rms)
+    scaled = base_atol * rms_factor
+    if not math.isfinite(scaled):
+        return base_atol
     min_ulp = dtype_min_subnormal_ulp(cand_dtype)
     return max(scaled, min_ulp) if min_ulp > 0.0 else scaled
 
@@ -422,17 +433,19 @@ def _try_vectorized_torch_compare(
 
     ref_rms = (ref_norm / math.sqrt(float(finite_count))) if finite_count > 0 else 0.0
     min_ulp = dtype_min_subnormal_ulp(cand_dtype)
+    allow_rms_upscale = min_matched_ratio < 1.0
     tol_atol = _effective_rms_atol(
         eff_atol,
         scale_atol_by_rms=scale_atol_by_rms,
         ref_norm=ref_norm,
         finite_count=finite_count,
         cand_dtype=cand_dtype,
+        allow_rms_upscale=allow_rms_upscale,
     )
     within_tol = both_neg_inf | (diff <= (tol_atol + eff_rtol * abs_ref))
     matched = int(within_tol.sum().item())
 
-    excess_pass = diff - eff_atol
+    excess_pass = diff - (max(eff_atol, tol_atol) if allow_rms_upscale else eff_atol)
     excess_fail = diff - tol_atol
     excess = torch_mod.where(within_tol, excess_pass, excess_fail)
     has_excess = excess > 0.0
@@ -449,9 +462,13 @@ def _try_vectorized_torch_compare(
         (matched == numel) if min_matched_ratio >= 1.0 else (ratio >= min_matched_ratio)
     )
     rel_l2_active = ref_scale > 0.0 and ref_rms > (4.0 * min_ulp)
-    if max_rel_l2 is not None and rel_l2_active and rel_l2 > max_rel_l2:
+    if (
+        max_rel_l2 is not None
+        and rel_l2_active
+        and (not math.isfinite(rel_l2) or rel_l2 > max_rel_l2)
+    ):
         all_ok = False
-        if math.isfinite(max_rel):
+        if math.isfinite(max_rel) and math.isfinite(rel_l2):
             max_rel = max(max_rel, rel_l2)
     if all_ok and min_cos is not None:
         dot = float((c_fin * r_fin).sum().item())
@@ -463,7 +480,7 @@ def _try_vectorized_torch_compare(
             cos_sim = 0.0
         else:
             cos_sim = dot / math.sqrt(na * nb)
-        if cos_sim < min_cos:
+        if not math.isfinite(cos_sim) or cos_sim < min_cos:
             all_ok = False
     return all_ok, max_abs, max_rel
 
@@ -572,12 +589,14 @@ def _compare_float_sequences(
 
     ref_rms = (ref_norm / math.sqrt(float(finite_count))) if finite_count > 0 else 0.0
     min_ulp = dtype_min_subnormal_ulp(cand_dtype)
+    allow_rms_upscale = min_matched_ratio < 1.0
     tol_atol = _effective_rms_atol(
         eff_atol,
         scale_atol_by_rms=scale_atol_by_rms,
         ref_norm=ref_norm,
         finite_count=finite_count,
         cand_dtype=cand_dtype,
+        allow_rms_upscale=allow_rms_upscale,
     )
 
     matched = neg_inf_matches
@@ -587,6 +606,7 @@ def _compare_float_sequences(
     na = 0.0
     nb = 0.0
     denom_floor = max(ref_rms, DEFAULT_REL_DENOM_FLOOR)
+    pass_atol = max(eff_atol, tol_atol) if allow_rms_upscale else eff_atol
     for cv, rv in finite_pairs:
         diff = abs(cv - rv)
         abs_ref = abs(rv)
@@ -595,7 +615,7 @@ def _compare_float_sequences(
         elem_ok = diff <= (tol_atol + eff_rtol * abs_ref)
         if elem_ok:
             matched += 1
-            excess = diff - eff_atol
+            excess = diff - pass_atol
         else:
             excess = diff - tol_atol
         if excess > 0.0:
@@ -613,9 +633,13 @@ def _compare_float_sequences(
         else (ratio >= min_matched_ratio)
     )
     rel_l2_active = ref_scale > 0.0 and ref_rms > (4.0 * min_ulp)
-    if eff_max_rel_l2 is not None and rel_l2_active and rel_l2 > eff_max_rel_l2:
+    if (
+        eff_max_rel_l2 is not None
+        and rel_l2_active
+        and (not math.isfinite(rel_l2) or rel_l2 > eff_max_rel_l2)
+    ):
         all_ok = False
-        if math.isfinite(max_rel):
+        if math.isfinite(max_rel) and math.isfinite(rel_l2):
             max_rel = max(max_rel, rel_l2)
     if all_ok and min_cos is not None:
         if na <= 1e-24 and nb <= 1e-24:
@@ -624,7 +648,7 @@ def _compare_float_sequences(
             cos_sim = 0.0
         else:
             cos_sim = dot / math.sqrt(na * nb)
-        if cos_sim < min_cos:
+        if not math.isfinite(cos_sim) or cos_sim < min_cos:
             all_ok = False
     return all_ok, max_abs, max_rel
 
