@@ -13063,3 +13063,938 @@ func TestSyncTargetForgerWindow_IgnoresStaleCanaryHoldArtifactName(t *testing.T)
 	assert.Equal(t, holdDeadline.Unix(), win2.ExpiresAt.Unix(),
 		"matching CanaryHold with Verdict=Pass must preserve HoldDeadline extension")
 }
+
+func TestModelDeploymentForger_MoEFusedBlockFallbackClauseRoundTrip(t *testing.T) {
+	nvidiaKey := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000001"
+	amdKey := "sglang/0.4/amd/gfx942/moe_fused_block/289038ca00000002"
+	rmsKey := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	fp := "0123456789abcdef"
+
+	cases := []struct {
+		name     string
+		message  string
+		wantOK   bool
+		wantFP   string
+		wantKeys []string
+	}{
+		{
+			name:     "standalone clause with multi-vendor engines",
+			message:  forgerMoEFusedBlockFallbackClause(fp, []string{amdKey, nvidiaKey, amdKey, rmsKey}) + " forge-runner exited with code 1: no winner",
+			wantOK:   true,
+			wantFP:   fp,
+			wantKeys: []string{amdKey, nvidiaKey},
+		},
+		{
+			name:     "preceded by forgeState clause",
+			message:  "[forgeState=ForgeStatePublished artifact=sa-1] " + forgerMoEFusedBlockFallbackClause(fp, []string{nvidiaKey}) + " forge-runner exited with code 1: no winner",
+			wantOK:   true,
+			wantFP:   fp,
+			wantKeys: []string{nvidiaKey},
+		},
+		{
+			name:    "spoofed clause in trailing runner stderr is ignored",
+			message: "forge-runner exited with code 1: " + forgerMoEFusedBlockFallbackClause(fp, []string{nvidiaKey}),
+			wantOK:  false,
+		},
+		{
+			name:    "malformed fingerprint length is rejected",
+			message: "[moeFusedBlockFallback=shortfp keys=" + nvidiaKey + "] forge-runner exited with code 1",
+			wantOK:  false,
+		},
+		{
+			name:    "uppercase hex fingerprint is rejected",
+			message: "[moeFusedBlockFallback=0123456789ABCDEF keys=" + nvidiaKey + "] forge-runner exited with code 1",
+			wantOK:  false,
+		},
+		{
+			name:    "non-hex fingerprint is rejected",
+			message: "[moeFusedBlockFallback=0123456789abcdgz keys=" + nvidiaKey + "] forge-runner exited with code 1",
+			wantOK:  false,
+		},
+		{
+			name:    "non-moe_fused_block keys are rejected",
+			message: "[moeFusedBlockFallback=" + fp + " keys=" + rmsKey + "] forge-runner exited with code 1",
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotFP, gotKeys, ok := parseForgerMoEFusedBlockFallbackClause(tc.message)
+			assert.Equal(t, tc.wantOK, ok)
+			if tc.wantOK {
+				assert.Equal(t, tc.wantFP, gotFP)
+				assert.Equal(t, tc.wantKeys, gotKeys)
+			}
+		})
+	}
+}
+
+func TestModelDeploymentForger_MoEFusedBlockRunnerNoKernelFallback(t *testing.T) {
+	moeKey := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000001"
+	moeGemmKey := buildTestKernelKey(t, modelkernelkey.OpFamilyMoEGroupedGEMM, 4096)
+	moePermKey := buildTestKernelKey(t, modelkernelkey.OpFamilyMoEPermuteUnpermute, 4096)
+	rmsKey := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+
+	allBottlenecks := func() []runtimecontrol.ProbeBottleneck {
+		return []runtimecontrol.ProbeBottleneck{
+			{
+				LocalKernelKey:      moeKey,
+				OpFamily:            modelkernelkey.OpFamilyMoEFusedBlock,
+				GPUTimeUs:           4800.0,
+				GPUTimeSharePercent: 48.0,
+				CallCount:           32,
+			},
+			{
+				LocalKernelKey:      moeGemmKey,
+				OpFamily:            modelkernelkey.OpFamilyMoEGroupedGEMM,
+				GPUTimeUs:           3000.0,
+				GPUTimeSharePercent: 30.0,
+				CallCount:           32,
+			},
+			{
+				LocalKernelKey:      moePermKey,
+				OpFamily:            modelkernelkey.OpFamilyMoEPermuteUnpermute,
+				GPUTimeUs:           1800.0,
+				GPUTimeSharePercent: 18.0,
+				CallCount:           32,
+			},
+			{
+				LocalKernelKey:      rmsKey,
+				OpFamily:            modelkernelkey.OpFamilyRMSNorm,
+				GPUTimeUs:           200.0,
+				GPUTimeSharePercent: 2.0,
+				CallCount:           32,
+			},
+		}
+	}
+
+	buildProbePayload := func(bottlenecks []runtimecontrol.ProbeBottleneck) *runtimecontrol.ProbePayload {
+		return &runtimecontrol.ProbePayload{
+			Bottlenecks: bottlenecks,
+			Capabilities: &runtimecontrol.ProbeCapabilities{
+				OpHooks: map[string]string{
+					modelkernelkey.OpFamilyMoEFusedBlock:       "serving_hooked",
+					modelkernelkey.OpFamilyMoEGroupedGEMM:      "serving_hooked",
+					modelkernelkey.OpFamilyMoEPermuteUnpermute: "serving_hooked",
+					modelkernelkey.OpFamilyRMSNorm:             "serving_hooked",
+				},
+			},
+		}
+	}
+
+	type fixture struct {
+		cli     ctrlcli.Client
+		rec     *ModelDeploymentForgerReconciler
+		probe   *stubProbeClient
+		mdf     *workercore.ModelDeploymentForger
+		md      *workercore.ModelDeployment
+		req     ctrl.Request
+		now     *time.Time
+		newRec  func() *ModelDeploymentForgerReconciler
+		readReq func(cmName string) modelforger.ForgeRequest
+		failGen func(podName string)
+	}
+
+	newFixture := func(t *testing.T, bottlenecks []runtimecontrol.ProbeBottleneck) *fixture {
+		t.Helper()
+		curNow := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		node0 := newForgerTestNode("node-0")
+		md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+			d.Spec.Roles[0].Replicas = 1
+		})
+		mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+			f.UID = "mdf-uid-moe-fallback"
+			f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+			f.Spec.Mode = workercore.ModelDeploymentForgerModeShadow
+			f.Spec.Probe.MinActiveRequests = ptr.To[int32](0)
+			f.Spec.Probe.CooldownSeconds = 90
+			f.Spec.Sandbox.RunnerMode = workercore.ModelDeploymentForgerRunnerModeExternal
+			f.Spec.Sandbox.Runner = &workercore.ModelDeploymentForgerSandboxRunner{
+				Image: "registry.local/forge-runner:v1",
+			}
+		})
+		leaderPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: md.Namespace,
+				Name:      "qwen-pd-decode-0",
+				UID:       "leader-moe-fallback-uid",
+				Labels: map[string]string{
+					modelDeploymentLabelKeyName:        modelDeploymentLabelValueName,
+					modelDeploymentLabelKeyInstance:    md.Name,
+					modelDeploymentLabelKeyComponent:   "decode",
+					modelDeploymentReplicaOrdinalLabel: "0",
+				},
+			},
+			Spec: core.PodSpec{NodeName: "node-0", Containers: []core.Container{{Name: modelDeploymentMainContainerName}}},
+		}
+		cli := newForgerTestFakeClient(node0, md, mdf, leaderPod)
+		markServingPodReadyEligible(t, cli, leaderPod, "node-0", "10.0.0.10", 8000)
+
+		probe := &stubProbeClient{
+			readyResp: &runtimecontrol.ReadyResponse{Ready: true, BootID: "b1"},
+			startResp: &runtimecontrol.ProbeResponse{
+				State:   runtimecontrol.ProbeStateCompleted,
+				BootID:  "b1",
+				Payload: buildProbePayload(bottlenecks),
+			},
+		}
+		makeRec := func() *ModelDeploymentForgerReconciler {
+			return &ModelDeploymentForgerReconciler{
+				Client:        cli,
+				APIReader:     cli,
+				Recorder:      ctrlrecord.NewFakeRecorder(32),
+				Now:           func() time.Time { return curNow },
+				OperatorImage: "gpustack/gpustack-operator:test",
+				ProbeClient:   probe,
+			}
+		}
+		req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+		fx := &fixture{
+			cli:    cli,
+			rec:    makeRec(),
+			probe:  probe,
+			mdf:    mdf,
+			md:     md,
+			req:    req,
+			now:    &curNow,
+			newRec: makeRec,
+		}
+		fx.readReq = func(cmName string) modelforger.ForgeRequest {
+			t.Helper()
+			var cm core.ConfigMap
+			require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: md.Namespace, Name: cmName}, &cm))
+			var freq modelforger.ForgeRequest
+			require.NoError(t, json.Unmarshal([]byte(cm.Data[modelforger.ForgeRequestFileName]), &freq))
+			return freq
+		}
+		fx.failGen = func(podName string) {
+			t.Helper()
+			sbKey := types.NamespacedName{Namespace: md.Namespace, Name: podName}
+			var sbPod core.Pod
+			require.NoError(t, cli.Get(context.Background(), sbKey, &sbPod))
+			sbPod.Spec.NodeName = "node-0"
+			require.NoError(t, cli.Update(context.Background(), &sbPod))
+			require.NoError(t, cli.Get(context.Background(), sbKey, &sbPod))
+			sbPod.Status.Phase = core.PodFailed
+			sbPod.Status.InitContainerStatuses = []core.ContainerStatus{{
+				Name: modelforger.RunnerContainerName,
+				State: core.ContainerState{Terminated: &core.ContainerStateTerminated{
+					ExitCode: 1,
+					Message:  "BUDGET_EXHAUSTED_NO_WINNER: evaluations=3 minSpeedupRatio=1.05",
+				}},
+			}}
+			require.NoError(t, cli.Status().Update(context.Background(), &sbPod))
+		}
+		return fx
+	}
+
+	runGen1RunnerNoKernel := func(t *testing.T, fx *fixture) workercore.ModelDeploymentForger {
+		t.Helper()
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		var live workercore.ModelDeploymentForger
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		require.NotNil(t, rs.ActiveSandbox)
+		assert.Equal(t, int64(1), rs.ActiveGeneration)
+
+		freq1 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+		assert.Contains(t, freq1.TargetKernelKeys, moeKey)
+		assert.NotContains(t, freq1.TargetKernelKeys, moeGemmKey, "Gen 1 must suppress moe_grouped_gemm while moe_fused_block is selected")
+		assert.NotContains(t, freq1.TargetKernelKeys, moePermKey, "Gen 1 must suppress moe_permute_unpermute while moe_fused_block is selected")
+
+		fx.failGen(rs.ActiveSandbox.PodName)
+		_, err = fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+		assert.Nil(t, rs.ActiveSandbox)
+		require.Len(t, rs.Generations, 1)
+		assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, rs.Generations[0].Outcome)
+		assert.Equal(t, forgerReasonRunnerNoKernel, rs.Generations[0].Reason)
+		return live
+	}
+
+	t.Run("RunnerNoKernel on moe_fused_block unlocks constituents on next probe", func(t *testing.T) {
+		fx := newFixture(t, allBottlenecks())
+		live := runGen1RunnerNoKernel(t, fx)
+		rs := findForgerRoleStatus(&live, "decode")
+		fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+		gotFP, gotKeys, ok := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+		require.True(t, ok, "RunnerNoKernel generation message must persist fallback clause: %q", rs.Generations[0].Message)
+		assert.Equal(t, fp, gotFP)
+		assert.Equal(t, []string{moeKey}, gotKeys)
+		assert.Contains(t, rs.Generations[0].Message, "forge-runner exited with code 1: BUDGET_EXHAUSTED_NO_WINNER")
+
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+		assert.Equal(t, int64(2), rs.ActiveGeneration)
+		require.NotNil(t, rs.ActiveSandbox)
+
+		freq2 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+		assert.NotContains(t, freq2.TargetKernelKeys, moeKey, "stalled moe_fused_block must be excluded when constituents are unlocked")
+		assert.Contains(t, freq2.TargetKernelKeys, moeGemmKey, "constituent moe_grouped_gemm must be unlocked")
+		assert.Contains(t, freq2.TargetKernelKeys, moePermKey, "constituent moe_permute_unpermute must be unlocked")
+	})
+
+	t.Run("restart recovery reads persisted clause from latest generation", func(t *testing.T) {
+		fx := newFixture(t, allBottlenecks())
+		_ = runGen1RunnerNoKernel(t, fx)
+
+		// Fresh reconciler simulates an operator pod restart with empty in-memory maps.
+		restartedRec := fx.newRec()
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err := restartedRec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		var live workercore.ModelDeploymentForger
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+		require.NotNil(t, rs.ActiveSandbox)
+
+		freq2 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+		assert.NotContains(t, freq2.TargetKernelKeys, moeKey)
+		assert.Contains(t, freq2.TargetKernelKeys, moeGemmKey)
+		assert.Contains(t, freq2.TargetKernelKeys, moePermKey)
+	})
+
+	t.Run("runner fingerprint change re-enables moe_fused_block and suppresses constituents", func(t *testing.T) {
+		fx := newFixture(t, allBottlenecks())
+		live := runGen1RunnerNoKernel(t, fx)
+		oldFP := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+		require.Equal(t, []string{moeKey}, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", oldFP))
+
+		live.Spec.Sandbox.Runner.Image = "registry.local/forge-runner:v2"
+		require.NoError(t, fx.cli.Update(context.Background(), &live))
+
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+		require.NotNil(t, rs.ActiveSandbox)
+
+		freq2 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+		assert.Contains(t, freq2.TargetKernelKeys, moeKey, "new runner fingerprint must give moe_fused_block a fresh attempt")
+		assert.NotContains(t, freq2.TargetKernelKeys, moeGemmKey)
+		assert.NotContains(t, freq2.TargetKernelKeys, moePermKey)
+		assert.Empty(t, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", oldFP), "stale in-memory entry must be cleared on fingerprint mismatch")
+	})
+
+	t.Run("no constituents in eligible preserves stalled moe_fused_block", func(t *testing.T) {
+		fx := newFixture(t, []runtimecontrol.ProbeBottleneck{
+			{
+				LocalKernelKey:      moeKey,
+				OpFamily:            modelkernelkey.OpFamilyMoEFusedBlock,
+				GPUTimeUs:           4800.0,
+				GPUTimeSharePercent: 48.0,
+				CallCount:           32,
+			},
+		})
+		_ = runGen1RunnerNoKernel(t, fx)
+
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		var live workercore.ModelDeploymentForger
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+		require.NotNil(t, rs.ActiveSandbox)
+
+		freq2 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+		assert.Equal(t, []string{moeKey}, freq2.TargetKernelKeys, "stalled moe_fused_block must not be dropped when no constituents are eligible")
+	})
+
+	t.Run("promotion clears stalled moe_fused_block fallback state", func(t *testing.T) {
+		fx := newFixture(t, allBottlenecks())
+		live := runGen1RunnerNoKernel(t, fx)
+		fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+		require.Equal(t, []string{moeKey}, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp))
+
+		// Promote a generation for the role (e.g. after a subsequent generation succeeds),
+		// clearing both in-memory stalled state and the latest RunnerNoKernel generation record.
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		finMeta := meta.NewTime(*fx.now)
+		fx.rec.commitGenerationOutcome(&live, rs, workercore.ModelDeploymentForgerGenerationStatus{
+			Generation: 2,
+			Outcome:    workercore.ModelDeploymentForgerGenerationOutcomePromoted,
+			Reason:     "ShadowPublished",
+			Message:    "verified kernel artifact published in Shadow mode without mutating target deployment",
+			FinishedAt: &finMeta,
+		})
+		assert.Empty(t, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp), "promotion must clear in-memory stalled moe_fused_block state")
+
+		rs.ActiveGeneration = 2
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+		require.NoError(t, fx.cli.Status().Update(context.Background(), &live))
+
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+		require.NotNil(t, rs.ActiveSandbox)
+
+		freq3 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+		assert.Contains(t, freq3.TargetKernelKeys, moeKey, "after promotion clears fallback state, moe_fused_block is re-evaluated cleanly")
+		assert.NotContains(t, freq3.TargetKernelKeys, moeGemmKey)
+		assert.NotContains(t, freq3.TargetKernelKeys, moePermKey)
+	})
+
+	t.Run("consecutive RunnerNoKernel on constituents cycles back identically with and without restart", func(t *testing.T) {
+		for _, restartAfterGen2 := range []bool{false, true} {
+			name := "in-process"
+			if restartAfterGen2 {
+				name = "after-restart"
+			}
+			t.Run(name, func(t *testing.T) {
+				fx := newFixture(t, allBottlenecks())
+				live := runGen1RunnerNoKernel(t, fx)
+				fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+
+				// Gen 2 targets unlocked constituents.
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err := fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs := findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ActiveSandbox)
+				assert.Equal(t, int64(2), rs.ActiveGeneration)
+				freq2 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+				assert.NotContains(t, freq2.TargetKernelKeys, moeKey)
+				assert.Contains(t, freq2.TargetKernelKeys, moeGemmKey)
+
+				// Gen 2 exits with RunnerNoKernel (constituents only, no moe_fused_block targeted).
+				fx.failGen(rs.ActiveSandbox.PodName)
+				_, err = fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.Len(t, rs.Generations, 1)
+				assert.Equal(t, forgerReasonRunnerNoKernel, rs.Generations[0].Reason)
+				_, _, hasClause := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+				assert.False(t, hasClause, "constituent-only RunnerNoKernel must not carry a moe_fused_block fallback clause")
+				assert.Empty(t, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp),
+					"in-memory stalled state must stay isomorphic with rs.Generations[0]")
+
+				// Gen 3 cycles back to moe_fused_block identically with and without restart.
+				activeRec := fx.rec
+				if restartAfterGen2 {
+					activeRec = fx.newRec()
+				}
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err = activeRec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ActiveSandbox)
+				assert.Equal(t, int64(3), rs.ActiveGeneration)
+				freq3 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+				assert.Contains(t, freq3.TargetKernelKeys, moeKey)
+				assert.NotContains(t, freq3.TargetKernelKeys, moeGemmKey)
+				assert.NotContains(t, freq3.TargetKernelKeys, moePermKey)
+			})
+		}
+	})
+
+	t.Run("multiple moe_fused_block keys with maxKernels=1 merge stalled keys across generations and restart", func(t *testing.T) {
+		moeKey1 := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000001"
+		moeKey2 := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000002"
+		fx := newFixture(t, []runtimecontrol.ProbeBottleneck{
+			{LocalKernelKey: moeKey1, OpFamily: modelkernelkey.OpFamilyMoEFusedBlock, GPUTimeUs: 5000.0, GPUTimeSharePercent: 50.0, CallCount: 32},
+			{LocalKernelKey: moeKey2, OpFamily: modelkernelkey.OpFamilyMoEFusedBlock, GPUTimeUs: 3000.0, GPUTimeSharePercent: 30.0, CallCount: 32},
+			{LocalKernelKey: moeGemmKey, OpFamily: modelkernelkey.OpFamilyMoEGroupedGEMM, GPUTimeUs: 2000.0, GPUTimeSharePercent: 20.0, CallCount: 32},
+		})
+		var live workercore.ModelDeploymentForger
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		live.Spec.Roles[0].MaxKernelsPerGeneration = 1
+		require.NoError(t, fx.cli.Update(context.Background(), &live))
+
+		// Gen 1 targets moeKey1 and stalls.
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		require.NotNil(t, rs.ActiveSandbox)
+		assert.Equal(t, []string{moeKey1}, fx.readReq(rs.ActiveSandbox.ConfigMapName).TargetKernelKeys)
+
+		fx.failGen(rs.ActiveSandbox.PodName)
+		_, err = fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		// Gen 2 skips stalled moeKey1, targets moeKey2 (still suppressing moeGemmKey), and stalls.
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err = fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		require.NotNil(t, rs.ActiveSandbox)
+		assert.Equal(t, int64(2), rs.ActiveGeneration)
+		assert.Equal(t, []string{moeKey2}, fx.readReq(rs.ActiveSandbox.ConfigMapName).TargetKernelKeys)
+
+		fx.failGen(rs.ActiveSandbox.PodName)
+		_, err = fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		require.Len(t, rs.Generations, 1)
+		fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+		gotFP, gotKeys, ok := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+		require.True(t, ok)
+		assert.Equal(t, fp, gotFP)
+		assert.Equal(t, []string{moeKey1, moeKey2}, gotKeys, "persisted clause must merge stalled moe_fused_block keys")
+		assert.Equal(t, 1, strings.Count(rs.Generations[0].Message, forgerMoEFusedBlockFallbackClausePrefix),
+			"replaceGenerationClauseByPrefix must emit at most one fallback clause")
+
+		// Simulate operator restart before Gen 3: both stalled moe_fused_block keys stay excluded and moeGemmKey unlocks.
+		restartedRec := fx.newRec()
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err = restartedRec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		require.NotNil(t, rs.ActiveSandbox)
+		assert.Equal(t, int64(3), rs.ActiveGeneration)
+		assert.Equal(t, []string{moeGemmKey}, fx.readReq(rs.ActiveSandbox.ConfigMapName).TargetKernelKeys)
+	})
+
+	t.Run("non-RunnerNoKernel exits do not stall moe_fused_block", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			mutatePod    func(t *testing.T, fx *fixture, pod *core.Pod, mdf *workercore.ModelDeploymentForger)
+			wantOutcome  workercore.ModelDeploymentForgerGenerationOutcome
+			wantReason   string
+			checkNextGen bool
+		}{
+			{
+				name: "BudgetExhausted",
+				mutatePod: func(t *testing.T, _ *fixture, pod *core.Pod, _ *workercore.ModelDeploymentForger) {
+					pod.Status.Phase = core.PodFailed
+					pod.Status.InitContainerStatuses = []core.ContainerStatus{{
+						Name: modelforger.RunnerContainerName,
+						State: core.ContainerState{Terminated: &core.ContainerStateTerminated{
+							ExitCode: 1,
+							Message:  modelforger.RunnerBudgetExhaustedPrefix + ": lifetime cap reached",
+						}},
+					}}
+				},
+				wantOutcome: workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
+				wantReason:  workercore.ModelDeploymentForgerReasonBudgetExhausted,
+			},
+			{
+				name: "RunnerFailed exit 2",
+				mutatePod: func(t *testing.T, _ *fixture, pod *core.Pod, _ *workercore.ModelDeploymentForger) {
+					pod.Status.Phase = core.PodFailed
+					pod.Status.InitContainerStatuses = []core.ContainerStatus{{
+						Name: modelforger.RunnerContainerName,
+						State: core.ContainerState{Terminated: &core.ContainerStateTerminated{
+							ExitCode: 2,
+							Message:  "ValueError: missing FORGE_MODEL",
+						}},
+					}}
+				},
+				wantOutcome: workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+				wantReason:  "RunnerFailed",
+			},
+			{
+				name: "VerificationFailed",
+				mutatePod: func(t *testing.T, _ *fixture, pod *core.Pod, _ *workercore.ModelDeploymentForger) {
+					pod.Status.Phase = core.PodFailed
+					pod.Status.InitContainerStatuses = []core.ContainerStatus{
+						{
+							Name:  modelforger.RunnerContainerName,
+							State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}},
+						},
+						{
+							Name: modelforger.VerifierContainerName,
+							State: core.ContainerState{Terminated: &core.ContainerStateTerminated{
+								ExitCode: 1,
+								Message:  "VerificationError: max_abs_err exceeded",
+							}},
+						},
+					}
+				},
+				wantOutcome:  workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+				wantReason:   "VerificationFailed",
+				checkNextGen: true,
+			},
+			{
+				name: "SandboxTimeout",
+				mutatePod: func(t *testing.T, fx *fixture, pod *core.Pod, mdf *workercore.ModelDeploymentForger) {
+					pod.Status.Phase = core.PodRunning
+					pod.Status.InitContainerStatuses = []core.ContainerStatus{{
+						Name:  modelforger.RunnerContainerName,
+						State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+					}}
+					*fx.now = fx.now.Add(time.Duration(effectiveSandboxTimeoutSeconds(mdf)+60) * time.Second)
+				},
+				wantOutcome:  workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+				wantReason:   "SandboxTimeout",
+				checkNextGen: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newFixture(t, allBottlenecks())
+				_, err := fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				var live workercore.ModelDeploymentForger
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs := findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ActiveSandbox)
+
+				sbKey := types.NamespacedName{Namespace: fx.md.Namespace, Name: rs.ActiveSandbox.PodName}
+				var sbPod core.Pod
+				require.NoError(t, fx.cli.Get(context.Background(), sbKey, &sbPod))
+				sbPod.Spec.NodeName = "node-0"
+				require.NoError(t, fx.cli.Update(context.Background(), &sbPod))
+				require.NoError(t, fx.cli.Get(context.Background(), sbKey, &sbPod))
+				tc.mutatePod(t, fx, &sbPod, &live)
+				require.NoError(t, fx.cli.Status().Update(context.Background(), &sbPod))
+
+				_, err = fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.Len(t, rs.Generations, 1)
+				assert.Equal(t, tc.wantOutcome, rs.Generations[0].Outcome)
+				assert.Equal(t, tc.wantReason, rs.Generations[0].Reason)
+				_, _, hasClause := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+				assert.False(t, hasClause)
+				fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+				assert.Empty(t, fx.rec.resolveStalledMoEFusedBlockKeys(live.UID, "decode", fp, rs))
+
+				if tc.checkNextGen {
+					*fx.now = fx.now.Add(120 * time.Second)
+					_, err = fx.rec.Reconcile(context.Background(), fx.req)
+					require.NoError(t, err)
+					require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+					rs = findForgerRoleStatus(&live, "decode")
+					require.NotNil(t, rs)
+					require.NotNil(t, rs.ActiveSandbox)
+					freq2 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+					assert.Contains(t, freq2.TargetKernelKeys, moeKey)
+					assert.NotContains(t, freq2.TargetKernelKeys, moeGemmKey)
+					assert.NotContains(t, freq2.TargetKernelKeys, moePermKey)
+				}
+			})
+		}
+	})
+
+	t.Run("ConfigMap read failure modes distinguish NotFound or empty from transient API errors", func(t *testing.T) {
+		t.Run("NotFound ConfigMap cleans up normally", func(t *testing.T) {
+			fx := newFixture(t, allBottlenecks())
+			_, err := fx.rec.Reconcile(context.Background(), fx.req)
+			require.NoError(t, err)
+
+			var live workercore.ModelDeploymentForger
+			require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+			rs := findForgerRoleStatus(&live, "decode")
+			require.NotNil(t, rs)
+			require.NotNil(t, rs.ActiveSandbox)
+			podName := rs.ActiveSandbox.PodName
+			cmName := rs.ActiveSandbox.ConfigMapName
+
+			require.NoError(t, fx.cli.Delete(context.Background(), &core.ConfigMap{
+				ObjectMeta: meta.ObjectMeta{Namespace: fx.md.Namespace, Name: cmName},
+			}))
+			fx.failGen(podName)
+
+			_, err = fx.rec.Reconcile(context.Background(), fx.req)
+			require.NoError(t, err)
+			require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+			rs = findForgerRoleStatus(&live, "decode")
+			require.NotNil(t, rs)
+			assert.Nil(t, rs.ActiveSandbox)
+			assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+			assert.True(t, kerrors.IsNotFound(fx.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: fx.md.Namespace, Name: podName}, &core.Pod{})))
+			require.Len(t, rs.Generations, 1)
+			assert.Equal(t, forgerReasonRunnerNoKernel, rs.Generations[0].Reason)
+		})
+
+		t.Run("empty ConfigMapName cleans up normally", func(t *testing.T) {
+			fx := newFixture(t, allBottlenecks())
+			_, err := fx.rec.Reconcile(context.Background(), fx.req)
+			require.NoError(t, err)
+
+			var live workercore.ModelDeploymentForger
+			require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+			rs := findForgerRoleStatus(&live, "decode")
+			require.NotNil(t, rs)
+			require.NotNil(t, rs.ActiveSandbox)
+			podName := rs.ActiveSandbox.PodName
+			rs.ActiveSandbox.ConfigMapName = ""
+			require.NoError(t, fx.cli.Status().Update(context.Background(), &live))
+			fx.failGen(podName)
+
+			_, err = fx.rec.Reconcile(context.Background(), fx.req)
+			require.NoError(t, err)
+			require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+			rs = findForgerRoleStatus(&live, "decode")
+			require.NotNil(t, rs)
+			assert.Nil(t, rs.ActiveSandbox)
+			assert.True(t, kerrors.IsNotFound(fx.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: fx.md.Namespace, Name: podName}, &core.Pod{})))
+		})
+
+		t.Run("transient ConfigMap API error requeues without deleting ConfigMap or Pod", func(t *testing.T) {
+			fx := newFixture(t, allBottlenecks())
+			_, err := fx.rec.Reconcile(context.Background(), fx.req)
+			require.NoError(t, err)
+
+			var live workercore.ModelDeploymentForger
+			require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+			rs := findForgerRoleStatus(&live, "decode")
+			require.NotNil(t, rs)
+			require.NotNil(t, rs.ActiveSandbox)
+			podName := rs.ActiveSandbox.PodName
+			cmName := rs.ActiveSandbox.ConfigMapName
+			fx.failGen(podName)
+
+			transientErr := errors.New("apiserver temporary unavailable")
+			var failCMGet atomic.Bool
+			failCMGet.Store(true)
+			errCli := interceptor.NewClient(fx.cli.(ctrlcli.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+					if _, isCM := obj.(*core.ConfigMap); isCM && key.Name == cmName && failCMGet.Load() {
+						return transientErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			fx.rec.Client = errCli
+			fx.rec.APIReader = errCli
+
+			_, err = fx.rec.Reconcile(context.Background(), fx.req)
+			require.ErrorIs(t, err, transientErr)
+			require.NoError(t, fx.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: fx.md.Namespace, Name: cmName}, &core.ConfigMap{}),
+				"transient API error must not delete sandbox ConfigMap")
+			require.NoError(t, fx.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: fx.md.Namespace, Name: podName}, &core.Pod{}),
+				"transient API error must not delete sandbox Pod")
+			require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+			rs = findForgerRoleStatus(&live, "decode")
+			require.NotNil(t, rs)
+			assert.NotNil(t, rs.ActiveSandbox, "transient API error must preserve ActiveSandbox for retry")
+
+			// Once transient API error clears, retry records fallback clause and cleans up.
+			failCMGet.Store(false)
+			_, err = fx.rec.Reconcile(context.Background(), fx.req)
+			require.NoError(t, err)
+			require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+			rs = findForgerRoleStatus(&live, "decode")
+			require.NotNil(t, rs)
+			assert.Nil(t, rs.ActiveSandbox)
+			require.Len(t, rs.Generations, 1)
+			_, gotKeys, ok := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+			require.True(t, ok)
+			assert.Equal(t, []string{moeKey}, gotKeys)
+		})
+
+		t.Run("transient knowledge-pack ModelArtifact error in probe does not evict stalled state", func(t *testing.T) {
+			fx := newFixture(t, allBottlenecks())
+			kpArtifact := &workercore.ModelArtifact{
+				ObjectMeta: meta.ObjectMeta{
+					Namespace: fx.md.Namespace,
+					Name:      "kp-pack-1",
+					UID:       "ma-uid-kp-1",
+				},
+				Spec: workercore.ModelArtifactSpec{
+					Source: workercore.ModelArtifactSource{
+						HuggingFace: &workercore.ModelArtifactHubSource{
+							Repository: "org/moe-kernel-kb",
+							Revision:   strings.Repeat("a", 40),
+						},
+					},
+				},
+			}
+			require.NoError(t, fx.cli.Create(context.Background(), kpArtifact))
+			kpArtifact.Status = workercore.ModelArtifactStatus{
+				Resolved: &workercore.ModelArtifactResolved{
+					ManifestDigest: "sha256:" + strings.Repeat("e", 64),
+					ResolvedTime:   meta.NewTime(*fx.now),
+				},
+				Nodes: &workercore.ModelArtifactNodes{Ready: 1},
+			}
+			ModelArtifactConditionResolved.True(kpArtifact, "Resolved", "resolved")
+			require.NoError(t, fx.cli.Status().Update(context.Background(), kpArtifact))
+
+			var live workercore.ModelDeploymentForger
+			require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+			live.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+				Name: "pack-1",
+				Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+					ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: kpArtifact.Name},
+				},
+			}}
+			require.NoError(t, fx.cli.Update(context.Background(), &live))
+
+			live = runGen1RunnerNoKernel(t, fx)
+			goodFP, fpErr := fx.rec.tryForgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+			require.NoError(t, fpErr)
+			require.Equal(t, []string{moeKey}, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", goodFP))
+
+			transientErr := errors.New("modelartifact apiserver timeout")
+			var failMAGet atomic.Bool
+			failMAGet.Store(true)
+			errCli := interceptor.NewClient(fx.cli.(ctrlcli.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+					if _, isMA := obj.(*workercore.ModelArtifact); isMA && key.Name == kpArtifact.Name && failMAGet.Load() {
+						return transientErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			fx.rec.Client = errCli
+			fx.rec.APIReader = errCli
+
+			*fx.now = fx.now.Add(120 * time.Second)
+			_, err := fx.rec.Reconcile(context.Background(), fx.req)
+			require.ErrorIs(t, err, transientErr)
+			assert.Equal(t, []string{moeKey}, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", goodFP),
+				"transient ModelArtifact error must not evict valid stalled moe_fused_block state")
+		})
+	})
+
+	t.Run("constituents present in probe but already covered or quarantined keep moe_fused_block eligible", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			quarantined bool
+		}{
+			{name: "constituents covered by active artifact", quarantined: false},
+			{name: "constituents quarantined for role and runner", quarantined: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newFixture(t, []runtimecontrol.ProbeBottleneck{
+					{LocalKernelKey: moeKey, OpFamily: modelkernelkey.OpFamilyMoEFusedBlock, GPUTimeUs: 4800.0, GPUTimeSharePercent: 48.0, CallCount: 32},
+					{LocalKernelKey: moeGemmKey, OpFamily: modelkernelkey.OpFamilyMoEGroupedGEMM, GPUTimeUs: 3000.0, GPUTimeSharePercent: 30.0, CallCount: 32},
+					{LocalKernelKey: moePermKey, OpFamily: modelkernelkey.OpFamilyMoEPermuteUnpermute, GPUTimeUs: 1800.0, GPUTimeSharePercent: 18.0, CallCount: 32},
+				})
+				live := runGen1RunnerNoKernel(t, fx)
+				fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+
+				mkaName := "qwen-decode-forger-decode-gen-99"
+				mka := &workercore.ModelKernelArtifact{
+					ObjectMeta: meta.ObjectMeta{
+						Namespace: fx.md.Namespace,
+						Name:      mkaName,
+						Labels: map[string]string{
+							modelforger.SandboxLabelRole: "decode",
+						},
+						Annotations: map[string]string{
+							forgerRunnerFingerprintAnnotationKey: fp,
+						},
+					},
+					Spec: workercore.ModelKernelArtifactSpec{
+						Source: workercore.ModelKernelArtifactSource{
+							NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+								ManifestDigest: "sha256:" + strings.Repeat("c", 64),
+								SeedNode:       "node-0",
+								ForgerRef: workercore.ModelKernelArtifactForgerReference{
+									Name: live.Name,
+									UID:  string(live.UID),
+								},
+							},
+						},
+						Compatibility: workercore.ModelKernelArtifactCompatibility{
+							Engine:        "vLLM",
+							EngineVersion: "0.19",
+							Manufacturer:  nodefeature.ManufacturerNVIDIA,
+							Architecture:  "sm_90a",
+							KernelKeys:    []string{moeGemmKey, moePermKey},
+						},
+					},
+					Status: workercore.ModelKernelArtifactStatus{
+						Quarantined: tc.quarantined,
+					},
+				}
+				if !tc.quarantined {
+					ModelKernelArtifactConditionResolved.True(mka, workercore.ModelKernelArtifactReasonResolved, "resolved")
+				}
+				require.NoError(t, fx.cli.Create(context.Background(), mka))
+				if !tc.quarantined {
+					require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+					rs := findForgerRoleStatus(&live, "decode")
+					require.NotNil(t, rs)
+					rs.ActiveKernelArtifact = mkaName
+					require.NoError(t, fx.cli.Status().Update(context.Background(), &live))
+				}
+
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err := fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs := findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+				require.NotNil(t, rs.ActiveSandbox)
+				freq2 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+				assert.Equal(t, []string{moeKey}, freq2.TargetKernelKeys,
+					"when all probe constituents are covered or quarantined, stalled moe_fused_block must not be dropped")
+			})
+		}
+	})
+
+	t.Run("cleanupRemovedRoles and forgetForgerState clear stalled moe_fused_block state", func(t *testing.T) {
+		fx := newFixture(t, allBottlenecks())
+		fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), fx.mdf)
+		fx.rec.rememberStalledMoEFusedBlockKeys(fx.mdf.UID, "decode", fp, []string{moeKey})
+		fx.rec.rememberStalledMoEFusedBlockKeys(fx.mdf.UID, "prefill", fp, []string{moeKey})
+
+		mdfWithRemovedRole := fx.mdf.DeepCopy()
+		mdfWithRemovedRole.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{
+			{Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhaseIdle},
+			{Name: "prefill", Phase: workercore.ModelDeploymentForgerRolePhaseIdle},
+		}
+		require.NoError(t, fx.rec.cleanupRemovedRoles(context.Background(), mdfWithRemovedRole, fx.md, *fx.now))
+		assert.Empty(t, fx.rec.loadStalledMoEFusedBlockKeys(fx.mdf.UID, "prefill", fp),
+			"cleanupRemovedRoles must clear stalled state for removed role")
+		assert.Equal(t, []string{moeKey}, fx.rec.loadStalledMoEFusedBlockKeys(fx.mdf.UID, "decode", fp),
+			"cleanupRemovedRoles must preserve stalled state for retained role")
+
+		fx.rec.forgetForgerState(fx.mdf.UID)
+		assert.Empty(t, fx.rec.loadStalledMoEFusedBlockKeys(fx.mdf.UID, "decode", fp),
+			"forgetForgerState must clear all stalled moe_fused_block entries for the forger")
+	})
+}

@@ -105,6 +105,11 @@ type forgerGenerationUsageEntry struct {
 	Usage      *workercore.ModelDeploymentForgerGenerationUsage
 }
 
+type forgerStalledMoEFusedBlockEntry struct {
+	RunnerFingerprint string
+	Keys              []string
+}
+
 // ModelDeploymentForgerReconciler automates closed-loop short-window sentinel probing,
 // Kueue-admitted single-GPU ForgeSandbox synthesis and independent verification,
 // NodeModelStore publication, readiness-gated canary promotion, automatic rollback,
@@ -139,6 +144,7 @@ type ModelDeploymentForgerReconciler struct {
 	notes                  map[string]forgerGenerationNote
 	usages                 map[string]forgerGenerationUsageEntry
 	billedUsageMetrics     map[string]int64
+	stalledMoEFusedBlocks  map[string]forgerStalledMoEFusedBlockEntry
 	defaultIC              ModelDeploymentForgerIngester
 	modelManagerCertCAFile string
 	ingestTokenFile        string
@@ -1110,6 +1116,61 @@ func (r *ModelDeploymentForgerReconciler) markUsageMetricBilled(
 	return true
 }
 
+func (r *ModelDeploymentForgerReconciler) rememberStalledMoEFusedBlockKeys(
+	forgerUID types.UID, roleName, runnerFingerprint string, keys []string,
+) []string {
+	canonical := extractCanonicalMoEFusedBlockKeys(keys)
+	if len(canonical) == 0 || runnerFingerprint == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stalledMoEFusedBlocks == nil {
+		r.stalledMoEFusedBlocks = make(map[string]forgerStalledMoEFusedBlockEntry)
+	}
+	key := forgerRoleStateKey(forgerUID, roleName)
+	merged := canonical
+	if existing, ok := r.stalledMoEFusedBlocks[key]; ok && existing.RunnerFingerprint == runnerFingerprint {
+		combined := make([]string, 0, len(existing.Keys)+len(canonical))
+		combined = append(combined, existing.Keys...)
+		combined = append(combined, canonical...)
+		merged = extractCanonicalMoEFusedBlockKeys(combined)
+	}
+	if len(merged) > forgerMaxObservedBottlenecks {
+		merged = merged[:forgerMaxObservedBottlenecks]
+	}
+	r.stalledMoEFusedBlocks[key] = forgerStalledMoEFusedBlockEntry{
+		RunnerFingerprint: runnerFingerprint,
+		Keys:              merged,
+	}
+	return slices.Clone(merged)
+}
+
+func (r *ModelDeploymentForgerReconciler) loadStalledMoEFusedBlockKeys(
+	forgerUID types.UID, roleName, runnerFingerprint string,
+) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := forgerRoleStateKey(forgerUID, roleName)
+	entry, ok := r.stalledMoEFusedBlocks[key]
+	if !ok {
+		return nil
+	}
+	if entry.RunnerFingerprint != runnerFingerprint {
+		delete(r.stalledMoEFusedBlocks, key)
+		return nil
+	}
+	return slices.Clone(entry.Keys)
+}
+
+func (r *ModelDeploymentForgerReconciler) forgetStalledMoEFusedBlockKeys(
+	forgerUID types.UID, roleName string,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.stalledMoEFusedBlocks, forgerRoleStateKey(forgerUID, roleName))
+}
+
 func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID) {
 	prefix := string(forgerUID) + "/"
 	r.mu.Lock()
@@ -1142,6 +1203,11 @@ func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID)
 	for k := range r.billedUsageMetrics {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.billedUsageMetrics, k)
+		}
+	}
+	for k := range r.stalledMoEFusedBlocks {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.stalledMoEFusedBlocks, k)
 		}
 	}
 }
