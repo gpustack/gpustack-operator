@@ -2044,6 +2044,54 @@ func TestDesiredExternalConditions_ExternalSharedAndGracePeriodAmbiguity(t *test
 		assert.Equal(t, meta.ConditionFalse, ready.Status)
 		assert.Equal(t, "AmbiguousExternalResources", ready.Reason)
 	})
+
+	t.Run("Reconcile fails closed when stamped spec ExternalResourceMode disagrees with live node capacity", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+		}))
+		mismatchCases := []struct {
+			name     string
+			specMode workercore.ExternalResourceMode
+			nodeRes  core.ResourceList
+		}{
+			{
+				name:     "stale Shared spec on Exclusive-only node",
+				specMode: workercore.ExternalResourceModeShared,
+				nodeRes:  core.ResourceList{nvBase: resource.MustParse("2")},
+			},
+			{
+				name:     "stale Exclusive spec on Shared-only node",
+				specMode: workercore.ExternalResourceModeExclusive,
+				nodeRes:  core.ResourceList{nvShared: resource.MustParse("20")},
+			},
+		}
+		for _, tc := range mismatchCases {
+			t.Run(tc.name, func(t *testing.T) {
+				devs := externalNvidiaDevices(node, "GPU-0", "GPU-1")
+				devs.Spec.Groups[0].ExternalResourceMode = tc.specMode
+				nodeObj := &core.Node{
+					ObjectMeta: meta.ObjectMeta{Name: node},
+					Status: core.NodeStatus{
+						Capacity:    tc.nodeRes.DeepCopy(),
+						Allocatable: tc.nodeRes.DeepCopy(),
+					},
+				}
+				rec, _ := newLedgerReconciler(t, node, devs, nodeObj)
+				_, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: node}})
+				require.NoError(t, err)
+
+				got := storedDevices(t, rec)
+				require.Len(t, got.Status.Groups, 1)
+				for _, acc := range got.Status.Groups[0].Accelerators {
+					assert.Equal(t, workercore.DeviceAllocationModeNone, acc.Mode)
+					assert.Equal(t, int32(0), acc.Remaining, "spec/node mode mismatch must fail closed at Remaining=0")
+				}
+				ready := findCond(t, got.Status.Conditions, workercore.DevicesConditionExternalResourceReady)
+				assert.Equal(t, meta.ConditionFalse, ready.Status)
+				assert.Equal(t, "ExternalModeMismatch", ready.Reason)
+			})
+		}
+	})
 }
 
 func TestDevicesReconciler_PredicatesWatchExternalSharedResources(t *testing.T) {

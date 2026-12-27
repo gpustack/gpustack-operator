@@ -476,6 +476,17 @@ func foldExternalGroups(
 	}
 }
 
+func classifyExternalFromCfg(mfr string, cfg buildStatusConfig) ExternalResourceClassification {
+	switch {
+	case cfg.hasNodeAdvertisedCapacity:
+		return ClassifyExternalResource(mfr, cfg.nodeAdvertisedCapacity)
+	case cfg.hasNodeCapacity:
+		return ClassifyExternalResource(mfr, cfg.nodeCapacity)
+	default:
+		return ExternalResourceClassification{}
+	}
+}
+
 func resolveExternalGroupMode(
 	mfr string,
 	specMode workercore.ExternalResourceMode,
@@ -498,23 +509,25 @@ func resolveExternalGroupMode(
 		if !nodefeature.IsExternalSharedEnabled(mfr) {
 			return workercore.ExternalResourceModeExclusive, baseRes, false
 		}
+		if cls := classifyExternalFromCfg(mfr, cfg); cls.Ready() && cls.Mode != specMode {
+			return "", "", true
+		}
 		sharedRes := nodefeature.GetExternalSharedResourceName(mfr)
 		if sharedRes == "" {
 			sharedRes = nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeShared)
 		}
 		return workercore.ExternalResourceModeShared, sharedRes, false
 	case workercore.ExternalResourceModeExclusive:
+		if nodefeature.IsExternalSharedEnabled(mfr) {
+			if cls := classifyExternalFromCfg(mfr, cfg); cls.Ready() && cls.Mode != specMode {
+				return "", "", true
+			}
+		}
 		return workercore.ExternalResourceModeExclusive, baseRes, false
 	}
 
 	if nodefeature.IsExternalSharedEnabled(mfr) {
-		var cls ExternalResourceClassification
-		switch {
-		case cfg.hasNodeAdvertisedCapacity:
-			cls = ClassifyExternalResource(mfr, cfg.nodeAdvertisedCapacity)
-		case cfg.hasNodeCapacity:
-			cls = ClassifyExternalResource(mfr, cfg.nodeCapacity)
-		}
+		cls := classifyExternalFromCfg(mfr, cfg)
 		if cls.Ready() {
 			return cls.Mode, cls.ResourceName, false
 		}
@@ -918,12 +931,21 @@ func desiredExternalConditions(
 		return nil
 	}
 	physByMfr := make(map[string]int)
+	specModeByMfr := make(map[string]workercore.ExternalResourceMode)
+	divergentMfrs := sets.New[string]()
 	for i := range devs.Spec.Groups {
 		grp := &devs.Spec.Groups[i]
 		if !grp.IsExternalAllocator() || len(grp.Accelerators) == 0 {
 			continue
 		}
 		physByMfr[grp.Manufacturer] += len(grp.Accelerators)
+		if grp.ExternalResourceMode != "" {
+			if prev := specModeByMfr[grp.Manufacturer]; prev == "" {
+				specModeByMfr[grp.Manufacturer] = grp.ExternalResourceMode
+			} else if prev != grp.ExternalResourceMode {
+				divergentMfrs.Insert(grp.Manufacturer)
+			}
+		}
 	}
 	if len(physByMfr) == 0 {
 		return nil
@@ -962,6 +984,7 @@ func desiredExternalConditions(
 
 	var (
 		ambiguous               []string
+		modeMismatch            []string
 		missing                 []string
 		degradedExclusive       []string
 		degradedShared          []string
@@ -987,6 +1010,16 @@ func desiredExternalConditions(
 				missing = append(missing, fmt.Sprintf("%s (%s)", mfr, baseRes))
 			}
 			continue
+		}
+		if nodefeature.IsExternalSharedEnabled(mfr) && !nodefeature.IsExternalSharedPatternB(mfr) {
+			if divergentMfrs.Has(mfr) {
+				modeMismatch = append(modeMismatch, fmt.Sprintf("%s (divergent spec externalResourceMode)", mfr))
+				continue
+			}
+			if specMode := specModeByMfr[mfr]; specMode != "" && specMode != cls.Mode {
+				modeMismatch = append(modeMismatch, fmt.Sprintf("%s (spec=%s, node=%s)", mfr, specMode, cls.Mode))
+				continue
+			}
 		}
 
 		capVal := resourceQuantityValue(liveRes, cls.ResourceName)
@@ -1037,6 +1070,10 @@ func desiredExternalConditions(
 		if len(missing) > 0 {
 			readyCond.Message += "; missing: " + strings.Join(missing, ", ")
 		}
+	case len(modeMismatch) > 0:
+		readyCond.Status = meta.ConditionFalse
+		readyCond.Reason = "ExternalModeMismatch"
+		readyCond.Message = "Devices.Spec externalResourceMode contradicts live node advertised resources for: " + strings.Join(modeMismatch, ", ")
 	case len(missing) > 0:
 		readyCond.Status = meta.ConditionFalse
 		readyCond.Reason = "ExternalResourceMissing"
