@@ -429,7 +429,7 @@ function gpustack::helm::lint() {
 # never a real image in development. The published "dev" image is built from main, so a
 # chart change that needs a binary change is only tested together with it when the caller
 # builds the tree under test and names that image here: the Chart workflow does, and loads it
-# into kind first. cleanupOnUninstall is written into the release at install, so the
+# into kind first. cleanup.enabled is written into the release at install, so the
 # uninstall between iterations runs the cleanup hooks that remove the cluster-scoped
 # leftovers.
 #
@@ -520,7 +520,7 @@ function gpustack::helm::test() {
     --charts "${target#"${ROOT_DIR}/"}" \
     --chart-repos "${chart_repos}" \
     --helm-extra-args '--timeout 600s' \
-    --helm-extra-set-args "--set=image.repository=${image_repository} --set=image.tag=${image_tag} --set=cleanupOnUninstall=true" \
+    --helm-extra-set-args "--set=image.repository=${image_repository} --set=image.tag=${image_tag} --set=cleanup.enabled=true" \
     2>&1 | tee /dev/stderr)"
 
   if grep -q '^Error deleting Helm release:' <<<"${output}"; then

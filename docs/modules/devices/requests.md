@@ -43,13 +43,22 @@ views (`EX`, `SH`, `SL`, and `PT`).
 | `<base>.partitioned` | Device plugin (`Partitioned`) | Partitioned | Always `1` | Healthy tokens |
 | `<base>.partitioned.units` | Node capacity | Partitioned | **Webhook-derived** (never set manually) | Cards × `1,600,000` |
 | `<base>.partitioned.<kind>-<profile>` | Node capacity | Partitioned | Always `1` | `allocated + remaining` |
-| `device.gpustack.ai/<manufacturer>.visibility` | Device plugin (`Visibility`) | Any card | Workload container's card count | Healthy tokens |
+| `device.gpustack.ai/<manufacturer>.visibility` | Device plugin (`Visibility`, deprecated) | Any card | Legacy 2/2 `sshd` sidecar card count | Healthy tokens |
 
 - **Webhook-owned `.units` keys**: The `Pod` webhook overwrites `.units` from slice memory or
   partition VRAM to charge Kueue `credits.gpustack.ai/<manufacturer>`.
 - **Token binding**: `<base>`, `.shared`, and `.sliced` tokens bind specific cards in kubelet, while
   `.partitioned` and `.visibility` tokens are fungible counts resolved by Device Manager at
   `Allocate`.
+- **External shared keys**: When `allocator.external.shared.enabled` is `true`, standalone `Pod`s
+  requesting `<base>.shared` are rewritten to the configured external `resourceName` (Pattern A) or
+  `<base>` (Pattern B, 10 shares/card). `Job`, `Deployment`, and other controller `Workload`
+  templates must request that target key directly so Kueue evaluates quota before `Pod` creation;
+  requesting `<base>.shared` in a controller template under Pattern B or a custom Pattern A key
+  stays `Pending` in Kueue because nodes advertise `<sharedRes>` or `<base>` instead.
+- **Deprecated visibility key**: `device.gpustack.ai/<manufacturer>.visibility` is deprecated for two
+  releases (tracked in `gpustack/gpustack-operator#1043`); new SSH `Instance`s run single-container
+  `gpustack-sshd` inside `main` with no `.visibility` request.
 - **Whole-card-only vendors**: Intel (`intel.com/gpu`) and Denglin (`denglinai.com/gpu`) do not
   support logical slicing or hardware partitioning (`.sliced*` and `.partitioned*` keys are not
   advertised).
@@ -168,7 +177,8 @@ spec:
           nvidia.com/gpu.partitioned.mig-3g.40gb: "1"  # always "1"
 ```
 
-**SSH visibility sidecar** (sits outside the four families to share `main`'s device grant):
+**Legacy SSH visibility sidecar** (deprecated for two releases in favor of single-container
+`gpustack-sshd`; kept for pre-upgrade 2/2 `Instance` `Pod`s):
 
 ```yaml
 apiVersion: v1
@@ -252,8 +262,8 @@ spec:
   be returned and `Allocate` rejects overcommitment.
 - **Selection order**: Over-specified lists take the highest-priority available cards up to the
   request size, returned in ascending hardware order.
-- **Unsupported modes**: Hardware partitioning (`Partitioned` / MIG) and SSH visibility sidecars
-  ignore preferred-card annotations.
+- **Unsupported modes**: Hardware partitioning (`Partitioned` / MIG) and legacy SSH visibility
+  sidecars ignore preferred-card annotations.
 - **Pod scope**: Both annotations apply at `Pod` scope across all containers requesting accelerators.
 
 ## Request rules
@@ -501,6 +511,9 @@ conditions hold:
 - **Shared card-count pin gaps**: Unqueued `.shared` `Pod`s on too few cards fail with
   `UnexpectedAdmissionError`, and template-derived `Job` / `JobSet` / `RayJob` `Workload`s or mixed
   partitioned `Node`s are not narrowed by the `Pod` webhook's `.count` affinity.
+- **External shared multi-share placement**: On External `Shared` pools (`10` shares/card), requests
+  above `1` share pack onto total free node shares and do not enforce distinct-card spread; `Job`
+  and `Deployment` templates must request `<sharedRes>` (or `<base>` in Pattern B) directly.
 - **Partition NUMA alignment**: Under `single-numa-node`, CPU/memory may lock to one socket while
   the only free MIG slot sits on another socket.
 
@@ -516,7 +529,7 @@ kubectl get devices <node> -o jsonpath='{.spec.groups[*].accelerators[*].status}
 | Mode | Request key | Expected signal | Next action |
 |---|---|---|---|
 | Exclusive | `<base>` | Non-zero `EX` on `InstanceType` | Request integer cards on unpartitioned `Node`s. |
-| Shared | `<base>.shared` | Non-zero `SH` (`10` shares/card) | Request `N` distinct cards on one `Node` (no VRAM cap). |
+| Shared | `<base>.shared` (or external `<sharedRes>`) | Non-zero `SH` (`10` shares/card) | `Managed`: `N` distinct cards on one `Node`; `External`: `N` shares from node total. |
 | Logical slice | `<base>.sliced` | Non-zero `SL`; `logicalSliced` in `Devices` | Set `.sliced: "1"` and one memory budget. |
 | Physical partition | `<base>.partitioned.<kind>-<profile>` | Non-zero `PT`; `PARTITIONS` in `-o wide` | Set `.partitioned: "1"` and `.partitioned.<kind>-<profile>: "1"`. |
 

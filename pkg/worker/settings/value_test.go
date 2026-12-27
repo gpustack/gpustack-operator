@@ -155,6 +155,18 @@ func TestModelDeploymentTCPTWReuseSetting(t *testing.T) {
 		"env GPUSTACK_MODEL_DEPLOYMENT_TCP_TW_REUSE must override the default")
 }
 
+func TestInstanceSSHServerImageSetting(t *testing.T) {
+	s := InstanceSSHServerImage
+	assert.Equal(t, "instance-ssh-server-image", s.Name(), "name drives the GPUSTACK_ env mapping")
+	assert.Equal(t, "gpustack/ssh-server:v2.0.0", s.DefaultValue(), "boot default image")
+	assert.True(t, s.Editable(), "must stay editable for runtime adjustment")
+
+	t.Setenv("GPUSTACK_INSTANCE_SSH_SERVER_IMAGE", "registry.example.com/ssh-server:v2")
+	value, _, _ := setting.InitializeFromEnv(s.DefaultValue())(s.Name())
+	assert.Equal(t, "registry.example.com/ssh-server:v2", value,
+		"env GPUSTACK_INSTANCE_SSH_SERVER_IMAGE must override the default")
+}
+
 // TestInstanceTypeManagementSettingsEnvMapping pins the operator-facing contract
 // that each setting resolves its boot value from GPUSTACK_${UPPER_SNAKE(name)},
 // with an env override winning over the default.

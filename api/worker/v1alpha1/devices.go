@@ -161,6 +161,15 @@ type (
 		// +optional
 		// +k8s:validation:enum=["Managed","External"]
 		AllocatorMode DeviceAllocatorMode `json:"allocatorMode,omitempty" yaml:"allocatorMode,omitempty" protobuf:"bytes,12,opt,name=allocatorMode,casttype=DeviceAllocatorMode"` // nolint: lll
+
+		// ExternalResourceMode identifies whether an External-mode device group advertises
+		// whole-card exclusive resources or shared resources on the node. Absent ("") means
+		// Exclusive when AllocatorMode is External for backward compatibility, and is unused
+		// when AllocatorMode is Managed.
+		//
+		// +optional
+		// +k8s:validation:enum=["Exclusive","Shared"]
+		ExternalResourceMode ExternalResourceMode `json:"externalResourceMode,omitempty" yaml:"externalResourceMode,omitempty" protobuf:"bytes,13,opt,name=externalResourceMode,casttype=ExternalResourceMode"` // nolint: lll
 	}
 
 	// DeviceTopology describes the topology information of the device.
@@ -643,6 +652,42 @@ func (g DevicesGroup) IsExternalAllocator() bool {
 	return g.AllocatorMode == DeviceAllocatorModeExternal
 }
 
+// ExternalResourceMode identifies whether an External-mode device group advertises whole-card
+// exclusive resources or shared overcommit resources on the node.
+// +enum
+type ExternalResourceMode string
+
+const (
+	// ExternalResourceModeExclusive indicates the external vendor device plugin advertises
+	// whole-card exclusive resources for this device group. An absent externalResourceMode on
+	// an External-mode group defaults to Exclusive for backward compatibility.
+	ExternalResourceModeExclusive ExternalResourceMode = "Exclusive"
+
+	// ExternalResourceModeShared indicates the external vendor device plugin advertises
+	// shared accelerator resources (under the 10-shares-per-card convention) for this device
+	// group.
+	ExternalResourceModeShared ExternalResourceMode = "Shared"
+)
+
+// EffectiveExternalResourceMode returns the external resource allocation mode for this group,
+// treating an empty value as Exclusive when AllocatorMode is External for backward
+// compatibility. It returns empty when AllocatorMode is not External.
+func (g DevicesGroup) EffectiveExternalResourceMode() ExternalResourceMode {
+	if !g.IsExternalAllocator() {
+		return ""
+	}
+	if g.ExternalResourceMode == "" {
+		return ExternalResourceModeExclusive
+	}
+	return g.ExternalResourceMode
+}
+
+// IsExternalShared reports whether this device group is allocated by an external vendor
+// device plugin in shared mode.
+func (g DevicesGroup) IsExternalShared() bool {
+	return g.IsExternalAllocator() && g.ExternalResourceMode == ExternalResourceModeShared
+}
+
 // DeviceInterfaceLinkState is the outcome of an interface's RDMA link verification.
 //
 // The three states exist because "the link is fine" and "nobody could ask" are different facts
@@ -691,6 +736,9 @@ const (
 	// device-cgroup visibility to the physical device(s) another container in the same Pod
 	// was allocated, without a real device selection or any resource accounting. It is never
 	// advertised on an InstanceType and never written to Devices status.
+	//
+	// Deprecated: superseded by single-container static gpustack-sshd; tracked for removal
+	// after two releases in gpustack/gpustack-operator#1043.
 	DeviceAllocationModeVisibility
 )
 

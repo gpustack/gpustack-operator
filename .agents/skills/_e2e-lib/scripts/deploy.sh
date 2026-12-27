@@ -17,7 +17,7 @@
 #
 # Pass extra --set flags to vary the install, e.g.:
 #   deploy.sh gpustack-system dev-abc123 --set deviceManager.enabled=false
-#   deploy.sh gpustack-system dev-abc123 --set cleanupOnUninstall=true
+#   deploy.sh gpustack-system dev-abc123 --set cleanup.enabled=true
 #   deploy.sh gpustack-system dev-abc123 --set csi-driver-s3.enabled=false
 #
 # deviceManager.enabled=false now only means "render no device-manager

@@ -3330,3 +3330,271 @@ func TestNodeDevicesAdmission_ExternalNodeCapacityAndForeignPod(t *testing.T) {
 			"Gate 3 must fail closed on an External node holding an undrained GPUStack sliced Pod")
 	})
 }
+
+func TestParseFamilyDemands_ExternalSharedPatterns(t *testing.T) {
+	t.Run("Pattern B nvidia.com/gpu parses as externalSharedOnly Shared demand with sharedNeeds", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+		})
+		defer restore()
+
+		wl := workloadRequesting(1, map[core.ResourceName]string{
+			core.ResourceName("nvidia.com/gpu"): "3",
+		})
+		got := parseFamilyDemands(wl)
+		assert.Equal(t, []familyDemand{{
+			family:             nodefeature.ResourceFamilyShared,
+			cards:              3,
+			externalSharedOnly: true,
+			podSets:            []kueue.PodSetReference{"main"},
+			sharedNeeds:        []sharedNeed{{cards: 3, containers: 1}},
+		}}, got)
+	})
+
+	t.Run("Pattern A custom metax-tech.com/shared-gpu parses as externalSharedOnly Shared demand with sharedNeeds", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerMetaX: {Enabled: true, ResourceName: "metax-tech.com/shared-gpu"},
+		})
+		defer restore()
+
+		wl := workloadRequesting(2, map[core.ResourceName]string{
+			core.ResourceName("metax-tech.com/shared-gpu"): "4",
+		})
+		got := parseFamilyDemands(wl)
+		assert.Equal(t, []familyDemand{{
+			family:             nodefeature.ResourceFamilyShared,
+			cards:              8,
+			externalSharedOnly: true,
+			podSets:            []kueue.PodSetReference{"main"},
+			sharedNeeds:        []sharedNeed{{cards: 4, containers: 2}},
+		}}, got)
+	})
+
+	t.Run("Pattern A standard nvidia.com/gpu.shared leaves externalSharedOnly false", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+		})
+		defer restore()
+
+		wl := workloadRequesting(1, map[core.ResourceName]string{
+			core.ResourceName("nvidia.com/gpu.shared"): "2",
+		})
+		got := parseFamilyDemands(wl)
+		assert.Equal(t, []familyDemand{{
+			family:             nodefeature.ResourceFamilyShared,
+			cards:              2,
+			externalSharedOnly: false,
+			podSets:            []kueue.PodSetReference{"main"},
+			sharedNeeds:        []sharedNeed{{cards: 2, containers: 1}},
+		}}, got)
+	})
+}
+
+func TestNodeDevicesFeasibility_ExternalShared(t *testing.T) {
+	t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+		nodefeature.ManufacturerNVIDIA: {
+			Enabled:      true,
+			ResourceName: "nvidia.com/gpu.shared",
+		},
+	}))
+	const (
+		whole = int32(nodefeature.ResourceMaxUnits)
+		share = int32(nodefeature.ResourceMaxUnits / nodefeature.SharedResourceMaxSize)
+	)
+
+	makeExtSharedDevs := func(rem ...int32) workercore.Devices {
+		d := devicesWithRemaining(rem...)
+		d.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+		d.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+		return d
+	}
+	makeExtExclDevs := func(rem ...int32) workercore.Devices {
+		d := devicesWithRemaining(rem...)
+		d.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+		d.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeExclusive
+		return d
+	}
+
+	sharedDemand := func(cardsPerContainer, containers int32) familyDemand {
+		return familyDemand{
+			family:      nodefeature.ResourceFamilyShared,
+			cards:       cardsPerContainer * containers,
+			sharedNeeds: []sharedNeed{{cards: cardsPerContainer, containers: containers}},
+		}
+	}
+
+	t.Run("External Shared card serves Shared family only", func(t *testing.T) {
+		extShared := makeExtSharedDevs(whole)
+		cards := collectCards(oneFlavorPool([]workercore.Devices{extShared}))
+		require.Len(t, cards, 1)
+		assert.True(t, cards[0].servesFamily(nodefeature.ResourceFamilyShared))
+		assert.False(t, cards[0].servesFamily(nodefeature.ResourceFamilyExclusive))
+		assert.False(t, cards[0].servesFamily(nodefeature.ResourceFamilySliced))
+		assert.False(t, cards[0].servesFamily(nodefeature.ResourceFamilyPartitioned))
+	})
+
+	cases := []struct {
+		name     string
+		pool     []scopedDevices
+		inflight []familyDemand
+		demands  []familyDemand
+		want     kueue.CheckState
+	}{
+		{
+			name:    "External Shared rejects Exclusive demand",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole)}),
+			demands: []familyDemand{{family: nodefeature.ResourceFamilyExclusive, cards: 1}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name:    "External Shared rejects Sliced demand",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole)}),
+			demands: []familyDemand{{family: nodefeature.ResourceFamilySliced, cards: 1, unitsPerCard: whole / 2}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name:    "1-card 10-share External Shared node admits k=2 shares in one container",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole)}),
+			demands: []familyDemand{sharedDemand(2, 1)},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name:    "1-card 10-share External Shared node admits k=10 shares in one container",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole)}),
+			demands: []familyDemand{sharedDemand(10, 1)},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name:    "1-card 10-share External Shared node rejects k=11 shares",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole)}),
+			demands: []familyDemand{sharedDemand(11, 1)},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name:    "Managed 1-card 10-share node still rejects k=2 shares (distinct-card rule preserved)",
+			pool:    oneFlavorPool([]workercore.Devices{devicesWithRemaining(whole)}),
+			demands: []familyDemand{sharedDemand(2, 1)},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name:    "2-card External Shared node admits 12+8 shares across two holders",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole, whole)}),
+			demands: []familyDemand{sharedDemand(12, 1), sharedDemand(8, 1)},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name:    "2-card External Shared node rejects 12+9 shares across two holders",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole, whole)}),
+			demands: []familyDemand{sharedDemand(12, 1), sharedDemand(9, 1)},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name:    "degraded External Shared card with Mode=None and 3 shares admits 3 and rejects 4",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(3 * share)}),
+			demands: []familyDemand{sharedDemand(3, 1)},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name:    "degraded External Shared card with Mode=None and 3 shares rejects 4",
+			pool:    oneFlavorPool([]workercore.Devices{makeExtSharedDevs(3 * share)}),
+			demands: []familyDemand{sharedDemand(4, 1)},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name:     "concurrent inflight 6 shares + demand 4 shares fits on 1-card External Shared node",
+			pool:     oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole)}),
+			inflight: []familyDemand{sharedDemand(6, 1)},
+			demands:  []familyDemand{sharedDemand(4, 1)},
+			want:     kueue.CheckStateReady,
+		},
+		{
+			name:     "concurrent inflight 6 shares + demand 5 shares retries on 1-card External Shared node",
+			pool:     oneFlavorPool([]workercore.Devices{makeExtSharedDevs(whole)}),
+			inflight: []familyDemand{sharedDemand(6, 1)},
+			demands:  []familyDemand{sharedDemand(5, 1)},
+			want:     kueue.CheckStateRetry,
+		},
+		{
+			name: "Pattern A coexistence pool: Shared demand of 12 lands on External Shared node and ignores External Exclusive node",
+			pool: []scopedDevices{
+				{
+					hostname: "host-excl",
+					devices:  makeExtExclDevs(whole, whole),
+					scopes:   []flavorScope{{acceleratorKey: "nvidia-g0"}},
+				},
+				{
+					hostname: "host-shared",
+					devices:  makeExtSharedDevs(whole, whole),
+					scopes:   []flavorScope{{acceleratorKey: "nvidia-g0"}},
+				},
+			},
+			demands: []familyDemand{sharedDemand(12, 1)},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name: "Pattern A coexistence pool: Exclusive demand of 3 cannot borrow External Shared node",
+			pool: []scopedDevices{
+				{
+					hostname: "host-excl",
+					devices:  makeExtExclDevs(whole, whole),
+					scopes:   []flavorScope{{acceleratorKey: "nvidia-g0"}},
+				},
+				{
+					hostname: "host-shared",
+					devices:  makeExtSharedDevs(whole, whole),
+					scopes:   []flavorScope{{acceleratorKey: "nvidia-g0"}},
+				},
+			},
+			demands: []familyDemand{{family: nodefeature.ResourceFamilyExclusive, cards: 3}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name: "Mixed pool: externalSharedOnly demand (Pattern B/custom) is rejected on Managed node",
+			pool: []scopedDevices{
+				{
+					hostname: "host-managed",
+					devices:  devicesWithRemaining(whole, whole),
+					scopes:   []flavorScope{{acceleratorKey: "nvidia-g0"}},
+				},
+			},
+			demands: []familyDemand{{
+				family:             nodefeature.ResourceFamilyShared,
+				cards:              1,
+				externalSharedOnly: true,
+				node:               "host-managed",
+				sharedNeeds:        []sharedNeed{{cards: 1, containers: 1}},
+			}},
+			want: kueue.CheckStateRetry,
+		},
+		{
+			name: "Mixed pool: externalSharedOnly demand is admitted on External Shared node",
+			pool: []scopedDevices{
+				{
+					hostname: "host-managed",
+					devices:  devicesWithRemaining(whole, whole),
+					scopes:   []flavorScope{{acceleratorKey: "nvidia-g0"}},
+				},
+				{
+					hostname: "host-ext-shared",
+					devices:  makeExtSharedDevs(whole),
+					scopes:   []flavorScope{{acceleratorKey: "nvidia-g0"}},
+				},
+			},
+			demands: []familyDemand{{
+				family:             nodefeature.ResourceFamilyShared,
+				cards:              1,
+				externalSharedOnly: true,
+				node:               "host-ext-shared",
+				sharedNeeds:        []sharedNeed{{cards: 1, containers: 1}},
+			}},
+			want: kueue.CheckStateReady,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, _ := nodeDevicesFeasibility(c.pool, c.inflight, c.demands)
+			assert.Equal(t, c.want, got)
+		})
+	}
+}

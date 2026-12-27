@@ -595,3 +595,106 @@ func TestDevicesGroupAllocatorMode(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{`"Managed"`, `"External"`}, values)
 }
+
+func TestDevicesGroupExternalResourceMode(t *testing.T) {
+	cases := []struct {
+		name               string
+		allocatorMode      DeviceAllocatorMode
+		externalResMode    ExternalResourceMode
+		wantEffective      ExternalResourceMode
+		wantIsExternalShrd bool
+		wantJSONKey        bool
+	}{
+		{
+			name:               "managed group treats externalResourceMode as unused",
+			allocatorMode:      DeviceAllocatorModeManaged,
+			externalResMode:    "",
+			wantEffective:      "",
+			wantIsExternalShrd: false,
+			wantJSONKey:        false,
+		},
+		{
+			name:               "managed group with stray shared value is not external shared",
+			allocatorMode:      DeviceAllocatorModeManaged,
+			externalResMode:    ExternalResourceModeShared,
+			wantEffective:      "",
+			wantIsExternalShrd: false,
+			wantJSONKey:        true,
+		},
+		{
+			name:               "external group with empty mode defaults to exclusive",
+			allocatorMode:      DeviceAllocatorModeExternal,
+			externalResMode:    "",
+			wantEffective:      ExternalResourceModeExclusive,
+			wantIsExternalShrd: false,
+			wantJSONKey:        false,
+		},
+		{
+			name:               "external group with explicit exclusive mode",
+			allocatorMode:      DeviceAllocatorModeExternal,
+			externalResMode:    ExternalResourceModeExclusive,
+			wantEffective:      ExternalResourceModeExclusive,
+			wantIsExternalShrd: false,
+			wantJSONKey:        true,
+		},
+		{
+			name:               "external group with explicit shared mode",
+			allocatorMode:      DeviceAllocatorModeExternal,
+			externalResMode:    ExternalResourceModeShared,
+			wantEffective:      ExternalResourceModeShared,
+			wantIsExternalShrd: true,
+			wantJSONKey:        true,
+		},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			group := DevicesGroup{
+				ID:                   "nvidia-a100",
+				Manufacturer:         "nvidia",
+				Name:                 "A100",
+				Memory:               81920,
+				AllocatorMode:        c.allocatorMode,
+				ExternalResourceMode: c.externalResMode,
+			}
+
+			assert.Equal(t, c.wantEffective, group.EffectiveExternalResourceMode())
+			assert.Equal(t, c.wantIsExternalShrd, group.IsExternalShared())
+
+			raw, err := json.Marshal(&group)
+			require.NoError(t, err)
+			if c.wantJSONKey {
+				assert.Contains(t, string(raw), `"externalResourceMode":"`+string(c.externalResMode)+`"`)
+			} else {
+				assert.NotContains(t, string(raw), `"externalResourceMode"`)
+			}
+
+			var fromJSON DevicesGroup
+			require.NoError(t, json.Unmarshal(raw, &fromJSON))
+			assert.Equal(t, c.externalResMode, fromJSON.ExternalResourceMode)
+			assert.Equal(t, c.wantEffective, fromJSON.EffectiveExternalResourceMode())
+
+			obj := &Devices{Spec: DevicesSpec{Groups: []DevicesGroup{group}}}
+			copied := obj.DeepCopy()
+			assert.Equal(t, c.externalResMode, copied.Spec.Groups[0].ExternalResourceMode)
+
+			protoRaw, err := obj.Marshal()
+			require.NoError(t, err)
+			fromProto := &Devices{}
+			require.NoError(t, fromProto.Unmarshal(protoRaw))
+			require.Len(t, fromProto.Spec.Groups, 1)
+			assert.Equal(t, c.externalResMode, fromProto.Spec.Groups[0].ExternalResourceMode)
+		})
+	}
+
+	groupSchema := devicesObjectSchema(t, "spec", "groups", "[]")
+	assert.Contains(t, groupSchema.Properties, "externalResourceMode")
+	assert.NotContains(t, groupSchema.Required, "externalResourceMode")
+	modeSchema := groupSchema.Properties["externalResourceMode"]
+	values := make([]string, 0, len(modeSchema.Enum))
+	for _, value := range modeSchema.Enum {
+		values = append(values, string(value.Raw))
+	}
+	assert.ElementsMatch(t, []string{`"Exclusive"`, `"Shared"`}, values)
+}

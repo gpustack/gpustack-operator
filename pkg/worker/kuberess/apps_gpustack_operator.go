@@ -72,9 +72,10 @@ func installGPUStackOperator(
 	// chart renders the device-managers and Kueue's credits mapping on the values in force
 	// here rather than on its own defaults.
 	manufacturers, _ := globalValuesContext["Manufacturers"].([]string)
-	manufacturerIdentities := make(map[string]map[string]string, len(manufacturers))
-	for _, m := range manufacturers {
-		manufacturerIdentities[m] = manufacturerIdentity(m)
+	disableAccel := system.DisableAcceleratorAllocator.Get()
+	manufacturerIdentities, err := buildManufacturerIdentitiesOverlay(manufacturers, disableAccel)
+	if err != nil {
+		return err
 	}
 
 	valuesContext := globalValuesContext
@@ -84,7 +85,7 @@ func installGPUStackOperator(
 	valuesContext["ImageTag"] = imageTag
 	valuesContext["ManufacturerIdentities"] = manufacturerIdentities
 	valuesContext["ComponentSwitches"] = componentSwitches(disable, system.EnableApplications.Get())
-	valuesContext["DisableAcceleratorAllocator"] = system.DisableAcceleratorAllocator.Get()
+	valuesContext["DisableAcceleratorAllocator"] = disableAccel
 	valuesContext["DisableRDMAAllocator"] = system.DisableRDMAAllocator.Get()
 
 	values := getGPUStackOperatorChartTemplateValues(gpustackOperatorChartName, valuesContext)
@@ -124,6 +125,18 @@ func installGPUStackOperator(
 	return installConvergedChart(ctx, helmCli, chart)
 }
 
+type manufacturerExternalSharedOverlay struct {
+	Enabled      bool
+	ResourceName string
+}
+
+type manufacturerIdentityOverlay struct {
+	PciVendorID    string
+	ResourceName   string
+	PartitionKind  string
+	ExternalShared *manufacturerExternalSharedOverlay
+}
+
 // manufacturerIdentity returns a manufacturer's identity as a row of the chart's
 // global.manufacturers map, carrying the values in force in this process — each one a
 // pkg/nodefeature default a GPUSTACK_<MANUFACTURER>_* variable may have overridden.
@@ -132,15 +145,24 @@ func installGPUStackOperator(
 // names a runtime for two more manufacturers than the chart creates a RuntimeClass for, and
 // Helm merges these values into the chart's defaults row by row, so stating it here would
 // conjure classes a chart-mode install never creates.
-func manufacturerIdentity(manufacturer string) map[string]string {
-	identity := map[string]string{
-		"pciVendorID": nodefeature.GetPciVendorID(manufacturer),
-		"resourceName": string(nodefeature.GetAcceleratableResourceName(
+func manufacturerIdentity(manufacturer string) manufacturerIdentityOverlay {
+	identity := manufacturerIdentityOverlay{
+		PciVendorID: nodefeature.GetPciVendorID(manufacturer),
+		ResourceName: string(nodefeature.GetAcceleratableResourceName(
 			manufacturer, workercore.DeviceAllocationModeExclusive,
 		)),
+		PartitionKind: nodefeature.GetPartitionKind(manufacturer),
 	}
-	if partitionKind := nodefeature.GetPartitionKind(manufacturer); partitionKind != "" {
-		identity["partitionKind"] = partitionKind
+	if nodefeature.IsExternalSharedEnabled(manufacturer) {
+		identity.ExternalShared = &manufacturerExternalSharedOverlay{
+			Enabled:      true,
+			ResourceName: string(nodefeature.GetExternalSharedResourceName(manufacturer)),
+		}
+	} else if res := nodefeature.GetConfiguredExternalSharedResourceName(manufacturer); res != "" {
+		identity.ExternalShared = &manufacturerExternalSharedOverlay{
+			Enabled:      false,
+			ResourceName: string(res),
+		}
 	}
 
 	return identity
@@ -271,9 +293,18 @@ global:
   manufacturers:
   {{- range $manu, $identity := $.ManufacturerIdentities }}
     {{ $manu }}:
-    {{- range $field, $value := $identity }}
-      {{ $field }}: {{ $value | quote }}
-    {{- end }}
+      pciVendorID: {{ $identity.PciVendorID | quote }}
+      resourceName: {{ $identity.ResourceName | quote }}
+      {{- if $identity.PartitionKind }}
+      partitionKind: {{ $identity.PartitionKind | quote }}
+      {{- end }}
+      {{- if $identity.ExternalShared }}
+      allocator:
+        external:
+          shared:
+            enabled: {{ $identity.ExternalShared.Enabled }}
+            resourceName: {{ $identity.ExternalShared.ResourceName | quote }}
+      {{- end }}
   {{- end }}
   {{- end }}
 {{- end }}
@@ -406,6 +437,27 @@ func splitImageReference(ref string) (repository, tag string) {
 		return ref[:lastColon], ref[lastColon+1:]
 	}
 	return ref, ""
+}
+
+// buildManufacturerIdentitiesOverlay materializes each manufacturer's identity for the image-mode
+// chart values overlay and rejects external shared pooling when accelerator allocation is still managed.
+func buildManufacturerIdentitiesOverlay(
+	manufacturers []string,
+	disableAccel bool,
+) (map[string]manufacturerIdentityOverlay, error) {
+	identities := make(map[string]manufacturerIdentityOverlay, len(manufacturers))
+	for _, m := range manufacturers {
+		id := manufacturerIdentity(m)
+		if !disableAccel && id.ExternalShared != nil && id.ExternalShared.Enabled {
+			return nil, fmt.Errorf(
+				"manufacturer %q has external shared pooling enabled (GPUSTACK_%s_EXTERNAL_SHARED_ENABLED=true), "+
+					"which requires --disable-accelerator-allocator in image mode",
+				m, strings.ToUpper(m),
+			)
+		}
+		identities[m] = id
+	}
+	return identities, nil
 }
 
 // gpustackOperatorChartVersion resolves the version of the operator chart bundled into the

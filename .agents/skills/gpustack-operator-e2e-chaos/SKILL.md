@@ -69,7 +69,7 @@ injection, and mid-flight control-loop disruptions:
    ```
 
 3. **Build, load, and install/upgrade the operator chart with CPU Mock Device Manager enabled**
-   (`omitRuntimeClass=true` skips GPU `RuntimeClass` injection on plain CPU kubelets):
+   (`mock.runtimeClasses.enabled=false` skips GPU `RuntimeClass` injection on plain CPU kubelets):
 
    ```bash
    helm upgrade --install gpustack-operator deploy/gpustack-operator/chart \
@@ -78,7 +78,7 @@ injection, and mid-flight control-loop disruptions:
      --set deviceManager.mock.enabled=true \
      --set deviceManager.mock.configMapName=mock-devices \
      --set deviceManager.mock.configMapKey=devices.yaml \
-     --set deviceManager.mock.omitRuntimeClass=true
+     --set deviceManager.mock.runtimeClasses.enabled=false
    ```
 
 4. **Run the chaos suites** (scaling concurrency and burst volume automatically with worker count or

@@ -86,7 +86,6 @@ func TestGetResourceRequirements(t *testing.T) {
 	slicedCoresPctNVIDIA := nodefeature.GetAcceleratableSlicedCoresPercentageResourceName(nodefeature.ManufacturerNVIDIA)
 	partCardNVIDIA := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModePartitioned)
 	partProfileNVIDIA := nodefeature.GetAcceleratablePartitionedProfileResourceName(nodefeature.ManufacturerNVIDIA, "3g.40gb")
-	visNVIDIA := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeVisibility)
 
 	cases := []struct {
 		name string
@@ -103,7 +102,7 @@ func TestGetResourceRequirements(t *testing.T) {
 		sliceable     bool // → Status.Detail slicing (true → the accelerator can be sliced)
 
 		// getResourceRequirements flags.
-		withGeneral, withGeneralOvercommit, withAccelerator, withVisibility bool
+		withGeneral, withGeneralOvercommit, withAccelerator bool
 
 		wantLimits   core.ResourceList
 		wantRequests core.ResourceList
@@ -288,15 +287,6 @@ func TestGetResourceRequirements(t *testing.T) {
 			},
 		},
 		{
-			// The SSH sidecar of a partition request still asks only for visibility.
-			name: "visibility on a partition request — just the card count",
-			cpu:  "4", ram: "16Gi", storage: "32Gi", acc: ptr.To("1"), profile: "3g.40gb",
-			acceleratable: true, manufacturer: nodefeature.ManufacturerNVIDIA,
-			withVisibility: true,
-			wantLimits:     core.ResourceList{visNVIDIA: qty("1")},
-			wantRequests:   core.ResourceList{visNVIDIA: qty("1")},
-		},
-		{
 			name: "combined — general + accelerator",
 			cpu:  "8", ram: "32Gi", storage: "64Gi", acc: ptr.To("4"),
 			acceleratable: true, manufacturer: nodefeature.ManufacturerNVIDIA,
@@ -368,34 +358,6 @@ func TestGetResourceRequirements(t *testing.T) {
 			wantLimits:   core.ResourceList{},
 			wantRequests: core.ResourceList{},
 		},
-		{
-			// The SSH sidecar requests the internal visibility resource with main's
-			// card count, so the device-plugin co-allocates the same physical card(s).
-			name: "visibility only — sidecar carries main's card count",
-			cpu:  "4", ram: "16Gi", storage: "32Gi", acc: ptr.To("2"),
-			acceleratable: true, manufacturer: nodefeature.ManufacturerNVIDIA,
-			withVisibility: true,
-			wantLimits:     core.ResourceList{visNVIDIA: qty("2")},
-			wantRequests:   core.ResourceList{visNVIDIA: qty("2")},
-		},
-		{
-			// On a sliced type the sidecar visibility is still just the card count:
-			// no slice percentage keys, since it grants device access, not a slice.
-			name: "visibility on a sliced type — just the card count, no slice keys",
-			cpu:  "4", ram: "16Gi", storage: "32Gi", acc: ptr.To("1"), memPct: 60, coresPct: 100,
-			acceleratable: true, manufacturer: nodefeature.ManufacturerNVIDIA, sliceable: true,
-			withVisibility: true,
-			wantLimits:     core.ResourceList{visNVIDIA: qty("1")},
-			wantRequests:   core.ResourceList{visNVIDIA: qty("1")},
-		},
-		{
-			name: "visibility requested but pod did not request accelerator — empty",
-			cpu:  "4", ram: "16Gi", storage: "32Gi", acc: nil,
-			acceleratable: true, manufacturer: nodefeature.ManufacturerNVIDIA,
-			withVisibility: true,
-			wantLimits:     core.ResourceList{},
-			wantRequests:   core.ResourceList{},
-		},
 	}
 
 	for _, c := range cases {
@@ -424,7 +386,7 @@ func TestGetResourceRequirements(t *testing.T) {
 			}
 
 			rr := getResourceRequirements(inst.Spec.Resources, instType,
-				c.withGeneral, c.withGeneralOvercommit, c.withAccelerator, c.withVisibility)
+				c.withGeneral, c.withGeneralOvercommit, c.withAccelerator)
 
 			assert.NotNil(t, rr.Limits, "limits map should be initialized")
 			assert.NotNil(t, rr.Requests, "requests map should be initialized")
@@ -668,10 +630,10 @@ func TestConvertPodFromInstance_NodePin(t *testing.T) {
 }
 
 // TestConvertPodFromInstance_AdditionalVolumes asserts how spec.additionalVolumes reaches the
-// backing Pod: one Pod volume and one mount per entry, mounted into the workload container only
-// (the sshd sidecar sees them through the shared mount namespace), named from the entry's index so
-// the name can never collide with the workspace or the sshd key volume, and rendered identically on
-// a re-render so the reconcile stays idempotent. An empty list leaves the Pod as it is today.
+// backing Pod: one Pod volume and one mount per entry, mounted into main alongside the workspace
+// and SSH mounts, named from the entry's index so the name can never collide with the workspace,
+// ssh-server, or sshd key volumes, and rendered identically on a re-render so the reconcile stays
+// idempotent. An empty list leaves the Pod with only its base volumes.
 func TestConvertPodFromInstance_AdditionalVolumes(t *testing.T) {
 	cli := buildInstanceClient()
 	r := &InstanceReconciler{Client: cli, APIReader: cli}
@@ -703,9 +665,12 @@ func TestConvertPodFromInstance_AdditionalVolumes(t *testing.T) {
 	t.Run("empty list leaves the pod unchanged", func(t *testing.T) {
 		pod := r.convertPodFromInstance(context.Background(), newInstance(), instType, nil)
 
-		require.Len(t, pod.Spec.Volumes, 2, "only the sshd key and the workspace")
-		assert.Equal(t, []core.VolumeMount{{Name: "workspace", MountPath: "/workspace"}},
-			pod.Spec.Containers[0].VolumeMounts, "main mounts only the workspace")
+		require.Len(t, pod.Spec.Volumes, 3, "the ssh-server emptyDir, the sshd key, and the workspace")
+		assert.Equal(t, []core.VolumeMount{
+			{Name: "workspace", MountPath: "/workspace"},
+			{Name: "ssh-server", MountPath: "/var/run/gpustack/ssh", ReadOnly: true},
+			{Name: "sshd-authorized-keys", MountPath: "/var/run/sshd-authorized-keys", ReadOnly: true},
+		}, pod.Spec.Containers[0].VolumeMounts, "main mounts the workspace and read-only ssh volumes")
 		// Both new fields unset must leave the Pod exactly as it renders today, and the selector is
 		// the other half of that: this instance pins no node either.
 		assert.Nil(t, pod.Spec.NodeSelector, "an unpinned instance adds no selector")
@@ -736,8 +701,8 @@ func TestConvertPodFromInstance_AdditionalVolumes(t *testing.T) {
 
 		pod := r.convertPodFromInstance(context.Background(), inst, instType, nil)
 
-		require.Len(t, pod.Spec.Volumes, 6, "the sshd key, the workspace and the four additions")
-		added := pod.Spec.Volumes[2:]
+		require.Len(t, pod.Spec.Volumes, 7, "the ssh-server emptyDir, the sshd key, the workspace and the four additions")
+		added := pod.Spec.Volumes[3:]
 		assert.Equal(t, "dataset", added[0].PersistentVolumeClaim.ClaimName)
 		assert.Equal(t, "app-config", added[1].ConfigMap.Name)
 		assert.Equal(t, "app-creds", added[2].Secret.SecretName)
@@ -746,22 +711,21 @@ func TestConvertPodFromInstance_AdditionalVolumes(t *testing.T) {
 		for i, vol := range added {
 			assert.Equal(t, additionalVolumeName(i), vol.Name, "volume name is derived from the index")
 			assert.NotEqual(t, "workspace", vol.Name)
+			assert.NotEqual(t, "ssh-server", vol.Name)
 			assert.NotEqual(t, "sshd-authorized-keys", vol.Name)
 		}
 
-		main, sshd := &pod.Spec.Containers[0], &pod.Spec.Containers[1]
+		require.Len(t, pod.Spec.Containers, 1)
+		main := &pod.Spec.Containers[0]
 		assert.Equal(t, []core.VolumeMount{
 			{Name: "workspace", MountPath: "/workspace"},
 			{Name: "additional-0", MountPath: "/data"},
 			{Name: "additional-1", MountPath: "/etc/app", ReadOnly: true, SubPath: "conf"},
 			{Name: "additional-2", MountPath: "/var/run/creds", ReadOnly: true},
 			{Name: "additional-3", MountPath: "/host/models"},
-		}, main.VolumeMounts, "main carries the workspace plus every addition")
-		assert.Equal(t, []core.VolumeMount{{
-			Name:      "sshd-authorized-keys",
-			MountPath: "/var/run/sshd-authorized-keys",
-			ReadOnly:  true,
-		}}, sshd.VolumeMounts, "the sidecar gains no additional mount")
+			{Name: "ssh-server", MountPath: "/var/run/gpustack/ssh", ReadOnly: true},
+			{Name: "sshd-authorized-keys", MountPath: "/var/run/sshd-authorized-keys", ReadOnly: true},
+		}, main.VolumeMounts, "main carries the workspace, every addition, and read-only ssh mounts")
 
 		again := r.convertPodFromInstance(context.Background(), inst, instType, nil)
 		assert.Equal(t, pod.Spec, again.Spec, "re-rendering an unchanged instance is identical")
@@ -771,8 +735,8 @@ func TestConvertPodFromInstance_AdditionalVolumes(t *testing.T) {
 		pod := r.convertPodFromInstance(context.Background(),
 			newInstance(workercore.InstanceAdditionalVolume{MountPath: "/data"}), instType, nil)
 
-		assert.Len(t, pod.Spec.Volumes, 2, "a sourceless entry renders no volume")
-		assert.Len(t, pod.Spec.Containers[0].VolumeMounts, 1, "and no mount")
+		assert.Len(t, pod.Spec.Volumes, 3, "a sourceless entry renders no volume")
+		assert.Len(t, pod.Spec.Containers[0].VolumeMounts, 3, "and no additional mount")
 	})
 
 	// The workspace is rendered by one of two branches — an emptyDir or a claim — and each appends
@@ -788,24 +752,23 @@ func TestConvertPodFromInstance_AdditionalVolumes(t *testing.T) {
 
 		pod := r.convertPodFromInstance(context.Background(), inst, instType, nil)
 
-		require.Len(t, pod.Spec.Volumes, 3, "the sshd key, the claimed workspace and the addition")
-		assert.Equal(t, "inst-disk", pod.Spec.Volumes[1].PersistentVolumeClaim.ClaimName,
+		require.Len(t, pod.Spec.Volumes, 4, "the ssh-server emptyDir, the sshd key, the claimed workspace and the addition")
+		assert.Equal(t, "inst-disk", pod.Spec.Volumes[2].PersistentVolumeClaim.ClaimName,
 			"the workspace is still the claim")
-		assert.Equal(t, "app-config", pod.Spec.Volumes[2].ConfigMap.Name)
+		assert.Equal(t, "app-config", pod.Spec.Volumes[3].ConfigMap.Name)
 		assert.Equal(t, []core.VolumeMount{
 			{Name: "workspace", MountPath: "/workspace"},
 			{Name: "additional-0", MountPath: "/etc/app"},
+			{Name: "ssh-server", MountPath: "/var/run/gpustack/ssh", ReadOnly: true},
+			{Name: "sshd-authorized-keys", MountPath: "/var/run/sshd-authorized-keys", ReadOnly: true},
 		}, pod.Spec.Containers[0].VolumeMounts)
 	})
 }
 
 // TestConvertPodFromInstance_SlicedSSHColocatesAcceleratorOnMain asserts that an
-// SSH-enabled sliced Instance renders the accelerator resource on the workload
-// container (main), not the sshd sidecar, so the device-plugin injects the slicing
-// artifacts (preload file, interception library, limit env) where the workload
-// actually runs. The sidecar carries no accelerator resource; instead it requests
-// the internal visibility resource with main's card count, so the device-plugin
-// co-allocates the same physical device(s) as a narrow device-cgroup grant.
+// SSH-enabled sliced Instance runs in a single main container with the sliced
+// accelerator resource on main, zero visibility requests anywhere, and a
+// stage-ssh-server initContainer.
 func TestConvertPodFromInstance_SlicedSSHColocatesAcceleratorOnMain(t *testing.T) {
 	cli := buildInstanceClient()
 	r := &InstanceReconciler{Client: cli, APIReader: cli}
@@ -850,23 +813,19 @@ func TestConvertPodFromInstance_SlicedSSHColocatesAcceleratorOnMain(t *testing.T
 
 	pod := r.convertPodFromInstance(context.Background(), inst, instType, nil)
 
-	require.Len(t, pod.Spec.Containers, 2, "SSH-enabled Instance renders main + sshd")
-	main, sshd := &pod.Spec.Containers[0], &pod.Spec.Containers[1]
-	require.Equal(t, "main", main.Name, "main precedes sshd")
-	require.Equal(t, "sshd", sshd.Name)
+	assert.Nil(t, pod.Spec.ShareProcessNamespace)
+	require.Len(t, pod.Spec.InitContainers, 1, "SSH-enabled Instance stages gpustack-sshd via initContainer")
+	require.Equal(t, "stage-ssh-server", pod.Spec.InitContainers[0].Name)
+	require.Len(t, pod.Spec.Containers, 1, "SSH-enabled Instance renders only main")
+	main := &pod.Spec.Containers[0]
+	require.Equal(t, "main", main.Name)
 
 	_, mainHas := main.Resources.Limits[slicedCard]
 	assert.True(t, mainHas, "the sliced accelerator must land on main (the workload container)")
-	_, sshdHas := sshd.Resources.Limits[slicedCard]
-	assert.False(t, sshdHas, "sshd must not carry the sliced accelerator resource")
-
-	// The sidecar carries the device-only visibility resource with main's card count
-	// (1 here), which the device-plugin resolves to main's device(s) on the node.
 	_, mainHasVis := main.Resources.Limits[visRes]
-	assert.False(t, mainHasVis, "main must not carry the sidecar visibility resource")
-	visQ, sshdHasVis := sshd.Resources.Limits[visRes]
-	assert.True(t, sshdHasVis, "sshd must carry the device-only visibility resource")
-	assert.Equal(t, "1", visQ.String(), "sidecar visibility quantity equals main's card count")
+	assert.False(t, mainHasVis, "main must not carry any visibility resource")
+	_, initHasVis := pod.Spec.InitContainers[0].Resources.Limits[visRes]
+	assert.False(t, initHasVis, "initContainer must not carry any visibility resource")
 }
 
 // TestConvertPodFromInstance_SSHDImageRedirectionKeepsARegistryHost asserts the sshd sidecar's
@@ -927,8 +886,10 @@ func TestConvertPodFromInstance_SSHDImageRedirectionKeepsARegistryHost(t *testin
 			settingtest.MergeDelegatedSettings(t, map[string]string{"instance-ssh-server-image": tc.image})
 
 			pod := r.convertPodFromInstance(context.Background(), inst, instType, nil)
-			require.Len(t, pod.Spec.Containers, 2, "SSH-enabled Instance renders main + sshd")
-			assert.Equal(t, tc.want, pod.Spec.Containers[1].Image, "sshd image")
+			require.Len(t, pod.Spec.Containers, 1, "SSH-enabled Instance renders only main")
+			require.Len(t, pod.Spec.InitContainers, 1, "SSH-enabled Instance stages gpustack-sshd via initContainer")
+			assert.Equal(t, "stage-ssh-server", pod.Spec.InitContainers[0].Name)
+			assert.Equal(t, tc.want, pod.Spec.InitContainers[0].Image, "stage-ssh-server image")
 		})
 	}
 }
@@ -948,7 +909,7 @@ func TestConvertPodFromInstance_ContainerLimitsCarryTheDeclaredResources(t *test
 		wantContainers int
 	}{
 		{name: "workload container alone", wantContainers: 1},
-		{name: "workload container and the sshd sidecar", withSSH: true, wantContainers: 2},
+		{name: "workload container with ssh initContainer", withSSH: true, wantContainers: 1},
 	}
 
 	for _, c := range cases {
@@ -2336,13 +2297,13 @@ func TestInstance_ConvertPodFromInstance_Interface(t *testing.T) {
 
 			assert.Equal(t, "lq-test-type", pod.Labels[kueuectrlconst.QueueLabel])
 			assert.False(t, pod.Spec.HostPID, "Instance Pod must never enable hostPID")
-			require.NotNil(t, pod.Spec.ShareProcessNamespace)
-			assert.True(t, *pod.Spec.ShareProcessNamespace, "Instance Pod must preserve ShareProcessNamespace")
+			assert.Nil(t, pod.Spec.ShareProcessNamespace, "Instance Pod must leave ShareProcessNamespace nil")
 
-			require.Len(t, pod.Spec.Containers, 2, "SSH-enabled Instance renders main + sshd")
-			mainC, sshdC := &pod.Spec.Containers[0], &pod.Spec.Containers[1]
+			require.Len(t, pod.Spec.InitContainers, 1, "SSH-enabled Instance renders stage-ssh-server initContainer")
+			assert.Equal(t, "stage-ssh-server", pod.Spec.InitContainers[0].Name)
+			require.Len(t, pod.Spec.Containers, 1, "SSH-enabled Instance renders only main")
+			mainC := &pod.Spec.Containers[0]
 			require.Equal(t, "main", mainC.Name)
-			require.Equal(t, "sshd", sshdC.Name)
 
 			// Main container RDMA resource requests and limits.
 			if c.wantRDMACount == "" {
@@ -2374,17 +2335,28 @@ func TestInstance_ConvertPodFromInstance_Interface(t *testing.T) {
 				} else {
 					require.NotNil(t, mainC.SecurityContext.Capabilities)
 					assert.Equal(t, c.wantMainCaps, mainC.SecurityContext.Capabilities.Add)
+					assert.NotContains(t, mainC.SecurityContext.Capabilities.Add, core.Capability("SYS_ADMIN"))
+					assert.NotContains(t, mainC.SecurityContext.Capabilities.Add, core.Capability("SYS_PTRACE"))
 				}
 			}
 
-			// SSHD sidecar must never receive RDMA resources or IPC_LOCK/SYS_RESOURCE.
-			_, sshdHasReq := sshdC.Resources.Requests[rdmaShared]
-			_, sshdHasLim := sshdC.Resources.Limits[rdmaShared]
-			assert.False(t, sshdHasReq, "sshd requests must never include rdma.shared")
-			assert.False(t, sshdHasLim, "sshd limits must never include rdma.shared")
-			require.NotNil(t, sshdC.SecurityContext)
-			require.NotNil(t, sshdC.SecurityContext.Capabilities)
-			assert.Equal(t, []core.Capability{"SYS_ADMIN", "SYS_PTRACE"}, sshdC.SecurityContext.Capabilities.Add)
+			// Verify postStart capability flags match main SecurityContext.
+			require.NotNil(t, mainC.Lifecycle)
+			require.NotNil(t, mainC.Lifecycle.PostStart)
+			require.NotNil(t, mainC.Lifecycle.PostStart.Exec)
+			cmd := mainC.Lifecycle.PostStart.Exec.Command
+			switch {
+			case c.privileged:
+				assert.Contains(t, cmd, "--privileged")
+				assert.NotContains(t, cmd, "--keep-caps")
+			case c.wantRDMACount != "":
+				assert.NotContains(t, cmd, "--privileged")
+				assert.Contains(t, cmd, "--keep-caps")
+				assert.Contains(t, cmd, "IPC_LOCK,SYS_RESOURCE")
+			default:
+				assert.NotContains(t, cmd, "--privileged")
+				assert.NotContains(t, cmd, "--keep-caps")
+			}
 		})
 	}
 }
@@ -2420,6 +2392,351 @@ func TestInstance_AddContainerCapabilities(t *testing.T) {
 			addContainerCapabilities(sc, c.add...)
 			require.NotNil(t, sc.Capabilities)
 			assert.Equal(t, c.want, sc.Capabilities.Add)
+		})
+	}
+}
+
+func TestConvertPodFromInstance_UnifiedSingleContainerSSH(t *testing.T) {
+	settingtest.MergeDelegatedSettings(t, map[string]string{
+		"instance-general-resources-overcommit": "false",
+	})
+
+	visRes := nodefeature.GetAcceleratableResourceName(
+		nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeVisibility,
+	)
+
+	assertGuaranteedQoS := func(t *testing.T, pod *core.Pod) {
+		t.Helper()
+		checkCtr := func(c *core.Container) {
+			for _, resName := range []core.ResourceName{core.ResourceCPU, core.ResourceMemory} {
+				req, hasReq := c.Resources.Requests[resName]
+				lim, hasLim := c.Resources.Limits[resName]
+				require.Truef(t, hasReq, "container %s missing request %s", c.Name, resName)
+				require.Truef(t, hasLim, "container %s missing limit %s", c.Name, resName)
+				assert.Positivef(t, req.MilliValue(), "container %s request %s must be > 0", c.Name, resName)
+				qtyEqual(t, lim, req, fmt.Sprintf("%s.%s", c.Name, resName))
+			}
+		}
+		for i := range pod.Spec.InitContainers {
+			checkCtr(&pod.Spec.InitContainers[i])
+		}
+		for i := range pod.Spec.Containers {
+			checkCtr(&pod.Spec.Containers[i])
+		}
+	}
+
+	assertNoVisibility := func(t *testing.T, pod *core.Pod) {
+		t.Helper()
+		for i := range pod.Spec.InitContainers {
+			_, hasLim := pod.Spec.InitContainers[i].Resources.Limits[visRes]
+			_, hasReq := pod.Spec.InitContainers[i].Resources.Requests[visRes]
+			assert.False(t, hasLim, "initContainer must not request visibility limit")
+			assert.False(t, hasReq, "initContainer must not request visibility request")
+		}
+		for i := range pod.Spec.Containers {
+			_, hasLim := pod.Spec.Containers[i].Resources.Limits[visRes]
+			_, hasReq := pod.Spec.Containers[i].Resources.Requests[visRes]
+			assert.False(t, hasLim, "container must not request visibility limit")
+			assert.False(t, hasReq, "container must not request visibility request")
+		}
+	}
+
+	assertNoAdminPtrace := func(t *testing.T, pod *core.Pod) {
+		t.Helper()
+		checkCaps := func(c *core.Container) {
+			if c.SecurityContext != nil && c.SecurityContext.Capabilities != nil {
+				assert.NotContains(t, c.SecurityContext.Capabilities.Add, core.Capability("SYS_ADMIN"))
+				assert.NotContains(t, c.SecurityContext.Capabilities.Add, core.Capability("SYS_PTRACE"))
+			}
+		}
+		for i := range pod.Spec.InitContainers {
+			checkCaps(&pod.Spec.InitContainers[i])
+		}
+		for i := range pod.Spec.Containers {
+			checkCaps(&pod.Spec.Containers[i])
+		}
+	}
+
+	assertTCP22Probe := func(t *testing.T, p *core.Probe, period, fail, timeout int32, label string) {
+		t.Helper()
+		require.NotNilf(t, p, "%s must be set", label)
+		require.NotNilf(t, p.TCPSocket, "%s must be TCP probe", label)
+		assert.Equalf(t, intstr.FromInt32(22), p.TCPSocket.Port, "%s port", label)
+		assert.Equalf(t, period, p.PeriodSeconds, "%s PeriodSeconds", label)
+		assert.Equalf(t, fail, p.FailureThreshold, "%s FailureThreshold", label)
+		assert.Equalf(t, timeout, p.TimeoutSeconds, "%s TimeoutSeconds", label)
+	}
+
+	qtyPtr := func(s string) *resource.Quantity {
+		q := qty(s)
+		return &q
+	}
+
+	cases := []struct {
+		name string
+
+		sshKey         *core.LocalObjectReference
+		volumeMount    string
+		privileged     bool
+		iface          *resource.Quantity
+		acceleratable  bool
+		allocatorMode  workercore.DeviceAllocatorMode
+		sliceable      bool
+		memPct         int32
+		coresPct       int32
+		partProfile    string
+		command        []string
+		wantSSH        bool
+		wantPostStart  []string
+		wantGuaranteed bool
+	}{
+		{
+			name:          "CPU-only SSH Instance",
+			sshKey:        &core.LocalObjectReference{Name: "my-ssh-key"},
+			volumeMount:   "/workspace",
+			command:       []string{"sleep", "infinity"},
+			wantSSH:       true,
+			wantPostStart: []string{"/var/run/gpustack/ssh/gpustack-sshd", "serve", "--daemonize", "--workspace", "/workspace"},
+		},
+		{
+			name:           "Managed Exclusive accelerated SSH Instance",
+			sshKey:         &core.LocalObjectReference{Name: "my-ssh-key"},
+			volumeMount:    "/workspace",
+			acceleratable:  true,
+			allocatorMode:  workercore.DeviceAllocatorModeManaged,
+			wantSSH:        true,
+			wantPostStart:  []string{"/var/run/gpustack/ssh/gpustack-sshd", "serve", "--daemonize", "--workspace", "/workspace"},
+			wantGuaranteed: true,
+		},
+		{
+			name:           "Managed Sliced accelerated SSH Instance",
+			sshKey:         &core.LocalObjectReference{Name: "my-ssh-key"},
+			volumeMount:    "/workspace",
+			acceleratable:  true,
+			allocatorMode:  workercore.DeviceAllocatorModeManaged,
+			sliceable:      true,
+			memPct:         60,
+			coresPct:       100,
+			wantSSH:        true,
+			wantPostStart:  []string{"/var/run/gpustack/ssh/gpustack-sshd", "serve", "--daemonize", "--workspace", "/workspace"},
+			wantGuaranteed: true,
+		},
+		{
+			name:           "Managed Partitioned accelerated SSH Instance",
+			sshKey:         &core.LocalObjectReference{Name: "my-ssh-key"},
+			volumeMount:    "/workspace",
+			acceleratable:  true,
+			allocatorMode:  workercore.DeviceAllocatorModeManaged,
+			partProfile:    "3g.40gb",
+			wantSSH:        true,
+			wantPostStart:  []string{"/var/run/gpustack/ssh/gpustack-sshd", "serve", "--daemonize", "--workspace", "/workspace"},
+			wantGuaranteed: true,
+		},
+		{
+			name:           "External Exclusive accelerated SSH Instance",
+			sshKey:         &core.LocalObjectReference{Name: "my-ssh-key"},
+			volumeMount:    "/workspace",
+			acceleratable:  true,
+			allocatorMode:  workercore.DeviceAllocatorModeExternal,
+			wantSSH:        true,
+			wantPostStart:  []string{"/var/run/gpustack/ssh/gpustack-sshd", "serve", "--daemonize", "--workspace", "/workspace"},
+			wantGuaranteed: true,
+		},
+		{
+			name:          "RDMA + SSH Instance",
+			sshKey:        &core.LocalObjectReference{Name: "my-ssh-key"},
+			volumeMount:   "/work",
+			iface:         qtyPtr("2"),
+			acceleratable: true,
+			allocatorMode: workercore.DeviceAllocatorModeManaged,
+			wantSSH:       true,
+			wantPostStart: []string{
+				"/var/run/gpustack/ssh/gpustack-sshd",
+				"serve",
+				"--daemonize",
+				"--workspace", "/work",
+				"--keep-caps", "IPC_LOCK,SYS_RESOURCE",
+			},
+			wantGuaranteed: true,
+		},
+		{
+			name:          "Privileged + SSH Instance",
+			sshKey:        &core.LocalObjectReference{Name: "my-ssh-key"},
+			volumeMount:   "/workspace",
+			privileged:    true,
+			acceleratable: true,
+			allocatorMode: workercore.DeviceAllocatorModeManaged,
+			wantSSH:       true,
+			wantPostStart: []string{
+				"/var/run/gpustack/ssh/gpustack-sshd",
+				"serve",
+				"--daemonize",
+				"--workspace", "/workspace",
+				"--privileged",
+			},
+		},
+		{
+			name:          "Privileged + RDMA + SSH Instance (--privileged wins over --keep-caps)",
+			sshKey:        &core.LocalObjectReference{Name: "my-ssh-key"},
+			volumeMount:   "/workspace",
+			privileged:    true,
+			iface:         qtyPtr("2"),
+			acceleratable: true,
+			allocatorMode: workercore.DeviceAllocatorModeManaged,
+			wantSSH:       true,
+			wantPostStart: []string{
+				"/var/run/gpustack/ssh/gpustack-sshd",
+				"serve",
+				"--daemonize",
+				"--workspace", "/workspace",
+				"--privileged",
+			},
+		},
+		{
+			name:        "Non-SSH Instance (nil SSHPublicKey)",
+			sshKey:      nil,
+			volumeMount: "/workspace",
+			wantSSH:     false,
+		},
+		{
+			name:        "Non-SSH Instance (empty SSHPublicKey.Name)",
+			sshKey:      &core.LocalObjectReference{Name: ""},
+			volumeMount: "/workspace",
+			wantSSH:     false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cli := buildInstanceClient()
+			r := &InstanceReconciler{Client: cli, APIReader: cli}
+
+			inst := &workercore.Instance{
+				ObjectMeta: meta.ObjectMeta{Namespace: "default", Name: "inst", UID: types.UID("uid-1")},
+				Spec: workercore.InstanceSpec{
+					Type: "pool-a",
+					InstanceTemplate: workercore.InstanceTemplate{
+						Image:           "ubuntu:24.04",
+						ImagePullPolicy: core.PullIfNotPresent,
+						Command:         c.command,
+						VolumeMount:     c.volumeMount,
+						Privileged:      c.privileged,
+						Resources: &workercore.InstanceResources{
+							CPU:                               qty("4"),
+							RAM:                               qty("16Gi"),
+							LocalStorage:                      qty("32Gi"),
+							Interface:                         c.iface,
+							AcceleratorSlicedMemoryPercentage: c.memPct,
+							AcceleratorSlicedCoresPercentage:  c.coresPct,
+							AcceleratorPartitionedProfile:     c.partProfile,
+						},
+					},
+					SSHPublicKey: c.sshKey,
+					Volume: workercore.InstanceVolume{
+						Ephemeral: &workercore.InstanceEphemeralVolume{Capacity: qty("10Gi")},
+					},
+				},
+			}
+			instType := &worker.InstanceType{
+				ObjectMeta: meta.ObjectMeta{Name: "pool-a"},
+				Spec:       workercore.InstanceTypeSpec{Acceleratable: c.acceleratable},
+				Status:     workercore.InstanceTypeStatus{Entrance: "lq-pool-a"},
+			}
+			if c.acceleratable {
+				inst.Spec.Resources.Accelerator = qtyPtr("1")
+				detail := slicedDetail(nodefeature.ManufacturerNVIDIA, c.sliceable)
+				detail.AllocatorMode = c.allocatorMode
+				instType.Status.Detail = detail
+			}
+
+			pod := r.convertPodFromInstance(context.Background(), inst, instType, nil)
+
+			assert.Nil(t, pod.Spec.ShareProcessNamespace, "ShareProcessNamespace must always be nil")
+			assertNoVisibility(t, pod)
+			assertNoAdminPtrace(t, pod)
+			require.Len(t, pod.Spec.Containers, 1, "Pod must always run a single main container")
+			mainC := &pod.Spec.Containers[0]
+			assert.Equal(t, "main", mainC.Name)
+			assert.Equal(t, c.command, mainC.Command)
+
+			if !c.wantSSH {
+				assert.Empty(t, pod.Spec.InitContainers)
+				for _, v := range pod.Spec.Volumes {
+					assert.NotEqual(t, "ssh-server", v.Name)
+					assert.NotEqual(t, "sshd-authorized-keys", v.Name)
+				}
+				for _, vm := range mainC.VolumeMounts {
+					assert.NotEqual(t, "ssh-server", vm.Name)
+					assert.NotEqual(t, "sshd-authorized-keys", vm.Name)
+				}
+				assert.Nil(t, mainC.Lifecycle)
+				assert.Nil(t, mainC.StartupProbe)
+				assert.Nil(t, mainC.ReadinessProbe)
+				assert.Nil(t, mainC.LivenessProbe)
+				return
+			}
+
+			require.Len(t, pod.Spec.InitContainers, 1)
+			initC := &pod.Spec.InitContainers[0]
+			assert.Equal(t, "stage-ssh-server", initC.Name)
+			assert.Equal(t, "gpustack/ssh-server:v2.0.0", initC.Image)
+			assert.Equal(t, core.PullIfNotPresent, initC.ImagePullPolicy)
+			assert.Equal(t, []string{"/gpustack-sshd", "stage", "--dest", "/var/run/gpustack/ssh"}, initC.Command)
+			assertResourceList(t, core.ResourceList{
+				core.ResourceCPU:    qty("10m"),
+				core.ResourceMemory: qty("16Mi"),
+			}, initC.Resources.Requests, "stage-ssh-server requests")
+			assertResourceList(t, core.ResourceList{
+				core.ResourceCPU:    qty("10m"),
+				core.ResourceMemory: qty("16Mi"),
+			}, initC.Resources.Limits, "stage-ssh-server limits")
+			assert.Equal(t, []core.VolumeMount{{
+				Name:      "ssh-server",
+				MountPath: "/var/run/gpustack/ssh",
+			}}, initC.VolumeMounts)
+
+			var sshServerVol, authKeysVol *core.Volume
+			for i := range pod.Spec.Volumes {
+				switch pod.Spec.Volumes[i].Name {
+				case "ssh-server":
+					sshServerVol = &pod.Spec.Volumes[i]
+				case "sshd-authorized-keys":
+					authKeysVol = &pod.Spec.Volumes[i]
+				}
+			}
+			require.NotNil(t, sshServerVol)
+			require.NotNil(t, sshServerVol.EmptyDir)
+			require.NotNil(t, sshServerVol.EmptyDir.SizeLimit)
+			qtyEqual(t, qty("64Mi"), *sshServerVol.EmptyDir.SizeLimit, "ssh-server emptyDir SizeLimit")
+
+			require.NotNil(t, authKeysVol)
+			require.NotNil(t, authKeysVol.Secret)
+			assert.Equal(t, c.sshKey.Name, authKeysVol.Secret.SecretName)
+			assert.Equal(t, ptr.To[int32](0o600), authKeysVol.Secret.DefaultMode)
+
+			assert.Contains(t, mainC.VolumeMounts, core.VolumeMount{
+				Name:      "ssh-server",
+				MountPath: "/var/run/gpustack/ssh",
+				ReadOnly:  true,
+			})
+			assert.Contains(t, mainC.VolumeMounts, core.VolumeMount{
+				Name:      "sshd-authorized-keys",
+				MountPath: "/var/run/sshd-authorized-keys",
+				ReadOnly:  true,
+			})
+
+			require.NotNil(t, mainC.Lifecycle)
+			require.NotNil(t, mainC.Lifecycle.PostStart)
+			require.NotNil(t, mainC.Lifecycle.PostStart.Exec)
+			assert.Equal(t, c.wantPostStart, mainC.Lifecycle.PostStart.Exec.Command)
+
+			assertTCP22Probe(t, mainC.StartupProbe, 1, 30, 1, "StartupProbe")
+			assertTCP22Probe(t, mainC.ReadinessProbe, 5, 3, 1, "ReadinessProbe")
+			assertTCP22Probe(t, mainC.LivenessProbe, 15, 3, 2, "LivenessProbe")
+
+			if c.wantGuaranteed {
+				assertGuaranteedQoS(t, pod)
+			}
 		})
 	}
 }

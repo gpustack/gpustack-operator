@@ -1,3 +1,5 @@
+{{- include "gpustack-operator.validateDeviceManager" . -}}
+{{- include "gpustack-operator.validateManufacturers" . -}}
 {{- if .Values.deviceManager.enabled }}
 {{- $root := . }}
 {{- $image := include "gpustack-operator.image" (dict "root" $root "overrides" $root.Values.deviceManager.image) }}
@@ -237,12 +239,9 @@ spec:
 {{- range $manu := (keys .Values.global.manufacturers | sortAlpha) }}
 {{- $identity := index $root.Values.global.manufacturers $manu }}
 {{- $accAllocator := $globalAccAllocator }}
-{{- if and (hasKey $identity "allocatorEnabled") (not (kindIs "invalid" (index $identity "allocatorEnabled"))) }}
-{{-   if kindIs "bool" (index $identity "allocatorEnabled") }}
-{{-     $accAllocator = index $identity "allocatorEnabled" }}
-{{-   else }}
-{{-     fail (printf "global.manufacturers.%s.allocatorEnabled must be a boolean or null, got %v (%T)" $manu (index $identity "allocatorEnabled") (index $identity "allocatorEnabled")) }}
-{{-   end }}
+{{- /* global.manufacturers.<mfr>.allocator and .enabled types are enforced by validateManufacturers above. */}}
+{{- if and (hasKey $identity "allocator") (kindIs "map" $identity.allocator) (hasKey $identity.allocator "enabled") (kindIs "bool" $identity.allocator.enabled) }}
+{{-   $accAllocator = $identity.allocator.enabled }}
 {{- end }}
 ---
 apiVersion: apps/v1

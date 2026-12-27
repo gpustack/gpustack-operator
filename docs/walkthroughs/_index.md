@@ -19,6 +19,7 @@ contracts and benchmarks.
 | Module | Walkthrough | Task |
 |---|---|---|
 | Heterogeneous Devices | [Heterogeneous Devices](devices/scheduling.md) | Inspect pool derivation, node opt-out, logical slicing, custom `InstanceType`s, CPU awareness, and node pinning. |
+| Heterogeneous Devices | [External NVIDIA GPU Operator](devices/external-gpu-operator.md) | Reuse NVIDIA GPU Operator's device plugin with GPUStack discovery, unified SSH GPU `Instance`s, and Pattern A/B external shared pools. |
 | RDMA Networking | [RDMA Networking](rdma/network-endpoints.md) | Request shared and exclusive *RDMA* endpoints, align *NUMA* with kubelet, and attach fabric to KV cache or *PD* roles. |
 | Topology | [Hierarchical Placement](topology/hierarchical-placement.md) | Publish zone and rack hierarchies and constrain multi-`Pod` replicas to one failure domain. |
 | KV Cache | [Shared Cache](kv-cache/shared-cache.md) | Stand up a backend, pool, namespace binding, HA leader, local disk tier, and attached serving workload. |

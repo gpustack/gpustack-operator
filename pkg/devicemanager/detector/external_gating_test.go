@@ -733,3 +733,232 @@ func TestDetector_StartClearsTransientHoldErrorOnRecovery(t *testing.T) {
 		t.Fatal("timed out waiting for detector exit")
 	}
 }
+
+func TestReportDevices_ExternalSharedPatternAAndPatternB(t *testing.T) {
+	const (
+		nodeName = "node-ext-shared"
+		nfName   = nodeName + "-gpustack-device-manager"
+	)
+	nvBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive)
+	nvShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
+	metaxBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerMetaX, workercore.DeviceAllocationModeExclusive)
+	metaxShared := core.ResourceName("metax-tech.com/shared-gpu")
+
+	mkNode := func(capList, allocList core.ResourceList) *core.Node {
+		return &core.Node{
+			ObjectMeta: meta.ObjectMeta{
+				Name: nodeName,
+				UID:  types.UID("uid-" + nodeName),
+				Labels: map[string]string{
+					core.LabelOSStable:   "linux",
+					core.LabelArchStable: "amd64",
+				},
+			},
+			Status: core.NodeStatus{
+				Capacity:    capList,
+				Allocatable: allocList,
+			},
+		}
+	}
+
+	cases := []struct {
+		name              string
+		sharedCfg         map[string]nodefeature.ExternalSharedConfig
+		manufacturer      string
+		groupID           string
+		groupName         string
+		cardCount         int
+		node              *core.Node
+		existingNF        *nfd.NodeFeature
+		wantExternalMode  workercore.ExternalResourceMode
+		wantLabelsPresent bool
+	}{
+		{
+			name: "Pattern A exclusive node sets ExternalResourceModeExclusive and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			groupID:      "h100",
+			groupName:    "H100",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{nvBase: resource.MustParse("4")},
+				core.ResourceList{nvBase: resource.MustParse("4")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeExclusive,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Pattern A shared node sets ExternalResourceModeShared and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			groupID:      "h100",
+			groupName:    "H100",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{nvShared: resource.MustParse("40")},
+				core.ResourceList{nvShared: resource.MustParse("40")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeShared,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Pattern A custom shared resource (MetaX) sets ExternalResourceModeShared and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerMetaX: {Enabled: true, ResourceName: metaxShared},
+			},
+			manufacturer: nodefeature.ManufacturerMetaX,
+			groupID:      "c500",
+			groupName:    "MetaX C500",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{metaxShared: resource.MustParse("40")},
+				core.ResourceList{metaxShared: resource.MustParse("40")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeShared,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Pattern A ambiguous node (both base and shared in Capacity during grace period) fails closed and prunes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			groupID:      "h100",
+			groupName:    "H100",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{nvBase: resource.MustParse("4"), nvShared: resource.MustParse("40")},
+				core.ResourceList{nvBase: resource.MustParse("0"), nvShared: resource.MustParse("40")},
+			),
+			existingNF: &nfd.NodeFeature{
+				ObjectMeta: meta.ObjectMeta{
+					Name:      nfName,
+					Namespace: kuberess.SystemNamespaceName,
+				},
+				Spec: nfd.NodeFeatureSpec{
+					Labels: map[string]string{
+						nodefeature.NodeAcceleratableLabelKey:                             "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "nvidia":            "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100":       "true",
+						nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100.count": "4",
+					},
+				},
+			},
+			wantExternalMode:  "",
+			wantLabelsPresent: false,
+		},
+		{
+			name: "Pattern A custom shared ambiguous node fails closed",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerMetaX: {Enabled: true, ResourceName: metaxShared},
+			},
+			manufacturer: nodefeature.ManufacturerMetaX,
+			groupID:      "c500",
+			groupName:    "MetaX C500",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{metaxBase: resource.MustParse("4"), metaxShared: resource.MustParse("40")},
+				core.ResourceList{metaxBase: resource.MustParse("4"), metaxShared: resource.MustParse("40")},
+			),
+			wantExternalMode:  "",
+			wantLabelsPresent: false,
+		},
+		{
+			name: "Pattern A neither advertised withholds labels and clears ExternalResourceMode",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+			},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			groupID:      "h100",
+			groupName:    "H100",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{nvBase: resource.MustParse("0"), nvShared: resource.MustParse("0")},
+				core.ResourceList{nvBase: resource.MustParse("0"), nvShared: resource.MustParse("0")},
+			),
+			wantExternalMode:  "",
+			wantLabelsPresent: false,
+		},
+		{
+			name: "Pattern B node with base > 0 sets ExternalResourceModeShared and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+			},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			groupID:      "h100",
+			groupName:    "H100",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{nvBase: resource.MustParse("40")},
+				core.ResourceList{nvBase: resource.MustParse("40")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeShared,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Pattern B node with base == 0 withholds labels and clears ExternalResourceMode",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+			},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			groupID:      "h100",
+			groupName:    "H100",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{nvBase: resource.MustParse("0")},
+				core.ResourceList{nvBase: resource.MustParse("0")},
+			),
+			wantExternalMode:  "",
+			wantLabelsPresent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(tc.sharedCfg))
+			t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+
+			cli := configureFakeLoopbackClient(t, tc.node)
+			if tc.existingNF != nil {
+				_, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Create(
+					context.Background(), tc.existingNF.DeepCopy(), meta.CreateOptions{},
+				)
+				require.NoError(t, err)
+			}
+
+			d := &Detector{
+				manufacturers:                sets.New(tc.manufacturer),
+				externalAcceleratorAllocator: true,
+				reportedInterfacesKnown:      true,
+			}
+			groups := device.DevicesGroupList{externalGroupFixture(tc.manufacturer, tc.groupID, tc.groupName, tc.cardCount)}
+			require.NoError(t, d.reportDevices(context.Background(), groups))
+
+			nf, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Get(
+				context.Background(), nfName, meta.GetOptions{},
+			)
+			require.NoError(t, err)
+			assert.Equal(t, "true", nf.Spec.Labels[nodefeature.NodeAcceleratableLabelKey])
+
+			groupKey := nodefeature.AcceleratableFeatureLabelPrefix + tc.manufacturer + "-" + tc.groupID
+			if tc.wantLabelsPresent {
+				assert.Equal(t, "true", nf.Spec.Labels[groupKey])
+				assert.Equal(t, "4", nf.Spec.Labels[groupKey+".count"])
+			} else {
+				assert.NotContains(t, nf.Spec.Labels, groupKey)
+				assert.NotContains(t, nf.Spec.Labels, groupKey+".count")
+				assert.NotContains(t, nf.Spec.Labels, nodefeature.AcceleratableFeatureLabelPrefix+tc.manufacturer)
+			}
+
+			devs, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
+			require.NoError(t, err)
+			require.Len(t, devs.Spec.Groups, 1)
+			assert.Equal(t, workercore.DeviceAllocatorModeExternal, devs.Spec.Groups[0].AllocatorMode)
+			assert.Equal(t, tc.wantExternalMode, devs.Spec.Groups[0].ExternalResourceMode)
+		})
+	}
+}

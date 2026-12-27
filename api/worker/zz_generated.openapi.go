@@ -7807,6 +7807,14 @@ func schema_gpustack_api_worker_v1alpha1_DevicesGroup(ref common.ReferenceCallba
 							Enum:        []interface{}{"External", "Managed", "Mixed"},
 						},
 					},
+					"externalResourceMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExternalResourceMode identifies whether an External-mode device group advertises whole-card exclusive resources or shared resources on the node. Absent (\"\") means Exclusive when AllocatorMode is External for backward compatibility, and is unused when AllocatorMode is Managed.\n\n\nPossible enum values:\n - `\"Exclusive\"` indicates the external vendor device plugin advertises whole-card exclusive resources for this device group. An absent externalResourceMode on an External-mode group defaults to Exclusive for backward compatibility.\n - `\"Shared\"` indicates the external vendor device plugin advertises shared accelerator resources (under the 10-shares-per-card convention) for this device group.",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"Exclusive", "Shared"},
+						},
+					},
 				},
 				Required: []string{"id", "manufacturer", "name", "memory"},
 			},

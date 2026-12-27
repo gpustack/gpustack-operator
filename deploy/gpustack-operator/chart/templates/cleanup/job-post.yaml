@@ -1,4 +1,5 @@
-{{- if .Values.cleanupOnUninstall }}
+{{- include "gpustack-operator.validateCleanup" . -}}
+{{- if .Values.cleanup.enabled }}
 {{- /*
   Post-delete hook Job that runs the shared cleanup script in-cluster using the
   operator image (which bundles kubectl + helm). Weight 0 runs it after the

@@ -132,19 +132,16 @@ func partitionResourceNamesForBase(base core.ResourceName) partitionResourceName
 // them so the one-family rules ignore it.
 func acceleratorBaseOf(name core.ResourceName) (core.ResourceName, nodefeature.ResourceFamily, bool) {
 	family := nodefeature.ResourceFamilyOf(name)
-	s := string(name)
 	switch family {
-	case nodefeature.ResourceFamilyExclusive:
-		return name, family, true
-	case nodefeature.ResourceFamilyShared:
-		base, _ := strings.CutSuffix(s, nodefeature.SharedResourceNameSuffix)
-		return core.ResourceName(base), family, true
-	case nodefeature.ResourceFamilySliced:
-		base, _, _ := strings.Cut(s, nodefeature.SlicedResourceNameSuffix)
-		return core.ResourceName(base), family, true
-	case nodefeature.ResourceFamilyPartitioned:
-		base, _, _ := strings.Cut(s, nodefeature.PartitionedResourceNameSuffix)
-		return core.ResourceName(base), family, true
+	case nodefeature.ResourceFamilyExclusive,
+		nodefeature.ResourceFamilyShared,
+		nodefeature.ResourceFamilySliced,
+		nodefeature.ResourceFamilyPartitioned:
+		base, ok := nodefeature.BaseResourceOf(name)
+		if !ok {
+			return "", nodefeature.ResourceFamilyNone, false
+		}
+		return base, family, true
 	}
 	return "", nodefeature.ResourceFamilyNone, false
 }
@@ -353,11 +350,111 @@ func (r *PodWebhook) Default(ctx context.Context, obj runtime.Object) error {
 
 	injectRDMACapabilities(pod)
 
+	if err := r.translateExternalSharedResources(ctx, pod); err != nil {
+		return err
+	}
 	if err := r.pinSharedCardCount(ctx, pod); err != nil {
 		return err
 	}
 	pinSharedRDMACount(pod)
 	return nil
+}
+
+// translateExternalSharedResources rewrites standalone Pod "<base>.shared" requests to the
+// manufacturer's configured external shared resource name when targeting a pure External
+// pool with external sharing enabled and a distinct resource name (Pattern A custom sharedRes or
+// Pattern B base resource). Managed and rolling Mixed pools, and Pods that already request
+// <sharedRes> directly, are left untouched so Mixed-pool Pods are never rewritten into keys
+// that Managed nodes cannot schedule or would grant as whole cards.
+func (r *PodWebhook) translateExternalSharedResources(ctx context.Context, pod *core.Pod) error {
+	if pod.Labels[kueuectrlconst.QueueLabel] == "" {
+		return nil
+	}
+
+	var needsRewrite bool
+	for _, pc := range podContainers(pod) {
+		for _, rl := range []core.ResourceList{pc.ctr.Resources.Requests, pc.ctr.Resources.Limits} {
+			for name := range rl {
+				if externalSharedRewriteTarget(name) != "" {
+					needsRewrite = true
+					break
+				}
+			}
+			if needsRewrite {
+				break
+			}
+		}
+		if needsRewrite {
+			break
+		}
+	}
+	if !needsRewrite {
+		return nil
+	}
+
+	pool, err := r.frontingPool(ctx, pod)
+	if err != nil {
+		if errors.Is(err, errNoFrontingPool) {
+			return nil
+		}
+		return err
+	}
+	if !pool.detail.AcceleratorReady() || !pool.detail.IsExternalAllocator() {
+		return nil
+	}
+
+	for _, pc := range podContainers(pod) {
+		lists := []core.ResourceList{pc.ctr.Resources.Requests, pc.ctr.Resources.Limits}
+		// Evaluate target presence across the union of Requests and Limits so both maps stay
+		// aligned (neither is partially rewritten while the other keeps the old "<base>.shared" key).
+		presentTargets := sets.New[core.ResourceName]()
+		for _, rl := range lists {
+			for name := range rl {
+				presentTargets.Insert(name)
+			}
+		}
+		for _, rl := range lists {
+			if len(rl) == 0 {
+				continue
+			}
+			var rewrites []struct {
+				from, to core.ResourceName
+				qty      resource.Quantity
+			}
+			for name, q := range rl {
+				if target := externalSharedRewriteTarget(name); target != "" && !presentTargets.Has(target) {
+					rewrites = append(rewrites, struct {
+						from, to core.ResourceName
+						qty      resource.Quantity
+					}{from: name, to: target, qty: q})
+				}
+			}
+			for _, rw := range rewrites {
+				delete(rl, rw.from)
+				rl[rw.to] = rw.qty
+			}
+		}
+	}
+	return nil
+}
+
+// externalSharedRewriteTarget returns the external shared resource name that a "<base>.shared"
+// key should be rewritten to, or "" when no rewrite applies (not a ".shared" key, external
+// sharing disabled for that manufacturer, or the external shared resource name is already
+// "<base>.shared").
+func externalSharedRewriteTarget(name core.ResourceName) core.ResourceName {
+	if !strings.HasSuffix(string(name), nodefeature.SharedResourceNameSuffix) {
+		return ""
+	}
+	mfr, ok := nodefeature.ManufacturerOfAcceleratableResource(name)
+	if !ok || !nodefeature.IsExternalSharedEnabled(mfr) {
+		return ""
+	}
+	target := nodefeature.GetExternalSharedResourceName(mfr)
+	if target == "" || target == name {
+		return ""
+	}
+	return target
 }
 
 var (
@@ -492,8 +589,16 @@ func (r *PodWebhook) pinSharedCardCount(ctx context.Context, pod *core.Pod) erro
 	if err != nil {
 		return err
 	}
-	if pool.detail.AcceleratorReady() && pool.detail.IsExternalAllocator() {
-		// ValidateCreate rejects non-exclusive requests on External pools with a structured error.
+	if pool.detail.AcceleratorReady() &&
+		(pool.detail.IsExternalAllocator() ||
+			(pool.detail.IsMixedAllocator() &&
+				nodefeature.IsExternalSharedEnabled(pool.detail.Manufacturer) &&
+				nodefeature.GetExternalSharedResourceName(pool.detail.Manufacturer) ==
+					nodefeature.GetAcceleratableResourceName(pool.detail.Manufacturer, workercore.DeviceAllocationModeShared))) {
+		// External shared pools (and rolling Mixed pools where External Shared also serves
+		// "<base>.shared") do not enforce distinct-card spread because vendor plugins may place
+		// multiple shares on one card. Under Pattern B or custom Pattern A, "<base>.shared" is not
+		// rewritten on Mixed pools and can only land on Managed nodes, so keep distinct-card pinning.
 		return nil
 	}
 	if pool.acceleratorGroup == "" {
@@ -515,10 +620,43 @@ var errNoFrontingPool = errors.New("no fronting pool")
 func externalAllocatorModeRejectionMessage(poolKind, poolName, capability string) string {
 	return fmt.Sprintf(
 		"%s %s uses an external vendor device plugin (allocatorMode=External), "+
-			"which supports whole-card exclusive allocations only and does not offer %s; "+
+			"which does not offer %s; "+
 			"enable GPUStack's managed accelerator allocator (deviceManager.allocator.accelerator.enabled=true "+
-			"or per-manufacturer global.manufacturers.<mfr>.allocatorEnabled=true) to use %s",
+			"or per-manufacturer global.manufacturers.<mfr>.allocator.enabled=true) to use %s",
 		poolKind, poolName, capability, capability,
+	)
+}
+
+// isExternalSharedOnlyPool reports whether a pool uses an external vendor device plugin and
+// exposes only shared capacity (EX == 0 && SH > 0), so whole-card exclusive requests cannot be
+// satisfied by any node in the pool.
+func isExternalSharedOnlyPool(
+	detail workercore.InstanceTypeDetail,
+	exclusiveCap, sharedCap resource.Quantity,
+) bool {
+	return detail.IsExternalAllocator() && exclusiveCap.Sign() <= 0 && sharedCap.Sign() > 0
+}
+
+// externalSharedOnlyRejectionMessage formats an actionable refusal when a workload requests
+// whole-card exclusive accelerators against an External Shared-only pool.
+func externalSharedOnlyRejectionMessage(poolKind, poolName string) string {
+	return fmt.Sprintf(
+		"%s %s uses an external vendor device plugin in shared-only mode (allocatorMode=External, "+
+			"exclusive capacity is 0 while shared capacity is available) and cannot serve whole-card exclusive requests; "+
+			"target an exclusive pool or request the pool's shared accelerator resource instead",
+		poolKind, poolName,
+	)
+}
+
+// externalSharedUnavailableMessage formats an actionable refusal when a workload requests shared
+// accelerators against an External pool that currently exposes zero shared capacity.
+func externalSharedUnavailableMessage(poolKind, poolName string) string {
+	return fmt.Sprintf(
+		"%s %s uses an external vendor device plugin (allocatorMode=External) with no shared capacity; "+
+			"enable external shared pooling (global.manufacturers.<mfr>.allocator.external.shared.enabled=true) "+
+			"or enable GPUStack's managed accelerator allocator (deviceManager.allocator.accelerator.enabled=true "+
+			"or per-manufacturer global.manufacturers.<mfr>.allocator.enabled=true) to use shared accelerator allocations",
+		poolKind, poolName,
 	)
 }
 
@@ -535,13 +673,14 @@ func nonExclusiveFamilyCapabilityName(family nodefeature.ResourceFamily) string 
 	}
 }
 
-// podNonExclusiveRequest inspects every container and initContainer for any non-exclusive
-// accelerator family claim (.shared, .sliced*, .partitioned*) and returns the first matched
-// family and its field path.
-func podNonExclusiveRequest(pod *core.Pod) (nodefeature.ResourceFamily, *field.Path) {
+// podAcceleratorRequest inspects every container and initContainer for any accelerator family
+// claim (exclusive, shared, sliced, or partitioned) and returns the first matched family and its
+// field path.
+func podAcceleratorRequest(pod *core.Pod) (nodefeature.ResourceFamily, *field.Path) {
 	for _, pc := range podContainers(pod) {
 		claims := containerClaims(pc.ctr)
 		for _, family := range []nodefeature.ResourceFamily{
+			nodefeature.ResourceFamilyExclusive,
 			nodefeature.ResourceFamilyShared,
 			nodefeature.ResourceFamilySliced,
 			nodefeature.ResourceFamilyPartitioned,
@@ -557,10 +696,16 @@ func podNonExclusiveRequest(pod *core.Pod) (nodefeature.ResourceFamily, *field.P
 // poolDescriptor captures the observed hardware pool backing a Pod's LocalQueue, resolved from
 // an operator-owned AcceleratorType or InstanceType carrying the queue-entrance label.
 type poolDescriptor struct {
-	kind             string
-	name             string
-	acceleratorGroup string
-	detail           workercore.InstanceTypeDetail
+	kind                      string
+	name                      string
+	acceleratorGroup          string
+	detail                    workercore.InstanceTypeDetail
+	acceleratorCapacity       resource.Quantity
+	acceleratorSharedCapacity resource.Quantity
+}
+
+func (p *poolDescriptor) hasSharedCapacity() bool {
+	return p.acceleratorSharedCapacity.Sign() > 0
 }
 
 func (p *poolDescriptor) cardVRAMMib() (int64, error) {
@@ -614,10 +759,12 @@ func selectFrontingPoolDescriptor(
 			return nil, nil, err
 		}
 		desc := &poolDescriptor{
-			kind:             "accelerator type",
-			name:             ats[i].Name,
-			acceleratorGroup: ats[i].Spec.AcceleratorGroup,
-			detail:           ats[i].Status.Detail,
+			kind:                      "accelerator type",
+			name:                      ats[i].Name,
+			acceleratorGroup:          ats[i].Spec.AcceleratorGroup,
+			detail:                    ats[i].Status.Detail,
+			acceleratorCapacity:       ats[i].Status.Accelerator.Capacity,
+			acceleratorSharedCapacity: ats[i].Status.AcceleratorShared.Capacity,
 		}
 		if first == nil {
 			first = desc
@@ -631,10 +778,12 @@ func selectFrontingPoolDescriptor(
 			return nil, nil, err
 		}
 		desc := &poolDescriptor{
-			kind:             "instance type",
-			name:             its[i].Name,
-			acceleratorGroup: its[i].Spec.AcceleratorGroup,
-			detail:           its[i].Status.Detail,
+			kind:                      "instance type",
+			name:                      its[i].Name,
+			acceleratorGroup:          its[i].Spec.AcceleratorGroup,
+			detail:                    its[i].Status.Detail,
+			acceleratorCapacity:       its[i].Status.Accelerator.Capacity,
+			acceleratorSharedCapacity: its[i].Status.AcceleratorShared.Capacity,
 		}
 		if first == nil {
 			first = desc
@@ -791,7 +940,7 @@ func (r *PodWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) (ct
 		return nil, kerrors.NewInvalid(core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name, errs)
 	}
 
-	if family, errPath := podNonExclusiveRequest(pod); family != nodefeature.ResourceFamilyNone &&
+	if family, errPath := podAcceleratorRequest(pod); family != nodefeature.ResourceFamilyNone &&
 		pod.Labels[kueuectrlconst.QueueLabel] != "" {
 		pool, err := r.frontingPool(ctx, pod)
 		if err != nil {
@@ -801,18 +950,44 @@ func (r *PodWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) (ct
 			return nil, kerrors.NewInternalError(err)
 		}
 		if !pool.detail.AcceleratorReady() {
+			if family == nodefeature.ResourceFamilyExclusive {
+				return nil, nil
+			}
 			return nil, kerrors.NewInternalError(fmt.Errorf(
 				"%s %s is not ready yet (accelerator detail not computed); retry", pool.kind, pool.name,
 			))
 		}
 		if pool.detail.IsExternalAllocator() {
-			return nil, kerrors.NewInvalid(
-				core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name,
-				field.ErrorList{field.Forbidden(
-					errPath,
-					externalAllocatorModeRejectionMessage(pool.kind, pool.name, nonExclusiveFamilyCapabilityName(family)),
-				)},
-			)
+			switch family {
+			case nodefeature.ResourceFamilyExclusive:
+				if isExternalSharedOnlyPool(pool.detail, pool.acceleratorCapacity, pool.acceleratorSharedCapacity) {
+					return nil, kerrors.NewInvalid(
+						core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name,
+						field.ErrorList{field.Forbidden(
+							errPath,
+							externalSharedOnlyRejectionMessage(pool.kind, pool.name),
+						)},
+					)
+				}
+			case nodefeature.ResourceFamilyShared:
+				if !pool.hasSharedCapacity() && !nodefeature.IsExternalSharedEnabled(pool.detail.Manufacturer) {
+					return nil, kerrors.NewInvalid(
+						core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name,
+						field.ErrorList{field.Forbidden(
+							errPath,
+							externalSharedUnavailableMessage(pool.kind, pool.name),
+						)},
+					)
+				}
+			case nodefeature.ResourceFamilySliced, nodefeature.ResourceFamilyPartitioned:
+				return nil, kerrors.NewInvalid(
+					core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name,
+					field.ErrorList{field.Forbidden(
+						errPath,
+						externalAllocatorModeRejectionMessage(pool.kind, pool.name, nonExclusiveFamilyCapabilityName(family)),
+					)},
+				)
+			}
 		}
 	}
 

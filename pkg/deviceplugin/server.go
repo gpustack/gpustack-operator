@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -42,6 +43,8 @@ type ResourceServer struct {
 	AllocationMode workercore.DeviceAllocationMode
 	Reconciler     *DevicesReconciler
 	Responder      ContainerAllocateResponder
+
+	visibilityDeprecationLogged atomic.Bool
 
 	serving
 }
@@ -1906,6 +1909,36 @@ func (s *ResourceServer) allocateVisibility(ctx context.Context, req *AllocateRe
 	if err != nil {
 		s.Logger.Error(err, "get allocating pod for visibility allocation")
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "get allocating pod for visibility allocation: %v", err)
+	}
+	if s.visibilityDeprecationLogged.CompareAndSwap(false, true) {
+		const msg = "WARNING: visibility resource is deprecated and scheduled for removal; migrate legacy sidecar Pods to single-container SSH Instances"
+		// Allocator passes logger.V(3), whereas device-manager runs at -v=2 by default.
+		// Emit via klog.Warningf when s.Logger is suppressed so operators always see the warning once.
+		if s.Logger.Enabled() {
+			s.Logger.Info(
+				msg,
+				"resource", resName,
+				"pod", kubemeta.GetNamespacedNameKey(pod),
+				"container", ctr.Name,
+				"trackingIssue", "gpustack/gpustack-operator#1043",
+			)
+		} else {
+			klog.Warningf(
+				"%s (resource=%s pod=%s container=%s trackingIssue=%s)",
+				msg,
+				resName,
+				kubemeta.GetNamespacedNameKey(pod),
+				ctr.Name,
+				"gpustack/gpustack-operator#1043",
+			)
+		}
+	} else {
+		s.Logger.Info(
+			"serving deprecated visibility resource for legacy sidecar Pod",
+			"resource", resName,
+			"pod", kubemeta.GetNamespacedNameKey(pod),
+			"container", ctr.Name,
+		)
 	}
 	// Everything below can still reject this admission, and kubelet retries the same container.
 	// Keep the grant only if one is actually issued, so the retry resolves back to this container

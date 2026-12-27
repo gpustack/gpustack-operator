@@ -913,11 +913,11 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 		return errors.New("skip deleted node")
 	}
 
-	stampedGroups := stampAllocatorMode(eGroups, d.externalAcceleratorAllocator)
 	var externalCapacity core.ResourceList
 	if d.externalAcceleratorAllocator {
 		externalCapacity = deviceplugin.NodeExternalAdvertisedCapacity(nd)
 	}
+	stampedGroups := stampAllocatorMode(eGroups, d.externalAcceleratorAllocator, externalCapacity)
 
 	// The network interfaces are read here rather than inside the per-manufacturer loop, because a
 	// NIC belongs to the machine and not to a manufacturer's accelerators. It happens before the
@@ -1173,7 +1173,9 @@ func nodeFeatureLabels(
 	)
 }
 
-func stampAllocatorMode(groups device.DevicesGroupList, external bool) device.DevicesGroupList {
+func stampAllocatorMode(
+	groups device.DevicesGroupList, external bool, externalCapacity core.ResourceList,
+) device.DevicesGroupList {
 	if len(groups) == 0 {
 		return groups
 	}
@@ -1184,6 +1186,13 @@ func stampAllocatorMode(groups device.DevicesGroupList, external bool) device.De
 	out := cloneDeviceGroups(groups)
 	for i := range out {
 		out[i].AllocatorMode = mode
+		if external {
+			out[i].ExternalResourceMode = deviceplugin.ClassifyExternalResource(
+				out[i].Manufacturer, externalCapacity,
+			).Mode
+		} else {
+			out[i].ExternalResourceMode = ""
+		}
 	}
 	return out
 }
@@ -1198,13 +1207,7 @@ func filterExternalPublishableGroups(
 		if !externalMode {
 			continue
 		}
-		baseRes := nodefeature.GetAcceleratableResourceName(
-			ownGroups[i].Manufacturer, workercore.DeviceAllocationModeExclusive,
-		)
-		if baseRes == "" {
-			continue
-		}
-		if q, ok := externalCapacity[baseRes]; ok && q.Value() > 0 {
+		if deviceplugin.ClassifyExternalResource(ownGroups[i].Manufacturer, externalCapacity).Ready() {
 			publishable = append(publishable, ownGroups[i])
 		}
 	}

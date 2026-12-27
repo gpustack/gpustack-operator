@@ -115,7 +115,7 @@ CASE 1:
 - **CASE 5** exercises multi-card logical-slice spread/packing and single-card co-residency +
   over-budget refusal (`Phase A`), followed by virtual MIG (`nvidia-h100-mig`) mixed logical+MIG
   coexistence without `UnexpectedAdmissionError`, live-ledger per-profile capacity, concurrent
-  multi-profile carving (`3g.40gb` + `2g.20gb` + `1g.10gb`), `.visibility` sidecar co-allocation,
+  multi-profile carving (`3g.40gb` + `2g.20gb` + `1g.10gb`), legacy `.visibility` sidecar co-allocation,
   and dead-Pod virtual partition reclamation (`Phase B`).
 
 ## Skill-specific troubleshooting
@@ -128,9 +128,9 @@ CASE 1:
   `stop instance as its instance type is gone, deleting, or draining`.
 - **CASES 3–5 Phase B auto-skipped** — `mock_dm_detect_env` found no Ready `DaemonSet` with label
   `gpustack.ai/manufacturer=mock` or no mounted `ConfigMap`; verify `deviceManager.mock.enabled=true`
-  and `deviceManager.mock.omitRuntimeClass=true` on CPU-only clusters.
+  and `deviceManager.mock.runtimeClasses.enabled=false` on CPU-only clusters.
 - **Mock Pod stuck `ContainerCreating` with `RuntimeClass` error on Kind** — CPU Kind nodes have no
-  `nvidia` containerd runtime handler; either set `deviceManager.mock.omitRuntimeClass=true` /
+  `nvidia` containerd runtime handler; either set `deviceManager.mock.runtimeClasses.enabled=false` /
   `global.manufacturers.nvidia.runtimeName=""` or create a `runc`-backed `RuntimeClass`.
 - **Mock `ConfigMap` hot-reload slow to reflect in `Devices`** — `_mock-dm-lib.sh` calls
   `mock_dm_touch_pods` to trigger immediate kubelet volume projection sync; if `Devices` still does

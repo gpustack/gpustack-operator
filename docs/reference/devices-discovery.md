@@ -196,16 +196,23 @@ container. An accelerator hosts at most its *`logicalSliced.count`* of them — 
 [Admission](devices-admission.md)).
 
 The Device Manager re-detects whenever the device set or health changes, and the worker syncs the
-`gpustack.ai/managed` mark from the `Node` onto the same-named `Devices`, so the per-node Device
-Manager never asserts a node-management decision it does not own. Each `Devices.spec.groups[]` entry
-carries *`allocatorMode`* (`Managed` or `External`; empty treated as `Managed`), merged per
-manufacturer across multi-vendor `DaemonSet`s.
+`gpustack.ai/managed` mark from the `Node` onto `Devices`.
 
-When an `External` group sees `Node.status.capacity[<base>] <= 0`, the detector still publishes
-`Devices.spec.groups` and `feature.gpustack.ai/acceleratable=true` while pruning
-`acceleratable.feature.gpustack.ai/<mfr>-<id>*` labels (using `Capacity` avoids label flapping during
-vendor plugin restarts, while `Devices.status` and Gate 3 read `Allocatable`). Un-drained
-`Managed <-> External` switches report `ExternalResourceReady=False` (`DrainRequired`) on `Devices`.
+Each `Devices.spec.groups[]` entry carries *`allocatorMode`* (`Managed` or `External`, empty as
+`Managed`) and optional *`externalResourceMode`* (`Exclusive` or `Shared`, empty as `Exclusive`),
+merged per manufacturer across multi-vendor `DaemonSet`s.
+
+When an `External` group sees `Node.status.capacity` missing the expected resource (`<= 0`), or in
+Pattern A sees both `<base> > 0` and `<sharedRes> > 0`, detection keeps `Devices.spec.groups` and
+`feature.gpustack.ai/acceleratable=true` while pruning `acceleratable.feature.gpustack.ai/<mfr>-<id>*`
+labels (`AmbiguousExternalResources` sets `ExternalResourceReady=False` across kubelet's 5-minute
+grace period).
+
+Pattern B nodes report `ExternalCapacityDegraded=True` (`PartialExternalSharedCapacity`) when
+`capacity < 10 * physicalCards` and `ExternalCapacityWarning=True`
+(`ExternalSharedCapacityOverAdvertised`) when `capacity > 10 * physicalCards`, capping usable
+shares at `10 * physicalCards`. Un-drained `Managed <-> External` switches (including lingering
+custom `sharedRes` `Pod`s) report `ExternalResourceReady=False` (`DrainRequired`).
 
 > **A pass that failed is not a manufacturer with no accelerators** — a detector answers an absent
 > driver (with no matching PCI devices) or a clean empty bus with an empty list and no error. A
@@ -324,9 +331,13 @@ resources (exclusive / shared / sliced / partitioned) with the kubelet and, on a
 the container injection and records the allocation into the `Devices` ledger.
 
 Passing `--no-accelerator-allocator` (from `deviceManager.allocator.accelerator.enabled: false` or
-`global.manufacturers.<mfr>.allocatorEnabled: false`) skips vendor accelerator device-plugin servers
-and stateful reclaim loops so external vendor plugins can serve whole-card `<base>` allocations,
-while `--no-rdma-allocator` independently skips *RDMA* device-plugin servers.
+`global.manufacturers.<mfr>.allocator.enabled: false`) skips vendor accelerator device-plugin servers
+and stateful reclaim loops, while `--no-rdma-allocator` independently skips *RDMA* plugins.
+
+External vendor plugins can serve whole-card `<base>` or (with
+`global.manufacturers.<mfr>.allocator.external.shared.enabled: true`) 10-shares-per-card `<sharedRes>`
+allocations. External shared ledger accounting normalizes `::<replica>` time-slicing device IDs and
+permits non-GPUStack external `sharedRes` allocations in kubelet verification.
 
 An accelerator serves only the family its reported capability can back. An unpartitioned one
 advertises the exclusive, shared and logical-sliced token pools; one in a hardware partitioning mode
@@ -704,45 +715,40 @@ not check for one, on the ground that a PPU only exists in an `x86_64` host.
 
 ## SSH Instances and visibility
 
-For an **SSH-enabled `Instance`** the workload runs in a two-container `Pod`: `main` (the user image) and
-`sshd` (an Alpine sidecar that `nsenter`s into `main`). The accelerator request and its
-runtime-isolation artifacts go on `main`, where the workload runs, and where the SSH shell entering
-`main`'s namespaces lands. `sshd` requests an internal-only
-`device.gpustack.ai/<manufacturer>.visibility` resource, quantity = `main`'s accelerator count.
+Newly created **SSH-enabled `Instance`s** run in a **single-container `Pod`** (`main` plus the
+`stage-ssh-server` `initContainer`) using the static `CGO_ENABLED=0` Go `gpustack-sshd` binary
+(`instance-ssh-server-image`, default `gpustack/ssh-server:v2.0.0`).
 
-The SSH sidecar reuses the devices held by `main`, with the plain environment or device-node
-injection described in [Exclusive and shared](#exclusive-and-shared). It receives no slicing
-artifacts and consumes no additional accelerator ledger capacity.
+`stage-ssh-server` stages the binary and an ephemeral Ed25519 host key into a `64Mi` `emptyDir`
+mounted read-only at `/var/run/gpustack/ssh`. `main` launches `gpustack-sshd serve --daemonize` on
+`:22` via `lifecycle.postStart` with TCP `:22` startup, readiness, and liveness probes.
 
-The allocator matches the sidecar to `main` through an in-process reservation, then the `Pod`'s
-`device.gpustack.ai/accelerator.allocated` annotation. The kubelet allocates `main` first; the
-annotation lets the sidecar recover the same grant after a Device Manager restart.
+Because `gpustack-sshd` runs directly inside `main`'s own namespaces and device cgroup, new
+`Instance`s emit zero `sshd` sidecar, zero `ShareProcessNamespace`, zero `CAP_SYS_ADMIN` /
+`CAP_SYS_PTRACE`, and zero `device.gpustack.ai/<manufacturer>.visibility` requests — working
+uniformly across CPU-only, `Managed` (exclusive, sliced, partitioned), and `External` (exclusive
+and Pattern A coexisting) pools.
 
-**What that env names follows the owner's family**: the accelerator(s) `main` holds for an
-exclusive/shared/sliced owner; for a **partition-backed** owner the partition itself, never the
-parent accelerator, which hosts other tenants' partitions too.
+Standard sessions drop capabilities (`CapEff=0`, `CapBnd=0`, `mknod` `EPERM`; missing `CAP_SETPCAP`
+is tolerated only when non-kept `CapBnd` bits are already cleared, so runtimes that keep default
+bounding capabilities without `CAP_SETPCAP` must grant `CAP_SETPCAP`), *RDMA* `Instance`s pass
+`--keep-caps IPC_LOCK,SYS_RESOURCE`, and `spec.privileged: true` passes `--privileged`.
 
-The sidecar's allocation is a device-cgroup grant and nothing else wherever the owner's grant travels
-in its environment: the SSH session `nsenter`s into `main` and inherits that environment, needing no
-injection.
+**Deprecation of `.visibility`**: `device.gpustack.ai/<manufacturer>.visibility` is deprecated for
+**two releases** (tracked in
+[gpustack/gpustack-operator#1043](https://github.com/gpustack/gpustack-operator/issues/1043)).
 
-Wherever the grant travels as device nodes it is carried here too, because the same non-sliced
-responder serves this mode — AMD, Cambricon, Hygon, Intel and MetaX inject their device nodes for
-the sidecar as they do for the owner. NVIDIA follows whichever channel its resolver settled on, so a
-CDI request appears here as well.
+During this window, `device-manager` keeps serving `.visibility` in `Managed` mode and
+`allocateVisibility` logs a deprecation warning referencing `#1043` for legacy 2/2 `Instance` `Pod`s.
 
-For a partition-backed owner, the allocator reads the owner's `.partitioned.<kind>-<profile>`
-request and verifies that its durable node-local ownership record still names a live partition.
-See [NVIDIA MIG](../modules/devices/nvidia-mig.md#partition-requests), [T-Head
-MIG](../modules/devices/thead-mig.md#partition-requests) and [Hygon MIG](../modules/devices/hygon-mig.md#partition-requests).
-
-A responder lacking that capability, or unable to substantiate the identity, fails the admission
-closed rather than widening the grant back to the accelerator.
+For legacy 2/2 `Instance` `Pod`s, the `sshd` sidecar reuses the devices held by `main`, matched
+through an in-process reservation and the `Pod`'s `device.gpustack.ai/accelerator.allocated`
+annotation (`NON-SELF` lookup). For a **partition-backed** owner, the allocator verifies the
+on-disk ownership record and injects only the partition itself, never the parent accelerator.
 
 The visibility resource is advertised per accelerator as a pool of `SlicedResourceMaxSize` tokens
-outside the known-acceleratable families. Because the family classifier does not know it, the resource
-never gates scheduling, and admission never reads it as a second accelerator mode. Every accelerator
-backend registers it.
+outside the known-acceleratable families so it never gates scheduling. Every `Managed` accelerator
+backend registers it during the two-release deprecation window.
 
 The per-accelerator `AdmissionCheck` ([Admission](devices-admission.md)) re-checks feasibility only **before**
 admission: an admitted `Workload`'s allocation is already in the ledger, so re-evaluating would count a

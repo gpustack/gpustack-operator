@@ -1,4 +1,5 @@
-{{- if and .Values.deviceManager.enabled .Values.deviceManager.createRuntimeClasses (not (include "gpustack-operator.deviceManager.omitRuntimeClass" .)) }}
+{{- include "gpustack-operator.validateDeviceManager" . -}}
+{{- if and .Values.deviceManager.enabled .Values.deviceManager.runtimeClasses.enabled (not (include "gpustack-operator.deviceManager.suppressRuntimeClass" .)) }}
 {{- range $manu := (keys .Values.global.manufacturers | sortAlpha) }}
 {{- /*
   Creating a class is NOT gated on runtimeName. runtimeName is only the class the operator will USE
@@ -24,15 +25,20 @@
 {{- $existing := lookup "node.k8s.io/v1" "RuntimeClass" "" $runtimeName }}
 {{- /*
   A RuntimeClass is a cluster-scoped, fixed-name object that another component (e.g. a vendor GPU
-  operator) may already own. Render it only when it is absent, or when this release already owns it.
-  Skipping a foreign one avoids an install ownership conflict; still rendering our own keeps Helm
-  managing it so upgrades don't prune it (lookup would otherwise hide it from the manifest).
+  operator) may already own or adopt after install. Render it only when it is absent, or during an
+  upgrade when this exact release still owns it. Pin helm.sh/resource-policy: keep so that if a
+  vendor operator later adopts the RuntimeClass (stripping meta.helm.sh/release-name) or the admin
+  disables deviceManager.runtimeClasses.enabled, Helm never deletes the live RuntimeClass out from
+  under running Pods. Guarding the ownership branch on $.Release.IsUpgrade also prevents a fresh
+  reinstall from colliding with a kept RuntimeClass from a prior uninstall.
 */}}
-{{- if or (not $existing) (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $existing) $.Release.Name) }}
+{{- if or (not $existing) (and $.Release.IsUpgrade (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $existing) $.Release.Name) (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $existing) $.Release.Namespace)) }}
 apiVersion: node.k8s.io/v1
 kind: RuntimeClass
 metadata:
   name: {{ $runtimeName }}
+  annotations:
+    "helm.sh/resource-policy": keep
   labels:
     {{- include "gpustack-operator.deviceManager.labels" $ | nindent 4 }}
 handler: {{ $runtimeName }}

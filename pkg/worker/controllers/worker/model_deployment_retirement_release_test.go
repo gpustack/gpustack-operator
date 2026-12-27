@@ -1979,3 +1979,185 @@ func TestExternalManufacturerAggregate_InvalidPublishedRowsFailClosed(t *testing
 		})
 	}
 }
+
+func TestDevicesInventoryProjection_ExternalResourceMode(t *testing.T) {
+	cases := []struct {
+		name       string
+		leftAlloc  workercore.DeviceAllocatorMode
+		leftExt    workercore.ExternalResourceMode
+		rightAlloc workercore.DeviceAllocatorMode
+		rightExt   workercore.ExternalResourceMode
+		wantEqual  bool
+	}{
+		{
+			name:       "External empty equals External Exclusive",
+			leftAlloc:  workercore.DeviceAllocatorModeExternal,
+			leftExt:    "",
+			rightAlloc: workercore.DeviceAllocatorModeExternal,
+			rightExt:   workercore.ExternalResourceModeExclusive,
+			wantEqual:  true,
+		},
+		{
+			name:       "External Exclusive differs from External Shared",
+			leftAlloc:  workercore.DeviceAllocatorModeExternal,
+			leftExt:    workercore.ExternalResourceModeExclusive,
+			rightAlloc: workercore.DeviceAllocatorModeExternal,
+			rightExt:   workercore.ExternalResourceModeShared,
+			wantEqual:  false,
+		},
+		{
+			name:       "External empty differs from External Shared",
+			leftAlloc:  workercore.DeviceAllocatorModeExternal,
+			leftExt:    "",
+			rightAlloc: workercore.DeviceAllocatorModeExternal,
+			rightExt:   workercore.ExternalResourceModeShared,
+			wantEqual:  false,
+		},
+		{
+			name:       "Managed ignores ExternalResourceMode",
+			leftAlloc:  workercore.DeviceAllocatorModeManaged,
+			leftExt:    "",
+			rightAlloc: workercore.DeviceAllocatorModeManaged,
+			rightExt:   workercore.ExternalResourceModeShared,
+			wantEqual:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := externalReleaseDevices(func(d *workercore.Devices) {
+				d.Spec.Groups[0].AllocatorMode = tc.leftAlloc
+				d.Spec.Groups[0].ExternalResourceMode = tc.leftExt
+			})
+			b := externalReleaseDevices(func(d *workercore.Devices) {
+				d.Spec.Groups[0].AllocatorMode = tc.rightAlloc
+				d.Spec.Groups[0].ExternalResourceMode = tc.rightExt
+			})
+			if tc.wantEqual {
+				assert.Equal(t, devicesInventoryProjection(a), devicesInventoryProjection(b))
+			} else {
+				assert.NotEqual(t, devicesInventoryProjection(a), devicesInventoryProjection(b))
+			}
+		})
+	}
+}
+
+func TestSameNodeExternalCapacity_ExternalShared(t *testing.T) {
+	restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+		nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+		nodefeature.ManufacturerMetaX:  {Enabled: true, ResourceName: "metax-tech.com/shared-gpu"},
+	})
+	defer restore()
+
+	nvidiaDevs := externalReleaseDevices()
+	metaxDevs := externalReleaseDevices(func(d *workercore.Devices) {
+		d.Spec.Groups[0].Manufacturer = nodefeature.ManufacturerMetaX
+		d.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+	})
+
+	mkNode := func(res core.ResourceList) *core.Node {
+		return &core.Node{
+			ObjectMeta: meta.ObjectMeta{Name: releaseNode},
+			Status:     core.NodeStatus{Capacity: res.DeepCopy(), Allocatable: res.DeepCopy()},
+		}
+	}
+
+	cases := []struct {
+		name   string
+		devs   *workercore.Devices
+		before *core.Node
+		after  *core.Node
+		want   bool
+	}{
+		{
+			name: "equal base and sharedRes returns true",
+			devs: nvidiaDevs,
+			before: mkNode(core.ResourceList{
+				"nvidia.com/gpu":        resource.MustParse("0"),
+				"nvidia.com/gpu.shared": resource.MustParse("20"),
+			}),
+			after: mkNode(core.ResourceList{
+				"nvidia.com/gpu":        resource.MustParse("0"),
+				"nvidia.com/gpu.shared": resource.MustParse("20"),
+			}),
+			want: true,
+		},
+		{
+			name: "changed nvidia sharedRes returns false",
+			devs: nvidiaDevs,
+			before: mkNode(core.ResourceList{
+				"nvidia.com/gpu.shared": resource.MustParse("20"),
+			}),
+			after: mkNode(core.ResourceList{
+				"nvidia.com/gpu.shared": resource.MustParse("10"),
+			}),
+			want: false,
+		},
+		{
+			name: "changed custom metax sharedRes returns false",
+			devs: metaxDevs,
+			before: mkNode(core.ResourceList{
+				"metax-tech.com/shared-gpu": resource.MustParse("20"),
+			}),
+			after: mkNode(core.ResourceList{
+				"metax-tech.com/shared-gpu": resource.MustParse("0"),
+			}),
+			want: false,
+		},
+		{
+			name: "changed base resource still returns false",
+			devs: nvidiaDevs,
+			before: mkNode(core.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("2"),
+			}),
+			after: mkNode(core.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			}),
+			want: false,
+		},
+		{
+			name: "changed Status.Capacity without Allocatable drift returns false",
+			devs: nvidiaDevs,
+			before: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: releaseNode},
+				Status: core.NodeStatus{
+					Capacity:    core.ResourceList{"nvidia.com/gpu.shared": resource.MustParse("20")},
+					Allocatable: core.ResourceList{"nvidia.com/gpu.shared": resource.MustParse("20")},
+				},
+			},
+			after: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: releaseNode},
+				Status: core.NodeStatus{
+					Capacity: core.ResourceList{
+						"nvidia.com/gpu":        resource.MustParse("2"),
+						"nvidia.com/gpu.shared": resource.MustParse("20"),
+					},
+					Allocatable: core.ResourceList{"nvidia.com/gpu.shared": resource.MustParse("20")},
+				},
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, sameNodeExternalCapacity(tc.devs, tc.before, tc.after))
+		})
+	}
+}
+
+func TestAcceleratorResourceManufacturer_ExternalShared(t *testing.T) {
+	restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+		nodefeature.ManufacturerMetaX:  {Enabled: true, ResourceName: "metax-tech.com/shared-gpu"},
+		nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+	})
+	defer restore()
+
+	mfr, family := acceleratorResourceManufacturer("metax-tech.com/shared-gpu")
+	assert.Equal(t, nodefeature.ManufacturerMetaX, mfr)
+	assert.Equal(t, nodefeature.ResourceFamilyShared, family)
+
+	mfr, family = acceleratorResourceManufacturer("nvidia.com/gpu")
+	assert.Equal(t, nodefeature.ManufacturerNVIDIA, mfr)
+	assert.Equal(t, nodefeature.ResourceFamilyShared, family)
+}

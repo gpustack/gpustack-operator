@@ -1,4 +1,5 @@
-{{- if .Values.cleanupOnUninstall }}
+{{- include "gpustack-operator.validateCleanup" . -}}
+{{- if .Values.cleanup.enabled }}
 {{- /*
   Carries the shared teardown scripts (the same files/ the e2e skills run on the
   host) so the hook Jobs can mount and execute them in-cluster.

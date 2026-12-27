@@ -830,6 +830,15 @@ message DevicesGroup {
   // +optional
   // +k8s:validation:enum=["Managed","External"]
   optional string allocatorMode = 12;
+
+  // ExternalResourceMode identifies whether an External-mode device group advertises
+  // whole-card exclusive resources or shared resources on the node. Absent ("") means
+  // Exclusive when AllocatorMode is External for backward compatibility, and is unused
+  // when AllocatorMode is Managed.
+  //
+  // +optional
+  // +k8s:validation:enum=["Exclusive","Shared"]
+  optional string externalResourceMode = 13;
 }
 
 // DevicesInterfacesStatus is the interface-related status of a worker.

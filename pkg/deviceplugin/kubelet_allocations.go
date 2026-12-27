@@ -71,6 +71,7 @@ func (r *DevicesReconciler) verifyKubeletAllocations(
 ) ([]*podresources.PodResources, error) {
 	externalMfrs := sets.New[string]()
 	managedMfrs := sets.New[string]()
+	managedDeviceToMfr := make(map[string]string)
 	extKeys := externalGroupKeySet(devs)
 	if devs != nil {
 		for i := range devs.Spec.Groups {
@@ -79,6 +80,11 @@ func (r *DevicesReconciler) verifyKubeletAllocations(
 				externalMfrs.Insert(grp.Manufacturer)
 			} else {
 				managedMfrs.Insert(grp.Manufacturer)
+				for j := range grp.Accelerators {
+					if id := grp.Accelerators[j].ID; id != "" {
+						managedDeviceToMfr[id] = grp.Manufacturer
+					}
+				}
 			}
 		}
 	}
@@ -127,6 +133,24 @@ func (r *DevicesReconciler) verifyKubeletAllocations(
 				}
 				accelerator, ok := manufacturableAccelerators[name]
 				if !ok {
+					if mfr, isExtShared := externalCustomSharedManufacturer(name); isExtShared && managedMfrs.Has(mfr) {
+						if err := verifyManagedNoExternalSharedContainer(
+							pods, reportedPod, container.GetName(), name, deviceIDs, mfr,
+						); err != nil {
+							return nil, err
+						}
+						continue
+					}
+					// Fallback for External -> Managed switches where custom external shared
+					// resourceName was already reset to defaults: match kubelet device IDs
+					// (stripping vendor "::slot" replicas) against detected physical accelerator IDs.
+					if mfr, matched := managedPhysicalDeviceManufacturer(deviceIDs, managedDeviceToMfr); matched {
+						if err := verifyManagedNoExternalSharedContainer(
+							pods, reportedPod, container.GetName(), name, deviceIDs, mfr,
+						); err != nil {
+							return nil, err
+						}
+					}
 					continue
 				}
 				if err := verifyKubeletContainer(devs, pods, reportedPod, container.GetName(),
@@ -207,9 +231,10 @@ func verifyNoManagedPodsOnExternalGroups(
 	return nil
 }
 
-// managedResourceManufacturer resolves any GPUStack-managed accelerator resource name
-// (<base>, <base>.shared, <base>.sliced*, <base>.partitioned*, device.gpustack.ai/<mfr>.visibility)
-// to its manufacturer and whether it is the base exclusive resource.
+// managedResourceManufacturer resolves any GPUStack-managed or configured external shared
+// accelerator resource name (<base>, <base>.shared, configured external sharedRes,
+// <base>.sliced*, <base>.partitioned*, device.gpustack.ai/<mfr>.visibility) to its manufacturer
+// and whether it is the base exclusive resource.
 func managedResourceManufacturer(name string) (manufacturer string, isBase, ok bool) {
 	for _, mfr := range nodefeature.GetKnownAcceleratableManufacturers() {
 		base := string(nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive))
@@ -223,6 +248,9 @@ func managedResourceManufacturer(name string) (manufacturer string, isBase, ok b
 				return mfr, false, true
 			}
 		}
+		if shared := string(nodefeature.GetExternalSharedResourceName(mfr)); shared != "" && name == shared {
+			return mfr, false, true
+		}
 		vis := string(nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeVisibility))
 		if vis != "" && name == vis {
 			return mfr, false, true
@@ -231,9 +259,60 @@ func managedResourceManufacturer(name string) (manufacturer string, isBase, ok b
 	return "", false, false
 }
 
+// externalCustomSharedManufacturer reports whether name is a configured external shared resource
+// distinct from GPUStack's built-in <base> and <base>.shared keys (for example
+// "metax-tech.com/shared-gpu") and returns its owning manufacturer, regardless of whether
+// external sharing is currently enabled (so External -> Managed switches detect lingering Pods).
+func externalCustomSharedManufacturer(name string) (string, bool) {
+	return nodefeature.ConfiguredExternalSharedManufacturer(core.ResourceName(name))
+}
+
+// managedPhysicalDeviceManufacturer resolves any kubelet device ID (including vendor
+// time-slicing tokens of the form "<physical-id>::<replica>") against the detected
+// physical accelerator IDs of Managed-mode groups on this node.
+func managedPhysicalDeviceManufacturer(deviceIDs []string, managedDeviceToMfr map[string]string) (string, bool) {
+	if len(managedDeviceToMfr) == 0 {
+		return "", false
+	}
+	for _, rawID := range deviceIDs {
+		baseID, _, _ := strings.Cut(rawID, "::")
+		if mfr, ok := managedDeviceToMfr[baseID]; ok {
+			return mfr, true
+		}
+	}
+	return "", false
+}
+
+// verifyManagedNoExternalSharedContainer fails closed during External -> Managed transitions
+// when kubelet still holds a lingering custom external shared resource for an active Pod.
+func verifyManagedNoExternalSharedContainer(
+	pods *core.PodList,
+	reported *podresources.PodResources,
+	container, resourceName string,
+	deviceIDs []string,
+	manufacturer string,
+) error {
+	if terminatedPodsReleased() && pods != nil {
+		idx := slices.IndexFunc(pods.Items, func(p core.Pod) bool {
+			return p.Name == reported.GetName() && p.Namespace == reported.GetNamespace()
+		})
+		if idx >= 0 && podTerminated(&pods.Items[idx]) {
+			return nil
+		}
+	}
+	return &externalDrainRequiredError{
+		msg: fmt.Sprintf(
+			"kubelet holds external shared resource %q (device IDs %v) for pod %s/%s container %q on managed-mode manufacturer %q; "+
+				"drain external GPU Pods before switching from External to Managed mode",
+			resourceName, deviceIDs, reported.GetNamespace(), reported.GetName(), container, manufacturer,
+		),
+	}
+}
+
 // verifyExternalKubeletContainer refuses kubelet allocations on an External-mode manufacturer
-// that still originate from GPUStack's managed device plugin (non-base managed families or
-// 3-segment GPUStack resource tokens), preventing fail-open bookkeeping on un-drained switches.
+// that still originate from GPUStack's managed device plugin (unconfigured non-base managed
+// families or 3-segment GPUStack resource tokens), while allowing external vendor allocations
+// on <base> and the manufacturer's configured external shared resource.
 func verifyExternalKubeletContainer(
 	pods *core.PodList,
 	reported *podresources.PodResources,
@@ -250,7 +329,9 @@ func verifyExternalKubeletContainer(
 			return nil
 		}
 	}
-	if !isBase {
+	isConfiguredExternalShared := resourceName != "" &&
+		core.ResourceName(resourceName) == nodefeature.GetExternalSharedResourceName(manufacturer)
+	if !isBase && !isConfiguredExternalShared {
 		return &externalDrainRequiredError{
 			msg: fmt.Sprintf(
 				"kubelet holds GPUStack managed resource %q for pod %s/%s container %q on external-mode manufacturer %q; "+

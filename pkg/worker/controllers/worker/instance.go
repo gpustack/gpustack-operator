@@ -669,12 +669,35 @@ func (r *InstanceReconciler) convertPodFromInstance(
 		inst.Spec.Resources.Interface != nil &&
 		inst.Spec.Resources.Interface.Sign() > 0
 
-	mainRes := getResourceRequirements(inst.Spec.Resources, instType, true, overcommit, true, false)
+	mainRes := getResourceRequirements(inst.Spec.Resources, instType, true, overcommit, true)
 	if requestRDMA {
 		rdmaResName := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
 		rdmaQ := inst.Spec.Resources.Interface.DeepCopy()
 		mainRes.Limits[rdmaResName] = rdmaQ
 		mainRes.Requests[rdmaResName] = rdmaQ.DeepCopy()
+	}
+
+	// Additional volumes and SSH mounts land on main; SSH runs directly inside main's
+	// namespaces and device cgroup rather than in a separate sidecar container.
+	mainVolumeMounts := make([]core.VolumeMount, 0, 1+len(additionalMounts)+2)
+	mainVolumeMounts = append(mainVolumeMounts, core.VolumeMount{
+		Name:      "workspace",
+		MountPath: inst.Spec.VolumeMount,
+	})
+	mainVolumeMounts = append(mainVolumeMounts, additionalMounts...)
+	if needSSHD {
+		mainVolumeMounts = append(mainVolumeMounts,
+			core.VolumeMount{
+				Name:      "ssh-server",
+				MountPath: "/var/run/gpustack/ssh",
+				ReadOnly:  true,
+			},
+			core.VolumeMount{
+				Name:      "sshd-authorized-keys",
+				MountPath: "/var/run/sshd-authorized-keys",
+				ReadOnly:  true,
+			},
+		)
 	}
 
 	// Construct containers.
@@ -709,51 +732,70 @@ func (r *InstanceReconciler) convertPodFromInstance(
 				Value: e.Value,
 			}
 		}),
-		// Additional volumes are mounted into the workload container only; the sshd sidecar
-		// nsenters into this container's mount namespace, so they are reachable over SSH anyway.
-		VolumeMounts: append([]core.VolumeMount{{
-			Name:      "workspace",
-			MountPath: inst.Spec.VolumeMount,
-		}}, additionalMounts...),
+		VolumeMounts: mainVolumeMounts,
 	}
-	containers := []core.Container{mainC}
 
+	var initContainers []core.Container
 	if needSSHD {
-		// SSHD container.
-		sshdC := core.Container{
-			Name:            "sshd",
-			Image:           redirectedImage(ctx, settings.InstanceSSHServerImage.ShouldValue(ctx)),
-			ImagePullPolicy: inst.Spec.ImagePullPolicy,
-			Stdin:           true,
-			TTY:             true,
-			SecurityContext: &core.SecurityContext{
-				Capabilities: &core.Capabilities{
-					Add: []core.Capability{
-						"SYS_ADMIN",
-						"SYS_PTRACE",
-					},
+		serveCmd := []string{"/var/run/gpustack/ssh/gpustack-sshd", "serve", "--daemonize"}
+		if inst.Spec.VolumeMount != "" {
+			serveCmd = append(serveCmd, "--workspace", inst.Spec.VolumeMount)
+		}
+		if inst.Spec.Privileged {
+			serveCmd = append(serveCmd, "--privileged")
+		} else if requestRDMA {
+			serveCmd = append(serveCmd, "--keep-caps", "IPC_LOCK,SYS_RESOURCE")
+		}
+		mainC.Lifecycle = &core.Lifecycle{
+			PostStart: &core.LifecycleHandler{
+				Exec: &core.ExecAction{
+					Command: serveCmd,
 				},
 			},
-			Resources: getResourceRequirements(inst.Spec.Resources, instType, false, false, false, true),
-			Env: []core.EnvVar{
-				{
-					Name:  "VOLUME_MOUNT_PATH",
-					Value: inst.Spec.VolumeMount,
-				},
-			},
-			VolumeMounts: func() []core.VolumeMount {
-				if inst.Spec.SSHPublicKey == nil {
-					return nil
-				}
-				return []core.VolumeMount{{
-					Name:      "sshd-authorized-keys",
-					MountPath: "/var/run/sshd-authorized-keys",
-					ReadOnly:  true,
-				}}
-			}(),
 		}
 
-		containers = append(containers, sshdC)
+		sshProbeHandler := core.ProbeHandler{
+			TCPSocket: &core.TCPSocketAction{
+				Port: intstr.FromInt32(22),
+			},
+		}
+		mainC.StartupProbe = &core.Probe{
+			ProbeHandler:     sshProbeHandler,
+			PeriodSeconds:    1,
+			FailureThreshold: 30,
+			TimeoutSeconds:   1,
+		}
+		mainC.ReadinessProbe = &core.Probe{
+			ProbeHandler:     sshProbeHandler,
+			PeriodSeconds:    5,
+			FailureThreshold: 3,
+			TimeoutSeconds:   1,
+		}
+		mainC.LivenessProbe = &core.Probe{
+			ProbeHandler:     sshProbeHandler,
+			PeriodSeconds:    15,
+			FailureThreshold: 3,
+			TimeoutSeconds:   2,
+		}
+
+		stageRes := core.ResourceList{
+			core.ResourceCPU:    resource.MustParse("10m"),
+			core.ResourceMemory: resource.MustParse("16Mi"),
+		}
+		initContainers = []core.Container{{
+			Name:            "stage-ssh-server",
+			Image:           redirectedImage(ctx, settings.InstanceSSHServerImage.ShouldValue(ctx)),
+			ImagePullPolicy: inst.Spec.ImagePullPolicy,
+			Command:         []string{"/gpustack-sshd", "stage", "--dest", "/var/run/gpustack/ssh"},
+			Resources: core.ResourceRequirements{
+				Requests: stageRes,
+				Limits:   stageRes.DeepCopy(),
+			},
+			VolumeMounts: []core.VolumeMount{{
+				Name:      "ssh-server",
+				MountPath: "/var/run/gpustack/ssh",
+			}},
+		}}
 	}
 
 	// Construct pod.
@@ -777,7 +819,6 @@ func (r *InstanceReconciler) convertPodFromInstance(
 		},
 		Spec: core.PodSpec{
 			HostIPC:                      true,
-			ShareProcessNamespace:        ptr.To(true),
 			AutomountServiceAccountToken: ptr.To(false),
 			EnableServiceLinks:           ptr.To(false),
 			ImagePullSecrets: func() []core.LocalObjectReference {
@@ -800,16 +841,26 @@ func (r *InstanceReconciler) convertPodFromInstance(
 				}
 			}(),
 			Volumes: func() (vols []core.Volume) {
-				if inst.Spec.SSHPublicKey != nil {
-					vols = append(vols, core.Volume{
-						Name: "sshd-authorized-keys",
-						VolumeSource: core.VolumeSource{
-							Secret: &core.SecretVolumeSource{
-								SecretName:  inst.Spec.SSHPublicKey.Name,
-								DefaultMode: ptr.To[int32](0o600),
+				if needSSHD {
+					vols = append(vols,
+						core.Volume{
+							Name: "ssh-server",
+							VolumeSource: core.VolumeSource{
+								EmptyDir: &core.EmptyDirVolumeSource{
+									SizeLimit: ptr.To(resource.MustParse("64Mi")),
+								},
 							},
 						},
-					})
+						core.Volume{
+							Name: "sshd-authorized-keys",
+							VolumeSource: core.VolumeSource{
+								Secret: &core.SecretVolumeSource{
+									SecretName:  inst.Spec.SSHPublicKey.Name,
+									DefaultMode: ptr.To[int32](0o600),
+								},
+							},
+						},
+					)
 				}
 				if inst.Spec.Volume.Ephemeral != nil {
 					vols = append(vols, core.Volume{
@@ -832,7 +883,8 @@ func (r *InstanceReconciler) convertPodFromInstance(
 				})
 				return append(vols, additionalVols...)
 			}(),
-			Containers: containers,
+			InitContainers: initContainers,
+			Containers:     []core.Container{mainC},
 		},
 	}
 
@@ -874,8 +926,8 @@ func (r *InstanceReconciler) convertPodFromInstance(
 
 // convertAdditionalVolumes renders the Instance's additional volumes as Pod volumes paired with the
 // mounts that place them in the workload container. Both are returned together so the volume name —
-// derived from the entry's index, never from user input, so it can collide with neither "workspace"
-// nor "sshd-authorized-keys" — is decided in one place.
+// derived from the entry's index, never from user input, so it can collide with neither "workspace",
+// "ssh-server", nor "sshd-authorized-keys" — is decided in one place.
 //
 // An entry with no source is skipped rather than rendered: admission rejects one, and a volume with
 // an empty source would make the API server refuse the whole Pod on every reconcile.
@@ -1389,7 +1441,7 @@ func addContainerCapabilities(sc *core.SecurityContext, caps ...core.Capability)
 	}
 }
 
-// getResourceRequirements builds the Kubernetes ResourceRequirements for a
+// getResourceRequirements builds the Kubernetes ResourceRequirements for the main
 // container derived from an Instance + its InstanceType. The output is split
 // across two axes:
 //
@@ -1400,19 +1452,10 @@ func addContainerCapabilities(sc *core.SecurityContext, caps ...core.Capability)
 //	withAccelerator      — write the accelerator entry (Limits == Requests),
 //	                        gated by instType.Spec.Acceleratable AND the
 //	                        pod actually asking for Accelerator > 0
-//	withVisibility       — write the sidecar visibility entry
-//	                        (device.gpustack.ai/<manufacturer>.visibility) with
-//	                        main's card count, so the device-plugin co-allocates
-//	                        the SSH sidecar the same physical device(s) as main;
-//	                        same accelerator gate. Mutually exclusive with
-//	                        withAccelerator.
 //
-// The flags map to the container shapes the controller emits in
-// convertPodFromInstance:
-//
-//	main + sshd: main has general + accelerator; sshd has the device-only
-//	             visibility resource (main's card count), resolved on the node
-//	main alone : main has general + accelerator
+// SSH Instances run gpustack-sshd directly inside main, so no sidecar or
+// device.gpustack.ai/<manufacturer>.visibility resource request is emitted
+// (the visibility resource is deprecated and slated for removal).
 //
 // For general resources the limit is always the user-facing quantity, and the
 // request is either the same quantity (overcommit off) or its overcommit-scaled
@@ -1440,7 +1483,6 @@ func getResourceRequirements(
 	instType *worker.InstanceType,
 	withGeneral, withGeneralOvercommit bool,
 	withAccelerator bool,
-	withVisibility bool,
 ) core.ResourceRequirements {
 	rr := core.ResourceRequirements{
 		Limits:   core.ResourceList{},
@@ -1465,58 +1507,47 @@ func getResourceRequirements(
 	requestAccelerator := instType.Spec.Acceleratable &&
 		instRess.Accelerator != nil &&
 		instRess.Accelerator.Sign() > 0
-	if requestAccelerator {
+	if requestAccelerator && withAccelerator {
 		cardQ := *instRess.Accelerator
 		manufacturer := instType.Status.Detail.Manufacturer
 		partProfile := instRess.AcceleratorPartitionedProfile
 		partCardResName := nodefeature.GetAcceleratableResourceName(manufacturer, workercore.DeviceAllocationModePartitioned)
 		partProfileResName := nodefeature.GetAcceleratablePartitionedProfileResourceName(manufacturer, partProfile)
 		switch {
-		case withAccelerator:
-			switch {
-			case partProfile != "" && partCardResName != "" && partProfileResName != "":
-				// A hardware partition request is always one card and one instance of one
-				// profile shape, so both keys are exactly 1 regardless of the requested card
-				// count (the webhook pins it to 1). The credit-counting .partitioned.units is
-				// folded by the Pod webhook from the profile's VRAM, so it is not written here.
-				one := *resource.NewQuantity(1, resource.DecimalSI)
-				rr.Limits[partCardResName] = one
-				rr.Requests[partCardResName] = one
-				rr.Limits[partProfileResName] = one
-				rr.Requests[partProfileResName] = one
-			case instType.Status.Detail.IsLogicallySliceable() && instRess.AcceleratorSlicedMemoryPercentage > 0:
-				// A sliced request emits the bare card count C (.sliced, which Kueue
-				// folds into credits via multiplyBy) plus the per-card memory/compute
-				// percentages. The Pod webhook folds .sliced.memory-percentage into the
-				// credit-counting .sliced.units before the Pod is persisted.
-				slicedResName := nodefeature.GetAcceleratableResourceName(manufacturer, workercore.DeviceAllocationModeSliced)
-				memResName := nodefeature.GetAcceleratableSlicedMemoryPercentageResourceName(manufacturer)
-				coresResName := nodefeature.GetAcceleratableSlicedCoresPercentageResourceName(manufacturer)
-				memQ := *resource.NewQuantity(int64(instRess.AcceleratorSlicedMemoryPercentage), resource.DecimalSI)
-				coresQ := *resource.NewQuantity(int64(instRess.AcceleratorSlicedCoresPercentage), resource.DecimalSI)
-				rr.Limits[slicedResName] = cardQ
-				rr.Requests[slicedResName] = cardQ
-				rr.Limits[memResName] = memQ
-				rr.Requests[memResName] = memQ
-				rr.Limits[coresResName] = coresQ
-				rr.Requests[coresResName] = coresQ
-			default:
-				// A non-sliced type, a 0% request on a sliced type, or a partition request a
-				// manufacturer without hardware partitioning cannot express (no key exists to
-				// emit, and the webhook rejects such a request) is an exclusive whole-card
-				// request.
-				resName := nodefeature.GetAcceleratableResourceName(manufacturer, workercore.DeviceAllocationModeExclusive)
-				rr.Limits[resName] = cardQ
-				rr.Requests[resName] = cardQ
-			}
-		case withVisibility:
-			// The SSH sidecar requests the internal visibility resource with main's
-			// card count (never the slice percentages — it grants device access, not a
-			// slice). The device-plugin resolves it to main's already-allocated
-			// device(s) on the node, giving the sidecar a narrow device-cgroup grant.
-			visResName := nodefeature.GetAcceleratableResourceName(manufacturer, workercore.DeviceAllocationModeVisibility)
-			rr.Limits[visResName] = cardQ
-			rr.Requests[visResName] = cardQ
+		case partProfile != "" && partCardResName != "" && partProfileResName != "":
+			// A hardware partition request is always one card and one instance of one
+			// profile shape, so both keys are exactly 1 regardless of the requested card
+			// count (the webhook pins it to 1). The credit-counting .partitioned.units is
+			// folded by the Pod webhook from the profile's VRAM, so it is not written here.
+			one := *resource.NewQuantity(1, resource.DecimalSI)
+			rr.Limits[partCardResName] = one
+			rr.Requests[partCardResName] = one
+			rr.Limits[partProfileResName] = one
+			rr.Requests[partProfileResName] = one
+		case instType.Status.Detail.IsLogicallySliceable() && instRess.AcceleratorSlicedMemoryPercentage > 0:
+			// A sliced request emits the bare card count C (.sliced, which Kueue
+			// folds into credits via multiplyBy) plus the per-card memory/compute
+			// percentages. The Pod webhook folds .sliced.memory-percentage into the
+			// credit-counting .sliced.units before the Pod is persisted.
+			slicedResName := nodefeature.GetAcceleratableResourceName(manufacturer, workercore.DeviceAllocationModeSliced)
+			memResName := nodefeature.GetAcceleratableSlicedMemoryPercentageResourceName(manufacturer)
+			coresResName := nodefeature.GetAcceleratableSlicedCoresPercentageResourceName(manufacturer)
+			memQ := *resource.NewQuantity(int64(instRess.AcceleratorSlicedMemoryPercentage), resource.DecimalSI)
+			coresQ := *resource.NewQuantity(int64(instRess.AcceleratorSlicedCoresPercentage), resource.DecimalSI)
+			rr.Limits[slicedResName] = cardQ
+			rr.Requests[slicedResName] = cardQ
+			rr.Limits[memResName] = memQ
+			rr.Requests[memResName] = memQ
+			rr.Limits[coresResName] = coresQ
+			rr.Requests[coresResName] = coresQ
+		default:
+			// A non-sliced type, a 0% request on a sliced type, or a partition request a
+			// manufacturer without hardware partitioning cannot express (no key exists to
+			// emit, and the webhook rejects such a request) is an exclusive whole-card
+			// request.
+			resName := nodefeature.GetAcceleratableResourceName(manufacturer, workercore.DeviceAllocationModeExclusive)
+			rr.Limits[resName] = cardQ
+			rr.Requests[resName] = cardQ
 		}
 	}
 

@@ -201,7 +201,7 @@ helm upgrade --install gpustack-operator deploy/gpustack-operator/chart \
 The chart mounts the `ConfigMap` directory at `/etc/gpustack/mock` without `subPath`, so updating
 the `ConfigMap` hot-reloads the specification without restarting `device-manager` `Pod`s. Set
 `deviceManager.mock.manufacturers` to restrict which manufacturers the mock `DaemonSet` serves;
-leave `deviceManager.mock.omitRuntimeClass=true` (default) on CPU-only clusters without GPU
+leave `deviceManager.mock.runtimeClasses.enabled=false` (default) on CPU-only clusters without GPU
 container runtimes.
 
 To inspect a specification offline without a cluster, run one-shot `detect` or `monitor`:

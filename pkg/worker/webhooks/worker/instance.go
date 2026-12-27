@@ -114,15 +114,6 @@ func (r *InstanceWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 			field.NewPath("spec.type"), fmt.Sprintf("instance type %s is inactive", instType.Name),
 		))
 	}
-	if instType != nil {
-		sshErr, err := validateAcceleratedSSHAllocatorMode(instType, inst)
-		if err != nil {
-			return nil, err
-		}
-		if sshErr != nil {
-			errs = append(errs, sshErr)
-		}
-	}
 	if instRess := inst.Spec.Resources; instType != nil && instRess != nil {
 		// A slice request whose accelerator Detail is not yet computed cannot be validated;
 		// reject it with a transient (retryable) error, never a permanent Invalid, so the same
@@ -131,6 +122,15 @@ func (r *InstanceWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 			return nil, kerrors.NewInternalError(fmt.Errorf("instance type %s is not ready yet; retry", instType.Name))
 		}
 		errs = append(errs, validateResourceRequests(instType, instRess)...)
+	} else if instType != nil && instType.Spec.Acceleratable && isExternalSharedOnlyPool(
+		instType.Status.Detail,
+		instType.Status.Accelerator.Capacity,
+		instType.Status.AcceleratorShared.Capacity,
+	) {
+		errs = append(errs, field.Forbidden(
+			field.NewPath("spec.resources.accelerator"),
+			externalSharedOnlyRejectionMessage("instance type", instType.Name),
+		))
 	}
 	errs = append(errs, validateInterfaceRequest(inst.Spec.Resources)...)
 	nodeErr, err := r.validateNodePin(ctx, inst.Spec.NodeName)
@@ -317,15 +317,6 @@ func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 				field.NewPath("spec.type"), fmt.Sprintf("instance type %s is inactive", instType.Name),
 			))
 		}
-		if instType != nil {
-			sshErr, err := validateAcceleratedSSHAllocatorMode(instType, inst)
-			if err != nil {
-				return nil, err
-			}
-			if sshErr != nil {
-				errs = append(errs, sshErr)
-			}
-		}
 		// The node pin is deliberately NOT re-validated here: it is checked once, on create, and a
 		// node that has since gone away makes the Pod stay Pending with the scheduler's own reason
 		// rather than block the start.
@@ -346,6 +337,15 @@ func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 				return nil, kerrors.NewInternalError(fmt.Errorf("instance type %s is not ready yet; retry", instType.Name))
 			}
 			errs = append(errs, validateResourceRequests(instType, inst.Spec.Resources)...)
+		} else if instType != nil && instType.Spec.Acceleratable && isExternalSharedOnlyPool(
+			instType.Status.Detail,
+			instType.Status.Accelerator.Capacity,
+			instType.Status.AcceleratorShared.Capacity,
+		) {
+			errs = append(errs, field.Forbidden(
+				field.NewPath("spec.resources.accelerator"),
+				externalSharedOnlyRejectionMessage("instance type", instType.Name),
+			))
 		}
 	}
 
@@ -365,8 +365,36 @@ func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 // one surfaces as the Pod's own event rather than as a rejection that would also refuse a legitimate
 // concurrent create. Shared by ValidateCreate and the start (resume) path of ValidateUpdate, so a
 // list edited while the Instance was stopped cannot start into a Pod the API server would refuse.
+var _ReservedSSHMountPaths = []string{
+	"/var/run/gpustack/ssh",
+	"/var/run/sshd-authorized-keys",
+	"/run/gpustack/ssh",
+	"/run/sshd-authorized-keys",
+}
+
+func overlapsReservedSSHMount(mountPath string) (string, bool) {
+	clean := path.Clean(mountPath)
+	for _, reserved := range _ReservedSSHMountPaths {
+		if clean == reserved ||
+			strings.HasPrefix(clean, reserved+"/") ||
+			strings.HasPrefix(reserved, clean+"/") {
+			return reserved, true
+		}
+	}
+	return "", false
+}
+
 func validateAdditionalVolumes(inst *workercore.Instance) field.ErrorList {
 	var errs field.ErrorList
+
+	if inst.Spec.SSHPublicKey != nil && inst.Spec.VolumeMount != "" {
+		if reserved, hit := overlapsReservedSSHMount(inst.Spec.VolumeMount); hit {
+			errs = append(errs, field.Invalid(
+				field.NewPath("spec.volumeMount"), inst.Spec.VolumeMount,
+				fmt.Sprintf("volume mount path must not use reserved SSH path %q", reserved),
+			))
+		}
+	}
 
 	seen := make(map[string]struct{}, len(inst.Spec.AdditionalVolumes))
 	for i := range inst.Spec.AdditionalVolumes {
@@ -389,6 +417,12 @@ func validateAdditionalVolumes(inst *workercore.Instance) field.ErrorList {
 			errs = append(errs, field.Invalid(mountPath, av.MountPath,
 				"mount path must differ from the workspace volume mount"))
 		default:
+			if inst.Spec.SSHPublicKey != nil {
+				if reserved, hit := overlapsReservedSSHMount(av.MountPath); hit {
+					errs = append(errs, field.Invalid(mountPath, av.MountPath,
+						fmt.Sprintf("mount path must not use reserved SSH path %q", reserved)))
+				}
+			}
 			if _, dup := seen[av.MountPath]; dup {
 				errs = append(errs, field.Duplicate(mountPath, av.MountPath))
 			}
@@ -872,61 +906,6 @@ func sizeAcceleratorUnitByPercent(
 	return nil
 }
 
-// instanceRequestsAcceleratedSSH reports whether an Instance running on instType requests
-// both SSH access and at least one accelerator (treating nil Resources/Accelerator as 1,
-// matching Default, and treating slicing or partitioning requests as requiring 1 card).
-func instanceRequestsAcceleratedSSH(instType *worker.InstanceType, inst *workercore.Instance) bool {
-	if instType == nil || !instType.Spec.Acceleratable || inst == nil {
-		return false
-	}
-	if inst.Spec.SSHPublicKey == nil || inst.Spec.SSHPublicKey.Name == "" {
-		return false
-	}
-	ress := inst.Spec.Resources
-	if ress == nil {
-		return true
-	}
-	if ress.AcceleratorPartitionedProfile != "" ||
-		ress.AcceleratorSlicedMemoryPercentage != 0 ||
-		ress.AcceleratorSlicedCoresPercentage != 0 {
-		return true
-	}
-	return ress.Accelerator == nil || ress.Accelerator.Sign() > 0
-}
-
-// validateAcceleratedSSHAllocatorMode rejects accelerated SSH Instances on External or Mixed
-// pools because sshd requires GPUStack's managed device-cgroup visibility resource.
-func validateAcceleratedSSHAllocatorMode(
-	instType *worker.InstanceType, inst *workercore.Instance,
-) (*field.Error, error) {
-	if !instanceRequestsAcceleratedSSH(instType, inst) {
-		return nil, nil
-	}
-	if !instType.Status.Detail.AcceleratorReady() {
-		return nil, kerrors.NewInternalError(fmt.Errorf("instance type %s is not ready yet; retry", instType.Name))
-	}
-	if instType.Status.Detail.IsExternalAllocator() || instType.Status.Detail.IsMixedAllocator() {
-		visRes := nodefeature.GetAcceleratableResourceName(
-			instType.Status.Detail.Manufacturer, workercore.DeviceAllocationModeVisibility,
-		)
-		if visRes == "" {
-			visRes = "device.gpustack.ai/<mfr>.visibility"
-		}
-		return field.Forbidden(
-			field.NewPath("spec.sshPublicKey"),
-			fmt.Sprintf(
-				"accelerated SSH instances require GPUStack's managed accelerator allocator (%s) "+
-					"and cannot run on instance type %s (allocatorMode=%s); "+
-					"enable GPUStack's managed accelerator allocator (deviceManager.allocator.accelerator.enabled=true "+
-					"or per-manufacturer global.manufacturers.<mfr>.allocatorEnabled=true), "+
-					"or remove spec.sshPublicKey or set spec.resources.accelerator to 0",
-				visRes, instType.Name, instType.Status.Detail.AllocatorMode,
-			),
-		), nil
-	}
-	return nil, nil
-}
-
 // slicingRequestNotReady reports whether the request asks for a share of a card — a logical slice
 // (a non-zero memory or compute percentage) or a hardware partition (a non-empty profile) — of an
 // accelerated InstanceType whose observed accelerator Detail has not been computed yet.
@@ -1181,6 +1160,16 @@ func validateExclusiveAcceleratorRequest(
 	instType *worker.InstanceType, instRess *workercore.InstanceResources,
 ) field.ErrorList {
 	if instRess.Accelerator == nil {
+		if isExternalSharedOnlyPool(
+			instType.Status.Detail,
+			instType.Status.Accelerator.Capacity,
+			instType.Status.AcceleratorShared.Capacity,
+		) {
+			return field.ErrorList{field.Forbidden(
+				field.NewPath("spec.resources.accelerator"),
+				externalSharedOnlyRejectionMessage("instance type", instType.Name),
+			)}
+		}
 		return nil
 	}
 	if instRess.Accelerator.Sign() < 0 {
@@ -1196,6 +1185,16 @@ func validateExclusiveAcceleratorRequest(
 		return field.ErrorList{field.Invalid(
 			field.NewPath("spec.resources.accelerator"), instRess.Accelerator.String(),
 			"accelerator request must be a whole number of cards",
+		)}
+	}
+	if instRess.Accelerator.Sign() > 0 && isExternalSharedOnlyPool(
+		instType.Status.Detail,
+		instType.Status.Accelerator.Capacity,
+		instType.Status.AcceleratorShared.Capacity,
+	) {
+		return field.ErrorList{field.Forbidden(
+			field.NewPath("spec.resources.accelerator"),
+			externalSharedOnlyRejectionMessage("instance type", instType.Name),
 		)}
 	}
 	if instRess.Accelerator.Cmp(instType.Status.Accelerator.Capacity) > 0 {

@@ -10,6 +10,7 @@ import (
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -621,6 +622,225 @@ func TestNodeDevicesAdmission_HoldsBehindAnInflightFlavorItCannotResolve(t *test
 			state, msg := judge(t, r, cli, "self")
 			assert.Equal(t, c.want, state, msg)
 			assert.Contains(t, msg, c.wantIn)
+		})
+	}
+}
+
+func TestPodCharged_ExternalSharedPatterns(t *testing.T) {
+	f := newInflightFixture()
+	whole := int32(nodefeature.ResourceMaxUnits)
+
+	t.Run("Pattern A nvidia.com/gpu.shared on External Shared vs External Exclusive", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+		})
+		defer restore()
+
+		extShared := devicesWithRemaining(whole)
+		extShared.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+		extShared.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+
+		extExcl := devicesWithRemaining(whole)
+		extExcl.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+		extExcl.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeExclusive
+
+		sharedReq := core.ResourceList{f.sharedCard: resource.MustParse("2")}
+		exclReq := core.ResourceList{f.base: resource.MustParse("1")}
+
+		boundShared := &core.Pod{
+			Spec:   core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: sharedReq}}}},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		succeededShared := boundShared.DeepCopy()
+		succeededShared.Status.Phase = core.PodSucceeded
+		unboundShared := boundShared.DeepCopy()
+		unboundShared.Spec.NodeName = ""
+
+		boundExcl := &core.Pod{
+			Spec:   core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: exclReq}}}},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+
+		assert.True(t, podCharged(boundShared, &extShared))
+		assert.True(t, podCharged(succeededShared, &extShared))
+		assert.False(t, podCharged(unboundShared, &extShared))
+		assert.False(t, podCharged(boundExcl, &extShared), "exclusive request is not charged on External Shared node")
+		assert.False(t, podCharged(boundShared, &extExcl), "shared request is not charged on External Exclusive node")
+		assert.True(t, podCharged(boundExcl, &extExcl))
+	})
+
+	t.Run("Pattern A custom metax-tech.com/shared-gpu on External Shared node", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerMetaX: {Enabled: true, ResourceName: "metax-tech.com/shared-gpu"},
+		})
+		defer restore()
+
+		metaxShared := workercore.Devices{
+			Spec: workercore.DevicesSpec{Groups: []workercore.DevicesGroup{{
+				ID:                   "c500",
+				Manufacturer:         nodefeature.ManufacturerMetaX,
+				AllocatorMode:        workercore.DeviceAllocatorModeExternal,
+				ExternalResourceMode: workercore.ExternalResourceModeShared,
+				Accelerators:         []workercore.Accelerator{{ID: "mx-0", Index: 0}},
+			}}},
+		}
+		customReq := core.ResourceList{core.ResourceName("metax-tech.com/shared-gpu"): resource.MustParse("3")}
+		bound := &core.Pod{
+			Spec:   core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: customReq}}}},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		unbound := bound.DeepCopy()
+		unbound.Spec.NodeName = ""
+
+		assert.True(t, podCharged(bound, &metaxShared))
+		assert.False(t, podCharged(unbound, &metaxShared))
+	})
+
+	t.Run("Pattern B nvidia.com/gpu on External Shared node", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+		})
+		defer restore()
+
+		extShared := devicesWithRemaining(whole)
+		extShared.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+		extShared.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+
+		patternBReq := core.ResourceList{f.base: resource.MustParse("4")}
+		bound := &core.Pod{
+			Spec:   core.PodSpec{NodeName: "node", Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: patternBReq}}}},
+			Status: core.PodStatus{Phase: core.PodRunning},
+		}
+		failed := bound.DeepCopy()
+		failed.Status.Phase = core.PodFailed
+		unbound := bound.DeepCopy()
+		unbound.Spec.NodeName = ""
+
+		assert.True(t, podCharged(bound, &extShared))
+		assert.True(t, podCharged(failed, &extShared))
+		assert.False(t, podCharged(unbound, &extShared))
+	})
+
+	t.Run("mixed-vendor Pod with External Shared nvidia and Managed hygon requires managed annotation", func(t *testing.T) {
+		restore := nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+		})
+		defer restore()
+
+		hygonBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerHygon, workercore.DeviceAllocationModeExclusive)
+		mixed := devicesWithRemaining(whole)
+		mixed.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+		mixed.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+		mixed.Spec.Groups = append(mixed.Spec.Groups, workercore.DevicesGroup{
+			ID: "dcu", Manufacturer: nodefeature.ManufacturerHygon,
+			AllocatorMode: workercore.DeviceAllocatorModeManaged,
+			Accelerators:  []workercore.Accelerator{{ID: "dcu-0", Index: 0}},
+		})
+		mixed.Status.Groups = append(mixed.Status.Groups, workercore.DevicesAllocationGroup{
+			ID: "dcu", Manufacturer: nodefeature.ManufacturerHygon,
+			Accelerators: []workercore.AcceleratorAllocation{{ID: "dcu-0", Index: 0, Remaining: whole}},
+		})
+
+		sharedReq := core.ResourceList{f.sharedCard: resource.MustParse("2")}
+		hygonReq := core.ResourceList{hygonBase: resource.MustParse("1")}
+
+		unannotated := &core.Pod{
+			Spec: core.PodSpec{
+				NodeName: "node",
+				Containers: []core.Container{
+					{Name: "ext-c", Resources: core.ResourceRequirements{Limits: sharedReq}},
+					{Name: "c", Resources: core.ResourceRequirements{Limits: hygonReq}},
+				},
+			},
+		}
+		assert.False(t, podCharged(unannotated, &mixed))
+
+		annotated := allocatedPod("p", "node", &mixed, workercore.DeviceAllocationModeExclusive, map[string]int32{"dcu-0": whole})
+		annotated.Spec.Containers = []core.Container{
+			{Name: "ext-c", Resources: core.ResourceRequirements{Limits: sharedReq}},
+			{Name: "c", Resources: core.ResourceRequirements{Limits: hygonReq}},
+		}
+		assert.True(t, podCharged(annotated, &mixed))
+	})
+}
+
+func TestInflightDemands_ExternalSharedBoundPodNotDoubleCounted(t *testing.T) {
+	f := newInflightFixture()
+	whole := int32(nodefeature.ResourceMaxUnits)
+
+	cases := []struct {
+		name      string
+		config    map[string]nodefeature.ExternalSharedConfig
+		reqKey    core.ResourceName
+		shareQty  string
+		wantShare int32
+	}{
+		{
+			name: "Pattern A nvidia.com/gpu.shared bound Pod is subtracted from inflightDemands",
+			config: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: "nvidia.com/gpu.shared"},
+			},
+			reqKey:    core.ResourceName("nvidia.com/gpu.shared"),
+			shareQty:  "3",
+			wantShare: 3,
+		},
+		{
+			name: "Pattern B nvidia.com/gpu bound Pod is subtracted from inflightDemands",
+			config: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: ""},
+			},
+			reqKey:    core.ResourceName("nvidia.com/gpu"),
+			shareQty:  "4",
+			wantShare: 4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := nodefeature.ApplyExternalSharedConfigForTest(tc.config)
+			defer restore()
+
+			devs, nd := f.node("ext", devicesWithRemaining(whole))
+			devs.Spec.Groups[0].AllocatorMode = workercore.DeviceAllocatorModeExternal
+			devs.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+
+			reqs := core.ResourceList{tc.reqKey: resource.MustParse(tc.shareQty)}
+			// Ready Workload "other" has 2 Pods: 1 already bound, 1 still unbound.
+			other := f.workload("other", "host-ext", 2, reqs, kueue.CheckStateReady)
+			self := f.workload("self", "host-ext", 1, reqs, kueue.CheckStatePending)
+
+			boundPod := &core.Pod{
+				ObjectMeta: meta.ObjectMeta{
+					Namespace:   "default",
+					Name:        "other-0",
+					Annotations: map[string]string{kueue.WorkloadAnnotation: "other"},
+					Labels:      map[string]string{kueueconstants.PodSetLabel: "main"},
+				},
+				Spec:   core.PodSpec{NodeName: nd.Name, Containers: []core.Container{{Name: "c", Resources: core.ResourceRequirements{Limits: reqs}}}},
+				Status: core.PodStatus{Phase: core.PodRunning},
+			}
+
+			cli := f.client(devs, nd, other, self, boundPod)
+			r := &NodeDevicesAdmissionReconciler{Client: cli, APIReader: cli}
+			pool := []scopedDevices{{
+				devices:  *devs,
+				hostname: "host-ext",
+				scopes:   []flavorScope{{flavor: "gpu-pool", acceleratorKey: "nvidia-g0"}},
+			}}
+			charges := ledgerCharges{
+				hostnames: sets.New("host-ext"),
+				pods:      map[chargedKey]int32{},
+			}
+			if podCharged(boundPod, devs) {
+				charges.pods[chargedKey{namespace: "default", workload: "other", podSet: "main", hostname: "host-ext"}]++
+			}
+
+			inflight, unresolved, err := r.inflightDemands(context.Background(), self, pool, charges)
+			require.NoError(t, err)
+			assert.Empty(t, unresolved)
+			require.Len(t, inflight, 1, "only the 1 unbound Pod should remain inflight")
+			assert.Equal(t, nodefeature.ResourceFamilyShared, inflight[0].family)
+			assert.Equal(t, tc.wantShare, inflight[0].cards)
 		})
 	}
 }

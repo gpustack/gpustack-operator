@@ -1,4 +1,5 @@
-{{- if .Values.cleanupOnUninstall }}
+{{- include "gpustack-operator.validateCleanup" . -}}
+{{- if .Values.cleanup.enabled }}
 {{- /*
   Pre-delete hook Job that drains this operator's custom resources while its
   controllers are still running, so the teardown each finalizer holds for gets
@@ -13,7 +14,7 @@
   TWO VALUES MOVE TOGETHER, and neither alone does anything. This Job stops
   itself at activeDeadlineSeconds whatever --timeout says, and helm gives up at
   --timeout whatever this Job is still doing. So a large cache tier needs
-  cleanupDrainBudgetSeconds raised AND a larger --timeout; the deadline is
+  cleanup.drainBudgetSeconds raised AND a larger --timeout; the deadline is
   derived here rather than exposed, so only one of the two is a knob.
 */}}
 apiVersion: batch/v1
@@ -29,7 +30,7 @@ metadata:
     "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
 spec:
   backoffLimit: 1
-  activeDeadlineSeconds: {{ add (int .Values.cleanupDrainBudgetSeconds) 60 }}
+  activeDeadlineSeconds: {{ add (int .Values.cleanup.drainBudgetSeconds) 60 }}
   template:
     metadata:
       labels:
@@ -56,7 +57,7 @@ spec:
           command: ["/usr/bin/env", "bash", "/scripts/drain.sh"]
           args:
             - {{ include "gpustack-operator.namespace" . | quote }}
-            - {{ .Values.cleanupDrainBudgetSeconds | quote }}
+            - {{ .Values.cleanup.drainBudgetSeconds | quote }}
           volumeMounts:
             - name: cleanup-script
               mountPath: /scripts

@@ -1,4 +1,5 @@
-{{- if .Values.cleanupOnUninstall }}
+{{- include "gpustack-operator.validateCleanup" . -}}
+{{- if .Values.cleanup.enabled }}
 {{- /*
   Dedicated ServiceAccount shared by the uninstall hook Jobs. The pre-delete
   ones delete custom resources in every namespace, and scale the worker down and

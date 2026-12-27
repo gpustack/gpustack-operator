@@ -259,6 +259,59 @@ func TestDevicesPublicProxyCarriesAllocatorMode(t *testing.T) {
 	}
 }
 
+func TestDevicesPublicProxyCarriesExternalResourceMode(t *testing.T) {
+	cases := []struct {
+		name            string
+		externalResMode workercore.ExternalResourceMode
+	}{
+		{
+			name:            "empty external resource mode stays empty on wire",
+			externalResMode: "",
+		},
+		{
+			name:            "exclusive external resource mode roundtrips",
+			externalResMode: workercore.ExternalResourceModeExclusive,
+		},
+		{
+			name:            "shared external resource mode roundtrips",
+			externalResMode: workercore.ExternalResourceModeShared,
+		},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			spec := workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{
+					{
+						ID:                   "nvidia-a100",
+						Manufacturer:         "nvidia",
+						Name:                 "A100",
+						Memory:               81920,
+						AllocatorMode:        workercore.DeviceAllocatorModeExternal,
+						ExternalResourceMode: c.externalResMode,
+					},
+				},
+			}
+
+			t.Run("public to internal", func(t *testing.T) {
+				public := &Devices{Spec: spec}
+				internal := &workercore.Devices{}
+				require.NoError(t, Convert_v1_Devices_To_v1alpha1_Devices(public, internal, nil))
+				require.Len(t, internal.Spec.Groups, 1)
+				assert.Equal(t, c.externalResMode, internal.Spec.Groups[0].ExternalResourceMode)
+			})
+			t.Run("internal to public", func(t *testing.T) {
+				internal := &workercore.Devices{Spec: spec}
+				public := &Devices{}
+				require.NoError(t, Convert_v1alpha1_Devices_To_v1_Devices(internal, public, nil))
+				require.Len(t, public.Spec.Groups, 1)
+				assert.Equal(t, c.externalResMode, public.Spec.Groups[0].ExternalResourceMode)
+			})
+		})
+	}
+}
+
 func TestPoolTypesPublicProxyCarriesAllocatorMode(t *testing.T) {
 	modes := []workercore.DeviceAllocatorMode{
 		"",

@@ -103,7 +103,7 @@ func podUpdateChangesLedger(e ctrlevent.UpdateEvent) bool {
 			return true
 		}
 	}
-	if podRequestsKnownBaseAccelerator(newPod) || podRequestsKnownBaseAccelerator(oldPod) {
+	if podRequestsKnownExternalAccelerator(newPod) || podRequestsKnownExternalAccelerator(oldPod) {
 		if podTerminated(newPod) != podTerminated(oldPod) {
 			return true
 		}

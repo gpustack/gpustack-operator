@@ -40,6 +40,12 @@ type DevicesGroupApplyConfiguration struct {
 	// backward compatibility with records written before this field existed.
 	//
 	AllocatorMode *workerv1alpha1.DeviceAllocatorMode `json:"allocatorMode,omitempty"`
+	// ExternalResourceMode identifies whether an External-mode device group advertises
+	// whole-card exclusive resources or shared resources on the node. Absent ("") means
+	// Exclusive when AllocatorMode is External for backward compatibility, and is unused
+	// when AllocatorMode is Managed.
+	//
+	ExternalResourceMode *workerv1alpha1.ExternalResourceMode `json:"externalResourceMode,omitempty"`
 }
 
 // DevicesGroupApplyConfiguration constructs a declarative configuration of the DevicesGroup type for use with
@@ -146,5 +152,13 @@ func (b *DevicesGroupApplyConfiguration) WithAcceleratorSlicedDetail(value *Acce
 // If called multiple times, the AllocatorMode field is set to the value of the last call.
 func (b *DevicesGroupApplyConfiguration) WithAllocatorMode(value workerv1alpha1.DeviceAllocatorMode) *DevicesGroupApplyConfiguration {
 	b.AllocatorMode = &value
+	return b
+}
+
+// WithExternalResourceMode sets the ExternalResourceMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ExternalResourceMode field is set to the value of the last call.
+func (b *DevicesGroupApplyConfiguration) WithExternalResourceMode(value workerv1alpha1.ExternalResourceMode) *DevicesGroupApplyConfiguration {
+	b.ExternalResourceMode = &value
 	return b
 }

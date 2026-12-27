@@ -1,6 +1,8 @@
 package worker
 
 import (
+	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"gpustack.ai/gpustack/pkg/nodefeature"
@@ -27,4 +29,41 @@ func PodSetFitDemand(ps *kueue.PodSet) (slicedUnits, sharedCards int32) {
 		}
 	}
 	return slicedUnits, sharedCards
+}
+
+// PodSetHasExternalShared reports whether any container in ps requests a shared accelerator
+// resource belonging to a manufacturer with external shared pooling enabled. External vendor
+// device plugins own Node.Status.Allocatable independently of GPUStack's capped or health-filtered
+// ledger, so even 1-share workloads require the shared-free-cards fit pin to prevent Kueue TAS
+// from assigning an over-advertised or unhealthy capped node in a livelock.
+func PodSetHasExternalShared(ps *kueue.PodSet) bool {
+	hasExt := func(rl map[core.ResourceName]resource.Quantity) bool {
+		for name, qty := range rl {
+			if qty.Sign() <= 0 {
+				continue
+			}
+			if nodefeature.ResourceFamilyOf(name) != nodefeature.ResourceFamilyShared {
+				continue
+			}
+			if mfr, ok := nodefeature.ManufacturerOfAcceleratableResource(name); ok &&
+				nodefeature.IsExternalSharedEnabled(mfr) &&
+				name == nodefeature.GetExternalSharedResourceName(mfr) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range ps.Template.Spec.InitContainers {
+		c := &ps.Template.Spec.InitContainers[i]
+		if hasExt(c.Resources.Requests) || hasExt(c.Resources.Limits) {
+			return true
+		}
+	}
+	for i := range ps.Template.Spec.Containers {
+		c := &ps.Template.Spec.Containers[i]
+		if hasExt(c.Resources.Requests) || hasExt(c.Resources.Limits) {
+			return true
+		}
+	}
+	return false
 }

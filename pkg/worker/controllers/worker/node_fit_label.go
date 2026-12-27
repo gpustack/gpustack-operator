@@ -117,11 +117,14 @@ func desiredFitLabels(nd *core.Node, devs *workercore.Devices) map[string]string
 // slices is full for the sliced key however much memory it has left, since it takes no further slice.
 func fitLabelsOf(devs *workercore.Devices) map[string]string {
 	capByID := make(map[string]workercore.AcceleratorStatus)
-	externalByGroup := make(map[ledgerGroupKey]bool)
+	externalByGroup := make(map[ledgerGroupKey]groupExternalMode)
 	for gi := range devs.Spec.Groups {
 		sg := &devs.Spec.Groups[gi]
 		if sg.IsExternalAllocator() {
-			externalByGroup[ledgerGroupKey{manufacturer: sg.Manufacturer, id: sg.ID}] = true
+			externalByGroup[ledgerGroupKey{manufacturer: sg.Manufacturer, id: sg.ID}] = groupExternalMode{
+				external: true,
+				shared:   nodefeature.IsGroupExternalShared(*sg),
+			}
 		}
 		for ai := range sg.Accelerators {
 			capByID[sg.Accelerators[ai].ID] = sg.Accelerators[ai].Status
@@ -131,7 +134,7 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 	out := make(map[string]string)
 	for gi := range devs.Status.Groups {
 		g := &devs.Status.Groups[gi]
-		external := externalByGroup[ledgerGroupKey{manufacturer: g.Manufacturer, id: g.ID}]
+		extMode := externalByGroup[ledgerGroupKey{manufacturer: g.Manufacturer, id: g.ID}]
 		var (
 			sliceable, shareable bool
 			maxFreeUnits         int32
@@ -140,8 +143,9 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 		for ai := range g.Accelerators {
 			acc := &g.Accelerators[ai]
 			card := cardLedger{
-				external:   external,
-				capability: capByID[acc.ID], mode: acc.Mode, remaining: acc.Remaining,
+				external:       extMode.external,
+				externalShared: extMode.shared,
+				capability:     capByID[acc.ID], mode: acc.Mode, remaining: acc.Remaining,
 				allocatedSlices: acc.AllocatedSlices,
 			}
 			if card.servesFamily(nodefeature.ResourceFamilySliced) {
@@ -150,7 +154,9 @@ func fitLabelsOf(devs *workercore.Devices) map[string]string {
 			}
 			if card.servesFamily(nodefeature.ResourceFamilyShared) {
 				shareable = true
-				if card.freeShares() > 0 {
+				if extMode.shared {
+					freeShareCards += int(card.freeShares())
+				} else if card.freeShares() > 0 {
 					freeShareCards++
 				}
 			}

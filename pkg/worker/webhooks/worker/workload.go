@@ -70,9 +70,10 @@ var _ ctrladmission.Defaulter[runtime.Object] = (*WorkloadWebhook)(nil)
 
 // fitPin is one PodSet's per-Pod demand, which Default turns into node-affinity expressions.
 type fitPin struct {
-	podSet      int
-	slicedUnits int32
-	sharedCards int32
+	podSet         int
+	slicedUnits    int32
+	sharedCards    int32
+	externalShared bool
 }
 
 func (r *WorkloadWebhook) Default(ctx context.Context, obj runtime.Object) error {
@@ -121,7 +122,7 @@ func (r *WorkloadWebhook) Default(ctx context.Context, obj runtime.Object) error
 		if p.slicedUnits > 0 {
 			requireNodeExpression(spec, slicedKey, p.slicedUnits)
 		}
-		if p.sharedCards >= 2 {
+		if p.sharedCards >= 2 || (p.externalShared && p.sharedCards >= 1) {
 			requireNodeExpression(spec, sharedKey, p.sharedCards)
 		}
 	}
@@ -143,14 +144,21 @@ func nodeDeliveryPodSets(wl *kueue.Workload) []int {
 }
 
 // fitPinsOf returns the PodSets of a Workload that ask for a fit pin, with their per-Pod demand.
-// A shared request of one card needs none: the node's summed shared capacity already counts only
-// cards that can still grant a share.
+// A managed shared request of one card needs none because GPUStack's own device plugin withdraws
+// unavailable cards from Node.Status.Allocatable. External shared pools always pin cards >= 1
+// because external vendor plugins can over-advertise beyond GPUStack's capped/healthy ledger.
 func fitPinsOf(wl *kueue.Workload) []fitPin {
 	var pins []fitPin
 	for i := range wl.Spec.PodSets {
 		units, cards := workerctrl.PodSetFitDemand(&wl.Spec.PodSets[i])
-		if units > 0 || cards >= 2 {
-			pins = append(pins, fitPin{podSet: i, slicedUnits: units, sharedCards: cards})
+		extShared := workerctrl.PodSetHasExternalShared(&wl.Spec.PodSets[i])
+		if units > 0 || cards >= 2 || (extShared && cards >= 1) {
+			pins = append(pins, fitPin{
+				podSet:         i,
+				slicedUnits:    units,
+				sharedCards:    cards,
+				externalShared: extShared,
+			})
 		}
 	}
 	return pins

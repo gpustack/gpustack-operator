@@ -82,7 +82,9 @@ func (r *NodeDevicesAdmissionReconciler) chargeLedgers(
 			return ledgerCharges{}, err
 		}
 		sd.devices.Status, _ = deviceplugin.BuildDesiredStatus(
-			logger, &sd.devices, pods, deviceplugin.WithNodeCapacity(sd.nodeCapacity),
+			logger, &sd.devices, pods,
+			deviceplugin.WithNodeCapacity(sd.nodeCapacity),
+			deviceplugin.WithNodeAdvertisedCapacity(sd.nodeAdvertisedCapacity),
 		)
 		if sd.hostname == "" {
 			continue
@@ -108,15 +110,16 @@ func (r *NodeDevicesAdmissionReconciler) chargeLedgers(
 
 // podCharged reports whether the rebuilt ledger holds the Pod's whole accelerator demand,
 // evaluated per container and per manufacturer ownership on devs:
-//   - For a container requesting an exclusive base resource owned by an External-mode manufacturer
-//     on devs, BuildDesiredStatus charges bound Pods directly (no AllocatedAcceleratorAnnoKey
-//     required). Bound terminal Pods (Succeeded/Failed) still return true so inflightDemands never
-//     double-counts a finished Pod of an active multi-Pod Workload.
-//   - For a container requesting a Managed-mode manufacturer or any non-exclusive family, the
-//     container must appear in the Pod's AllocatedAcceleratorAnnoKey record.
+//   - For a container requesting an exclusive base resource owned by an External Exclusive
+//     manufacturer on devs, or the configured external shared resource owned by an External Shared
+//     manufacturer on devs, BuildDesiredStatus charges bound Pods directly (no
+//     AllocatedAcceleratorAnnoKey required). Bound terminal Pods (Succeeded/Failed) still return
+//     true so inflightDemands never double-counts a finished Pod of an active multi-Pod Workload.
+//   - For a container requesting a Managed-mode manufacturer or any other family, the container
+//     must appear in the Pod's AllocatedAcceleratorAnnoKey record.
 //   - For a mixed-vendor Pod, both external and managed requirements must be satisfied.
 func podCharged(pod *core.Pod, devs *workercore.Devices) bool {
-	extBases := externalBaseResourceSet(devs)
+	extExclusive, extShared := externalResourceSets(devs)
 	var (
 		hasExternalCard bool
 		managedCtrs     []string
@@ -133,7 +136,8 @@ func podCharged(pod *core.Pod, devs *workercore.Devices) bool {
 				if !isCardKey(name, family) || qty.Value() <= 0 {
 					continue
 				}
-				if family == nodefeature.ResourceFamilyExclusive && extBases.Has(name) {
+				if (family == nodefeature.ResourceFamilyExclusive && extExclusive.Has(name)) ||
+					(family == nodefeature.ResourceFamilyShared && extShared.Has(name)) {
 					hasExternalCard = true
 				} else {
 					needsManaged = true
@@ -181,35 +185,50 @@ func requestsCard(ctr *core.Container) bool {
 	return false
 }
 
-// externalBaseResourceSet returns the exclusive base accelerator resource names owned by
-// External-mode manufacturers on devs.
-func externalBaseResourceSet(devs *workercore.Devices) sets.Set[core.ResourceName] {
+// externalResourceSets returns the exclusive base and external shared accelerator resource names
+// owned by External-mode manufacturers on devs, partitioned by each group's ExternalResourceMode.
+func externalResourceSets(devs *workercore.Devices) (extExclusive, extShared sets.Set[core.ResourceName]) {
 	if devs == nil {
-		return nil
+		return nil, nil
 	}
-	hasExt := sets.New[string]()
+	hasExtExcl := sets.New[string]()
+	hasExtShared := sets.New[string]()
 	hasManaged := sets.New[string]()
 	for i := range devs.Spec.Groups {
 		g := &devs.Spec.Groups[i]
-		if g.IsExternalAllocator() {
-			hasExt.Insert(g.Manufacturer)
-		} else {
+		if !g.IsExternalAllocator() {
 			hasManaged.Insert(g.Manufacturer)
+			continue
+		}
+		if nodefeature.IsGroupExternalShared(*g) {
+			hasExtShared.Insert(g.Manufacturer)
+		} else {
+			hasExtExcl.Insert(g.Manufacturer)
 		}
 	}
-	var out sets.Set[core.ResourceName]
-	for mfr := range hasExt {
+	for mfr := range hasExtExcl {
 		if hasManaged.Has(mfr) {
 			continue
 		}
 		if base := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive); base != "" {
-			if out == nil {
-				out = sets.New[core.ResourceName]()
+			if extExclusive == nil {
+				extExclusive = sets.New[core.ResourceName]()
 			}
-			out.Insert(base)
+			extExclusive.Insert(base)
 		}
 	}
-	return out
+	for mfr := range hasExtShared {
+		if hasManaged.Has(mfr) {
+			continue
+		}
+		if sharedRes := nodefeature.GetExternalSharedResourceName(mfr); sharedRes != "" {
+			if extShared == nil {
+				extShared = sets.New[core.ResourceName]()
+			}
+			extShared.Insert(sharedRes)
+		}
+	}
+	return extExclusive, extShared
 }
 
 // inflightDemands returns the demands of the inflight Pods on the nodes whose ledger was rebuilt:

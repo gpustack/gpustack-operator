@@ -245,3 +245,240 @@ func wholeCardRuntime(pod *core.Pod, id string) []*podresources.PodResources {
 		Name: workloadContainer, Devices: []*podresources.ContainerDevices{{ResourceName: string(nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive)), DeviceIds: []string{id}}},
 	}}}}
 }
+
+func TestVerifyKubeletAllocations_ExternalSharedAndTransitionDrain(t *testing.T) {
+	const node = "node-ext-shared-kubelet"
+	nvShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
+	metaxShared := core.ResourceName("metax-tech.com/shared-gpu")
+
+	t.Run("allows external nvidia.com/gpu.shared vendor device IDs without DrainRequired", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+		}))
+		devs := externalNvidiaDevices(node, "GPU-0")
+		devs.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+		pod := baseAcceleratorPod(node, "default", "ext-shared", "uid-1", nvShared, 2)
+		listed := []*podresources.PodResources{
+			kubeletPodResource("default", "ext-shared", "main", nvShared, "GPU-0::0", "GPU-0::1"),
+		}
+		rec := &DevicesReconciler{
+			NodeName: node,
+			kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+				return listed, nil
+			},
+		}
+		got, err := rec.verifyKubeletAllocations(context.Background(), devs, &core.PodList{Items: []core.Pod{*pod}})
+		require.NoError(t, err)
+		require.Equal(t, listed, got)
+	})
+
+	t.Run("rejects undrained Managed nvidia.com/gpu.shared 3-segment token on External Shared node", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+		}))
+		devs := externalNvidiaDevices(node, "GPU-0")
+		devs.Spec.Groups[0].ExternalResourceMode = workercore.ExternalResourceModeShared
+		rec := &DevicesReconciler{
+			NodeName: node,
+			kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+				return []*podresources.PodResources{
+					kubeletPodResource("team-a", "managed-shared", "main", nvShared, "grp-nv:GPU-0:160000"),
+				}, nil
+			},
+		}
+		_, err := rec.verifyKubeletAllocations(context.Background(), devs, &core.PodList{})
+		var drainErr *externalDrainRequiredError
+		require.ErrorAs(t, err, &drainErr)
+		require.Contains(t, err.Error(), "team-a/managed-shared")
+	})
+
+	t.Run("allows external custom sharedRes vendor IDs on External node", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerMetaX: {Enabled: true, ResourceName: metaxShared},
+		}))
+		devs := &workercore.Devices{
+			ObjectMeta: twoCardDevices(node, workercore.DeviceAllocationModeNone).ObjectMeta,
+			Spec: workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{{
+					ID:                   "grp-mx",
+					Manufacturer:         nodefeature.ManufacturerMetaX,
+					AllocatorMode:        workercore.DeviceAllocatorModeExternal,
+					ExternalResourceMode: workercore.ExternalResourceModeShared,
+					Accelerators:         []workercore.Accelerator{{ID: "MX-0", Index: 0}},
+				}},
+			},
+		}
+		pod := baseAcceleratorPod(node, "default", "mx-ext", "uid-mx", metaxShared, 1)
+		listed := []*podresources.PodResources{
+			kubeletPodResource("default", "mx-ext", "main", metaxShared, "MX-0::0"),
+		}
+		rec := &DevicesReconciler{
+			NodeName: node,
+			kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+				return listed, nil
+			},
+		}
+		got, err := rec.verifyKubeletAllocations(context.Background(), devs, &core.PodList{Items: []core.Pod{*pod}})
+		require.NoError(t, err)
+		require.Equal(t, listed, got)
+	})
+
+	t.Run("Managed-side drain check flags lingering custom external sharedRes Pod during External->Managed switch", func(t *testing.T) {
+		// Production Managed state: external.shared.enabled=false while custom resourceName stays configured.
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerMetaX: {Enabled: false, ResourceName: metaxShared},
+		}))
+		devs := &workercore.Devices{
+			ObjectMeta: twoCardDevices(node, workercore.DeviceAllocationModeNone).ObjectMeta,
+			Spec: workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{{
+					ID:            "grp-mx",
+					Manufacturer:  nodefeature.ManufacturerMetaX,
+					AllocatorMode: workercore.DeviceAllocatorModeManaged,
+					Accelerators:  []workercore.Accelerator{{ID: "MX-0", Index: 0}},
+				}},
+			},
+		}
+		pod := baseAcceleratorPod(node, "team-b", "leftover-mx-shared", "uid-mx", metaxShared, 2)
+		rec := &DevicesReconciler{
+			NodeName: node,
+			kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+				return []*podresources.PodResources{
+					kubeletPodResource("team-b", "leftover-mx-shared", "main", metaxShared, "MX-0::0", "MX-0::1"),
+				}, nil
+			},
+		}
+		_, err := rec.verifyKubeletAllocations(context.Background(), devs, &core.PodList{Items: []core.Pod{*pod}})
+		var drainErr *externalDrainRequiredError
+		require.ErrorAs(t, err, &drainErr)
+		require.Contains(t, err.Error(), "team-b/leftover-mx-shared")
+		require.Contains(t, err.Error(), string(metaxShared))
+	})
+
+	t.Run("Managed-side drain check flags lingering external nvidia.com/gpu.shared Pod with non-token device ID", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerNVIDIA: {Enabled: true, ResourceName: nvShared},
+		}))
+		devs := twoCardDevices(node, workercore.DeviceAllocationModeNone)
+		pod := baseAcceleratorPod(node, "team-c", "leftover-nv-shared", "uid-nv", nvShared, 1)
+		rec := &DevicesReconciler{
+			NodeName: node,
+			kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+				return []*podresources.PodResources{
+					kubeletPodResource("team-c", "leftover-nv-shared", "main", nvShared, "GPU-0::0"),
+				}, nil
+			},
+		}
+		_, err := rec.verifyKubeletAllocations(context.Background(), devs, &core.PodList{Items: []core.Pod{*pod}})
+		var drainErr *externalDrainRequiredError
+		require.ErrorAs(t, err, &drainErr)
+		require.Contains(t, err.Error(), "team-c/leftover-nv-shared")
+	})
+
+	t.Run("rejects unconfigured .shared resource on External node when external shared is disabled", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(nil))
+		devs := externalNvidiaDevices(node, "GPU-0")
+		rec := &DevicesReconciler{
+			NodeName: node,
+			kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+				return []*podresources.PodResources{
+					kubeletPodResource("team-d", "unconfigured-shared", "main", nvShared, "GPU-0::0"),
+				}, nil
+			},
+		}
+		_, err := rec.verifyKubeletAllocations(context.Background(), devs, &core.PodList{})
+		var drainErr *externalDrainRequiredError
+		require.ErrorAs(t, err, &drainErr)
+		require.Contains(t, err.Error(), "team-d/unconfigured-shared")
+	})
+
+	t.Run("multi-vendor custom external sharedRes scopes Managed drain check to owning manufacturer", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerMetaX: {Enabled: false, ResourceName: metaxShared},
+		}))
+
+		pod := baseAcceleratorPod(node, "team-mv", "metax-ext-shared", "uid-mv", metaxShared, 2)
+		listed := []*podresources.PodResources{
+			kubeletPodResource("team-mv", "metax-ext-shared", "main", metaxShared, "MX-0::0", "MX-0::1"),
+		}
+
+		cases := []struct {
+			name      string
+			devs      *workercore.Devices
+			wantDrain bool
+		}{
+			{
+				name:      "managed nvidia reconciler ignores healthy external metax custom sharedRes pod",
+				devs:      twoCardDevices(node, workercore.DeviceAllocationModeNone),
+				wantDrain: false,
+			},
+			{
+				name: "managed metax reconciler fails closed with DrainRequired on lingering metax custom sharedRes pod",
+				devs: &workercore.Devices{
+					ObjectMeta: twoCardDevices(node, workercore.DeviceAllocationModeNone).ObjectMeta,
+					Spec: workercore.DevicesSpec{
+						Groups: []workercore.DevicesGroup{{
+							ID:            "grp-mx",
+							Manufacturer:  nodefeature.ManufacturerMetaX,
+							AllocatorMode: workercore.DeviceAllocatorModeManaged,
+							Accelerators:  []workercore.Accelerator{{ID: "MX-0", Index: 0}},
+						}},
+					},
+				},
+				wantDrain: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := &DevicesReconciler{
+					NodeName: node,
+					kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+						return listed, nil
+					},
+				}
+				got, err := rec.verifyKubeletAllocations(context.Background(), tc.devs, &core.PodList{Items: []core.Pod{*pod}})
+				if tc.wantDrain {
+					var drainErr *externalDrainRequiredError
+					require.ErrorAs(t, err, &drainErr)
+					require.Contains(t, err.Error(), "team-mv/metax-ext-shared")
+					require.Contains(t, err.Error(), string(metaxShared))
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, listed, got)
+			})
+		}
+	})
+
+	t.Run("Managed-side drain check catches lingering custom sharedRes Pod by physical UUID even when resourceName is cleared", func(t *testing.T) {
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(nil))
+		devs := &workercore.Devices{
+			ObjectMeta: twoCardDevices(node, workercore.DeviceAllocationModeNone).ObjectMeta,
+			Spec: workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{{
+					ID:            "grp-mx",
+					Manufacturer:  nodefeature.ManufacturerMetaX,
+					AllocatorMode: workercore.DeviceAllocatorModeManaged,
+					Accelerators:  []workercore.Accelerator{{ID: "MX-0", Index: 0}},
+				}},
+			},
+		}
+		pod := baseAcceleratorPod(node, "team-b", "leftover-cleared-res", "uid-mx-cleared", metaxShared, 2)
+		unrelatedPod := baseAcceleratorPod(node, "team-b", "unrelated-plugin", "uid-unrelated", core.ResourceName("other.vendor.io/fpga"), 1)
+		rec := &DevicesReconciler{
+			NodeName: node,
+			kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+				return []*podresources.PodResources{
+					kubeletPodResource("team-b", "unrelated-plugin", "main", core.ResourceName("other.vendor.io/fpga"), "FPGA-99"),
+					kubeletPodResource("team-b", "leftover-cleared-res", "main", metaxShared, "MX-0::0", "MX-0::1"),
+				}, nil
+			},
+		}
+		_, err := rec.verifyKubeletAllocations(context.Background(), devs, &core.PodList{Items: []core.Pod{*pod, *unrelatedPod}})
+		var drainErr *externalDrainRequiredError
+		require.ErrorAs(t, err, &drainErr)
+		require.Contains(t, err.Error(), "team-b/leftover-cleared-res")
+		require.Contains(t, err.Error(), string(metaxShared))
+	})
+}
