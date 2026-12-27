@@ -1261,3 +1261,83 @@ func TestServer_ClampPTYSizeAndAuthorizedKeysCache(t *testing.T) {
 		_ = cli.Close()
 	})
 }
+
+func TestServer_StartupAuthKeysProbeAndForwardErrorRedaction(t *testing.T) {
+	t.Parallel()
+
+	t.Run("logs warning on startup when no authorized keys are configured", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		hostKeyPath := filepath.Join(dir, StagedHostKeyName)
+		if err := Stage(StageOptions{DestDir: dir, SourceBin: os.Args[0]}); err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		var logs bytes.Buffer
+		_, err := NewServer(Config{
+			ListenAddr:         "127.0.0.1:0",
+			HostKeyPath:        hostKeyPath,
+			AuthorizedKeysPath: filepath.Join(dir, "missing_authorized_keys"),
+			Workspace:          dir,
+			Privileged:         true,
+			LogWriter:          &logs,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if !strings.Contains(logs.String(), "no authorized public keys configured") {
+			t.Fatalf("expected missing-keys startup warning, got: %q", logs.String())
+		}
+	})
+
+	t.Run("logs warning on startup when authorized_keys path is unreadable", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		hostKeyPath := filepath.Join(dir, StagedHostKeyName)
+		if err := Stage(StageOptions{DestDir: dir, SourceBin: os.Args[0]}); err != nil {
+			t.Fatalf("Stage: %v", err)
+		}
+		unreadableDir := filepath.Join(dir, "authorized_keys_dir")
+		if err := os.Mkdir(unreadableDir, 0o700); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		var logs bytes.Buffer
+		_, err := NewServer(Config{
+			ListenAddr:         "127.0.0.1:0",
+			HostKeyPath:        hostKeyPath,
+			AuthorizedKeysPath: unreadableDir,
+			Workspace:          dir,
+			Privileged:         true,
+			LogWriter:          &logs,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if !strings.Contains(logs.String(), "initial authorized_keys load failed") {
+			t.Fatalf("expected unreadable-keys startup warning, got: %q", logs.String())
+		}
+	})
+
+	t.Run("redacts raw dial errors on failed direct-streamlocal forwarding", func(t *testing.T) {
+		t.Parallel()
+		fx := startTestServer(t, nil)
+		cli, err := dialSSH(t, fx.addr, "root", fx.signer)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = cli.Close() }()
+
+		secretPath := "/nonexistent/probe/containerd.sock"
+		payload := ssh.Marshal(directStreamLocalPayload{SocketPath: secretPath})
+		ch, _, err := cli.OpenChannel(channelTypeDirectStreamLocal, payload)
+		if err == nil {
+			_ = ch.Close()
+			t.Fatal("expected direct-streamlocal to nonexistent socket to fail")
+		}
+		if !strings.Contains(err.Error(), "connection failed") {
+			t.Fatalf("expected generic connection failed error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), secretPath) || strings.Contains(err.Error(), "no such file") {
+			t.Fatalf("expected raw socket dial error to be redacted, got: %v", err)
+		}
+	})
+}

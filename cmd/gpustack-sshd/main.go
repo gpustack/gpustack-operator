@@ -64,6 +64,10 @@ func runStage(args []string, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "gpustack-sshd stage: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
 
 	if err := sshserver.Stage(sshserver.StageOptions{DestDir: dest}); err != nil {
 		_, _ = fmt.Fprintf(stderr, "gpustack-sshd stage: %v\n", err)
@@ -96,6 +100,10 @@ func runServe(args []string, stderr io.Writer) int {
 	fs.StringVar(&selfBin, "self-bin", "", "Override executable path used for daemonize and capdrop re-exec.")
 
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "gpustack-sshd serve: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 
@@ -189,6 +197,10 @@ func runSFTPServe(args []string, stderr io.Writer) int {
 	var workspace string
 	fs.StringVar(&workspace, "workspace", sshserver.DefaultWorkspace, "Working directory for SFTP requests.")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "gpustack-sshd sftp-serve: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 

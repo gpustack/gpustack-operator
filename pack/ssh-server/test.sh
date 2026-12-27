@@ -33,10 +33,30 @@ fi
 
 IMAGE="$1"
 
-# shellcheck source=lib.sh
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck disable=SC1091
-source "${script_dir}/lib.sh"
+# wait_for <what> <timeout-seconds> <command...>
+# Runs <command> once a second until it succeeds or timeout elapses.
+function wait_for() {
+  local what="$1" timeout="$2"
+  shift 2
+  local deadline=$((SECONDS + timeout))
+  while :; do
+    if "$@" > /dev/null 2>&1; then
+      return 0
+    fi
+    if ((SECONDS >= deadline)); then
+      break
+    fi
+    sleep 1
+  done
+  echo "gave up after ${timeout}s waiting for ${what}" >&2
+  return 1
+}
+
+# port_accepts <port>: whether a loopback TCP connection to <port> is accepted.
+function port_accepts() {
+  local port="$1"
+  (exec 3<> /dev/tcp/127.0.0.1/"$port") 2> /dev/null
+}
 
 UBUNTU_WORKLOAD="${UBUNTU_WORKLOAD:-ubuntu:24.04}"
 ALPINE_WORKLOAD="${ALPINE_WORKLOAD:-alpine:3.24.3}"
@@ -173,7 +193,11 @@ echo "image:    $IMAGE"
 echo "id:       $image_id"
 echo "platform: $image_platform (docker server: $host_platform)"
 
-check "the image architecture matches the docker server" "$host_platform" "$image_platform"
+if [[ "$host_platform" != "$image_platform" ]]; then
+  fail "the image architecture matches the docker server (want [$host_platform], got [$image_platform])"
+  exit 1
+fi
+pass "the image architecture matches the docker server"
 
 version_out="$(docker run --rm "$IMAGE" --version 2>&1 || true)"
 check_contains "the image reports gpustack-sshd version" "gpustack-sshd " "$version_out"
@@ -183,6 +207,10 @@ stage_rc=0
 docker run --rm -v "${STAGE_VOL}:/var/run/gpustack/ssh" "$IMAGE" \
   stage --dest /var/run/gpustack/ssh > /dev/null 2>&1 || stage_rc=$?
 check "initContainer stage command succeeds" "0" "$stage_rc"
+if [[ "$stage_rc" -ne 0 ]]; then
+  echo "stage failed; aborting" >&2
+  exit 1
+fi
 
 # Prepare Kubernetes Secret-style atomic symlink projection for authorized_keys.
 ssh-keygen -q -t ed25519 -N '' -f "${WORK}/id_a" <<< y > /dev/null 2>&1

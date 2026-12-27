@@ -45,7 +45,7 @@ func (s *Server) handleDirectTCPIP(ctx context.Context, newChan ssh.NewChannel) 
 	dialer := net.Dialer{Timeout: forwardDialTimeout}
 	conn, err := dialer.DialContext(ctx, "tcp", target)
 	if err != nil {
-		_ = newChan.Reject(ssh.ConnectionFailed, err.Error())
+		_ = newChan.Reject(ssh.ConnectionFailed, "connection failed")
 		return
 	}
 
@@ -82,7 +82,7 @@ func (s *Server) handleDirectStreamLocal(ctx context.Context, newChan ssh.NewCha
 	dialer := net.Dialer{Timeout: forwardDialTimeout}
 	conn, err := dialer.DialContext(ctx, "unix", p.SocketPath)
 	if err != nil {
-		_ = newChan.Reject(ssh.ConnectionFailed, err.Error())
+		_ = newChan.Reject(ssh.ConnectionFailed, "connection failed")
 		return
 	}
 

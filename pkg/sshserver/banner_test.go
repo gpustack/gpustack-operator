@@ -64,6 +64,9 @@ func TestParseCgroupCPUAndMemory(t *testing.T) {
 	if got := ParseCgroupV1CPU("-1", "100000", 8); got != "8 Cores" {
 		t.Errorf("ParseCgroupV1CPU unlimited = %q, want 8 Cores", got)
 	}
+	if got := ParseCgroupV1CPU("0", "100000", 8); got != "8 Cores" {
+		t.Errorf("ParseCgroupV1CPU zero quota = %q, want 8 Cores", got)
+	}
 	if got := FormatMemoryUsage(512*1024*1024, 1024*1024*1024); got != "512 / 1024 MB (50.0%)" {
 		t.Errorf("FormatMemoryUsage = %q, want 512 / 1024 MB (50.0%%)", got)
 	}

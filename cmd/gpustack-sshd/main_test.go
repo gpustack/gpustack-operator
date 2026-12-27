@@ -324,3 +324,30 @@ func expectCapDropFailClosed() bool {
 	_, _, planErr := sshserver.PlanBoundingDrop(st, 0)
 	return planErr != nil
 }
+
+func TestRunRejectsUnexpectedPositionalArgs(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "stage", args: []string{"stage", "--dest", "/tmp", "extra"}, want: `unexpected argument "extra"`},
+		{name: "serve", args: []string{"serve", ":2222"}, want: `unexpected argument ":2222"`},
+		{name: "sftp-serve", args: []string{"sftp-serve", "extra"}, want: `unexpected argument "extra"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			if code := runCLI(tc.args, &stdout, &stderr); code != 2 {
+				t.Fatalf("runCLI(%v) = %d, want 2 (stderr=%q)", tc.args, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.want) {
+				t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.want)
+			}
+		})
+	}
+}

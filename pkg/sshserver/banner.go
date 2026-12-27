@@ -148,7 +148,7 @@ func ParseCgroupV2CPU(content string, fallbackCPUs int) string {
 func ParseCgroupV1CPU(quotaStr, periodStr string, fallbackCPUs int) string {
 	quota, errQ := strconv.ParseFloat(strings.TrimSpace(quotaStr), 64)
 	period, errP := strconv.ParseFloat(strings.TrimSpace(periodStr), 64)
-	if errQ != nil || errP != nil || quota < 0 {
+	if errQ != nil || errP != nil || quota <= 0 {
 		return fmt.Sprintf("%d Cores", max(fallbackCPUs, 1))
 	}
 	if period <= 0 {

@@ -15,9 +15,8 @@ ARG GPUSTACK_GIT_COMMIT="HEAD"
 
 WORKDIR /src
 
-# Copy module manifests, local replace directories, and gpustack-sshd sources.
+# Copy module manifests and gpustack-sshd sources.
 COPY go.mod go.sum ./
-COPY staging/ ./staging/
 COPY cmd/gpustack-sshd/ ./cmd/gpustack-sshd/
 COPY pkg/sshserver/ ./pkg/sshserver/
 

@@ -163,6 +163,18 @@ func NewServer(cfg Config) (*Server, error) {
 	sshCfg.AddHostKey(hostSigner)
 	s.sshConfig = sshCfg
 
+	// Probe the configured authorized_keys source at startup so misconfigured mounts or
+	// empty key sets produce an immediate operator warning without blocking late mounts.
+	envKey := s.cfg.EnvPublicKey
+	if envKey == "" {
+		envKey = os.Getenv("SSH_PUBLIC_KEY")
+	}
+	if keys, err := s.authKeysCache.load(s.cfg.AuthorizedKeysPath, envKey); err != nil {
+		s.logf("warning: initial authorized_keys load failed: %v", err)
+	} else if len(keys) == 0 {
+		s.logf("warning: no authorized public keys configured; SSH logins will be rejected until keys are present")
+	}
+
 	return s, nil
 }
 
