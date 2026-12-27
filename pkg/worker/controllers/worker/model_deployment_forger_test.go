@@ -13997,4 +13997,133 @@ func TestModelDeploymentForger_MoEFusedBlockRunnerNoKernelFallback(t *testing.T)
 		assert.Empty(t, fx.rec.loadStalledMoEFusedBlockKeys(fx.mdf.UID, "decode", fp),
 			"forgetForgerState must clear all stalled moe_fused_block entries for the forger")
 	})
+
+	t.Run("interposed BudgetExhausted preserves previously stalled moe_fused_block keys without stalling current key", func(t *testing.T) {
+		moeKey1 := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000011"
+		moeKey2 := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000022"
+		for _, restartAfterBudget := range []bool{false, true} {
+			name := "in-memory"
+			if restartAfterBudget {
+				name = "after-restart"
+			}
+			t.Run(name, func(t *testing.T) {
+				fx := newFixture(t, []runtimecontrol.ProbeBottleneck{
+					{LocalKernelKey: moeKey1, OpFamily: modelkernelkey.OpFamilyMoEFusedBlock, GPUTimeUs: 5000.0, GPUTimeSharePercent: 50.0, CallCount: 32},
+					{LocalKernelKey: moeKey2, OpFamily: modelkernelkey.OpFamilyMoEFusedBlock, GPUTimeUs: 3000.0, GPUTimeSharePercent: 30.0, CallCount: 32},
+					{LocalKernelKey: moeGemmKey, OpFamily: modelkernelkey.OpFamilyMoEGroupedGEMM, GPUTimeUs: 2000.0, GPUTimeSharePercent: 20.0, CallCount: 32},
+				})
+				var live workercore.ModelDeploymentForger
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				live.Spec.Roles[0].MaxKernelsPerGeneration = 1
+				require.NoError(t, fx.cli.Update(context.Background(), &live))
+
+				// Gen 1 targets moeKey1 and exits RunnerNoKernel -> moeKey1 becomes stalled.
+				_, err := fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs := findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ActiveSandbox)
+				assert.Equal(t, []string{moeKey1}, fx.readReq(rs.ActiveSandbox.ConfigMapName).TargetKernelKeys)
+
+				fx.failGen(rs.ActiveSandbox.PodName)
+				_, err = fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				// Gen 2 skips stalled moeKey1 and targets moeKey2, then exits with BUDGET_EXHAUSTED.
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err = fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ActiveSandbox)
+				assert.Equal(t, int64(2), rs.ActiveGeneration)
+				assert.Equal(t, []string{moeKey2}, fx.readReq(rs.ActiveSandbox.ConfigMapName).TargetKernelKeys)
+
+				sbKey := types.NamespacedName{Namespace: fx.md.Namespace, Name: rs.ActiveSandbox.PodName}
+				var sbPod core.Pod
+				require.NoError(t, fx.cli.Get(context.Background(), sbKey, &sbPod))
+				sbPod.Spec.NodeName = "node-0"
+				require.NoError(t, fx.cli.Update(context.Background(), &sbPod))
+				require.NoError(t, fx.cli.Get(context.Background(), sbKey, &sbPod))
+				sbPod.Status.Phase = core.PodFailed
+				sbPod.Status.InitContainerStatuses = []core.ContainerStatus{{
+					Name: modelforger.RunnerContainerName,
+					State: core.ContainerState{Terminated: &core.ContainerStateTerminated{
+						ExitCode: 1,
+						Message:  modelforger.RunnerBudgetExhaustedPrefix + ": lifetime cap reached",
+					}},
+				}}
+				require.NoError(t, fx.cli.Status().Update(context.Background(), &sbPod))
+
+				_, err = fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.Len(t, rs.Generations, 1)
+				assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, rs.Generations[0].Outcome)
+				assert.Equal(t, workercore.ModelDeploymentForgerReasonBudgetExhausted, rs.Generations[0].Reason)
+				fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+				gotFP, gotKeys, ok := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+				require.True(t, ok, "BudgetExhausted must carry forward prior stalled fallback clause")
+				assert.Equal(t, fp, gotFP)
+				assert.Equal(t, []string{moeKey1}, gotKeys, "BudgetExhausted must carry forward ONLY prior stalled moeKey1, never budget-interrupted moeKey2")
+				assert.Equal(t, []string{moeKey1}, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp))
+
+				// Release the BudgetExhausted hold by bumping spec.sandbox.activeDeadlineSeconds
+				// (same runner fingerprint).
+				live.Spec.Sandbox.ActiveDeadlineSeconds = 5400
+				require.NoError(t, fx.cli.Update(context.Background(), &live))
+
+				activeRec := fx.rec
+				if restartAfterBudget {
+					activeRec = fx.newRec()
+				}
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err = activeRec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ActiveSandbox)
+				assert.Equal(t, int64(3), rs.ActiveGeneration)
+				assert.Equal(t, []string{moeKey2}, fx.readReq(rs.ActiveSandbox.ConfigMapName).TargetKernelKeys,
+					"Gen 3 must keep moeKey1 excluded and retry budget-interrupted moeKey2")
+			})
+		}
+	})
+
+	t.Run("corrupted forge-request.json logs error and cleans up without stalling", func(t *testing.T) {
+		fx := newFixture(t, allBottlenecks())
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		var live workercore.ModelDeploymentForger
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		require.NotNil(t, rs.ActiveSandbox)
+		cmKey := ctrlcli.ObjectKey{Namespace: fx.md.Namespace, Name: rs.ActiveSandbox.ConfigMapName}
+		var cm core.ConfigMap
+		require.NoError(t, fx.cli.Get(context.Background(), cmKey, &cm))
+		cm.Data[modelforger.ForgeRequestFileName] = "{not-valid-json"
+		require.NoError(t, fx.cli.Update(context.Background(), &cm))
+
+		fx.failGen(rs.ActiveSandbox.PodName)
+		_, err = fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Nil(t, rs.ActiveSandbox)
+		require.Len(t, rs.Generations, 1)
+		assert.Equal(t, forgerReasonRunnerNoKernel, rs.Generations[0].Reason)
+		_, _, hasClause := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+		assert.False(t, hasClause)
+	})
 }
