@@ -674,13 +674,35 @@ class LoadedKernelOverride:
     destination_passing_style: bool = False
     artifact_format: str = ARTIFACT_FORMAT_PYTHON_SOURCE
     ir_hash16: str = ""
+    library_sha256: str = ""
 
     def load_callable(self) -> Callable[..., Any]:
         """Lazily import and return the override callable inside worker execution only."""
+        try:
+            st = os.lstat(self.library_path)
+        except OSError as exc:
+            raise ImportError(
+                f"Cannot stat python_source artifact {self.library_path}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ImportError(
+                f"Refusing to load non-regular or symlink artifact {self.library_path}"
+            )
         if not _validate_python_source_file(self.library_path):
             raise ImportError(
                 f"Refusing to load non-Python or ELF artifact {self.library_path}"
             )
+        actual_sha = _sha256_file_bounded(self.library_path)
+        if actual_sha is None:
+            raise ImportError(
+                f"Refusing to load unreadable or oversized artifact {self.library_path}"
+            )
+        if self.library_sha256:
+            expected_sha = _normalize_sha256_value(self.library_sha256)
+            if expected_sha is None or actual_sha != expected_sha:
+                raise ImportError(
+                    f"Checksum mismatch for python_source artifact {self.library_path}"
+                )
         mod_name = f"_gpustack_forged_kernel_{hashlib.sha256(str(self.library_path).encode('utf-8')).hexdigest()[:16]}"
         spec = importlib.util.spec_from_file_location(mod_name, str(self.library_path))
         if spec is None or spec.loader is None:
@@ -1991,7 +2013,11 @@ def _read_nonneg_int_attr(obj: Any, *names: str) -> int:
     return 0
 
 
-def _normalize_plugin_stats_entry(raw: Any) -> dict[str, int]:
+def _normalize_plugin_stats_entry(
+    raw: Any,
+    *,
+    artifact_format: str | None = None,
+) -> dict[str, int]:
     """Normalize plugin DispatchStatsHandle counters into Go's 8-field wire format."""
     applicable = _read_nonneg_int_attr(
         raw, "applicable_invocations", "applicableInvocations"
@@ -2014,7 +2040,11 @@ def _normalize_plugin_stats_entry(raw: Any) -> dict[str, int]:
 
     explicit_forged = eager_hits + compiled_hits + graph_replays
     if forged_exec > explicit_forged:
-        compiled_hits += forged_exec - explicit_forged
+        unclassified = forged_exec - explicit_forged
+        if artifact_format == ARTIFACT_FORMAT_PYTHON_SOURCE:
+            eager_hits += unclassified
+        else:
+            compiled_hits += unclassified
     runtime_fallbacks = max(runtime_fallbacks, fallback_exec)
     total_forged = eager_hits + compiled_hits + graph_replays
     applicable = max(applicable, total_forged + runtime_fallbacks)
@@ -2030,7 +2060,11 @@ def _normalize_plugin_stats_entry(raw: Any) -> dict[str, int]:
     }
 
 
-def _extract_plugin_handle_stats(handle: Any) -> dict[str, dict[str, int]]:
+def _extract_plugin_handle_stats(
+    handle: Any,
+    *,
+    key_artifact_formats: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, int]]:
     """Read per-key monotonic dispatch counters from a plugin DispatchStatsHandle."""
     if handle is None:
         return {}
@@ -2049,6 +2083,7 @@ def _extract_plugin_handle_stats(handle: Any) -> dict[str, dict[str, int]]:
             payload = attr
             break
 
+    formats = key_artifact_formats or {}
     out: dict[str, dict[str, int]] = {}
     if isinstance(payload, Mapping):
         for container_key in (
@@ -2064,20 +2099,29 @@ def _extract_plugin_handle_stats(handle: Any) -> dict[str, dict[str, int]]:
                 break
         single_key = payload.get("local_kernel_key") or payload.get("localKernelKey")
         if isinstance(single_key, str) and single_key.strip():
-            out[single_key.strip()] = _normalize_plugin_stats_entry(payload)
+            sk = single_key.strip()
+            out[sk] = _normalize_plugin_stats_entry(
+                payload, artifact_format=formats.get(sk)
+            )
             return out
         for key, val in payload.items():
             if not isinstance(key, str) or not key.strip():
                 continue
             if isinstance(val, Mapping) or hasattr(val, "__dict__"):
-                out[key.strip()] = _normalize_plugin_stats_entry(val)
+                k = key.strip()
+                out[k] = _normalize_plugin_stats_entry(
+                    val, artifact_format=formats.get(k)
+                )
         return out
 
     single_key_attr = getattr(payload, "local_kernel_key", None) or getattr(
         payload, "localKernelKey", None
     )
     if isinstance(single_key_attr, str) and single_key_attr.strip():
-        out[single_key_attr.strip()] = _normalize_plugin_stats_entry(payload)
+        sk = single_key_attr.strip()
+        out[sk] = _normalize_plugin_stats_entry(
+            payload, artifact_format=formats.get(sk)
+        )
     return out
 
 
@@ -2408,9 +2452,28 @@ class KernelLoadStatus:
             bindings_snapshot = list(self.plugin_diagnostic_bindings)
         stats_dict = dict(sorted(raw_stats_items, key=lambda kv: kv[0]))
         for handle in handles_snapshot:
-            for key, plugin_counters in _extract_plugin_handle_stats(handle).items():
+            handle_obj = (
+                handle.get("handle")
+                if isinstance(handle, Mapping) and handle.get("handle") is not None
+                else handle
+            )
+            shares_adapter = callable(
+                getattr(
+                    getattr(handle_obj, "_device_launcher_adapter", None),
+                    "record_forged_execution",
+                    None,
+                )
+            )
+            for key, plugin_counters in _extract_plugin_handle_stats(
+                handle, key_artifact_formats=self.key_artifact_formats
+            ).items():
                 if key in stats_dict:
-                    stats_dict[key] = _sum_stats(stats_dict[key], plugin_counters)
+                    if shares_adapter:
+                        stats_dict[key] = _merge_stats_monotonic(
+                            stats_dict[key], plugin_counters
+                        )
+                    else:
+                        stats_dict[key] = _sum_stats(stats_dict[key], plugin_counters)
                 else:
                     stats_dict[key] = dict(plugin_counters)
         stats_dict = dict(sorted(stats_dict.items(), key=lambda kv: kv[0]))
@@ -3112,6 +3175,15 @@ def load_kernel_dispatch_manifest(
                 status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
                 status.skipped_kernel_keys.append(raw_key)
                 continue
+            verified_lib_sha = (
+                _normalize_sha256_value(entry.get("librarySha256"))
+                or (
+                    _normalize_sha256_value(checksums.get(lib_rel_str))
+                    if isinstance(checksums, Mapping)
+                    else None
+                )
+                or ""
+            )
             override: LoadedKernelOverride = LoadedKernelOverride(
                 local_kernel_key=raw_key.strip(),
                 op_family=parsed["op_family"],
@@ -3125,6 +3197,7 @@ def load_kernel_dispatch_manifest(
                 destination_passing_style=dps,
                 artifact_format=ARTIFACT_FORMAT_PYTHON_SOURCE,
                 ir_hash16=ir_hash16,
+                library_sha256=verified_lib_sha,
             )
         else:
             dev_art = entry.get("deviceArtifact")
@@ -3325,10 +3398,12 @@ def preallocate_kernel_workspaces(
 
 
 class PluginDeviceLauncherAdapter:
-    """Safe adapter exposing verified DeviceLauncher backends to ForgeEnginePlugin/v1.
+    """Safe adapter exposing verified kernel overrides to ForgeEnginePlugin/v1.
 
-    Strictly admits verified, non-disabled ``DeviceAotKernelOverride`` artifacts so serving
-    Pods never execute untrusted arbitrary Python kernel files through a plugin.
+    Strictly admits manifest-checksum-verified, non-disabled ``DeviceAotKernelOverride``
+    and non-ELF ``LoadedKernelOverride`` (``python_source``) artifacts mounted from the
+    read-only operator artifact directory. ``build_launcher`` and
+    ``build_inplace_callable`` remain restricted to ``DeviceAotKernelOverride``.
     """
 
     def __init__(
@@ -3339,23 +3414,34 @@ class PluginDeviceLauncherAdapter:
         self._registry = registry
         self._status = status
 
+    @staticmethod
+    def _is_admitted_override(ov: Any) -> bool:
+        if isinstance(ov, DeviceAotKernelOverride):
+            return bool(ov.dispatchable)
+        if isinstance(ov, LoadedKernelOverride):
+            return (
+                bool(ov.dispatchable)
+                and ov.artifact_format == ARTIFACT_FORMAT_PYTHON_SOURCE
+                and bool(ov.library_sha256)
+            )
+        return False
+
     def list_keys(self) -> list[str]:
-        """Return sorted verified, dispatchable device_aot localKernelKeys."""
+        """Return sorted verified, dispatchable localKernelKeys."""
         return sorted(
             key
             for key, ov in self._status.overrides.items()
-            if isinstance(ov, DeviceAotKernelOverride)
-            and ov.dispatchable
+            if self._is_admitted_override(ov)
             and not self._registry.is_override_disabled(key)
         )
 
-    def get_override(self, local_kernel_key: str) -> DeviceAotKernelOverride | None:
-        """Return a verified, non-disabled DeviceAotKernelOverride, or None."""
+    def get_override(self, local_kernel_key: str) -> LoadedKernelOverride | None:
+        """Return a verified, non-disabled LoadedKernelOverride, or None."""
         key = str(local_kernel_key or "").strip()
         if not key or self._registry.is_override_disabled(key):
             return None
         ov = self._status.overrides.get(key)
-        if not isinstance(ov, DeviceAotKernelOverride) or not ov.dispatchable:
+        if not self._is_admitted_override(ov):
             return None
         return ov
 
@@ -3369,7 +3455,7 @@ class PluginDeviceLauncherAdapter:
     ) -> DeviceLauncher:
         """Construct a verified DeviceLauncher for a device_aot manifest entry."""
         ov = self.get_override(local_kernel_key)
-        if ov is None:
+        if not isinstance(ov, DeviceAotKernelOverride):
             raise ValueError(
                 f"No verified dispatchable device_aot override for {local_kernel_key!r}"
             )
@@ -3387,45 +3473,69 @@ class PluginDeviceLauncherAdapter:
         backend: DriverBackend | None = None,
         torch_module: Any | None = None,
         workspace_allocator: Callable[[int, int], tuple[Any, int]] | None = None,
+        defer_metering: bool = False,
     ) -> Callable[..., Any]:
-        """Build a metered device_aot callable with automatic stock fallback."""
+        """Build a metered kernel callable with automatic stock fallback."""
         ov = self.get_override(local_kernel_key)
         if ov is None:
             raise ValueError(
-                f"No verified dispatchable device_aot override for {local_kernel_key!r}"
+                f"No verified dispatchable kernel override for {local_kernel_key!r}"
             )
-        inner = ov.load_callable(
-            backend=backend,
-            torch_module=torch_module,
-            workspace_allocator=workspace_allocator,
-        )
+        is_device_aot = isinstance(ov, DeviceAotKernelOverride)
+        if is_device_aot:
+            inner = ov.load_callable(
+                backend=backend,
+                torch_module=torch_module,
+                workspace_allocator=workspace_allocator,
+            )
+        else:
+            inner = ov.load_callable()
         key = ov.local_kernel_key
+        should_meter = not defer_metering
 
         def _plugin_dispatched(*args: Any, **kwargs: Any) -> Any:
+            eff_torch = (
+                torch_module if torch_module is not None else sys.modules.get("torch")
+            )
             if self._registry.is_override_disabled(key):
-                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                if should_meter:
+                    self._registry.record_runtime_fallback(key, torch_mod=eff_torch)
                 if callable(stock_fallback):
                     return stock_fallback(*args, **kwargs)
                 raise RuntimeError(f"Kernel override {key!r} is disabled")
             try:
                 out = inner(*args, **kwargs)
             except _DeviceAotShapeMismatch as exc:
-                self._registry.record_shape_mismatch(key)
-                if "LAUNCH_NO_BUCKET" not in str(exc):
-                    self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                if should_meter:
+                    self._registry.record_shape_mismatch(key)
+                    if "LAUNCH_NO_BUCKET" not in str(exc):
+                        self._registry.record_runtime_fallback(key, torch_mod=eff_torch)
                 if callable(stock_fallback):
                     return stock_fallback(*args, **kwargs)
                 raise
-            except Exception:
-                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+            except Exception as exc:
+                if should_meter and "LAUNCH_NO_BUCKET" not in str(exc):
+                    self._registry.record_runtime_fallback(key, torch_mod=eff_torch)
                 if callable(stock_fallback):
                     return stock_fallback(*args, **kwargs)
                 raise
-            self._registry.record_execution_hit(
-                key, compiled=True, torch_mod=torch_module
-            )
+            if should_meter:
+                self._registry.record_execution_hit(
+                    key, compiled=is_device_aot, torch_mod=eff_torch
+                )
             return out
 
+        if callable(inner):
+            try:
+                if is_device_aot:
+                    _plugin_dispatched = wraps(inner)(_plugin_dispatched)
+                else:
+                    # Preserve __wrapped__ for inspect.signature without copying arbitrary __dict__ entries.
+                    _plugin_dispatched = wraps(inner, updated=())(_plugin_dispatched)
+            except (AttributeError, TypeError):
+                _plugin_dispatched.__wrapped__ = inner  # type: ignore[attr-defined]
+        _plugin_dispatched._gpustack_metered_callable = should_meter  # type: ignore[attr-defined]
+        _plugin_dispatched._gpustack_artifact_format = ov.artifact_format  # type: ignore[attr-defined]
         return _plugin_dispatched
 
     def build_inplace_callable(
@@ -3439,7 +3549,7 @@ class PluginDeviceLauncherAdapter:
     ) -> Callable[..., Any] | None:
         """Build a metered zero-alloc in-place/destination-passing callable, or None."""
         ov = self.get_override(local_kernel_key)
-        if ov is None:
+        if not isinstance(ov, DeviceAotKernelOverride):
             return None
         inner = ov.load_inplace_callable(
             backend=backend,
@@ -3451,8 +3561,11 @@ class PluginDeviceLauncherAdapter:
         key = ov.local_kernel_key
 
         def _plugin_dispatched_inplace(*args: Any, **kwargs: Any) -> Any:
+            eff_torch = (
+                torch_module if torch_module is not None else sys.modules.get("torch")
+            )
             if self._registry.is_override_disabled(key):
-                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                self._registry.record_runtime_fallback(key, torch_mod=eff_torch)
                 if callable(stock_fallback):
                     return stock_fallback(*args, **kwargs)
                 raise RuntimeError(f"Kernel override {key!r} is disabled")
@@ -3461,18 +3574,17 @@ class PluginDeviceLauncherAdapter:
             except _DeviceAotShapeMismatch as exc:
                 self._registry.record_shape_mismatch(key)
                 if "LAUNCH_NO_BUCKET" not in str(exc):
-                    self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                    self._registry.record_runtime_fallback(key, torch_mod=eff_torch)
                 if callable(stock_fallback):
                     return stock_fallback(*args, **kwargs)
                 raise
-            except Exception:
-                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+            except Exception as exc:
+                if "LAUNCH_NO_BUCKET" not in str(exc):
+                    self._registry.record_runtime_fallback(key, torch_mod=eff_torch)
                 if callable(stock_fallback):
                     return stock_fallback(*args, **kwargs)
                 raise
-            self._registry.record_execution_hit(
-                key, compiled=True, torch_mod=torch_module
-            )
+            self._registry.record_execution_hit(key, compiled=True, torch_mod=eff_torch)
             return out
 
         _plugin_dispatched_inplace._gpustack_device_launcher = getattr(  # type: ignore[attr-defined]
@@ -3484,6 +3596,8 @@ class PluginDeviceLauncherAdapter:
         _plugin_dispatched_inplace._gpustack_inplace_alias_state = getattr(  # type: ignore[attr-defined]
             inner, "_gpustack_inplace_alias_state", None
         )
+        _plugin_dispatched_inplace._gpustack_metered_callable = True  # type: ignore[attr-defined]
+        _plugin_dispatched_inplace._gpustack_artifact_format = ov.artifact_format  # type: ignore[attr-defined]
         return _plugin_dispatched_inplace
 
     def record_forged_execution(
