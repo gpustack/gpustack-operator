@@ -1767,25 +1767,30 @@ func (r *ModelDeploymentReconciler) releaseBuildStatusOptions(
 	}, nil
 }
 
-// sameNodeExternalCapacity reports whether the effective external capacity for every External
-// manufacturer on devices is identical between before and after across both the base exclusive
-// resource and any configured external shared resource.
+// sameNodeExternalCapacity reports whether the effective external capacity (both Allocatable-preferred
+// and Capacity-preferred advertised quantities) for every External manufacturer on devices is
+// identical between before and after across both the base exclusive resource and any configured
+// external shared resource.
 func sameNodeExternalCapacity(devices *workercore.Devices, before, after *core.Node) bool {
 	left := deviceplugin.NodeExternalCapacity(before)
 	right := deviceplugin.NodeExternalCapacity(after)
+	advLeft := deviceplugin.NodeExternalAdvertisedCapacity(before)
+	advRight := deviceplugin.NodeExternalAdvertisedCapacity(after)
+	equalKey := func(res core.ResourceName) bool {
+		lq, rq := left[res], right[res]
+		if !lq.Equal(rq) {
+			return false
+		}
+		alq, arq := advLeft[res], advRight[res]
+		return alq.Equal(arq)
+	}
 	for _, mfr := range sets.List(devicesExternalManufacturers(devices)) {
 		baseRes := nodefeature.GetAcceleratableResourceName(mfr, workercore.DeviceAllocationModeExclusive)
-		if baseRes != "" {
-			lq := left[baseRes]
-			rq := right[baseRes]
-			if !lq.Equal(rq) {
-				return false
-			}
+		if baseRes != "" && !equalKey(baseRes) {
+			return false
 		}
 		if sharedRes := nodefeature.GetExternalSharedResourceName(mfr); sharedRes != "" && sharedRes != baseRes {
-			lq := left[sharedRes]
-			rq := right[sharedRes]
-			if !lq.Equal(rq) {
+			if !equalKey(sharedRes) {
 				return false
 			}
 		}

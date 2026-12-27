@@ -2115,6 +2115,28 @@ func TestSameNodeExternalCapacity_ExternalShared(t *testing.T) {
 			}),
 			want: false,
 		},
+		{
+			name: "changed Status.Capacity without Allocatable drift returns false",
+			devs: nvidiaDevs,
+			before: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: releaseNode},
+				Status: core.NodeStatus{
+					Capacity:    core.ResourceList{"nvidia.com/gpu.shared": resource.MustParse("20")},
+					Allocatable: core.ResourceList{"nvidia.com/gpu.shared": resource.MustParse("20")},
+				},
+			},
+			after: &core.Node{
+				ObjectMeta: meta.ObjectMeta{Name: releaseNode},
+				Status: core.NodeStatus{
+					Capacity: core.ResourceList{
+						"nvidia.com/gpu":        resource.MustParse("2"),
+						"nvidia.com/gpu.shared": resource.MustParse("20"),
+					},
+					Allocatable: core.ResourceList{"nvidia.com/gpu.shared": resource.MustParse("20")},
+				},
+			},
+			want: false,
+		},
 	}
 
 	for _, tc := range cases {
