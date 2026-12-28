@@ -109,7 +109,7 @@ children:
 labels:
   /docs/walkthroughs/: Walkthroughs
   /docs/walkthroughs/devices/scheduling/: Heterogeneous Devices
-  /docs/walkthroughs/devices/external-gpu-operator/: External NVIDIA GPU Operator
+  /docs/walkthroughs/devices/external-gpu-operator/: External Device Plugin
   /docs/walkthroughs/rdma/network-endpoints/: RDMA Networking
   /docs/walkthroughs/topology/hierarchical-placement/: Topology
   /docs/walkthroughs/kv-cache/shared-cache/: KV Cache

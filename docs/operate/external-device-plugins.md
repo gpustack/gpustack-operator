@@ -6,7 +6,7 @@ the default and recommended mode because it provides logical slicing and hardwar
 Clusters that already run a vendor device plugin (such as NVIDIA or MetaX GPU Operator) can opt out
 of GPUStack's allocator to reuse the external plugin, while unified `gpustack-sshd` provides
 accelerated SSH `Instance`s across both `Managed` and `External` pools.
-The recorded end-to-end example is the [External NVIDIA GPU Operator Walkthrough](../walkthroughs/devices/external-gpu-operator.md).
+The recorded end-to-end example is the [External Device Plugin Walkthrough](../walkthroughs/devices/external-gpu-operator.md).
 
 ## Contents
 
@@ -75,7 +75,7 @@ Helm template validation, even when `deviceManager.enabled=false`.
   `nvidia.com/gpu.shared`, or MetaX `metax-tech.com/shared-gpu` with `shareNum: 10`). Exclusive
   and shared nodes coexist; advertising both `<base> > 0` and `<sharedRes> > 0` on one `Node`
   fails closed (`AmbiguousExternalResources`). See
-  [External NVIDIA GPU Operator Walkthrough](../walkthroughs/devices/external-gpu-operator.md).
+  [External Device Plugin Walkthrough](../walkthroughs/devices/external-gpu-operator.md).
 - **Pattern B (same-name overcommit)**: Leave `allocator.external.shared.resourceName` empty (or
   equal to `<base>`) for plugins advertising 10 shares under `<base>` (NVIDIA un-renamed
   time-slicing, Ascend 310B/310P `--shareDevCount=10`, Cambricon `--mode=env-share`, Iluvatar
@@ -145,6 +145,6 @@ treat `<base>` as whole cards and flag `ExternalCapacityWarning`.
 
 ---
 
-**See also** — [Vendor Prerequisites](../getting-started/vendor-prerequisites.md) (per-vendor driver and toolkit preparation) · [Installation Modes](installation-modes.md) (exhaustive chart-toggle inventory) · [Accelerator Requests](../modules/devices/requests.md) (resource keys and request rules) · [External NVIDIA GPU Operator Walkthrough](../walkthroughs/devices/external-gpu-operator.md) (recorded end-to-end example)
+**See also** — [Vendor Prerequisites](../getting-started/vendor-prerequisites.md) (per-vendor driver and toolkit preparation) · [Installation Modes](installation-modes.md) (exhaustive chart-toggle inventory) · [Accelerator Requests](../modules/devices/requests.md) (resource keys and request rules) · [External Device Plugin Walkthrough](../walkthroughs/devices/external-gpu-operator.md) (recorded end-to-end example)
 
 **Next** → [High Availability Operations](high-availability.md) — configure control-plane replicas and disruption budgets.

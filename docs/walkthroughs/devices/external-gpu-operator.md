@@ -1,4 +1,4 @@
-# External NVIDIA GPU Operator Walkthrough
+# External Device Plugin Walkthrough
 
 Run GPUStack Operator alongside NVIDIA GPU Operator so NVIDIA's `nvidia-device-plugin` allocates
 `nvidia.com/gpu` while GPUStack still discovers hardware, publishes Kueue scheduling pools, and
@@ -6,9 +6,7 @@ runs unified single-container SSH GPU `Instance`s.
 
 Keep `deviceManager.enabled: true` and disable only GPUStack's accelerator allocator
 (`deviceManager.allocator.accelerator.enabled: false` or
-`global.manufacturers.nvidia.allocator.enabled: false`). Setting `deviceManager.enabled: false`
-omits node hardware discovery completely, so GPU `Devices` objects and derived GPU `InstanceType`s
-never materialize.
+`global.manufacturers.nvidia.allocator.enabled: false`).
 
 ## Contents
 
@@ -71,8 +69,10 @@ GPU `Pod`s before switching allocators ([Mode switching runbook](../../operate/e
 
 Create a `ConfigMap` in `gpu-operator` carrying the device-plugin profiles used across Steps 2–8:
 whole-card `exclusive`, Pattern A (`renameByDefault: true`, advertising `nvidia.com/gpu.shared` at
-10 shares per card), and Pattern B (advertising `nvidia.com/gpu` at 10 shares per card). Save
-`time-slicing-config.yaml`:
+10 shares per card), and Pattern B (advertising `nvidia.com/gpu` at 10 shares per card).
+
+Each `data` key names one profile, and Steps 6 and 8 select a `Node`'s profile through the
+`nvidia.com/device-plugin.config` label. Save `time-slicing-config.yaml`:
 
 ```yaml
 apiVersion: v1
@@ -460,23 +460,13 @@ kubectl -n default delete secret ext-ssh-pubkey --ignore-not-found
 rm -f /tmp/ext-ssh-key /tmp/ext-ssh-key.pub
 ```
 
-When switching back from Pattern B to whole-card external mode, drain GPU `Node`s and revert
-`nvidia-device-plugin` to `exclusive` (`replicas: 1`) before or alongside setting
-`allocator.external.shared.enabled=false`.
+When switching back from Pattern B to whole-card external mode, follow the Pattern B revert in the
+[Mode switching runbook](../../operate/external-device-plugins.md#mode-switching-runbook).
 
 ## Limitations
 
-- **No logical slicing or GPUStack MIG**: `.sliced*` and `.partitioned*` requests are rejected on
-  `External` pools; vendor-managed MIG resources (`nvidia.com/mig-*`) are not modeled as GPUStack
-  partitioning pools.
-- **Fixed 10-share contract**: External shared mode assumes 10 shares per physical card. Fewer
-  advertised shares report `ExternalCapacityDegraded=True` (`PartialExternalSharedCapacity`), while
-  more than `10 × physicalCards` cap usable shares at `10 × physicalCards` with
-  `ExternalCapacityWarning=True` (`ExternalSharedCapacityOverAdvertised`).
-- **No distinct-card spread guarantee**: Multi-share external requests count total free shares on a
-  node; `nvidia-device-plugin` may place multiple shares onto the same physical GPU.
-- **No whole-card workloads on Pattern B**: Whole-card `Instance`, `ModelDeployment`, and
-  `ModelDeploymentForger` submissions are rejected on shared-only (`EX == 0 && SH > 0`) pools.
+External pools reject `.sliced*` and `.partitioned*` requests and cap shared mode at 10 shares per
+card; see [External mode boundaries](../../operate/external-device-plugins.md#external-mode-boundaries).
 
 ## Troubleshooting
 
