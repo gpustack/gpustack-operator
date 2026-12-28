@@ -7,6 +7,10 @@ set -o pipefail
 chart_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 repo_root="$(cd "${chart_dir}/../../.." && pwd -P)"
 helm_bin="${HELM_BIN:-helm}"
+if ! python3 -c 'import yaml' 2>/dev/null; then
+  echo "test-standalone-monitoring requires PyYAML (python3 module 'yaml')" >&2
+  exit 2
+fi
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
 
@@ -538,8 +542,8 @@ assert mm_diag_rows, "model-delivery dashboard must include a collapsed Diagnost
 forbidden_tenant_labels = ("namespace", "pod", "artifact", "model_deployment")
 forbidden_tenant_group = "|".join(forbidden_tenant_labels)
 forbidden_tenant_re = re.compile(
-    rf'(?:\b(?:{forbidden_tenant_group})\s*!?=~?|\$(?:{forbidden_tenant_group})\b'
-    rf'|\b(?:by|without)\s*\([^)]*\b(?:{forbidden_tenant_group})\b)'
+    rf'(?:\b(?:{forbidden_tenant_group})\s*!?=~?|\$\{{(?:{forbidden_tenant_group})(?::[^}}]+)?\}}'
+    rf'|\$(?:{forbidden_tenant_group})\b|\b(?:by|without)\s*\([^)]*\b(?:{forbidden_tenant_group})\b)'
 )
 mm_exprs = []
 for var in model_delivery.get("templating", {}).get("list", []):
