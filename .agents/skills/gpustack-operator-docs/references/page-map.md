@@ -79,6 +79,20 @@ mode judgment, the link gate into health, the NUMA hint, and what an allocation 
 flavor selector (`docs/reference/devices-scheduling.md`), or the request rules an RDMA key obeys
 (`docs/modules/devices/requests.md`). Cross-link all three from the reference zone.
 
+## `docs/reference/rdma-metrics.md`
+
+**Owns** — the 15 `gpustack_rdma_*` port metric families: the `gpustack_rdma_port_info` and
+`gpustack_rdma_port_state` label keys and value vocabulary, the 13 cumulative counter families
+with their source priorities and omission rules, the mutable-attribute isolation on `port_info`,
+and the single-exporter selection on multi-vendor `Node`s.
+
+**Never** — dashboards, scrape configuration, or alerting rules (`docs/operate/observability.md`
+owns those) or interface inventory and link-state vocabulary
+(`docs/reference/rdma-network-topology.md`).
+
+**Pinned** — the families mirror `pkg/devicemanager/exporter/rdma_collector.go`; a family change
+there is a re-read, not an edit from memory.
+
 ## `docs/reference/devices-scheduling.md` (stages 3–4)
 
 **Owns** — `NodeFeatureReconciler` / `NodeCapacityReconciler`, the `.sliced.*` and `.partitioned.*`
@@ -122,7 +136,8 @@ boundary.
 admission, and external Prometheus/Grafana scraping and dashboard import.
 
 **Never** — exhaustive Prometheus exporter gauge catalogs (`docs/reference/instances-metrics.md`
-owns those off the public site) or Forger internals (`docs/reference/model-deployment-forger-internals.md`).
+and `docs/reference/rdma-metrics.md` own those off the public site) or Forger internals
+(`docs/reference/model-deployment-forger-internals.md`).
 
 ## `docs/operate/external-device-plugins.md`
 

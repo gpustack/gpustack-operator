@@ -82,56 +82,16 @@ rolling-sample GPM `SM_UTIL` pass per monitor tick. Both node-level
 `gpustack_instance_accelerator_cores_utilization_percent` (and `instances/<name>/metrics`) reuse
 that sample pass, degrading gracefully when the host NVML or HGML driver lacks GPM support.
 
-### Node metric families
-
-<!-- Keep synchronized with pkg/devicemanager/exporter/collector.go and the node accelerator table in instances-metrics.md. -->
-
-Each Device Manager exposes node-level physical accelerator and live partition gauges on `/metrics`
-(HTTPS port `32443` by default):
-
-| Family prefix | Labels | Gauges | Omission rule |
-|---|---|---|---|
-| `gpustack_accelerator_` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | `memory_total_mib`, `memory_used_mib`, `memory_utilization_percent`, `cores_utilization_percent`, `temperature_celsius`, `power_usage_watts`, `unhealthy` | `cores_utilization_percent` is omitted when `mig_enabled="true"`. |
-| `gpustack_accelerator_partition_` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | `memory_total_mib`, `memory_used_mib`, `memory_utilization_percent`, `cores_utilization_percent`, `temperature_celsius`, `power_usage_watts`, `unhealthy` | `cores_utilization_percent` is omitted when unmeasured. |
-
 ## RDMA port metrics
 
 Device Manager exports 15 `gpustack_rdma_*` Prometheus metric families on `/metrics` (HTTPS port
-`32443` by default) from an atomic in-memory snapshot with zero scrape-time I/O. On multi-vendor
-`Node`s, the Ready `device-manager` `Pod` whose `gpustack.ai/manufacturer` label sorts first acts
-as the single node exporter so each physical port is emitted once.
+`32443` by default) from an atomic in-memory snapshot with zero scrape-time I/O.
 
-### Port info and state
-
-| Metric | Type | Labels | Semantics |
-|---|---|---|---|
-| `gpustack_rdma_port_info` | Gauge (`1`) | `node`, `adapter`, `port`, `link_layer`, `netdev`, `pci_bdf`, `rate_gbps` | Physical PCIe and *UB* Host *RoCE* port metadata |
-| `gpustack_rdma_port_state` | Gauge (`0..5`) | `node`, `adapter`, `port`, `link_layer` | `0=UNKNOWN`, `1=DOWN`, `2=INIT`, `3=ARMED`, `4=ACTIVE`, `5=ACTIVE_DEFER` |
-
-Mutable attributes (`netdev`, `pci_bdf`, `rate_gbps`) stay isolated on `gpustack_rdma_port_info` so
-link-rate changes or interface moves never split counter series.
-
-### Cumulative port counters
-
-All 13 cumulative `gpustack_rdma_<counter>_total` counters share the immutable 4-label key (`node`,
-`adapter`, `port`, `link_layer`). Unsupported, unreadable, or `UINT64_MAX` counters are omitted
-rather than emitted as `0`, and *forward error correction (FEC)* bit and block counters stay separate:
-
-| Metric | Source priority | Unit / Scope |
-|---|---|---|
-| `gpustack_rdma_link_down_total` | `hw_counters/link_downed`, Ethernet `carrier_down_count`, `counters/link_downed` | Link-down transitions |
-| `gpustack_rdma_pcs_symbol_errors_total` | Generic Netlink `ethtool` `ETH_PHY`, `hw_counters`, `counters/symbol_error` | Physical-layer symbol errors |
-| `gpustack_rdma_fec_corrected_bits_total` | Generic Netlink `ethtool` `CORR_BITS`, `hw_counters` | Corrected *FEC* bits |
-| `gpustack_rdma_fec_corrected_blocks_total` | Generic Netlink `ethtool` `CORRECTED`, `hw_counters` | Corrected *FEC* blocks |
-| `gpustack_rdma_fec_uncorrectable_blocks_total` | Generic Netlink `ethtool` `UNCORR`, `hw_counters` | Uncorrectable *FEC* blocks |
-| `gpustack_rdma_port_rcv_errors_total` | `hw_counters/port_rcv_errors`, `counters/port_rcv_errors` | Port receive errors |
-| `gpustack_rdma_port_xmit_discards_total` | `hw_counters/port_xmit_discards`, `counters/port_xmit_discards` | Port transmit discards |
-| `gpustack_rdma_excessive_buffer_overrun_errors_total` | `hw_counters/excessive_buffer_overrun_errors`, `counters/...` | Buffer overrun errors |
-| `gpustack_rdma_np_cnp_sent_total` | `hw_counters/np_cnp_sent` | *RoCE* notification CNPs sent |
-| `gpustack_rdma_rp_cnp_handled_total` | `hw_counters/rp_cnp_handled` | *RoCE* reaction CNPs handled |
-| `gpustack_rdma_out_of_buffer_total` | `hw_counters/out_of_buffer` | Out-of-buffer drops |
-| `gpustack_rdma_rx_bytes_total` | `port_rcv_data` (`× 4` bytes), Ethernet `statistics/rx_bytes` | Received bytes |
-| `gpustack_rdma_tx_bytes_total` | `port_xmit_data` (`× 4` bytes), Ethernet `statistics/tx_bytes` | Transmitted bytes |
+`gpustack_rdma_port_info` carries physical port metadata (`netdev`, `pci_bdf`, `rate_gbps`) and
+`gpustack_rdma_port_state` carries link state (`0=UNKNOWN` through `5=ACTIVE_DEFER`). The 13
+cumulative counter families share one immutable 4-label key per port; unsupported counters are
+omitted rather than emitted as `0`. A Ready `device-manager` `Pod` per multi-vendor `Node` acts as
+the single exporter so each physical port is emitted once.
 
 ## Prometheus alerting rules
 

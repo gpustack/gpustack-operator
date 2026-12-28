@@ -253,6 +253,7 @@
 | [NVIDIA MIG Transcripts](reference/devices-mig-transcripts.md) | Review recorded three-configuration H100 MIG transcripts |
 | [Devices Scheduling Capture](reference/devices-scheduling-capture.md) | Review captured multi-object scheduling YAML dumps |
 | [Network Topology](reference/rdma-network-topology.md) | Inspect NIC discovery, PCI roots, and link states |
+| [RDMA Metrics](reference/rdma-metrics.md) | Inspect `gpustack_rdma_*` port families, labels, and source priorities |
 | [Topology-Aware Scheduling](reference/topology-scheduling.md) | Map topology snapshots into Kueue TAS placement |
 | [KV Cache Backend Internals](reference/kv-cache-backend-internals.md) | Inspect Mooncake rendering, condition algebra and teardown |
 | [KV Cache Injection Reference](reference/kv-cache-injection.md) | Attach a Pod to a KV cache pool |
