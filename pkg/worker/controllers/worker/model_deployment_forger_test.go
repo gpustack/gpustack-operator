@@ -13465,13 +13465,18 @@ func TestModelDeploymentForger_MoEFusedBlockRunnerNoKernelFallback(t *testing.T)
 		assert.NotContains(t, freq3.TargetKernelKeys, moePermKey)
 	})
 
-	t.Run("consecutive RunnerNoKernel on constituents cycles back identically with and without restart", func(t *testing.T) {
-		for _, restartAfterGen2 := range []bool{false, true} {
-			name := "in-process"
-			if restartAfterGen2 {
-				name = "after-restart"
-			}
-			t.Run(name, func(t *testing.T) {
+	t.Run("consecutive RunnerNoKernel on constituents preserves stalled moe_fused_block keys in-process and across restart", func(t *testing.T) {
+		cases := []struct {
+			name               string
+			restartBeforeGen2E bool
+			restartAfterGen2   bool
+		}{
+			{name: "in-process"},
+			{name: "restart-after-gen2", restartAfterGen2: true},
+			{name: "restart-during-gen2", restartBeforeGen2E: true, restartAfterGen2: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
 				fx := newFixture(t, allBottlenecks())
 				live := runGen1RunnerNoKernel(t, fx)
 				fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
@@ -13489,10 +13494,15 @@ func TestModelDeploymentForger_MoEFusedBlockRunnerNoKernelFallback(t *testing.T)
 				freq2 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
 				assert.NotContains(t, freq2.TargetKernelKeys, moeKey)
 				assert.Contains(t, freq2.TargetKernelKeys, moeGemmKey)
+				assert.Contains(t, freq2.TargetKernelKeys, moePermKey)
 
 				// Gen 2 exits with RunnerNoKernel (constituents only, no moe_fused_block targeted).
 				fx.failGen(rs.ActiveSandbox.PodName)
-				_, err = fx.rec.Reconcile(context.Background(), fx.req)
+				gen2ExitRec := fx.rec
+				if tc.restartBeforeGen2E {
+					gen2ExitRec = fx.newRec()
+				}
+				_, err = gen2ExitRec.Reconcile(context.Background(), fx.req)
 				require.NoError(t, err)
 
 				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
@@ -13500,14 +13510,18 @@ func TestModelDeploymentForger_MoEFusedBlockRunnerNoKernelFallback(t *testing.T)
 				require.NotNil(t, rs)
 				require.Len(t, rs.Generations, 1)
 				assert.Equal(t, forgerReasonRunnerNoKernel, rs.Generations[0].Reason)
-				_, _, hasClause := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
-				assert.False(t, hasClause, "constituent-only RunnerNoKernel must not carry a moe_fused_block fallback clause")
-				assert.Empty(t, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp),
+				gotFP, gotKeys, hasClause := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+				require.True(t, hasClause, "constituent-only RunnerNoKernel must carry forward previously stalled moe_fused_block fallback clause: %q", rs.Generations[0].Message)
+				assert.Equal(t, fp, gotFP)
+				assert.Equal(t, []string{moeKey}, gotKeys)
+				assert.Equal(t, 1, strings.Count(rs.Generations[0].Message, forgerMoEFusedBlockFallbackClausePrefix),
+					"replaceGenerationClauseByPrefix must emit at most one fallback clause")
+				assert.Equal(t, []string{moeKey}, gen2ExitRec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp),
 					"in-memory stalled state must stay isomorphic with rs.Generations[0]")
 
-				// Gen 3 cycles back to moe_fused_block identically with and without restart.
-				activeRec := fx.rec
-				if restartAfterGen2 {
+				// Gen 3 stays on constituents instead of bouncing back to stalled moe_fused_block.
+				activeRec := gen2ExitRec
+				if tc.restartAfterGen2 {
 					activeRec = fx.newRec()
 				}
 				*fx.now = fx.now.Add(120 * time.Second)
@@ -13520,11 +13534,364 @@ func TestModelDeploymentForger_MoEFusedBlockRunnerNoKernelFallback(t *testing.T)
 				require.NotNil(t, rs.ActiveSandbox)
 				assert.Equal(t, int64(3), rs.ActiveGeneration)
 				freq3 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
-				assert.Contains(t, freq3.TargetKernelKeys, moeKey)
-				assert.NotContains(t, freq3.TargetKernelKeys, moeGemmKey)
-				assert.NotContains(t, freq3.TargetKernelKeys, moePermKey)
+				assert.NotContains(t, freq3.TargetKernelKeys, moeKey, "Gen 3 must not bounce back to stalled moe_fused_block")
+				assert.Contains(t, freq3.TargetKernelKeys, moeGemmKey)
+				assert.Contains(t, freq3.TargetKernelKeys, moePermKey)
 			})
 		}
+	})
+
+	t.Run("transient knowledge-pack ModelArtifact error during constituent RunnerNoKernel requeues without cleanup", func(t *testing.T) {
+		fx := newFixture(t, allBottlenecks())
+		kpArtifact := &workercore.ModelArtifact{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: fx.md.Namespace,
+				Name:      "kp-pack-constituent",
+				UID:       "ma-uid-kp-constituent",
+			},
+			Spec: workercore.ModelArtifactSpec{
+				Source: workercore.ModelArtifactSource{
+					HuggingFace: &workercore.ModelArtifactHubSource{
+						Repository: "org/moe-kernel-kb",
+						Revision:   strings.Repeat("b", 40),
+					},
+				},
+			},
+		}
+		require.NoError(t, fx.cli.Create(context.Background(), kpArtifact))
+		kpArtifact.Status = workercore.ModelArtifactStatus{
+			Resolved: &workercore.ModelArtifactResolved{
+				ManifestDigest: "sha256:" + strings.Repeat("d", 64),
+				ResolvedTime:   meta.NewTime(*fx.now),
+			},
+			Nodes: &workercore.ModelArtifactNodes{Ready: 1},
+		}
+		ModelArtifactConditionResolved.True(kpArtifact, "Resolved", "resolved")
+		require.NoError(t, fx.cli.Status().Update(context.Background(), kpArtifact))
+
+		var live workercore.ModelDeploymentForger
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		live.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+			Name: "pack-1",
+			Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+				ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: kpArtifact.Name},
+			},
+		}}
+		require.NoError(t, fx.cli.Update(context.Background(), &live))
+
+		live = runGen1RunnerNoKernel(t, fx)
+		goodFP, fpErr := fx.rec.tryForgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+		require.NoError(t, fpErr)
+
+		// Launch Gen 2 targeting constituents only.
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		require.NotNil(t, rs.ActiveSandbox)
+		podName := rs.ActiveSandbox.PodName
+		cmName := rs.ActiveSandbox.ConfigMapName
+		freq2 := fx.readReq(cmName)
+		require.NotContains(t, freq2.TargetKernelKeys, moeKey)
+		fx.failGen(podName)
+
+		transientErr := errors.New("modelartifact apiserver temporary unavailable")
+		var failMAGet atomic.Bool
+		failMAGet.Store(true)
+		errCli := interceptor.NewClient(fx.cli.(ctrlcli.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+				if _, isMA := obj.(*workercore.ModelArtifact); isMA && key.Name == kpArtifact.Name && failMAGet.Load() {
+					return transientErr
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		fx.rec.Client = errCli
+		fx.rec.APIReader = errCli
+
+		_, err = fx.rec.Reconcile(context.Background(), fx.req)
+		require.ErrorIs(t, err, transientErr)
+		require.NoError(t, fx.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: fx.md.Namespace, Name: cmName}, &core.ConfigMap{}),
+			"transient runner fingerprint error must not delete sandbox ConfigMap")
+		require.NoError(t, fx.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: fx.md.Namespace, Name: podName}, &core.Pod{}),
+			"transient runner fingerprint error must not delete sandbox Pod")
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.NotNil(t, rs.ActiveSandbox)
+
+		// Once transient error clears, retry preserves stalled moeKey and cleans up.
+		failMAGet.Store(false)
+		_, err = fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Nil(t, rs.ActiveSandbox)
+		require.Len(t, rs.Generations, 1)
+		gotFP, gotKeys, hasClause := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+		require.True(t, hasClause)
+		assert.Equal(t, goodFP, gotFP)
+		assert.Equal(t, []string{moeKey}, gotKeys)
+	})
+
+	t.Run("interposed SLOMet preserves stalled moe_fused_block keys across restart and clears on promotion or fingerprint change", func(t *testing.T) {
+		cases := []struct {
+			name                string
+			restartBeforeSLOMet bool
+			restartAfterSLOMet  bool
+		}{
+			{name: "in-memory"},
+			{name: "restart-after-SLOMet", restartAfterSLOMet: true},
+			{name: "restart-before-SLOMet", restartBeforeSLOMet: true, restartAfterSLOMet: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newFixture(t, allBottlenecks())
+				gwCli := &staticGoodputClient{
+					resp: &runtimecontrol.GoodputWindowResponse{
+						BootID:                                "b1",
+						WindowSeconds:                         60,
+						TotalCompleted:                        40,
+						NGood:                                 40,
+						GoodputRequestsPerSecond:              0.8,
+						GoodputGenerationTokensPerSecond:      80.0,
+						GoodputGenerationTokensPerSecondCILow: 75.0,
+						TTFTMilliseconds:                      200.0,
+						TTFTMillisecondsCIHigh:                220.0,
+						ITLMilliseconds:                       20.0,
+						ITLMillisecondsCIHigh:                 24.0,
+						ErrorRate:                             0.0,
+						ErrorCIHigh:                           0.01,
+					},
+				}
+				fx.rec.GoodputClient = gwCli
+				origNewRec := fx.newRec
+				fx.newRec = func() *ModelDeploymentForgerReconciler {
+					rec := origNewRec()
+					rec.GoodputClient = gwCli
+					return rec
+				}
+
+				// Configure an explicit throughput SLO so SLOMet skip can interpose between deficit windows.
+				var live workercore.ModelDeploymentForger
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				live.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					Scope:                           workercore.ModelDeploymentForgerSLOScopeRole,
+					Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+					WindowSeconds:                   60,
+					TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("100")),
+				}
+				require.NoError(t, fx.cli.Update(context.Background(), &live))
+
+				// Advance clock past leader pod Goodput warmup window so Goodput is steady.
+				*fx.now = fx.now.Add(120 * time.Second)
+
+				// First deficit window defers initial forging (1/2); second deficit window launches Gen 1 on moe_fused_block.
+				_, err := fx.rec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+				*fx.now = fx.now.Add(120 * time.Second)
+				live = runGen1RunnerNoKernel(t, fx)
+				fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+				require.Equal(t, []string{moeKey}, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp))
+
+				// Interposed SLOMet window (serving temporarily satisfies SLO target).
+				gwCli.resp.GoodputGenerationTokensPerSecond = 115.0
+				gwCli.resp.GoodputGenerationTokensPerSecondCILow = 108.0
+				sloMetRec := fx.rec
+				if tc.restartBeforeSLOMet {
+					sloMetRec = fx.newRec()
+				}
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err = sloMetRec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs := findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+				assert.Nil(t, rs.ActiveSandbox)
+				require.Len(t, rs.Generations, 1)
+				assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, rs.Generations[0].Outcome)
+				assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOMet, rs.Generations[0].Reason)
+				gotFP, gotKeys, hasClause := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+				require.True(t, hasClause, "interposed SLOMet must carry forward prior stalled moe_fused_block fallback clause: %q", rs.Generations[0].Message)
+				assert.Equal(t, fp, gotFP)
+				assert.Equal(t, []string{moeKey}, gotKeys)
+				assert.Equal(t, []string{moeKey}, sloMetRec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp))
+
+				// Serving drops below SLO again; next deficit launch stays on constituents instead of bouncing back.
+				gwCli.resp.GoodputGenerationTokensPerSecond = 80.0
+				gwCli.resp.GoodputGenerationTokensPerSecondCILow = 75.0
+				activeRec := sloMetRec
+				if tc.restartAfterSLOMet {
+					activeRec = fx.newRec()
+				}
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err = activeRec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err = activeRec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ActiveSandbox)
+				freq3 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+				assert.NotContains(t, freq3.TargetKernelKeys, moeKey, "deficit launch after interposed SLOMet must not bounce back to stalled moe_fused_block")
+				assert.Contains(t, freq3.TargetKernelKeys, moeGemmKey)
+				assert.Contains(t, freq3.TargetKernelKeys, moePermKey)
+
+				// Promotion clears stalled state so a subsequent SLOMet does NOT carry a fallback clause.
+				rs.ActiveSandbox = nil
+				finMeta := meta.NewTime(*fx.now)
+				activeRec.commitGenerationOutcome(&live, rs, workercore.ModelDeploymentForgerGenerationStatus{
+					Generation: rs.ActiveGeneration,
+					Outcome:    workercore.ModelDeploymentForgerGenerationOutcomePromoted,
+					Reason:     "ShadowPublished",
+					Message:    "promoted constituent kernel artifact",
+					FinishedAt: &finMeta,
+				})
+				rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+				require.NoError(t, fx.cli.Status().Update(context.Background(), &live))
+				assert.Empty(t, activeRec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp))
+
+				gwCli.resp.GoodputGenerationTokensPerSecond = 115.0
+				gwCli.resp.GoodputGenerationTokensPerSecondCILow = 108.0
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err = activeRec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.Len(t, rs.Generations, 1)
+				assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOMet, rs.Generations[0].Reason)
+				_, _, hasClauseAfterPromo := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+				assert.False(t, hasClauseAfterPromo, "SLOMet after promotion must not emit a fallback clause")
+
+				// Runner fingerprint change also evicts a persisted fallback clause on SLOMet instead of carrying over oldFP.
+				persistedAt := meta.NewTime(*fx.now)
+				rs.Generations = []workercore.ModelDeploymentForgerGenerationStatus{{
+					Generation: rs.ActiveGeneration,
+					Outcome:    workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
+					Reason:     workercore.ModelDeploymentForgerReasonSLOMet,
+					Message:    forgerMoEFusedBlockFallbackClause(fp, []string{moeKey}) + " serving Goodput window already satisfies configured explicit SLO targets",
+					FinishedAt: &persistedAt,
+				}}
+				require.NoError(t, fx.cli.Status().Update(context.Background(), &live))
+				activeRec.rememberStalledMoEFusedBlockKeys(live.UID, "decode", fp, []string{moeKey})
+
+				live.Spec.Sandbox.Runner.Image = "registry.local/forge-runner:v2"
+				require.NoError(t, fx.cli.Update(context.Background(), &live))
+				*fx.now = fx.now.Add(120 * time.Second)
+				_, err = activeRec.Reconcile(context.Background(), fx.req)
+				require.NoError(t, err)
+
+				require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.Len(t, rs.Generations, 1)
+				assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOMet, rs.Generations[0].Reason)
+				_, _, hasClauseAfterFPChange := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+				assert.False(t, hasClauseAfterFPChange, "SLOMet after runner fingerprint change must evict persisted old-fingerprint fallback clause")
+				assert.Empty(t, activeRec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp))
+			})
+		}
+	})
+
+	t.Run("interposed SLOGapUnreachableByKernel preserves stalled moe_fused_block keys across restart", func(t *testing.T) {
+		fx := newFixture(t, allBottlenecks())
+		gwCli := &staticGoodputClient{
+			resp: &runtimecontrol.GoodputWindowResponse{
+				BootID:                                "b1",
+				WindowSeconds:                         60,
+				TotalCompleted:                        40,
+				NGood:                                 40,
+				GoodputRequestsPerSecond:              0.8,
+				GoodputGenerationTokensPerSecond:      80.0,
+				GoodputGenerationTokensPerSecondCILow: 75.0,
+				TTFTMilliseconds:                      200.0,
+				TTFTMillisecondsCIHigh:                220.0,
+				ITLMilliseconds:                       20.0,
+				ITLMillisecondsCIHigh:                 24.0,
+				ErrorRate:                             0.0,
+				ErrorCIHigh:                           0.01,
+			},
+		}
+		fx.rec.GoodputClient = gwCli
+		origNewRec := fx.newRec
+		fx.newRec = func() *ModelDeploymentForgerReconciler {
+			rec := origNewRec()
+			rec.GoodputClient = gwCli
+			return rec
+		}
+
+		var live workercore.ModelDeploymentForger
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		live.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			Scope:                           workercore.ModelDeploymentForgerSLOScopeRole,
+			Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+			WindowSeconds:                   60,
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("100")),
+		}
+		require.NoError(t, fx.cli.Update(context.Background(), &live))
+
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err := fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+		*fx.now = fx.now.Add(120 * time.Second)
+		live = runGen1RunnerNoKernel(t, fx)
+		fp := fx.rec.forgerRunnerFingerprintWithKnowledgePacks(context.Background(), &live)
+
+		// Transiently low non-overlapped kernel share triggers SLOGapUnreachableByKernel skip.
+		fx.probe.startResp.Payload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+			WindowElapsedUs:            60_000_000,
+			StepCount:                  120,
+			IsSaturated:                true,
+			NonOverlappedShareInterval: []float64{0.05, 0.05},
+			StageBaselines: []runtimecontrol.ProbeStageBaseline{{
+				StageID:    "step",
+				MeanStepUs: 10000.0,
+				StepCount:  120,
+			}},
+		}
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err = fx.rec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs := findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		assert.Nil(t, rs.ActiveSandbox)
+		require.Len(t, rs.Generations, 1)
+		assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, rs.Generations[0].Outcome)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, rs.Generations[0].Reason)
+		gotFP, gotKeys, hasClause := parseForgerMoEFusedBlockFallbackClause(rs.Generations[0].Message)
+		require.True(t, hasClause, "SLOGapUnreachableByKernel must carry forward prior stalled moe_fused_block clause: %q", rs.Generations[0].Message)
+		assert.Equal(t, fp, gotFP)
+		assert.Equal(t, []string{moeKey}, gotKeys)
+		assert.Equal(t, []string{moeKey}, fx.rec.loadStalledMoEFusedBlockKeys(live.UID, "decode", fp))
+
+		// Once kernel share is reachable again after controller restart, Gen 3 stays on constituents.
+		fx.probe.startResp.Payload.WindowMetrics = nil
+		restartedRec := fx.newRec()
+		*fx.now = fx.now.Add(120 * time.Second)
+		_, err = restartedRec.Reconcile(context.Background(), fx.req)
+		require.NoError(t, err)
+
+		require.NoError(t, fx.cli.Get(context.Background(), fx.req.NamespacedName, &live))
+		rs = findForgerRoleStatus(&live, "decode")
+		require.NotNil(t, rs)
+		require.NotNil(t, rs.ActiveSandbox)
+		freq3 := fx.readReq(rs.ActiveSandbox.ConfigMapName)
+		assert.NotContains(t, freq3.TargetKernelKeys, moeKey, "launch after interposed SLOGapUnreachableByKernel must not bounce back to stalled moe_fused_block")
+		assert.Contains(t, freq3.TargetKernelKeys, moeGemmKey)
+		assert.Contains(t, freq3.TargetKernelKeys, moePermKey)
 	})
 
 	t.Run("multiple moe_fused_block keys with maxKernels=1 merge stalled keys across generations and restart", func(t *testing.T) {
