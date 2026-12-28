@@ -2180,6 +2180,587 @@
       ]
     },
     {
+      "id": 305,
+      "type": "table",
+      "title": "Budget & Sandbox Progress",
+      "description": "Active ForgeSandbox runner phase, cold-start mode, inner generation progress, token/USD/wall-time budgets, SLO deficit windows, and Amdahl optimizable share (gated by live gpustack_forger_role_info).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 16,
+        "x": 0,
+        "y": 26
+      },
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": false,
+            "displayName": "Target"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"})), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"})), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "RoleBase",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role, runner_phase) (gpustack_forger_sandbox_runner_phase{forger_namespace=~\"$forger_namespace\",role=~\"$role\"} == 1) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role, runner_phase) (gpustack_forger_sandbox_runner_phase{forger_namespace=~\"$forger_namespace\",role=~\"$role\"} == 1) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "RunnerPhase",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_cold_start{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_cold_start{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "ColdStart",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_sandbox_generation{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_sandbox_generation{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "SandboxGen",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_sandbox_max_generations{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_sandbox_max_generations{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "MaxGens",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_token_budget{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_token_budget{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "TokenBudget",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_live_cost_microusd{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_live_cost_microusd{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))) / 1e6",
+          "refId": "LiveCost",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_wall_time_budget_seconds{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_wall_time_budget_seconds{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "WallBudget",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_slo_deficit_windows{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_slo_deficit_windows{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "DeficitWindows",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_amdahl_optimizable_share_ratio{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_amdahl_optimizable_share_ratio{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "AmdahlShare",
+          "format": "table",
+          "instant": true
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "forger": true,
+              "forger_namespace": true,
+              "target": true,
+              "Value #RoleBase": true,
+              "Value #RunnerPhase": true
+            },
+            "indexByName": {
+              "target_id": 0,
+              "role": 1,
+              "runner_phase": 2,
+              "Value #ColdStart": 3,
+              "Value #SandboxGen": 4,
+              "Value #MaxGens": 5,
+              "Value #TokenBudget": 6,
+              "Value #LiveCost": 7,
+              "Value #WallBudget": 8,
+              "Value #DeficitWindows": 9,
+              "Value #AmdahlShare": 10
+            },
+            "renameByName": {
+              "target_id": "Target",
+              "role": "Role",
+              "runner_phase": "Runner Phase",
+              "Value #ColdStart": "Cold Start",
+              "Value #SandboxGen": "Inner Gen",
+              "Value #MaxGens": "Max Gens",
+              "Value #TokenBudget": "Token Budget",
+              "Value #LiveCost": "Live Cost",
+              "Value #WallBudget": "Wall Budget",
+              "Value #DeficitWindows": "Deficit Windows",
+              "Value #AmdahlShare": "Amdahl Share"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Role"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Runner Phase"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cold Start"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "color": "text",
+                        "index": 0,
+                        "text": "No"
+                      },
+                      "1": {
+                        "color": "orange",
+                        "index": 1,
+                        "text": "Yes"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Inner Gen"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Max Gens"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Token Budget"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 105
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Live Cost"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              },
+              {
+                "id": "decimals",
+                "value": 3
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Wall Budget"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Deficit Windows"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 115
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    },
+                    {
+                      "color": "red",
+                      "value": 3
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Amdahl Share"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 105
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 306,
+      "type": "table",
+      "title": "Kernel Share by Op Family",
+      "description": "Aggregated single-GPU self-time share (0-100%) and best verified speedup per operator family (gated by live gpustack_forger_role_info).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 26
+      },
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": false,
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": true,
+            "displayName": "GPU Share"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role, op_family) (gpustack_forger_kernel_share_ratio{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role, op_family) (gpustack_forger_kernel_share_ratio{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "Share",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((max by (forger_namespace, forger, target, role, op_family) (gpustack_forger_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((max by (forger_namespace, forger, target, role, op_family) (gpustack_forger_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "refId": "Speedup",
+          "format": "table",
+          "instant": true
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "forger": true,
+              "forger_namespace": true,
+              "target": true
+            },
+            "indexByName": {
+              "target_id": 0,
+              "role": 1,
+              "op_family": 2,
+              "Value #Share": 3,
+              "Value #Speedup": 4
+            },
+            "renameByName": {
+              "target_id": "Target",
+              "role": "Role",
+              "op_family": "Op Family",
+              "Value #Share": "GPU Share",
+              "Value #Speedup": "Best Speedup"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Role"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU Share"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 1
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "mode": "gradient",
+                  "type": "gauge"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "blue",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 0.1
+                    },
+                    {
+                      "color": "red",
+                      "value": 0.25
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Best Speedup"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:x"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": 200,
       "type": "row",
       "title": "Diagnostics",
@@ -2188,7 +2769,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 26
+        "y": 33
       },
       "panels": [
         {
@@ -2204,7 +2785,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 27
+            "y": 34
           },
           "fieldConfig": {
             "defaults": {
@@ -2287,7 +2868,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 27
+            "y": 34
           },
           "fieldConfig": {
             "defaults": {
@@ -2432,7 +3013,7 @@
             "h": 6,
             "w": 24,
             "x": 0,
-            "y": 34
+            "y": 41
           },
           "id": 2,
           "options": {
@@ -2480,6 +3061,755 @@
             }
           ],
           "type": "table"
+        }
+      ]
+    },
+    {
+      "id": 400,
+      "type": "row",
+      "title": "Controller Totals (Cluster-Wide)",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 47
+      },
+      "panels": [
+        {
+          "id": 401,
+          "type": "timeseries",
+          "title": "Cluster-Wide Sentinel Probes & Duration",
+          "description": "Cluster-wide controller counters and histograms across all worker replicas (HA-safe sum by (...); not scoped by $forger_namespace, $target_id, or $role). Shows windowed probe counts by engine/result and probe duration p50/p95.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 48
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 14,
+                "gradientMode": "opacity",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 4,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "unit": "short",
+              "min": 0,
+              "decimals": 0
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": ".*p50 \\(s\\)$"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 2
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.fillOpacity",
+                    "value": 0
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": ".*p95 \\(s\\)$"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 2
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.fillOpacity",
+                    "value": 0
+                  },
+                  {
+                    "id": "custom.lineStyle",
+                    "value": {
+                      "dash": [
+                        6,
+                        6
+                      ],
+                      "fill": "dash"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (engine, result) (increase(gpustack_forger_probes_total[$__rate_interval]))",
+              "refId": "Probes",
+              "legendFormat": "{{engine}} ({{result}})"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "histogram_quantile(0.50, sum by (engine, le) (rate(gpustack_forger_probe_duration_seconds_bucket[$__rate_interval])))",
+              "refId": "ProbeP50",
+              "legendFormat": "{{engine}} p50 (s)"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "histogram_quantile(0.95, sum by (engine, le) (rate(gpustack_forger_probe_duration_seconds_bucket[$__rate_interval])))",
+              "refId": "ProbeP95",
+              "legendFormat": "{{engine}} p95 (s)"
+            }
+          ]
+        },
+        {
+          "id": 402,
+          "type": "timeseries",
+          "title": "Cluster-Wide Sandbox Runs",
+          "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (mode, result); not scoped by $forger_namespace, $target_id, or $role). Shows windowed ForgeSandbox runs by runner mode and terminal result.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 48
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 14,
+                "gradientMode": "opacity",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 4,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "unit": "short",
+              "min": 0,
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (mode, result) (increase(gpustack_forger_sandbox_runs_total[$__rate_interval]))",
+              "refId": "Runs",
+              "legendFormat": "{{mode}} ({{result}})"
+            }
+          ]
+        },
+        {
+          "id": 403,
+          "type": "timeseries",
+          "title": "Cluster-Wide Promotions, Rollbacks & Re-Promotions",
+          "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (...); not scoped by $forger_namespace, $target_id, or $role). Shows windowed promotions by outcome, rollbacks by reason, and re-promotions by result.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 55
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 14,
+                "gradientMode": "opacity",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 4,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "unit": "short",
+              "min": 0,
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (outcome) (increase(gpustack_forger_promotions_total[$__rate_interval]))",
+              "refId": "Promotions",
+              "legendFormat": "Promotion: {{outcome}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (reason) (increase(gpustack_forger_rollbacks_total[$__rate_interval]))",
+              "refId": "Rollbacks",
+              "legendFormat": "Rollback: {{reason}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (result) (increase(gpustack_forger_repromotions_total[$__rate_interval]))",
+              "refId": "Repromotions",
+              "legendFormat": "Re-promotion: {{result}}"
+            }
+          ]
+        },
+        {
+          "id": 404,
+          "type": "timeseries",
+          "title": "Cluster-Wide Canary SLO Verdicts",
+          "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (verdict); not scoped by $forger_namespace, $target_id, or $role). Shows windowed replacement-slot canary SLO gate verdicts.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 55
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 14,
+                "gradientMode": "opacity",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 4,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "unit": "short",
+              "min": 0,
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (verdict) (increase(gpustack_forger_canary_slo_verdicts_total[$__rate_interval]))",
+              "refId": "Verdicts",
+              "legendFormat": "{{verdict}}"
+            }
+          ]
+        },
+        {
+          "id": 405,
+          "type": "timeseries",
+          "title": "Cluster-Wide Kernel Dispatch Hits & Bypasses",
+          "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (...); not scoped by $forger_namespace, $target_id, or $role). Shows windowed forged kernel dispatch hits by mode and artifact format, plus torch.compile bypasses.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 62
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 14,
+                "gradientMode": "opacity",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 4,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "unit": "short",
+              "min": 0,
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (mode) (increase(gpustack_forger_kernel_dispatch_hits_total[$__rate_interval]))",
+              "refId": "DispatchMode",
+              "legendFormat": "Mode: {{mode}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (artifact_format) (increase(gpustack_forger_kernel_artifact_format_dispatch_hits_total[$__rate_interval]))",
+              "refId": "DispatchFormat",
+              "legendFormat": "Format: {{artifact_format}}"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum(increase(gpustack_forger_kernel_compile_bypasses_total[$__rate_interval]))",
+              "refId": "CompileBypasses",
+              "legendFormat": "Compile Bypasses"
+            }
+          ]
+        },
+        {
+          "id": 406,
+          "type": "timeseries",
+          "title": "Cluster-Wide LLM Tokens & Cost",
+          "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (...); not scoped by $forger_namespace, $target_id, or $role). Shows windowed LLM token consumption by model/type and estimated spend in USD by model.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 62
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 14,
+                "gradientMode": "opacity",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 4,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "unit": "short",
+              "min": 0,
+              "decimals": 0
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "^Cost \\(USD\\): .*"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "currencyUSD"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 3
+                  },
+                  {
+                    "id": "custom.axisPlacement",
+                    "value": "right"
+                  },
+                  {
+                    "id": "custom.fillOpacity",
+                    "value": 0
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (model, type) (increase(gpustack_forger_llm_tokens_total[$__rate_interval]))",
+              "refId": "Tokens",
+              "legendFormat": "{{model}} ({{type}})"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (model) (increase(gpustack_forger_llm_cost_microusd_total[$__rate_interval])) / 1e6",
+              "refId": "CostUSD",
+              "legendFormat": "Cost (USD): {{model}}"
+            }
+          ]
+        },
+        {
+          "id": 407,
+          "type": "timeseries",
+          "title": "Cluster-Wide Sandbox Phase Wall Time",
+          "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (phase); not scoped by $forger_namespace, $target_id, or $role). Shows windowed ForgeSandbox wall-clock and phase durations in seconds.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 69
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 14,
+                "gradientMode": "opacity",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 4,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": true,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "unit": "s",
+              "min": 0,
+              "decimals": 1
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (phase) (increase(gpustack_forger_wall_time_seconds_total[$__rate_interval]))",
+              "refId": "WallTime",
+              "legendFormat": "{{phase}}"
+            }
+          ]
         }
       ]
     }
