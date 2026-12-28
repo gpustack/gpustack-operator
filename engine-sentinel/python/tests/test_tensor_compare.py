@@ -800,33 +800,45 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "985167d98c4eda9bae8d693bc9e708ca350a2bae82f11432832c726b94ea8162"
+        == "ccac14e9aabd1b9eb0c27d2b74664664fbdafc602ca68fe36df59631b375eadd"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
-        == "fc3d3f434b5740c29b09af1577aab34740e2d89c1ed20edb2e3079a502a3e274"
+        == "8f0ef5daf22853f4683ec9d9edfa13fe4bc050adde42e4b7b1531e1c4f3f9694"
     )
 
     doc = json.loads(fixture_path.read_text(encoding="utf-8"))
     assert doc["schemaVersion"] == "forgevo-parity-golden/v1"
 
+    assert len(reg.DTYPE_PROFILE_REGISTRY) == 16
     assert set(doc["dtypeProfiles"].keys()) == set(reg.DTYPE_PROFILE_REGISTRY.keys())
     for name, expected_prof in doc["dtypeProfiles"].items():
         actual_prof = reg.DTYPE_PROFILE_REGISTRY[name].to_dict()
         for k, v in expected_prof.items():
             assert actual_prof[k] == v, f"dtypeProfile {name}.{k}"
 
+    assert len(reg.QUANT_FORMAT_REGISTRY) == 35
     assert set(doc["quantFormats"].keys()) == set(reg.QUANT_FORMAT_REGISTRY.keys())
     for name, expected_qfmt in doc["quantFormats"].items():
         actual_qfmt = reg.QUANT_FORMAT_REGISTRY[name].to_dict()
         for k, v in expected_qfmt.items():
             assert actual_qfmt[k] == v, f"quantFormat {name}.{k}"
 
+    assert len(reg.PRECISION_TIER_REGISTRY) == 10
     assert set(doc["precisionTiers"].keys()) == set(reg.PRECISION_TIER_REGISTRY.keys())
     for name, expected_tier in doc["precisionTiers"].items():
         actual_tier = reg.PRECISION_TIER_REGISTRY[name].to_dict()
         for k, v in expected_tier.items():
             assert actual_tier[k] == v, f"precisionTier {name}.{k}"
+
+    assert len(reg.DIRECT_ENGINE_ANCHOR_BOUNDS_REGISTRY) == 10
+    assert set(doc["directEngineAnchorBounds"].keys()) == set(
+        reg.DIRECT_ENGINE_ANCHOR_BOUNDS_REGISTRY.keys()
+    )
+    for name, expected_anchor in doc["directEngineAnchorBounds"].items():
+        actual_anchor = reg.DIRECT_ENGINE_ANCHOR_BOUNDS_REGISTRY[name].to_dict()
+        for k, v in expected_anchor.items():
+            assert actual_anchor[k] == v, f"directEngineAnchorBounds {name}.{k}"
 
     policy = doc["dualReferencePolicy"]
     assert policy["sigmaConfidence"] == reg.DUAL_REFERENCE_SIGMA_CONFIDENCE
