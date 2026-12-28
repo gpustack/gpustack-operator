@@ -2,7 +2,7 @@
 
 > GPUStack Operator discovers accelerators, organizes capacity into pools, and schedules Kubernetes workloads for interactive use and model serving.
 
-Documentation version: main. Source revision: 23c0af75c9122c43af01899755afe8c604962d8c.
+Documentation version: main. Source revision: 5060fe0b670a5f2133a20598af72e321243cd2e4.
 These pages come from the repository's docs/ sources. For version-specific behavior, use the
 documentation and code for your release. This index routes questions; follow its links for evidence.
 
@@ -132,7 +132,7 @@ documentation and code for your release. This index routes questions; follow its
 
 ## Optional
 
-- [Repository navigation](https://github.com/gpustack/gpustack-operator/blob/23c0af75c9122c43af01899755afe8c604962d8c/docs/README.md): Module relationships, design records, code entry points and applicable skills for contributors.
-- [Development](https://github.com/gpustack/gpustack-operator/blob/23c0af75c9122c43af01899755afe8c604962d8c/docs/contribute/development.md): Build, generate, test, and lint the repository
-- [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/23c0af75c9122c43af01899755afe8c604962d8c/docs/contribute/local-cluster-setup.md): Provision a local kind cluster and CPU-only mock devices for tests
-- [Internals](https://github.com/gpustack/gpustack-operator/blob/23c0af75c9122c43af01899755afe8c604962d8c/docs/contribute/internals.md): Review startup order, bindings, and naming limits
+- [Repository navigation](https://github.com/gpustack/gpustack-operator/blob/5060fe0b670a5f2133a20598af72e321243cd2e4/docs/README.md): Module relationships, design records, code entry points and applicable skills for contributors.
+- [Development](https://github.com/gpustack/gpustack-operator/blob/5060fe0b670a5f2133a20598af72e321243cd2e4/docs/contribute/development.md): Build, generate, test, and lint the repository
+- [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/5060fe0b670a5f2133a20598af72e321243cd2e4/docs/contribute/local-cluster-setup.md): Provision a local kind cluster and CPU-only mock devices for tests
+- [Internals](https://github.com/gpustack/gpustack-operator/blob/5060fe0b670a5f2133a20598af72e321243cd2e4/docs/contribute/internals.md): Review startup order, bindings, and naming limits
