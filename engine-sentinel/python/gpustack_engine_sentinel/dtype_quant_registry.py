@@ -2665,7 +2665,7 @@ def resolve_precision_tier(
             return TIER_QUANT_4BIT_WEIGHT_ONLY
         if qspec.bit_width == 4 and qspec.dynamic_activation_quant:
             return TIER_QUANT_4BIT_W4A8
-        if qspec.bit_width == 8 and not qspec.dynamic_activation_quant:
+        if qspec.bit_width == 8 and not qspec.dynamic_activation_quant and not qspec.is_floating:
             return TIER_QUANT_8BIT_WEIGHT_ONLY
         if qspec.bit_width <= 6 or qspec.mantissa_bits == 2:
             return TIER_QUANT_MID_LOW_BIT
@@ -2840,10 +2840,12 @@ def _bounds_from_quant_format(spec: QuantFormatSpec) -> DirectEngineAnchorBounds
         return ENGINE_ANCHOR_QUANT_4BIT_WEIGHT_ONLY
     if spec.bit_width == 4 and spec.dynamic_activation_quant:
         return ENGINE_ANCHOR_QUANT_4BIT_W4A8
-    if spec.bit_width == 8 and not spec.dynamic_activation_quant:
+    if spec.bit_width == 8 and not spec.dynamic_activation_quant and not spec.is_floating:
         return ENGINE_ANCHOR_QUANT_8BIT_WEIGHT_ONLY
     if spec.bit_width == 8:
         return ENGINE_ANCHOR_QUANT_8BIT_FP8
+    if spec.bit_width <= 6 or spec.mantissa_bits == 2:
+        return ENGINE_ANCHOR_QUANT_6BIT
     if spec.name == "unquantized_fp16":
         return ENGINE_ANCHOR_STANDARD_FP16
     if spec.name == "unquantized_bf16":
