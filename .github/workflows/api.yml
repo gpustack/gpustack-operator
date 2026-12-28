@@ -74,7 +74,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
           # REQUIRED: the checkout is nested so the working directory ends in the module
@@ -83,11 +83,11 @@ jobs:
           # then write one module path too shallow, after already rewriting files.
           path: gpustack.ai/gpustack
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: gpustack.ai/gpustack/go.mod
       - name: Setup Toolbox Cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # Caches the go-installed generator binaries.
           #

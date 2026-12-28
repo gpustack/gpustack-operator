@@ -87,7 +87,7 @@ jobs:
       matrix: ${{ steps.expand-matrix.outputs.matrix }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Two commits: the tip and its parent, which is all "auto" needs to see what the
           # tip changed.

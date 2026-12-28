@@ -102,7 +102,7 @@ jobs:
       default_branch: ${{ github.event.repository.default_branch }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
           # Full history, not the default depth of one: the Check step names a base commit -- the
@@ -125,7 +125,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 update &&
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 install -y --no-install-recommends original-awk
       - name: Setup Go for Hugo
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Check
