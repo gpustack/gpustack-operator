@@ -447,14 +447,21 @@ for label, doc, required_vars in [
             f"rdma dashboard must cover all 15 RDMA metric families; missing={expected_rdma_metrics - referenced}, extra={referenced - expected_rdma_metrics}"
         )
 
-# 1c. GPU Instances dashboard invariants (untouched).
+# 1c. GPU Instances dashboard invariants.
+inst_vars = {v.get("name") for v in instances.get("templating", {}).get("list", [])}
+assert "target_id" in inst_vars, f"instances missing target_id var: {inst_vars}"
+inst_repeat_rows = [
+    p for p in instances.get("panels", [])
+    if p.get("type") == "row" and p.get("repeat") == "target_id" and p.get("collapsed") is False
+]
+assert inst_repeat_rows, "instances dashboard must include an expanded repeating target_id row"
 for var in instances.get("templating", {}).get("list", []):
     name = var.get("name")
     qstr = get_var_query(var)
     assert "gpustack_instance_accelerator_unhealthy" in qstr, (
         f"instances var {name} must query accelerator-backed series: {qstr}"
     )
-    if name == "instance_name":
+    if name in ("instance_name", "target_id"):
         assert 'mode=~"$mode"' in qstr, f"instances var {name} must honor $mode filter: {qstr}"
 
 mode_gated_titles = {"Instances", "CPU Usage (millicores)", "Host RAM (MiB)", "Storage (MiB)"}
@@ -583,8 +590,13 @@ assert len(mc_tenant_metrics) == 13, (
 )
 
 kv_vars = {v.get("name") for v in kv_cache.get("templating", {}).get("list", [])}
-expected_kv_vars = {"kv_cache_backend", "tenant_id", "namespace", "model_deployment"}
+expected_kv_vars = {"kv_cache_backend", "tenant_id", "namespace", "model_deployment", "target_id"}
 assert expected_kv_vars.issubset(kv_vars), f"kv-cache missing template vars: {expected_kv_vars - kv_vars}"
+kv_repeat_rows = [
+    p for p in kv_cache.get("panels", [])
+    if p.get("type") == "row" and p.get("repeat") == "target_id" and p.get("collapsed") is False
+]
+assert kv_repeat_rows, "kv-cache dashboard must include an expanded repeating target_id row for workload panels"
 for var in kv_cache.get("templating", {}).get("list", []):
     vname = var.get("name")
     qstr = get_var_query(var)
@@ -644,11 +656,17 @@ expected_infra_routes = {
 router_metric_re = re.compile(r'\b(?:llm_d_epp_|vllm_router_|sgl_router_|smg_)')
 
 for label, doc, req_vars in [
-    ("model-deployment", model_deployment, {"namespace", "model_deployment", "role", "role_kind", "pod"}),
-    ("model-deployment-pd", model_deployment_pd, {"namespace", "model_deployment", "role_kind", "router", "pod"}),
+    ("model-deployment", model_deployment, {"namespace", "model_deployment", "target_id", "role", "role_kind", "pod"}),
+    ("model-deployment-pd", model_deployment_pd, {"namespace", "model_deployment", "target_id", "role_kind", "router", "pod"}),
 ]:
     vnames = {v.get("name") for v in doc.get("templating", {}).get("list", [])}
     assert req_vars.issubset(vnames), f"{label} missing template vars: {req_vars - vnames}"
+
+    repeat_rows = [
+        p for p in doc.get("panels", [])
+        if p.get("type") == "row" and p.get("repeat") == "target_id" and p.get("collapsed") is False
+    ]
+    assert repeat_rows, f"{label} dashboard must include an expanded repeating target_id row"
 
     diag_rows = [
         p for p in doc.get("panels", [])

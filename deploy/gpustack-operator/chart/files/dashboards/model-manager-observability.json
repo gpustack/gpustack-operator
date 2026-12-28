@@ -25,7 +25,7 @@
     {
       "id": 101,
       "type": "stat",
-      "title": "Cache Nodes",
+      "title": "Nodes",
       "description": "Nodes reporting NodeModelStore cache capacity matching the selected node filter.",
       "datasource": {
         "type": "prometheus",
@@ -88,7 +88,7 @@
     {
       "id": 102,
       "type": "stat",
-      "title": "Total Stored / Capacity",
+      "title": "Stored / Capacity",
       "description": "Aggregate NodeModelStore bytes stored versus total cache filesystem capacity across selected nodes.",
       "datasource": {
         "type": "prometheus",
@@ -179,7 +179,7 @@
     {
       "id": 103,
       "type": "stat",
-      "title": "Fleet Cache Utilization",
+      "title": "Cache Usage",
       "description": "Fleet-wide ratio of stored bytes to total cache capacity across selected nodes.",
       "datasource": {
         "type": "prometheus",
@@ -309,7 +309,7 @@
     {
       "id": 105,
       "type": "stat",
-      "title": "Download Rate (Hub + Peer)",
+      "title": "Download Rate",
       "description": "Aggregate Hub and Peer model weight download throughput across selected nodes.",
       "datasource": {
         "type": "prometheus",
@@ -400,7 +400,7 @@
     {
       "id": 106,
       "type": "stat",
-      "title": "GC Reclaimed (Windowed)",
+      "title": "GC Reclaimed",
       "description": "Total model cache bytes removed by garbage collection over the rate interval.",
       "datasource": {
         "type": "prometheus",
@@ -459,7 +459,7 @@
     {
       "id": 201,
       "type": "table",
-      "title": "Node Cache Summary",
+      "title": "Nodes",
       "description": "Per-node cache occupancy, Hub/Peer download rates, and windowed CSI mount outcomes.",
       "datasource": {
         "type": "prometheus",
@@ -773,7 +773,7 @@
     {
       "id": 301,
       "type": "timeseries",
-      "title": "Node Stored vs Capacity Bytes",
+      "title": "Node Storage",
       "description": "Published tree and partial download occupancy versus filesystem capacity per node.",
       "datasource": {
         "type": "prometheus",
@@ -796,7 +796,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -841,7 +841,7 @@
     {
       "id": 302,
       "type": "timeseries",
-      "title": "Node Cache Utilization",
+      "title": "Node Cache Usage",
       "description": "Cache filesystem utilization fraction per node.",
       "datasource": {
         "type": "prometheus",
@@ -865,7 +865,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -901,7 +901,7 @@
     {
       "id": 303,
       "type": "timeseries",
-      "title": "Download Throughput by Source",
+      "title": "Download Throughput",
       "description": "Model weight download byte rate per node split by source (hub vs peer).",
       "datasource": {
         "type": "prometheus",
@@ -924,7 +924,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -960,7 +960,7 @@
     {
       "id": 304,
       "type": "timeseries",
-      "title": "CSI Mount Outcomes Rate",
+      "title": "Mount Outcomes",
       "description": "Rate of CSI mount calls per node grouped by result (hit, materialized, pending, denied).",
       "datasource": {
         "type": "prometheus",
@@ -983,7 +983,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1019,7 +1019,7 @@
     {
       "id": 305,
       "type": "timeseries",
-      "title": "Materialization Outcomes Rate",
+      "title": "Materialization",
       "description": "Rate of finished materialization attempts per node grouped by result.",
       "datasource": {
         "type": "prometheus",
@@ -1042,7 +1042,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1078,7 +1078,7 @@
     {
       "id": 306,
       "type": "timeseries",
-      "title": "Publish Duration Percentiles",
+      "title": "Publish Duration",
       "description": "p50 and p95 materialization-to-publication duration per node.",
       "datasource": {
         "type": "prometheus",
@@ -1101,7 +1101,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1146,7 +1146,7 @@
     {
       "id": 307,
       "type": "timeseries",
-      "title": "GC Reclaimed Bytes (Windowed)",
+      "title": "GC Reclaimed",
       "description": "Windowed increase of bytes reclaimed by NodeModelStore garbage collection per node.",
       "datasource": {
         "type": "prometheus",
@@ -1169,7 +1169,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1217,7 +1217,7 @@
         {
           "id": 401,
           "type": "table",
-          "title": "Cumulative Download & GC Counters",
+          "title": "Download & GC Totals",
           "description": "Cumulative Hub/Peer download bytes, garbage-collected bytes, and publish duration totals per node.",
           "datasource": {
             "type": "prometheus",
@@ -1405,7 +1405,7 @@
         {
           "id": 402,
           "type": "table",
-          "title": "Cumulative Mount & Materialization Outcomes",
+          "title": "Mount & Materialization Totals",
           "description": "Cumulative CSI mount calls and finished materialization attempts per node and result.",
           "datasource": {
             "type": "prometheus",

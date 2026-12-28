@@ -835,7 +835,7 @@
     {
       "id": 300,
       "type": "row",
-      "title": "Focused Telemetry ($namespace / $instance_name)",
+      "title": "$target_id",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -843,7 +843,8 @@
         "x": 0,
         "y": 13
       },
-      "panels": []
+      "panels": [],
+      "repeat": "target_id"
     },
     {
       "id": 301,
@@ -914,8 +915,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_accelerator_cores_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
-          "legendFormat": "{{namespace}}/{{instance_name}} [{{mode}}] #{{index}} ({{id}})",
+          "expr": "label_join((gpustack_instance_accelerator_cores_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{mode}}] #{{index}} ({{id}})",
           "refId": "A"
         }
       ]
@@ -973,8 +974,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_accelerator_memory_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
-          "legendFormat": "{{namespace}}/{{instance_name}} [{{mode}}] #{{index}}",
+          "expr": "label_join((gpustack_instance_accelerator_memory_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{mode}}] #{{index}}",
           "refId": "A"
         }
       ]
@@ -1054,8 +1055,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_accelerator_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
-          "legendFormat": "used {{namespace}}/{{instance_name}} #{{index}}",
+          "expr": "label_join((gpustack_instance_accelerator_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "used #{{index}}",
           "refId": "Used"
         },
         {
@@ -1063,8 +1064,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_accelerator_memory_total_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
-          "legendFormat": "grant {{namespace}}/{{instance_name}} #{{index}}",
+          "expr": "label_join((gpustack_instance_accelerator_memory_total_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "grant #{{index}}",
           "refId": "Granted"
         }
       ]
@@ -1144,8 +1145,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_cpu_used_millicores{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
-          "legendFormat": "used {{namespace}}/{{instance_name}}",
+          "expr": "label_join((gpustack_instance_cpu_used_millicores{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "used",
           "refId": "Used"
         },
         {
@@ -1153,8 +1154,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_cpu_total_millicores{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
-          "legendFormat": "limit {{namespace}}/{{instance_name}}",
+          "expr": "label_join((gpustack_instance_cpu_total_millicores{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "limit",
           "refId": "Limit"
         }
       ]
@@ -1234,8 +1235,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
-          "legendFormat": "used {{namespace}}/{{instance_name}}",
+          "expr": "label_join((gpustack_instance_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "used",
           "refId": "Used"
         },
         {
@@ -1243,8 +1244,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_memory_total_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
-          "legendFormat": "limit {{namespace}}/{{instance_name}}",
+          "expr": "label_join((gpustack_instance_memory_total_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "limit",
           "refId": "Limit"
         }
       ]
@@ -1324,8 +1325,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_storage_used_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
-          "legendFormat": "used {{namespace}}/{{instance_name}}",
+          "expr": "label_join((gpustack_instance_storage_used_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "used",
           "refId": "Used"
         },
         {
@@ -1333,8 +1334,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gpustack_instance_storage_total_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
-          "legendFormat": "limit {{namespace}}/{{instance_name}}",
+          "expr": "label_join((gpustack_instance_storage_total_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})), \"target_id\", \"/\", \"namespace\", \"instance_name\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "limit",
           "refId": "Limit"
         }
       ]
@@ -1596,7 +1597,7 @@
         {
           "id": 404,
           "type": "timeseries",
-          "title": "Accelerator Temp (°C)",
+          "title": "Accelerator Temp (\u00b0C)",
           "description": "Whole-card temperature of accelerators allocated to selected Instances (parent-card debug context).",
           "datasource": {
             "type": "prometheus",
@@ -1827,6 +1828,32 @@
           "query": "label_values(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\"}, instance_name)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": "ALL",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "query_result(count by (target_id) (label_join(max_over_time(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}[$__range]), \"target_id\", \"/\", \"namespace\", \"instance_name\")))",
+        "includeAll": true,
+        "label": "Target",
+        "multi": false,
+        "name": "target_id",
+        "query": {
+          "qryType": 3,
+          "query": "query_result(count by (target_id) (label_join(max_over_time(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}[$__range]), \"target_id\", \"/\", \"namespace\", \"instance_name\")))",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "regex": "/target_id=\"([^\"]+)\"/",
         "refresh": 2,
         "sort": 1,
         "type": "query"

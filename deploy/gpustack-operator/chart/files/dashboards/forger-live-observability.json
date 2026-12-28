@@ -3079,7 +3079,7 @@
         {
           "id": 401,
           "type": "timeseries",
-          "title": "Cluster-Wide Sentinel Probes & Duration",
+          "title": "Sentinel Probes",
           "description": "Cluster-wide controller counters and histograms across all worker replicas (HA-safe sum by (...); not scoped by $forger_namespace, $target_id, or $role). Shows windowed probe counts by engine/result and probe duration p50/p95.",
           "datasource": {
             "type": "prometheus",
@@ -3240,7 +3240,7 @@
         {
           "id": 402,
           "type": "timeseries",
-          "title": "Cluster-Wide Sandbox Runs",
+          "title": "Sandbox Runs",
           "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (mode, result); not scoped by $forger_namespace, $target_id, or $role). Shows windowed ForgeSandbox runs by runner mode and terminal result.",
           "datasource": {
             "type": "prometheus",
@@ -3324,7 +3324,7 @@
         {
           "id": 403,
           "type": "timeseries",
-          "title": "Cluster-Wide Promotions, Rollbacks & Re-Promotions",
+          "title": "Promotions & Rollbacks",
           "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (...); not scoped by $forger_namespace, $target_id, or $role). Shows windowed promotions by outcome, rollbacks by reason, and re-promotions by result.",
           "datasource": {
             "type": "prometheus",
@@ -3426,7 +3426,7 @@
         {
           "id": 404,
           "type": "timeseries",
-          "title": "Cluster-Wide Canary SLO Verdicts",
+          "title": "Canary Verdicts",
           "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (verdict); not scoped by $forger_namespace, $target_id, or $role). Shows windowed replacement-slot canary SLO gate verdicts.",
           "datasource": {
             "type": "prometheus",
@@ -3510,7 +3510,7 @@
         {
           "id": 405,
           "type": "timeseries",
-          "title": "Cluster-Wide Kernel Dispatch Hits & Bypasses",
+          "title": "Kernel Dispatches",
           "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (...); not scoped by $forger_namespace, $target_id, or $role). Shows windowed forged kernel dispatch hits by mode and artifact format, plus torch.compile bypasses.",
           "datasource": {
             "type": "prometheus",
@@ -3612,7 +3612,7 @@
         {
           "id": 406,
           "type": "timeseries",
-          "title": "Cluster-Wide LLM Tokens & Cost",
+          "title": "LLM Tokens & Cost",
           "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (...); not scoped by $forger_namespace, $target_id, or $role). Shows windowed LLM token consumption by model/type and estimated spend in USD by model.",
           "datasource": {
             "type": "prometheus",
@@ -3730,7 +3730,7 @@
         {
           "id": 407,
           "type": "timeseries",
-          "title": "Cluster-Wide Sandbox Phase Wall Time",
+          "title": "Sandbox Wall Time",
           "description": "Cluster-wide controller counter totals across all worker replicas (HA-safe sum by (phase); not scoped by $forger_namespace, $target_id, or $role). Shows windowed ForgeSandbox wall-clock and phase durations in seconds.",
           "datasource": {
             "type": "prometheus",

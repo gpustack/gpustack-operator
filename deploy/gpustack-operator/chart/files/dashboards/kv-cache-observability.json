@@ -25,7 +25,7 @@
     {
       "id": 101,
       "type": "stat",
-      "title": "Active Managed Backends",
+      "title": "Backends",
       "description": "Managed KVCacheBackend Mooncake leaders reporting master capacity.",
       "datasource": {
         "type": "prometheus",
@@ -88,7 +88,7 @@
     {
       "id": 102,
       "type": "stat",
-      "title": "DRAM Utilization",
+      "title": "DRAM Usage",
       "description": "Allocated DRAM fraction of total DRAM capacity across selected KV cache backends.",
       "datasource": {
         "type": "prometheus",
@@ -155,7 +155,7 @@
     {
       "id": 103,
       "type": "stat",
-      "title": "DRAM Allocated / Total",
+      "title": "DRAM Capacity",
       "description": "Aggregate DRAM bytes allocated vs total capacity across selected KV cache backends.",
       "datasource": {
         "type": "prometheus",
@@ -246,7 +246,7 @@
     {
       "id": 104,
       "type": "stat",
-      "title": "File Tier Utilization",
+      "title": "File Tier Usage",
       "description": "Allocated local file-tier fraction of total file-tier capacity across selected KV cache backends.",
       "datasource": {
         "type": "prometheus",
@@ -313,7 +313,7 @@
     {
       "id": 105,
       "type": "stat",
-      "title": "Total Put Rate",
+      "title": "Put Rate",
       "description": "Aggregate rate of master put-start requests across selected KV cache backends.",
       "datasource": {
         "type": "prometheus",
@@ -372,7 +372,7 @@
     {
       "id": 106,
       "type": "stat",
-      "title": "Tenants Over Quota / Admission Closed",
+      "title": "Over Quota / Closed",
       "description": "Selected tenants currently over quota or with write admission closed.",
       "datasource": {
         "type": "prometheus",
@@ -435,7 +435,7 @@
     {
       "id": 201,
       "type": "table",
-      "title": "Backend Summary",
+      "title": "Backends",
       "description": "Per-backend DRAM capacity, local file-tier capacity, and global tenant quota totals.",
       "datasource": {
         "type": "prometheus",
@@ -583,7 +583,7 @@
     {
       "id": 202,
       "type": "timeseries",
-      "title": "DRAM Allocated vs Total Bytes",
+      "title": "DRAM Capacity",
       "description": "Master DRAM allocated bytes versus total capacity per KV cache backend.",
       "datasource": {
         "type": "prometheus",
@@ -606,7 +606,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -651,7 +651,7 @@
     {
       "id": 203,
       "type": "timeseries",
-      "title": "Local File Tier Allocated vs Total Bytes",
+      "title": "File Tier Capacity",
       "description": "Master local file-tier allocated bytes versus total file capacity per KV cache backend.",
       "datasource": {
         "type": "prometheus",
@@ -674,7 +674,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -719,7 +719,7 @@
     {
       "id": 204,
       "type": "timeseries",
-      "title": "Master Put Activity",
+      "title": "Put Rate",
       "description": "Rate of master put start, put end, and put revoke operations per KV cache backend.",
       "datasource": {
         "type": "prometheus",
@@ -742,7 +742,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -823,7 +823,7 @@
     {
       "id": 301,
       "type": "table",
-      "title": "Tenant Quota Summary",
+      "title": "Tenant Quotas",
       "description": "Per-tenant requested quota, effective grant, occupancy (0.3.12.post1 used_bytes or 0.3.13 charged_bytes), over-quota flag, admission state, and policy type.",
       "datasource": {
         "type": "prometheus",
@@ -1124,7 +1124,7 @@
     {
       "id": 302,
       "type": "timeseries",
-      "title": "Tenant Occupancy vs Effective Quota",
+      "title": "Tenant Occupancy",
       "description": "Per-tenant byte occupancy (used_bytes on 0.3.12.post1 or charged_bytes on 0.3.13) compared against effective quota grant.",
       "datasource": {
         "type": "prometheus",
@@ -1147,7 +1147,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1192,7 +1192,7 @@
     {
       "id": 303,
       "type": "timeseries",
-      "title": "Global Quota Pressure",
+      "title": "Quota Pressure",
       "description": "Master-wide allocatable capacity compared against total requested and total effective tenant quotas.",
       "datasource": {
         "type": "prometheus",
@@ -1215,7 +1215,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1267,9 +1267,23 @@
       ]
     },
     {
+      "id": 350,
+      "type": "row",
+      "title": "$target_id",
+      "collapsed": false,
+      "repeat": "target_id",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 32
+      },
+      "panels": []
+    },
+    {
       "id": 401,
       "type": "timeseries",
-      "title": "vLLM External Prefix Cache Hit Rate",
+      "title": "vLLM Prefix Hit Rate",
       "description": "External prefix cache hit ratio on attached vLLM Pods (excluding decode role_kind, rank-0 filtered).",
       "datasource": {
         "type": "prometheus",
@@ -1279,7 +1293,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 32
+        "y": 33
       },
       "fieldConfig": {
         "defaults": {
@@ -1293,7 +1307,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1320,8 +1334,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (namespace, model_deployment, pod) (rate(vllm:external_prefix_cache_hits_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind!=\"decode\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, pod) (rate(vllm:external_prefix_cache_queries_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind!=\"decode\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)",
-          "legendFormat": "{{namespace}}/{{model_deployment}} ({{pod}})",
+          "expr": "label_join((sum by (namespace, model_deployment, pod) (rate(vllm:external_prefix_cache_hits_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind!=\"decode\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, pod) (rate(vllm:external_prefix_cache_queries_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind!=\"decode\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "({{pod}})",
           "refId": "A"
         }
       ]
@@ -1329,7 +1343,7 @@
     {
       "id": 402,
       "type": "timeseries",
-      "title": "SGLang Storage Tier Prefix Hit Rate",
+      "title": "SGLang Storage Hit Rate",
       "description": "Storage-tier prefix cache hit ratio on attached SGLang Pods (storage_hit over all prefill effective token modes, excluding decode role_kind, rank-0 filtered).",
       "datasource": {
         "type": "prometheus",
@@ -1339,7 +1353,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 32
+        "y": 33
       },
       "fieldConfig": {
         "defaults": {
@@ -1353,7 +1367,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1380,8 +1394,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (namespace, model_deployment, pod) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind!=\"decode\",mode=\"storage_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, pod) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind!=\"decode\",mode=~\"input|device_hit|host_hit|storage_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)",
-          "legendFormat": "{{namespace}}/{{model_deployment}} ({{pod}})",
+          "expr": "label_join((sum by (namespace, model_deployment, pod) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind!=\"decode\",mode=\"storage_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, pod) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind!=\"decode\",mode=~\"input|device_hit|host_hit|storage_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "({{pod}})",
           "refId": "A"
         }
       ]
@@ -1389,7 +1403,7 @@
     {
       "id": 403,
       "type": "timeseries",
-      "title": "vLLM Mooncake Transfer Operations",
+      "title": "Mooncake Transfers",
       "description": "Rate of vLLM Mooncake store transfer operations (save_put and load_get) across attached workloads.",
       "datasource": {
         "type": "prometheus",
@@ -1399,7 +1413,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 39
+        "y": 40
       },
       "fieldConfig": {
         "defaults": {
@@ -1412,7 +1426,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1439,8 +1453,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (namespace, model_deployment, operation) (rate(vllm:mooncake_store_operation_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))",
-          "legendFormat": "{{namespace}}/{{model_deployment}} {{operation}}",
+          "expr": "label_join((sum by (namespace, model_deployment, operation) (rate(vllm:mooncake_store_operation_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "{{operation}}",
           "refId": "A"
         }
       ]
@@ -1448,7 +1462,7 @@
     {
       "id": 404,
       "type": "timeseries",
-      "title": "vLLM Mooncake Key Failure Ratio",
+      "title": "Mooncake Failure Rate",
       "description": "Fraction of failed keys out of total keys transferred by vLLM Mooncake store save_put and load_get operations.",
       "datasource": {
         "type": "prometheus",
@@ -1458,7 +1472,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 39
+        "y": 40
       },
       "fieldConfig": {
         "defaults": {
@@ -1472,7 +1486,7 @@
             "lineInterpolation": "linear",
             "lineWidth": 2,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": true
           }
         },
         "overrides": []
@@ -1499,8 +1513,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (namespace, model_deployment, operation) (rate(vllm:mooncake_store_operation_failed_keys_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, operation) (rate(vllm:mooncake_store_operation_keys_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)",
-          "legendFormat": "{{namespace}}/{{model_deployment}} {{operation}}",
+          "expr": "label_join((sum by (namespace, model_deployment, operation) (rate(vllm:mooncake_store_operation_failed_keys_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, operation) (rate(vllm:mooncake_store_operation_keys_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "{{operation}}",
           "refId": "A"
         }
       ]
@@ -1514,13 +1528,13 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 46
+        "y": 47
       },
       "panels": [
         {
           "id": 501,
           "type": "table",
-          "title": "Mooncake 0.3.12.post1 Tenant Counters",
+          "title": "Legacy Tenant Counters",
           "description": "Legacy per-tenant reservation and object counters exported by Mooncake 0.3.12.post1 leaders.",
           "datasource": {
             "type": "prometheus",
@@ -1530,7 +1544,7 @@
             "h": 7,
             "w": 24,
             "x": 0,
-            "y": 47
+            "y": 48
           },
           "options": {
             "cellHeight": "sm",
@@ -1638,7 +1652,7 @@
         {
           "id": 502,
           "type": "table",
-          "title": "vLLM Mooncake Raw Operation Breakdown by Status",
+          "title": "Mooncake Raw Ops",
           "description": "Cumulative vLLM Mooncake store operation, key, and failed-key counters grouped by operation and status.",
           "datasource": {
             "type": "prometheus",
@@ -1648,7 +1662,7 @@
             "h": 7,
             "w": 24,
             "x": 0,
-            "y": 54
+            "y": 55
           },
           "options": {
             "cellHeight": "sm",
@@ -1866,6 +1880,32 @@
           "query": "label_values({__name__=~\"vllm:external_prefix_cache_queries_total|sglang:prefill_effective_tokens_total\",namespace=~\"$namespace\"}, model_deployment)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": "ALL",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "query_result(count by (target_id) (label_join((max_over_time({__name__=~\"vllm:external_prefix_cache_queries_total|sglang:prefill_effective_tokens_total|vllm:mooncake_store_operation_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}[$__range]) > 0), \"target_id\", \"/\", \"namespace\", \"model_deployment\")))",
+        "includeAll": true,
+        "label": "Target",
+        "multi": false,
+        "name": "target_id",
+        "query": {
+          "qryType": 3,
+          "query": "query_result(count by (target_id) (label_join((max_over_time({__name__=~\"vllm:external_prefix_cache_queries_total|sglang:prefill_effective_tokens_total|vllm:mooncake_store_operation_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}[$__range]) > 0), \"target_id\", \"/\", \"namespace\", \"model_deployment\")))",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "regex": "/target_id=\"([^\"]+)\"/",
         "refresh": 2,
         "sort": 1,
         "type": "query"

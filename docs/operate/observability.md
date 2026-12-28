@@ -30,13 +30,19 @@ The Helm chart ships eight independent dashboard JSON files under
 | GPU Instances | `GPUStack GPU Instances` | `gpustack-instances-observability` | `instances` | `-dashboards-instances` | [instances-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/instances-observability.json) | Per-`Instance` fleet overview and single-`Instance` drilldown across CPU, host RAM, ephemeral storage, and accelerator usage (`gpustack_instance_*`) for `Exclusive`, `Shared`, `Sliced` (including `> 100%` over-cap alerts), and `Partitioned` modes, plus collapsible exporter and capability diagnostics. |
 | RDMA Networking | `GPUStack RDMA Networking` | `gpustack-rdma-observability` | `rdma` | `-dashboards-rdma` | [rdma-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json) | Per-port Linux *RDMA* operational state, windowed link drops, *PCS* symbol errors, distinct *FEC* corrected bits/blocks and uncorrectable blocks, *RoCE* congestion, and RX/TX throughput (`gpustack_rdma_*`). |
 | KV Cache | `GPUStack KV Cache` | `gpustack-kv-cache-observability` | `kv-cache` | `-dashboards-kv-cache` | [kv-cache-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/kv-cache-observability.json) | Managed Mooncake master DRAM and local disk-tier capacity, put rates, multi-tenant quota pressure, and attached `ModelDeployment` external prefix cache hit rates. |
-| Model Deployment | `GPUStack Model Deployment` | `gpustack-model-deployment-observability` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json) | Serving fleet overview, request concurrency, token throughput, *time to first token (TTFT)*, *inter-token latency (ITL)*, and *time per output token (TPOT)* percentiles, KV cache utilization, and prefix cache hit rates across vLLM and SGLang. |
+| Model Deployment | `GPUStack Model Deployment` | `gpustack-model-deployment-observability` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json) | Serving fleet overview, request concurrency, token throughput, *time to first token (TTFT)*, *inter-token latency (ITL)*, and end-to-end request latency percentiles, KV cache utilization, prefix cache hit rates across vLLM and SGLang, and vLLM *time per output token (TPOT)* diagnostics. |
 | Model Deployment | `GPUStack Model Deployment P/D & Routing` | `gpustack-model-deployment-pd` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-pd-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-pd-observability.json) | Disaggregated *prefill/decode (PD)* handoff queues, KV transfer latency and throughput, and managed router health, traffic, errors, and latency (`llm-d-router`, `vllm-router`, `sgl-router`, `sglang-gateway`). |
 | Model Delivery | `GPUStack Model Delivery` | `gpustack-model-delivery-observability` | `model-delivery` | `-dashboards-model-delivery` | [model-manager-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-manager-observability.json) | Per-node `NodeModelStore` cache usage vs. capacity, Hub vs. Peer download throughput, CSI mount outcomes, materializations, publish latency, and garbage-collection reclaimed bytes (`gpustack_model_manager_*`). |
 
 Each dashboard `ConfigMap` uses the prefix `<grafana-fullname>` (for example,
 `gpustack-operator-grafana-dashboards-forger`). Both `ModelDeployment` dashboards share the
 `-dashboards-model-deployment` `ConfigMap`.
+
+Namespaced dashboards (`GPUStack ModelDeploymentForger Live Observability`, `GPUStack GPU Instances`,
+`GPUStack KV Cache` workload panels, `GPUStack Model Deployment`, and
+`GPUStack Model Deployment P/D & Routing`) group per-workload panels into repeating `namespace/name`
+rows (`target_id`), while cluster-scoped dashboards (`Devices`, `RDMA Networking`, `Model Delivery`)
+group by node or backend.
 
 ## Telemetry and topology controls
 
