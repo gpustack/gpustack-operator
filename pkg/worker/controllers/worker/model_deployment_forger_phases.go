@@ -2696,7 +2696,7 @@ func (s forgeGenerationSchedule) topActiveKeys() []string {
 // budget while fallback candidates beyond effectiveMaxKernels never dilute perKeySeconds.
 func effectiveForgeSchedule(
 	keys []string, maxPerGeneration, deadlineSeconds int32,
-) (candidateKeys []string, effectiveMaxKernels int32, perKeySeconds int32) {
+) (candidateKeys []string, effectiveMaxKernels, perKeySeconds int32) {
 	if len(keys) == 0 || maxPerGeneration <= 0 {
 		return nil, 0, 0
 	}
