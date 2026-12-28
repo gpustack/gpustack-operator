@@ -99,6 +99,7 @@ from gpustack_engine_sentinel.protocol import (
     DISPATCH_MANIFEST_SCHEMA_VERSION,
     DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
     ENV_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE,
+    MAX_KERNELS_PER_GENERATION_LIMIT,
     EnginePluginLoadError,
 )
 from gpustack_engine_sentinel.tensor_compare import (
@@ -8396,6 +8397,7 @@ def verify_forge_output(
             )
 
         requested_keys: set[str] = set()
+        max_kernels_per_generation: int | None = None
         if forge_request is not None:
             try:
                 _validate_compatibility_match(
@@ -8413,6 +8415,20 @@ def verify_forge_output(
                         for k in raw_target_keys
                         if isinstance(k, str) and str(k).strip()
                     }
+                raw_max_kernels = forge_request.get("maxKernelsPerGeneration")
+                if raw_max_kernels is not None:
+                    if (
+                        isinstance(raw_max_kernels, bool)
+                        or not isinstance(raw_max_kernels, int)
+                        or raw_max_kernels < 0
+                        or raw_max_kernels > MAX_KERNELS_PER_GENERATION_LIMIT
+                    ):
+                        raise ValueError(
+                            "forge-request.json maxKernelsPerGeneration must be an integer "
+                            f"between 1 and {MAX_KERNELS_PER_GENERATION_LIMIT} when set "
+                            f"(0 or omitted means uncapped), got {raw_max_kernels!r}"
+                        )
+                    max_kernels_per_generation = raw_max_kernels
             except Exception as exc:
                 return _finalize(
                     VerificationResult(
@@ -8435,6 +8451,25 @@ def verify_forge_output(
                     failed_count=0,
                     thresholds=thresholds,
                     error="dispatch-manifest.json contains no candidate entries",
+                )
+            )
+
+        if (
+            max_kernels_per_generation is not None
+            and max_kernels_per_generation > 0
+            and len(raw_entries) > max_kernels_per_generation
+        ):
+            return _finalize(
+                VerificationResult(
+                    overall_status="FAILED",
+                    dispatch_manifest_digest=manifest_digest,
+                    passed_count=0,
+                    failed_count=0,
+                    thresholds=thresholds,
+                    error=(
+                        f"dispatch-manifest.json contains {len(raw_entries)} candidate entries, "
+                        f"exceeding forge request maxKernelsPerGeneration {max_kernels_per_generation}"
+                    ),
                 )
             )
 

@@ -5036,3 +5036,248 @@ def test_build_performance_payload_multi_sample_gate_c_end_to_end() -> None:
     assert perf_single["bucket_medians"] == [
         {"bucket": "num_tokens=1", "ref_us": 8.12, "cand_us": 7.95}
     ]
+
+
+def test_forge_verifier_enforces_max_kernels_per_generation(tmp_path: Path) -> None:
+    """verify_forge_output fails closed when manifest entries exceed maxKernelsPerGeneration
+    or when maxKernelsPerGeneration has an invalid type/range."""
+    key_a = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 4096},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    key_b = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 8192},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+
+    def _stage_two_entry_case(
+        case_dir: Path, max_kernels: Any, *, omit_field: bool = False
+    ) -> tuple[Path, Path, Path]:
+        in_dir, out_dir, report_path, _ = _build_forge_dirs(case_dir)
+        lib_file = out_dir / "kernels" / "rmsnorm_v1" / "kernel.py"
+        sol_file = out_dir / "solutions" / "rmsnorm_v1.json"
+        trace_file = out_dir / "traces" / "rmsnorm_v1.json"
+
+        # Add a second definition & capture unit for key_b.
+        (in_dir / "definitions" / "rmsnorm_8192.json").write_text(
+            json.dumps(
+                {
+                    "name": "rmsnorm_8192",
+                    "op_type": "rmsnorm",
+                    "local_kernel_key": key_b,
+                    "axes": {
+                        "hidden_size": {"type": "const", "value": 8192},
+                        "num_tokens": {"type": "var"},
+                    },
+                    "inputs": {
+                        "x": {
+                            "shape": ["num_tokens", "hidden_size"],
+                            "dtype": "bfloat16",
+                        },
+                        "weight": {"shape": ["hidden_size"], "dtype": "bfloat16"},
+                    },
+                    "outputs": {
+                        "out": {
+                            "shape": ["num_tokens", "hidden_size"],
+                            "dtype": "bfloat16",
+                        }
+                    },
+                    "reference": (
+                        "def run(x, weight, eps=1e-6):\n"
+                        "    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight"
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_capture_unit_for_key(
+            in_dir,
+            key=key_b,
+            capture_id="cap_rmsnorm_1",
+            axes={
+                "hidden_size": {"type": "const", "value": 8192},
+                "num_tokens": {"type": "var"},
+            },
+        )
+        (in_dir / "workloads" / "rmsnorm_8192.jsonl").write_text(
+            json.dumps(
+                {
+                    "uuid": "wl-2",
+                    "definition": "rmsnorm_8192",
+                    "axes": {"num_tokens": 2},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sol_file_2 = out_dir / "solutions" / "rmsnorm_v2.json"
+        sol_file_2.write_text(json.dumps({"name": "rmsnorm_v2"}), encoding="utf-8")
+        trace_file_2 = out_dir / "traces" / "rmsnorm_v2.json"
+        trace_file_2.write_text(
+            json.dumps(
+                {
+                    "definition": "rmsnorm_8192",
+                    "solution": "rmsnorm_v2",
+                    "evaluation": {
+                        "status": "PASSED",
+                        "correctness": {
+                            "max_abs_error": 0.0,
+                            "max_relative_error": 0.0,
+                        },
+                        "performance": {
+                            "speedup_factor": 1.25,
+                            "latency_ms": 0.4,
+                            "reference_latency_ms": 0.5,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        req_payload: dict[str, Any] = {
+            "engine": "vLLM",
+            "engineVersion": "0.8.5",
+            "manufacturer": "nvidia",
+            "architecture": "sm_90a",
+            "minSpeedupRatio": 1.05,
+            "atol": 1e-2,
+            "rtol": 1e-2,
+            "targetKernelKeys": [key_a, key_b],
+        }
+        if not omit_field:
+            req_payload["maxKernelsPerGeneration"] = max_kernels
+        (in_dir / "forge-request.json").write_text(
+            json.dumps(req_payload), encoding="utf-8"
+        )
+
+        manifest = {
+            "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
+            "compatibility": {
+                "engine": "vLLM",
+                "engineVersion": "0.8.5",
+                "manufacturer": "nvidia",
+                "architecture": "sm_90a",
+            },
+            "entries": [
+                {
+                    "localKernelKey": key_a,
+                    "definition": "rmsnorm_4096",
+                    "solutionPath": "solutions/rmsnorm_v1.json",
+                    "libraryPath": "kernels/rmsnorm_v1/kernel.py",
+                    "entrypoint": "run",
+                    "tracePath": "traces/rmsnorm_v1.json",
+                    "librarySha256": _sha256(lib_file),
+                    "solutionSha256": _sha256(sol_file),
+                    "traceSha256": _sha256(trace_file),
+                },
+                {
+                    "localKernelKey": key_b,
+                    "definition": "rmsnorm_8192",
+                    "solutionPath": "solutions/rmsnorm_v2.json",
+                    "libraryPath": "kernels/rmsnorm_v1/kernel.py",
+                    "entrypoint": "run",
+                    "tracePath": "traces/rmsnorm_v2.json",
+                    "librarySha256": _sha256(lib_file),
+                    "solutionSha256": _sha256(sol_file_2),
+                    "traceSha256": _sha256(trace_file_2),
+                },
+            ],
+        }
+        (out_dir / "dispatch-manifest.json").write_text(
+            json.dumps(manifest, indent=2), encoding="utf-8"
+        )
+        return in_dir, out_dir, report_path
+
+    def _passing_exec(
+        entry: dict[str, Any],
+        definition: dict[str, Any],
+        workloads: list[dict[str, Any]],
+        solution: dict[str, Any],
+        out_root: Path,
+    ) -> dict[str, Any]:
+        del entry, definition, workloads, solution, out_root
+        return {
+            "status": "PASSED",
+            "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+            "performance": {
+                "speedup_factor": 1.25,
+                "latency_ms": 0.4,
+                "reference_latency_ms": 0.5,
+            },
+        }
+
+    # 1. Fail closed when len(entries) > maxKernelsPerGeneration (before per-entry execution).
+    in_dir, out_dir, report_path = _stage_two_entry_case(tmp_path / "exceeds", 1)
+    exec_calls = 0
+
+    def _counting_exec(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal exec_calls
+        exec_calls += 1
+        return _passing_exec(*args, **kwargs)
+
+    res_exceeds = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=report_path,
+        executor=_counting_exec,
+    )
+    assert res_exceeds.overall_status == "FAILED"
+    assert res_exceeds.passed_count == 0
+    assert exec_calls == 0
+    assert "exceeding forge request maxKernelsPerGeneration 1" in (
+        res_exceeds.error or ""
+    )
+
+    # 2. Passes when len(entries) == maxKernelsPerGeneration.
+    in_dir, out_dir, report_path = _stage_two_entry_case(tmp_path / "equal", 2)
+    res_equal = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=report_path,
+        executor=_passing_exec,
+    )
+    assert res_equal.overall_status == "PASSED"
+    assert res_equal.passed_count == 2
+
+    # 3. Passes when maxKernelsPerGeneration is 0 or omitted.
+    for label, omit in (("zero", False), ("omitted", True)):
+        in_dir, out_dir, report_path = _stage_two_entry_case(
+            tmp_path / label, 0, omit_field=omit
+        )
+        res_ok = verify_forge_output(
+            input_dir=in_dir,
+            output_dir=out_dir,
+            report_path=report_path,
+            executor=_passing_exec,
+        )
+        assert res_ok.overall_status == "PASSED", label
+        assert res_ok.passed_count == 2
+
+    # 4. Fails closed on invalid values (-1, 17, True, "2", 1.5).
+    for idx, bad_val in enumerate((-1, 17, True, "2", 1.5)):
+        in_dir, out_dir, report_path = _stage_two_entry_case(
+            tmp_path / f"invalid_{idx}", bad_val
+        )
+        exec_calls = 0
+        res_bad = verify_forge_output(
+            input_dir=in_dir,
+            output_dir=out_dir,
+            report_path=report_path,
+            executor=_counting_exec,
+        )
+        assert res_bad.overall_status == "FAILED", f"bad_val={bad_val!r}"
+        assert exec_calls == 0
+        assert "maxKernelsPerGeneration" in (res_bad.error or "")
