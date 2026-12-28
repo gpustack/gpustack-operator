@@ -1,0 +1,29 @@
+{{- if .Values.modelManager.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "gpustack-operator.modelManager.fullname" . }}
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.modelManager.labels" . | nindent 4 }}
+  annotations:
+    prometheus.io/scrape: "true"
+    # The container's port, not this Service's. Under endpoint-role discovery the target
+    # address is already podIP:securePort, and the conventional annotation relabel overwrites
+    # its port with whatever this says — so naming 443 here pointed every scrape at a port
+    # nothing listens on.
+    prometheus.io/port: {{ .Values.modelManager.securePort | default 32444 | quote }}
+    prometheus.io/path: "/metrics"
+    prometheus.io/scheme: "https"
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    {{- include "gpustack-operator.modelManager.selectorLabels" . | nindent 4 }}
+  sessionAffinity: ClientIP
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+{{- end }}

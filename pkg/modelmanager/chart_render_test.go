@@ -12,7 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
+	networking "k8s.io/api/networking/v1"
 	rbac "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
 )
 
@@ -312,6 +314,246 @@ func TestHelmChartRendersModelManagerIngestAndRBAC(t *testing.T) {
 			assert.Equal(t, wantSecretName, workerVol.Secret.SecretName)
 			assert.Equal(t, []core.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}, workerVol.Secret.Items,
 				"worker must mount only ca.crt and never tls.key")
+		})
+	}
+}
+
+func renderChartSourceDocs(t *testing.T, sourceSuffix string, extraArgs ...string) []string {
+	t.Helper()
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm binary not in PATH")
+	}
+	_, thisFile, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	chartDir := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", "deploy", "gpustack-operator", "chart"))
+
+	args := append(
+		[]string{"template", "rel", chartDir, "--namespace", "gpustack-system", "--kube-version", "1.31.0"},
+		extraArgs...,
+	)
+	out, rerr := exec.Command(helmBin, args...).CombinedOutput()
+	require.NoError(t, rerr, string(out))
+
+	needle := "# Source: gpustack-operator/" + sourceSuffix
+	var matched []string
+	for _, part := range strings.Split(string(out), "\n---") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" && strings.Contains(trimmed, needle) {
+			matched = append(matched, trimmed)
+		}
+	}
+	return matched
+}
+
+func TestHelmChartRendersModelManagerService(t *testing.T) {
+	wantSelector := map[string]string{
+		"app.kubernetes.io/part-of":   "gpustack-operator",
+		"app.kubernetes.io/component": "model-manager",
+		"app.kubernetes.io/name":      "rel-gpustack-operator-model-manager",
+	}
+
+	cases := []struct {
+		name            string
+		extraArgs       []string
+		wantRendered    bool
+		wantScrapePort  string
+		wantAnnotations map[string]string
+	}{
+		{
+			name:           "enabled by default with default securePort",
+			wantRendered:   true,
+			wantScrapePort: "32444",
+		},
+		{
+			name:         "omitted when modelManager is disabled",
+			extraArgs:    []string{"--set", "modelManager.enabled=false"},
+			wantRendered: false,
+		},
+		{
+			name:           "custom securePort updates prometheus.io/port annotation",
+			extraArgs:      []string{"--set", "modelManager.securePort=33444"},
+			wantRendered:   true,
+			wantScrapePort: "33444",
+		},
+		{
+			name:           "propagates commonAnnotations alongside prometheus annotations",
+			extraArgs:      []string{"--set", `commonAnnotations.example\.com/owner=platform`},
+			wantRendered:   true,
+			wantScrapePort: "32444",
+			wantAnnotations: map[string]string{
+				"example.com/owner": "platform",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			docs := renderChartSourceDocs(t, "templates/model-manager/service.yaml", tc.extraArgs...)
+			if !tc.wantRendered {
+				assert.Empty(t, docs)
+				return
+			}
+			require.Len(t, docs, 1)
+
+			var svc core.Service
+			require.NoError(t, yaml.Unmarshal([]byte(docs[0]), &svc))
+			assert.Equal(t, "rel-gpustack-operator-model-manager", svc.Name)
+			assert.Equal(t, "gpustack-system", svc.Namespace)
+			for k, v := range wantSelector {
+				assert.Equal(t, v, svc.Labels[k])
+			}
+			assert.Equal(t, wantSelector, svc.Spec.Selector)
+			assert.Equal(t, "true", svc.Annotations["prometheus.io/scrape"])
+			assert.Equal(t, tc.wantScrapePort, svc.Annotations["prometheus.io/port"])
+			assert.Equal(t, "/metrics", svc.Annotations["prometheus.io/path"])
+			assert.Equal(t, "https", svc.Annotations["prometheus.io/scheme"])
+			for k, v := range tc.wantAnnotations {
+				assert.Equal(t, v, svc.Annotations[k])
+			}
+			require.Len(t, svc.Spec.Ports, 1)
+			assert.Equal(t, "https", svc.Spec.Ports[0].Name)
+			assert.Equal(t, int32(443), svc.Spec.Ports[0].Port)
+			assert.Equal(t, intstr.FromString("https"), svc.Spec.Ports[0].TargetPort)
+		})
+	}
+}
+
+func TestHelmChartRendersModelManagerNetworkPolicy(t *testing.T) {
+	modelManagerSelector := map[string]string{
+		"app.kubernetes.io/part-of":   "gpustack-operator",
+		"app.kubernetes.io/component": "model-manager",
+		"app.kubernetes.io/name":      "rel-gpustack-operator-model-manager",
+	}
+	workerSelector := map[string]string{
+		"app.kubernetes.io/part-of":   "gpustack-operator",
+		"app.kubernetes.io/component": "operator",
+		"app.kubernetes.io/name":      "rel-gpustack-operator-worker",
+	}
+	prometheusSelector := map[string]string{
+		"app.kubernetes.io/part-of":   "gpustack-operator",
+		"app.kubernetes.io/component": "prometheus",
+		"app.kubernetes.io/name":      "rel-gpustack-operator-prometheus",
+	}
+
+	hasIngressRule := func(np *networking.NetworkPolicy, matchLabels map[string]string, port int32) bool {
+		tcp := core.ProtocolTCP
+		wantPort := intstr.FromInt32(port)
+		for _, rule := range np.Spec.Ingress {
+			fromMatched := false
+			for _, peer := range rule.From {
+				if peer.PodSelector != nil && assert.ObjectsAreEqual(matchLabels, peer.PodSelector.MatchLabels) {
+					fromMatched = true
+					break
+				}
+			}
+			if !fromMatched {
+				continue
+			}
+			for _, p := range rule.Ports {
+				if p.Protocol != nil && *p.Protocol == tcp && p.Port != nil && *p.Port == wantPort {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	cases := []struct {
+		name           string
+		extraArgs      []string
+		wantRendered   bool
+		wantPeerPort   int32
+		wantSecurePort int32
+		wantPrometheus bool
+	}{
+		{
+			name:           "default renders peer and worker rules without standalone Prometheus",
+			wantRendered:   true,
+			wantPeerPort:   32445,
+			wantSecurePort: 32444,
+			wantPrometheus: false,
+		},
+		{
+			name:         "omitted when modelManager is disabled",
+			extraArgs:    []string{"--set", "modelManager.enabled=false"},
+			wantRendered: false,
+		},
+		{
+			name:         "omitted when networkPolicy is disabled",
+			extraArgs:    []string{"--set", "modelManager.networkPolicy.enabled=false"},
+			wantRendered: false,
+		},
+		{
+			name: "port 0 still renders policy protecting securePort and omits peer rule",
+			extraArgs: []string{
+				"--set", "modelManager.port=0",
+				"--set", "modelManager.networkPolicy.enabled=true",
+			},
+			wantRendered:   true,
+			wantPeerPort:   0,
+			wantSecurePort: 32444,
+			wantPrometheus: false,
+		},
+		{
+			name: "standalone monitoring admits Prometheus on default securePort",
+			extraArgs: []string{
+				"--set", "observability.standaloneMonitoring.enabled=true",
+			},
+			wantRendered:   true,
+			wantPeerPort:   32445,
+			wantSecurePort: 32444,
+			wantPrometheus: true,
+		},
+		{
+			name: "custom securePort with port 0 binds worker and Prometheus to custom port",
+			extraArgs: []string{
+				"--set", "modelManager.port=0",
+				"--set", "modelManager.securePort=33444",
+				"--set", "observability.standaloneMonitoring.enabled=true",
+			},
+			wantRendered:   true,
+			wantPeerPort:   0,
+			wantSecurePort: 33444,
+			wantPrometheus: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			docs := renderChartSourceDocs(t, "templates/model-manager/networkpolicy.yaml", tc.extraArgs...)
+			if !tc.wantRendered {
+				assert.Empty(t, docs)
+				return
+			}
+			require.Len(t, docs, 1)
+
+			var np networking.NetworkPolicy
+			require.NoError(t, yaml.Unmarshal([]byte(docs[0]), &np))
+			assert.Equal(t, "rel-gpustack-operator-model-manager-peer", np.Name)
+			assert.Equal(t, "gpustack-system", np.Namespace)
+			assert.Equal(t, modelManagerSelector, np.Spec.PodSelector.MatchLabels)
+			assert.Equal(t, []networking.PolicyType{networking.PolicyTypeIngress}, np.Spec.PolicyTypes)
+
+			assert.True(t, hasIngressRule(&np, workerSelector, tc.wantSecurePort),
+				"expected worker ingress rule on TCP %d", tc.wantSecurePort)
+
+			if tc.wantPeerPort > 0 {
+				assert.True(t, hasIngressRule(&np, modelManagerSelector, tc.wantPeerPort),
+					"expected peer ingress rule on TCP %d", tc.wantPeerPort)
+			} else {
+				for _, rule := range np.Spec.Ingress {
+					for _, peer := range rule.From {
+						if peer.PodSelector != nil {
+							assert.NotEqual(t, modelManagerSelector, peer.PodSelector.MatchLabels,
+								"peer ingress rule must be omitted when modelManager.port=0")
+						}
+					}
+				}
+			}
+
+			assert.Equal(t, tc.wantPrometheus, hasIngressRule(&np, prometheusSelector, tc.wantSecurePort),
+				"unexpected standalone Prometheus ingress rule state on TCP %d", tc.wantSecurePort)
 		})
 	}
 }
