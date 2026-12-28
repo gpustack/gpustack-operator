@@ -1422,14 +1422,29 @@ func TestForgerLiveObservabilityDashboard_GatesLiveRoleInfo(t *testing.T) {
 	assert.Equal(t, "gpustack-forger-live-observability", doc.UID)
 
 	byTitle := make(map[string]panelDef)
+	var clusterTotalPanels []panelDef
 	for _, p := range doc.Panels {
 		if p.Type == "row" {
+			if p.Title == "Controller Totals (Cluster-Wide)" {
+				// Cluster-wide controller counters and histograms carry no per-role labels, so
+				// they cannot join against gpustack_forger_role_info.
+				clusterTotalPanels = append(clusterTotalPanels, p.Panels...)
+				continue
+			}
 			for _, child := range p.Panels {
 				byTitle[child.Title] = child
 			}
 			continue
 		}
 		byTitle[p.Title] = p
+	}
+	require.NotEmpty(t, clusterTotalPanels, "expected collapsed Controller Totals (Cluster-Wide) row")
+	for _, p := range clusterTotalPanels {
+		require.NotEmpty(t, p.Targets, "cluster-wide panel %q must define queries", p.Title)
+		for _, tgt := range p.Targets {
+			assert.NotContains(t, tgt.Expr, "gpustack_forger_role_info",
+				"cluster-wide panel %q query %q must not join per-role gpustack_forger_role_info", p.Title, tgt.RefID)
+		}
 	}
 
 	mustGateAndInstant := []string{
