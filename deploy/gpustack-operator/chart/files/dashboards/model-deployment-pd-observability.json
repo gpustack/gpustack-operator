@@ -1844,6 +1844,6 @@
   "timepicker": {},
   "timezone": "browser",
   "title": "GPUStack Model Deployment P/D & Routing",
-  "uid": "gpustack-model-deployment-pd-observability",
+  "uid": "gpustack-model-deployment-pd",
   "version": 1
 }

@@ -134,7 +134,7 @@ expected_uids = {
     "rdma-observability.json": "gpustack-rdma-observability",
     "kv-cache-observability.json": "gpustack-kv-cache-observability",
     "model-deployment-observability.json": "gpustack-model-deployment-observability",
-    "model-deployment-pd-observability.json": "gpustack-model-deployment-pd-observability",
+    "model-deployment-pd-observability.json": "gpustack-model-deployment-pd",
     "model-manager-observability.json": "gpustack-model-delivery-observability",
 }
 actual_files = {os.path.basename(p) for p in glob.glob(os.path.join(dash_dir, "*.json"))}
@@ -152,6 +152,7 @@ for fname, expected_uid in expected_uids.items():
 
     uid = doc.get("uid")
     assert uid == expected_uid, f"{fname}: expected uid {expected_uid}, got {uid}"
+    assert len(uid) <= 40, f"{fname}: uid {uid!r} exceeds Grafana 40-character limit ({len(uid)} chars)"
     assert uid not in seen_uids, f"duplicate uid: {uid}"
     seen_uids.add(uid)
     assert doc.get("id") is None, f"{fname}: id must be null, got {doc.get('id')}"
