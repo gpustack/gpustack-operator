@@ -1310,3 +1310,154 @@ func TestValidateDispatchOutputTreeRejectsELFInPyLaunchTablePath(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "ELF binary magic")
 }
+
+func TestForgeVerify_EnforcesMaxKernelsPerGeneration(t *testing.T) {
+	t.Parallel()
+
+	rmsKey := sampleValidKernelKey(t, modelkernelkey.OpFamilyRMSNorm)
+	ropeKey := sampleValidKernelKey(t, modelkernelkey.OpFamilyRopeKVAppend)
+
+	buildTwoEntryFixture := func(t *testing.T, maxKernels int32) (string, string) {
+		t.Helper()
+		inputDir := filepath.Join(t.TempDir(), "input")
+		outputDir := filepath.Join(t.TempDir(), "output")
+		require.NoError(t, os.MkdirAll(inputDir, 0o750))
+		require.NoError(t, os.MkdirAll(outputDir, 0o750))
+
+		req := ForgeRequest{
+			SchemaVersion:           ForgeRequestSchemaVersion,
+			Engine:                  "vLLM",
+			EngineVersion:           "0.8.5",
+			Manufacturer:            "nvidia",
+			Architecture:            "sm_90a",
+			TargetKernelKeys:        []string{rmsKey, ropeKey},
+			MaxKernelsPerGeneration: maxKernels,
+			MinSpeedupRatio:         1.05,
+			Atol:                    1e-2,
+			Rtol:                    1e-2,
+		}
+		reqBytes, err := json.Marshal(req)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(inputDir, ForgeRequestFileName), reqBytes, 0o600))
+
+		// Build a 2-entry dispatch-manifest.json using RunForgeMock outputs for each key.
+		subOut1 := filepath.Join(t.TempDir(), "out1")
+		subIn1 := filepath.Join(t.TempDir(), "in1")
+		require.NoError(t, os.MkdirAll(subIn1, 0o750))
+		req1 := req
+		req1.TargetKernelKeys = []string{rmsKey}
+		req1.MaxKernelsPerGeneration = 0
+		req1Bytes, err := json.Marshal(req1)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(subIn1, ForgeRequestFileName), req1Bytes, 0o600))
+		require.NoError(t, RunForgeMock(ForgeMockOptions{InputDir: subIn1, OutputDir: subOut1}))
+
+		subOut2 := filepath.Join(t.TempDir(), "out2")
+		subIn2 := filepath.Join(t.TempDir(), "in2")
+		require.NoError(t, os.MkdirAll(subIn2, 0o750))
+		req2 := req
+		req2.TargetKernelKeys = []string{ropeKey}
+		req2.MaxKernelsPerGeneration = 0
+		req2Bytes, err := json.Marshal(req2)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(subIn2, ForgeRequestFileName), req2Bytes, 0o600))
+		require.NoError(t, RunForgeMock(ForgeMockOptions{InputDir: subIn2, OutputDir: subOut2}))
+
+		copyTreeForTest(t, subOut1, outputDir)
+		copyTreeForTest(t, subOut2, outputDir)
+
+		var dm1, dm2 DispatchManifest
+		raw1, err := os.ReadFile(filepath.Join(subOut1, DispatchManifestFileName))
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw1, &dm1))
+		raw2, err := os.ReadFile(filepath.Join(subOut2, DispatchManifestFileName))
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw2, &dm2))
+
+		combined := DispatchManifest{
+			SchemaVersion: DispatchManifestSchemaVersion,
+			Compatibility: dm1.Compatibility,
+			Checksums:     map[string]string{},
+			Entries:       append(dm1.Entries, dm2.Entries...),
+		}
+		for k, v := range dm1.Checksums {
+			combined.Checksums[k] = v
+		}
+		for k, v := range dm2.Checksums {
+			combined.Checksums[k] = v
+		}
+		combinedBytes, err := marshalPrettyJSON(combined)
+		require.NoError(t, err)
+		require.NoError(t, writeOutputRegularFile(outputDir, DispatchManifestFileName, combinedBytes))
+
+		return inputDir, outputDir
+	}
+
+	t.Run("fails closed when manifest entries exceed maxKernelsPerGeneration", func(t *testing.T) {
+		t.Parallel()
+		inputDir, outputDir := buildTwoEntryFixture(t, 1)
+		reportPath := filepath.Join(t.TempDir(), "verified", VerificationReportFileName)
+
+		report, err := RunForgeVerify(ForgeVerifyOptions{
+			InputDir:   inputDir,
+			OutputDir:  outputDir,
+			ReportPath: reportPath,
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "exceeding forge request maxKernelsPerGeneration 1")
+		require.NotNil(t, report)
+		require.Equal(t, StatusFailed, report.OverallStatus)
+		require.FileExists(t, reportPath)
+	})
+
+	t.Run("passes when manifest entries equal maxKernelsPerGeneration", func(t *testing.T) {
+		t.Parallel()
+		inputDir, outputDir := buildTwoEntryFixture(t, 2)
+		reportPath := filepath.Join(t.TempDir(), "verified", VerificationReportFileName)
+
+		report, err := RunForgeVerify(ForgeVerifyOptions{
+			InputDir:   inputDir,
+			OutputDir:  outputDir,
+			ReportPath: reportPath,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, report)
+		require.Equal(t, StatusPassed, report.OverallStatus)
+		require.Equal(t, 2, report.PassedCount)
+	})
+
+	t.Run("passes when maxKernelsPerGeneration is omitted (0)", func(t *testing.T) {
+		t.Parallel()
+		inputDir, outputDir := buildTwoEntryFixture(t, 0)
+		reportPath := filepath.Join(t.TempDir(), "verified", VerificationReportFileName)
+
+		report, err := RunForgeVerify(ForgeVerifyOptions{
+			InputDir:   inputDir,
+			OutputDir:  outputDir,
+			ReportPath: reportPath,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, report)
+		require.Equal(t, StatusPassed, report.OverallStatus)
+		require.Equal(t, 2, report.PassedCount)
+	})
+
+	for _, badMax := range []int32{-1, 17} {
+		t.Run("fails closed on out-of-range maxKernelsPerGeneration", func(t *testing.T) {
+			t.Parallel()
+			inputDir, outputDir := buildTwoEntryFixture(t, badMax)
+			reportPath := filepath.Join(t.TempDir(), "verified", VerificationReportFileName)
+
+			report, err := RunForgeVerify(ForgeVerifyOptions{
+				InputDir:   inputDir,
+				OutputDir:  outputDir,
+				ReportPath: reportPath,
+			})
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "invalid forge request maxKernelsPerGeneration")
+			require.NotNil(t, report)
+			require.Equal(t, StatusFailed, report.OverallStatus)
+			require.FileExists(t, reportPath)
+		})
+	}
+}

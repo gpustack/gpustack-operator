@@ -52,10 +52,13 @@ const (
 	// forgerReasonRunnerNoKernel is the generation reason for a runner that emitted no kernel.
 	forgerReasonRunnerNoKernel = "RunnerNoKernel"
 
-	// forgerMoEFusedBlockFallbackClausePrefix marks the persisted fallback clause recording
-	// moe_fused_block keys that produced no kernel under a given runner fingerprint and carried
-	// forward across RunnerNoKernel, BudgetExhausted, SLOMet, and SLOGapUnreachableByKernel skips.
-	forgerMoEFusedBlockFallbackClausePrefix = "[moeFusedBlockFallback="
+	// forgerDefaultCandidatePoolSize is the default ordered candidate pool forwarded in
+	// ForgeRequest.targetKernelKeys when enough eligible bottlenecks exist, giving the runner
+	// fallback choices without diluting perKernelTimeoutSeconds beyond effectiveMaxKernels.
+	forgerDefaultCandidatePoolSize int32 = 8
+	// forgerMaxCandidatePoolSize caps both ForgeRequest.targetKernelKeys candidate pools and
+	// effectiveMaxKernels, matching ForgeRequest.maxKernelsPerGeneration validation.
+	forgerMaxCandidatePoolSize int32 = modelforger.MaxKernelsPerGenerationLimit
 
 	// forgerTerminationMessageLimit bounds the runner reason kept on status fields.
 	forgerTerminationMessageLimit = 512
@@ -1070,7 +1073,6 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 					rs.ActiveGeneration = nextGen
 				}
 			}
-			r.carryForwardStalledMoEFusedBlockFallback(mdf, rs, runnerFP)
 			r.recordSkippedGeneration(
 				mdf, rs, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel,
 				"certified non-overlapped kernel share upper bound 0.000 leaves zero Amdahl-feasible speedup for auto-calibrated SLO target",
@@ -1149,7 +1151,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 				rs.SLOState.LastReopenTime = nil
 			}
 			if hasTarget && sloMet && !sloChanged && hasExplicitThroughputTarget(sloCtx) {
-				return r.skipGenerationSLOMet(mdf, rs, runnerFP, startedAt, now, cooldown), nil
+				return r.skipGenerationSLOMet(mdf, rs, startedAt, now, cooldown), nil
 			}
 
 			if hasTarget && !sloMet {
@@ -1162,7 +1164,6 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 							rs.ActiveGeneration = nextGen
 						}
 					}
-					r.carryForwardStalledMoEFusedBlockFallback(mdf, rs, runnerFP)
 					r.recordSkippedGeneration(
 						mdf, rs, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, why, startedAt, now,
 					)
@@ -1287,7 +1288,6 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		return strings.Compare(a.LocalKernelKey, b.LocalKernelKey)
 	})
 
-	maxKernels := effectiveMaxKernelsPerGeneration(roleSpec)
 	observedNow := meta.NewTime(now)
 	enableEnginePlugin := settings.ForgerEnableEnginePlugin.ShouldValueBool(ctx)
 	hookCapabilities := probeOpHookStatusMap(probeResp.Payload)
@@ -1305,12 +1305,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			modelkernelkey.SupportsFP8BlockScaledGEMMArch(hw.Manufacturer, hw.Arch),
 		AllowCaptureUnits: allowCaptureUnits,
 	}
-	type eligibleBottleneck struct {
-		bottleneck runtimecontrol.ProbeBottleneck
-		opFamily   string
-	}
 	var observed []workercore.ModelDeploymentForgerBottleneck
-	var eligible []eligibleBottleneck
 	var selectedKeys []string
 	baselineLatencies := map[string]float64{}
 	seenObserved := map[string]struct{}{}
@@ -1359,56 +1354,6 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		if _, quarantined := quarantinedKeys[b.LocalKernelKey]; quarantined {
 			continue
 		}
-		eligible = append(eligible, eligibleBottleneck{
-			bottleneck: b,
-			opFamily:   parsed.OpFamily,
-		})
-	}
-
-	stalledMoEFusedBlockKeys := r.resolveStalledMoEFusedBlockKeys(mdf.UID, roleSpec.Name, runnerFP, rs)
-	hasEligibleMoEConstituent := false
-	for _, c := range eligible {
-		if isMoEConstituentOpFamily(c.opFamily) {
-			hasEligibleMoEConstituent = true
-			break
-		}
-	}
-	excludeStalledMoEFusedBlock := hasEligibleMoEConstituent && len(stalledMoEFusedBlockKeys) > 0
-
-	suppressMoEConstituents := false
-	nonConstituentRank := 0
-	for _, c := range eligible {
-		if isMoEConstituentOpFamily(c.opFamily) {
-			continue
-		}
-		if excludeStalledMoEFusedBlock && c.opFamily == modelkernelkey.OpFamilyMoEFusedBlock {
-			if _, stalled := stalledMoEFusedBlockKeys[c.bottleneck.LocalKernelKey]; stalled {
-				continue
-			}
-		}
-		if nonConstituentRank < maxKernels && c.opFamily == modelkernelkey.OpFamilyMoEFusedBlock {
-			suppressMoEConstituents = true
-			break
-		}
-		nonConstituentRank++
-		if nonConstituentRank >= maxKernels {
-			break
-		}
-	}
-
-	for _, c := range eligible {
-		if suppressMoEConstituents && isMoEConstituentOpFamily(c.opFamily) {
-			continue
-		}
-		if excludeStalledMoEFusedBlock && c.opFamily == modelkernelkey.OpFamilyMoEFusedBlock {
-			if _, stalled := stalledMoEFusedBlockKeys[c.bottleneck.LocalKernelKey]; stalled {
-				continue
-			}
-		}
-		if len(selectedKeys) >= maxKernels {
-			break
-		}
-		b := c.bottleneck
 		selectedKeys = append(selectedKeys, b.LocalKernelKey)
 		if b.GPUTimeUs > 0 && !math.IsNaN(b.GPUTimeUs) && !math.IsInf(b.GPUTimeUs, 0) {
 			perCall := b.GPUTimeUs
@@ -1423,7 +1368,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	if r.Recorder != nil {
 		r.Recorder.Eventf(mdf, core.EventTypeNormal, "ProbeCompleted",
 			"distilled %d eligible non-GEMM bottlenecks on role %s (%d unforged)",
-			len(observed), roleSpec.Name, len(selectedKeys))
+			len(seenObserved), roleSpec.Name, len(selectedKeys))
 	}
 
 	if mode == workercore.ModelDeploymentForgerModeObserveOnly {
@@ -1439,7 +1384,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			}
 			rs.ActiveGeneration = nextGen
 		}
-		return r.skipGenerationSLOMet(mdf, rs, runnerFP, startedAt, now, cooldown), nil
+		return r.skipGenerationSLOMet(mdf, rs, startedAt, now, cooldown), nil
 	}
 
 	if hasTarget && !sloMet {
@@ -1451,7 +1396,6 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 				}
 				rs.ActiveGeneration = nextGen
 			}
-			r.carryForwardStalledMoEFusedBlockFallback(mdf, rs, runnerFP)
 			r.recordSkippedGeneration(
 				mdf, rs, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, why, startedAt, now,
 			)
@@ -1472,7 +1416,13 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			return ctrl.Result{RequeueAfter: cooldown}, nil
 		}
 		if len(coveredKeys) > 0 && !sloChanged && !sustainedDeficit {
-			if sHighUnforged, hasBound := selectedShareUpperBound(trafficSnap, probeResp.Payload, selectedKeys); hasBound {
+			_, effectiveMaxKernels, _ := effectiveForgeSchedule(
+				selectedKeys,
+				int32(effectiveMaxKernelsPerGeneration(roleSpec)),
+				int32(effectiveSandboxTimeoutSeconds(mdf)),
+			)
+			topActiveKeys := selectedKeys[:min(len(selectedKeys), int(effectiveMaxKernels))]
+			if sHighUnforged, hasBound := selectedShareUpperBound(trafficSnap, probeResp.Payload, topActiveKeys); hasBound {
 				if unreachable, maxSpeedup := amdahlGapUnreachableForShare(sHighUnforged, deficitRatio); unreachable {
 					restoreUnburnedActiveGeneration(mdf, rs)
 					rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
@@ -1511,7 +1461,6 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			StartedAt:  &startMeta,
 			FinishedAt: &finMeta,
 		})
-		r.forgetStalledMoEFusedBlockKeys(mdf.UID, rs.Name)
 		recordForgerPromotionMetric(forgerPromotionOutcomeSkipped)
 		if r.Recorder != nil {
 			r.Recorder.Eventf(mdf, core.EventTypeNormal, workercore.ModelDeploymentForgerReasonNoEligibleBottlenecks,
@@ -1587,7 +1536,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	thresholds.MinSpeedupRatio = minSpeedup
 
 	deadlineSeconds := int32(effectiveSandboxTimeoutSeconds(mdf))
-	forgeKeys, perKernelTimeoutSeconds := effectiveForgeKeys(
+	forgeKeys, effectiveMaxKernels, perKernelTimeoutSeconds := effectiveForgeSchedule(
 		selectedKeys, int32(effectiveMaxKernelsPerGeneration(roleSpec)), deadlineSeconds,
 	)
 	if trimmed := len(selectedKeys) - len(forgeKeys); trimmed > 0 {
@@ -1600,8 +1549,8 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		baselineLatencies = keptLatencies
 		if r.Recorder != nil {
 			r.Recorder.Eventf(mdf, core.EventTypeNormal, "ForgeKeysTrimmed",
-				"trimmed %d forge keys for role %s generation %d: the runner budget holds %d keys at %d seconds each",
-				trimmed, roleSpec.Name, rs.ActiveGeneration, len(forgeKeys), perKernelTimeoutSeconds)
+				"trimmed %d forge keys for role %s generation %d: candidate pool holds %d keys (%d active slots at %d seconds each)",
+				trimmed, roleSpec.Name, rs.ActiveGeneration, len(forgeKeys), effectiveMaxKernels, perKernelTimeoutSeconds)
 		}
 	}
 
@@ -1659,6 +1608,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			Manufacturer:              hw.Manufacturer,
 			Architecture:              hw.Arch,
 			TargetKernelKeys:          forgeKeys,
+			MaxKernelsPerGeneration:   effectiveMaxKernels,
 			BaselineLatenciesUs:       baselineLatencies,
 			BucketBaselineLatenciesUs: bucketBaselines,
 			PerKernelTimeoutSeconds:   perKernelTimeoutSeconds,
@@ -1768,16 +1718,12 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 }
 
 // skipGenerationSLOMet records a zero-sandbox SLOMet skip and returns the cooldown requeue result.
-// Any previously stalled moe_fused_block keys for runnerFingerprint are carried forward so a
-// transient SLOMet window does not bounce the next deficit generation back to a stalled key.
 func (r *ModelDeploymentForgerReconciler) skipGenerationSLOMet(
 	mdf *workercore.ModelDeploymentForger,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
-	runnerFingerprint string,
 	startedAt, now time.Time,
 	cooldown time.Duration,
 ) ctrl.Result {
-	r.carryForwardStalledMoEFusedBlockFallback(mdf, rs, runnerFingerprint)
 	r.recordSkippedGeneration(
 		mdf,
 		rs,
@@ -2725,15 +2671,23 @@ func forgeRunnerBudget(deadlineSeconds int32) int32 {
 	return int32(modelforger.DeriveRunnerWallTimeBudgetSeconds(int64(deadlineSeconds)))
 }
 
-// effectiveForgeKeys returns the keys the runner may forge and the per-key timeout, so that n*perKey never exceeds the budget.
-func effectiveForgeKeys(keys []string, maxPerGeneration, deadlineSeconds int32) (kept []string, perKeySeconds int32) {
-	budget := forgeRunnerBudget(deadlineSeconds)
-	maxKeys := max(int32(1), budget/60)
-	n := min(int32(len(keys)), maxPerGeneration, maxKeys)
-	if n == 0 {
-		return nil, 0
+// effectiveForgeSchedule returns the ordered candidate pool, active per-generation kernel slot
+// cap, and per-key timeout so that effectiveMaxKernels * perKeySeconds never exceeds the runner
+// budget while fallback candidates beyond effectiveMaxKernels never dilute perKeySeconds.
+func effectiveForgeSchedule(
+	keys []string, maxPerGeneration, deadlineSeconds int32,
+) (candidateKeys []string, effectiveMaxKernels int32, perKeySeconds int32) {
+	if len(keys) == 0 || maxPerGeneration <= 0 {
+		return nil, 0, 0
 	}
-	return keys[:n], budget / n
+	budget := forgeRunnerBudget(deadlineSeconds)
+	maxByBudget := max(int32(1), budget/60)
+	effectiveMaxKernels = min(int32(len(keys)), min(maxPerGeneration, forgerMaxCandidatePoolSize), maxByBudget)
+	if effectiveMaxKernels <= 0 {
+		return nil, 0, 0
+	}
+	poolCap := min(int32(len(keys)), min(forgerMaxCandidatePoolSize, max(effectiveMaxKernels, forgerDefaultCandidatePoolSize)))
+	return keys[:poolCap], effectiveMaxKernels, budget / effectiveMaxKernels
 }
 
 func sandboxBaseStartTime(
@@ -2852,41 +2806,12 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		} else {
 			msg = fmt.Sprintf("forge-runner exited with code %d: %s", exitCode, trimmed)
 		}
-		var stalledMoEFusedBlockKeys []string
-		var stalledMoERunnerFP string
 		budgetExhausted := isRunnerBudgetExhausted(runnerTerm)
-		if budgetExhausted {
-			var fpErr error
-			stalledMoERunnerFP, fpErr = r.tryForgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
-			if fpErr != nil {
-				return ctrl.Result{}, fpErr
-			}
-			for prevKey := range r.resolveStalledMoEFusedBlockKeys(mdf.UID, roleSpec.Name, stalledMoERunnerFP, rs) {
-				stalledMoEFusedBlockKeys = append(stalledMoEFusedBlockKeys, prevKey)
-			}
-		} else if exitCode == 1 {
-			var readErr error
-			stalledMoEFusedBlockKeys, readErr = r.readSandboxTargetMoEFusedBlockKeys(ctx, mdf.Namespace, sb.ConfigMapName)
-			if readErr != nil {
-				return ctrl.Result{}, readErr
-			}
-			var fpErr error
-			stalledMoERunnerFP, fpErr = r.tryForgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
-			if fpErr != nil {
-				return ctrl.Result{}, fpErr
-			}
-			for prevKey := range r.resolveStalledMoEFusedBlockKeys(mdf.UID, roleSpec.Name, stalledMoERunnerFP, rs) {
-				stalledMoEFusedBlockKeys = append(stalledMoEFusedBlockKeys, prevKey)
-			}
-		}
 		r.recordForgeStateSkipped(mdf, rs, "RunnerExited", msg)
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultFailed)
 		if budgetExhausted {
-			r.recordStalledMoEFusedBlockFallback(
-				mdf.UID, roleSpec.Name, rs.ActiveGeneration, stalledMoERunnerFP, stalledMoEFusedBlockKeys,
-			)
 			r.recordSkippedGeneration(mdf, rs, workercore.ModelDeploymentForgerReasonBudgetExhausted, msg, startedAt, now)
 			fp := r.forgerSandboxFingerprint(ctx, mdf)
 			block.record(workercore.ModelDeploymentForgerReasonBudgetExhausted, forgerBudgetExhaustedMessage(fp, trimmed))
@@ -2896,9 +2821,6 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		switch exitCode {
 		case 1:
 			// A runner that emitted no kernel is a skip, not a failed attempt.
-			r.recordStalledMoEFusedBlockFallback(
-				mdf.UID, roleSpec.Name, rs.ActiveGeneration, stalledMoERunnerFP, stalledMoEFusedBlockKeys,
-			)
 			r.recordSkippedGeneration(mdf, rs, forgerReasonRunnerNoKernel, msg, startedAt, now)
 		case 2, 3:
 			r.recordFailedGeneration(mdf, rs, "RunnerFailed", msg, startedAt, now)
@@ -3036,160 +2958,6 @@ func forgerPreviousStateClause(token, detail string) string {
 // why the export was not queued, the profile the one that was asked for.
 func forgerExportClause(profile, token string) string {
 	return "[registryExport=" + token + " profile=" + profile + "]"
-}
-
-func isMoEConstituentOpFamily(opFamily string) bool {
-	return opFamily == modelkernelkey.OpFamilyMoEGroupedGEMM ||
-		opFamily == modelkernelkey.OpFamilyMoEPermuteUnpermute
-}
-
-func extractCanonicalMoEFusedBlockKeys(rawKeys []string) []string {
-	if len(rawKeys) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(rawKeys))
-	out := make([]string, 0, len(rawKeys))
-	caps := modelkernelkey.OpCapabilities{MoEFusedBlock: true}
-	for _, raw := range rawKeys {
-		k := strings.TrimSpace(raw)
-		if k == "" {
-			continue
-		}
-		parsed, err := modelkernelkey.ParseWithCapabilities(k, caps)
-		if err != nil || parsed.OpFamily != modelkernelkey.OpFamilyMoEFusedBlock {
-			continue
-		}
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
-}
-
-func forgerMoEFusedBlockFallbackClause(runnerFingerprint string, keys []string) string {
-	canonical := extractCanonicalMoEFusedBlockKeys(keys)
-	if len(canonical) == 0 || runnerFingerprint == "" {
-		return ""
-	}
-	if len(canonical) > forgerMaxObservedBottlenecks {
-		canonical = canonical[:forgerMaxObservedBottlenecks]
-	}
-	return forgerMoEFusedBlockFallbackClausePrefix + runnerFingerprint + " keys=" + strings.Join(canonical, ",") + "]"
-}
-
-func isForgerRunnerFingerprintHex(fp string) bool {
-	if len(fp) != forgerRunnerFingerprintHexLen {
-		return false
-	}
-	for i := 0; i < len(fp); i++ {
-		c := fp[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-func parseForgerMoEFusedBlockFallbackClause(message string) (string, []string, bool) {
-	rest := strings.TrimSpace(message)
-	for strings.HasPrefix(rest, "[") {
-		end := strings.IndexByte(rest, ']')
-		if end < 0 {
-			break
-		}
-		clause := rest[:end+1]
-		if inner, matched := strings.CutPrefix(clause, forgerMoEFusedBlockFallbackClausePrefix); matched {
-			inner = strings.TrimSuffix(inner, "]")
-			fp, rawKeys, hasKeys := strings.Cut(inner, " keys=")
-			fp = strings.TrimSpace(fp)
-			if isForgerRunnerFingerprintHex(fp) && hasKeys && rawKeys != "" {
-				parsedKeys := extractCanonicalMoEFusedBlockKeys(strings.Split(rawKeys, ","))
-				if len(parsedKeys) > 0 {
-					return fp, parsedKeys, true
-				}
-			}
-		}
-		rest = strings.TrimLeft(rest[end+1:], " ")
-	}
-	return "", nil, false
-}
-
-func isForgerMoEFusedBlockFallbackReason(reason string) bool {
-	return reason == forgerReasonRunnerNoKernel ||
-		reason == workercore.ModelDeploymentForgerReasonBudgetExhausted ||
-		reason == workercore.ModelDeploymentForgerReasonSLOMet ||
-		reason == workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel
-}
-
-func (r *ModelDeploymentForgerReconciler) carryForwardStalledMoEFusedBlockFallback(
-	mdf *workercore.ModelDeploymentForger,
-	rs *workercore.ModelDeploymentForgerRoleStatus,
-	runnerFingerprint string,
-) {
-	if mdf == nil || rs == nil || runnerFingerprint == "" {
-		return
-	}
-	prior := r.resolveStalledMoEFusedBlockKeys(mdf.UID, rs.Name, runnerFingerprint, rs)
-	if len(prior) == 0 {
-		return
-	}
-	priorKeys := make([]string, 0, len(prior))
-	for k := range prior {
-		priorKeys = append(priorKeys, k)
-	}
-	r.recordStalledMoEFusedBlockFallback(mdf.UID, rs.Name, rs.ActiveGeneration, runnerFingerprint, priorKeys)
-}
-
-func (r *ModelDeploymentForgerReconciler) recordStalledMoEFusedBlockFallback(
-	forgerUID types.UID,
-	roleName string,
-	activeGeneration int64,
-	runnerFingerprint string,
-	keys []string,
-) {
-	if len(keys) == 0 || runnerFingerprint == "" {
-		return
-	}
-	gen := activeGeneration
-	if gen < 1 {
-		gen = 1
-	}
-	mergedKeys := r.rememberStalledMoEFusedBlockKeys(
-		forgerUID, roleName, runnerFingerprint, keys,
-	)
-	r.replaceGenerationClauseByPrefix(
-		forgerUID, roleName, gen,
-		forgerMoEFusedBlockFallbackClausePrefix,
-		forgerMoEFusedBlockFallbackClause(runnerFingerprint, mergedKeys),
-	)
-}
-
-func (r *ModelDeploymentForgerReconciler) resolveStalledMoEFusedBlockKeys(
-	forgerUID types.UID,
-	roleName string,
-	runnerFingerprint string,
-	rs *workercore.ModelDeploymentForgerRoleStatus,
-) map[string]struct{} {
-	out := map[string]struct{}{}
-	for _, k := range r.loadStalledMoEFusedBlockKeys(forgerUID, roleName, runnerFingerprint) {
-		out[k] = struct{}{}
-	}
-	if rs != nil && len(rs.Generations) > 0 {
-		lastGen := &rs.Generations[len(rs.Generations)-1]
-		if lastGen.Outcome == workercore.ModelDeploymentForgerGenerationOutcomeSkipped &&
-			isForgerMoEFusedBlockFallbackReason(lastGen.Reason) {
-			if clauseFP, clauseKeys, ok := parseForgerMoEFusedBlockFallbackClause(lastGen.Message); ok &&
-				clauseFP == runnerFingerprint {
-				for _, k := range clauseKeys {
-					out[k] = struct{}{}
-				}
-			}
-		}
-	}
-	return out
 }
 
 // forgerArtifactLabels are the labels every artifact of one generation carries, so a forger, a
@@ -4121,19 +3889,6 @@ func (r *ModelDeploymentForgerReconciler) readSandboxForgeRequest(
 		return nil, nil
 	}
 	return &freq, nil
-}
-
-func (r *ModelDeploymentForgerReconciler) readSandboxTargetMoEFusedBlockKeys(
-	ctx context.Context, namespace, cmName string,
-) ([]string, error) {
-	freq, err := r.readSandboxForgeRequest(ctx, namespace, cmName)
-	if err != nil {
-		return nil, err
-	}
-	if freq == nil {
-		return nil, nil
-	}
-	return extractCanonicalMoEFusedBlockKeys(freq.TargetKernelKeys), nil
 }
 
 func (r *ModelDeploymentForgerReconciler) readSandboxInputCompatibility(
@@ -6050,18 +5805,6 @@ func (r *ModelDeploymentForgerReconciler) commitGenerationOutcome(
 	if recordForgerGenerationOutcome(mdf, rs, entry) && mdf != nil && entry.Usage != nil {
 		if r.markUsageMetricBilled(mdf.UID, rs.Name, entry.Generation) {
 			recordForgerUsageMetrics(entry.Usage)
-		}
-	}
-	if mdf != nil && rs != nil {
-		// Keep in-memory stalled moe_fused_block state strictly isomorphic with rs.Generations[0]:
-		// any outcome without a RunnerNoKernel/BudgetExhausted/SLOMet/SLOGapUnreachableByKernel
-		// fallback clause clears the in-memory entry, including Promoted so a subsequent SLO reopen
-		// re-evaluates moe_fused_block cleanly.
-		_, _, hasFallback := parseForgerMoEFusedBlockFallbackClause(entry.Message)
-		if entry.Outcome != workercore.ModelDeploymentForgerGenerationOutcomeSkipped ||
-			!isForgerMoEFusedBlockFallbackReason(entry.Reason) ||
-			!hasFallback {
-			r.forgetStalledMoEFusedBlockKeys(mdf.UID, rs.Name)
 		}
 	}
 }

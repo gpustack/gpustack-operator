@@ -102,6 +102,19 @@ func TestValidateForgeRequest(t *testing.T) {
 		wantErr string
 	}{
 		{name: "valid request", mutate: func(*ForgeRequest) {}},
+		{name: "maxKernelsPerGeneration omitted (0)", mutate: func(r *ForgeRequest) { r.MaxKernelsPerGeneration = 0 }},
+		{name: "maxKernelsPerGeneration min (1)", mutate: func(r *ForgeRequest) { r.MaxKernelsPerGeneration = 1 }},
+		{name: "maxKernelsPerGeneration max (16)", mutate: func(r *ForgeRequest) { r.MaxKernelsPerGeneration = 16 }},
+		{
+			name:    "maxKernelsPerGeneration negative",
+			mutate:  func(r *ForgeRequest) { r.MaxKernelsPerGeneration = -1 },
+			wantErr: "maxKernelsPerGeneration",
+		},
+		{
+			name:    "maxKernelsPerGeneration exceeds 16",
+			mutate:  func(r *ForgeRequest) { r.MaxKernelsPerGeneration = 17 },
+			wantErr: "maxKernelsPerGeneration",
+		},
 		{name: "unsupported schema", mutate: func(r *ForgeRequest) { r.SchemaVersion = "bad/v0" }, wantErr: "schemaVersion"},
 		{name: "empty target keys", mutate: func(r *ForgeRequest) { r.TargetKernelKeys = nil }, wantErr: "must not be empty"},
 		{

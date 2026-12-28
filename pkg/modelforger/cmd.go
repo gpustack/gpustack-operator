@@ -838,6 +838,32 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 				Error:                  fmt.Sprintf("dispatch manifest compatibility mismatch: %v", err),
 			})
 		}
+		if req.MaxKernelsPerGeneration < 0 || req.MaxKernelsPerGeneration > MaxKernelsPerGenerationLimit {
+			return finalize(&VerificationReport{
+				SchemaVersion:          VerificationReportSchemaVersion,
+				OverallStatus:          StatusFailed,
+				DispatchManifestDigest: manifestDigest,
+				Thresholds:             thresholds,
+				Entries:                []VerificationEntryReport{},
+				Error: fmt.Sprintf(
+					"invalid forge request maxKernelsPerGeneration %d: must be between 1 and %d when set",
+					req.MaxKernelsPerGeneration, MaxKernelsPerGenerationLimit,
+				),
+			})
+		}
+		if req.MaxKernelsPerGeneration > 0 && len(manifest.Entries) > int(req.MaxKernelsPerGeneration) {
+			return finalize(&VerificationReport{
+				SchemaVersion:          VerificationReportSchemaVersion,
+				OverallStatus:          StatusFailed,
+				DispatchManifestDigest: manifestDigest,
+				Thresholds:             thresholds,
+				Entries:                []VerificationEntryReport{},
+				Error: fmt.Sprintf(
+					"dispatch-manifest.json contains %d candidate entries, exceeding forge request maxKernelsPerGeneration %d",
+					len(manifest.Entries), req.MaxKernelsPerGeneration,
+				),
+			})
+		}
 		reqCompat = &rc
 		if len(req.TargetKernelKeys) > 0 {
 			allowedKeys = make(map[string]struct{}, len(req.TargetKernelKeys))

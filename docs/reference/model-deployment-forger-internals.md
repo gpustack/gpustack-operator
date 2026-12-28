@@ -73,7 +73,7 @@ owner-referenced `ConfigMap` capped at `512 KiB`) and stages outputs in `forge-o
 
 | File | Schema | Contents |
 |---|---|---|
-| `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys`, `baselineLatenciesUs`, optional `bucketBaselineLatenciesUs` (`key -> canonicalBucket -> us`), `perKernelTimeoutSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`), and optional `modelProfile` (`<= 4 KiB`), `captureUnits`, `topology`, `slo`, `trafficSnapshot`, `engineImage`, `previousStateAttestation`, `cumulativeUsage`. |
+| `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys` (ordered op-agnostic candidate pool), optional `maxKernelsPerGeneration` (`1..16`, active per-generation output cap enforced fail-closed by `forge-verifier`), `baselineLatenciesUs`, optional `bucketBaselineLatenciesUs` (`key -> canonicalBucket -> us`), `perKernelTimeoutSeconds`, `wallTimeBudgetSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`), and optional `modelProfile` (`<= 4 KiB`), `captureUnits`, `topology`, `slo`, `trafficSnapshot`, `engineImage`, `previousStateAttestation`, `cumulativeUsage`. |
 | `definitions/<op>.json` | `flashinfer-trace/v1` `Definition` | `name`, `op_type`, `local_kernel_key`, `axes` (`const`/`var`), `inputs`, `outputs`, `reference` PyTorch specification. |
 | `workloads/<op>.jsonl` | `flashinfer-trace/v1` `Workload` | `uuid`, `definition`, `local_kernel_key`, `axes` (concrete `var` values), `inputs` (synthetic descriptors; never raw prompt tokens), `observed_duration_us`, `call_count`. |
 | `capture-units/<id>.json` | `gpustack-forge-capture/v1` `CaptureUnit` | Optional live-captured `custom_op` (`targetOp`, `callSignature`) or `fx_subgraph` (`2..12` `nodes`, `eliminatedIntermediateBytes`, `irHash16`) descriptor projected within the `512 KiB` `ConfigMap` budget. |
@@ -86,15 +86,22 @@ The other half stays reserved for `forge-verifier` (up to `300` seconds per cand
 `forge-hold` (up to `600` seconds), the ingest call (`120` seconds), and Kueue queueing time.
 
 ```text
-runnerBudget = deadlineSeconds / 2
-maxKeys = max(1, runnerBudget / 60)
-n = min(len(keys), maxKernelsPerGeneration, maxKeys)
-perKernelTimeoutSeconds = runnerBudget / n   (0 when n == 0)
+runnerBudget = DeriveRunnerWallTimeBudgetSeconds(deadlineSeconds)
+maxByBudget = max(1, runnerBudget / 60)
+effectiveMaxKernels = min(len(keys), min(maxKernelsPerGeneration, 16), maxByBudget)
+poolCap = min(len(keys), min(16, max(effectiveMaxKernels, 8)))
+perKernelTimeoutSeconds = runnerBudget / effectiveMaxKernels   (0 when effectiveMaxKernels == 0)
 ```
 
-`keys` are the probe-selected kernel keys for the generation. `ForgeRequest` carries the first `n`
-keys and `perKernelTimeoutSeconds`, so `n × perKernelTimeoutSeconds` never exceeds `runnerBudget`.
-Trimmed keys emit `ForgeKeysTrimmed`; a verifier overrun ends the generation as `SandboxTimeout`.
+`keys` are the probe-selected eligible kernel keys sorted by descending GPU time share (op-agnostic).
+`effectiveForgeSchedule` forwards `targetKernelKeys = keys[:poolCap]` as an ordered candidate pool
+(up to 8 by default, or up to 16 when `effectiveMaxKernels > 8`), sets
+`maxKernelsPerGeneration = effectiveMaxKernels`, and divides `runnerBudget` strictly by
+`effectiveMaxKernels` so fallback candidates beyond the active slot cap never dilute
+`perKernelTimeoutSeconds` (`effectiveMaxKernels × perKernelTimeoutSeconds <= runnerBudget`).
+Both the Go and Python `forge-verifier` paths enforce fail-closed that `dispatch-manifest.json`
+never emits more than `maxKernelsPerGeneration` entries. Keys trimmed beyond `poolCap` emit
+`ForgeKeysTrimmed`; a verifier overrun ends the generation as `SandboxTimeout`.
 
 ### Output manifest and report
 

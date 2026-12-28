@@ -98,6 +98,8 @@ const (
 	MaxRelativePathLength = 256
 	// MaxRelativePathDepth caps directory depth inside forge output trees.
 	MaxRelativePathDepth = 16
+	// MaxKernelsPerGenerationLimit caps ForgeRequest.MaxKernelsPerGeneration.
+	MaxKernelsPerGenerationLimit int32 = 16
 	// MaxTrafficSnapshotBytes bounds serialized trafficSnapshot payloads inside forge-request.json.
 	MaxTrafficSnapshotBytes = 16 * 1024
 
@@ -512,6 +514,7 @@ type ForgeRequest struct {
 	Manufacturer              string                        `json:"manufacturer"`
 	Architecture              string                        `json:"architecture"`
 	TargetKernelKeys          []string                      `json:"targetKernelKeys"`
+	MaxKernelsPerGeneration   int32                         `json:"maxKernelsPerGeneration,omitempty"`
 	BaselineLatenciesUs       map[string]float64            `json:"baselineLatenciesUs,omitempty"`
 	BucketBaselineLatenciesUs map[string]map[string]float64 `json:"bucketBaselineLatenciesUs,omitempty"`
 	PerKernelTimeoutSeconds   int32                         `json:"perKernelTimeoutSeconds,omitempty"`
@@ -1069,6 +1072,12 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 		if err := ValidateBucketBaselineLatenciesUs(req.BucketBaselineLatenciesUs); err != nil {
 			return fmt.Errorf("bucketBaselineLatenciesUs: %w", err)
 		}
+	}
+	if req.MaxKernelsPerGeneration < 0 || req.MaxKernelsPerGeneration > MaxKernelsPerGenerationLimit {
+		return fmt.Errorf(
+			"maxKernelsPerGeneration %d must be between 1 and %d when set",
+			req.MaxKernelsPerGeneration, MaxKernelsPerGenerationLimit,
+		)
 	}
 	if req.PerKernelTimeoutSeconds < 0 {
 		return fmt.Errorf("perKernelTimeoutSeconds %d must not be negative", req.PerKernelTimeoutSeconds)
