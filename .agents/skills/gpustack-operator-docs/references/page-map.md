@@ -124,6 +124,17 @@ admission, and external Prometheus/Grafana scraping and dashboard import.
 **Never** — exhaustive Prometheus exporter gauge catalogs (`docs/reference/instances-metrics.md`
 owns those off the public site) or Forger internals (`docs/reference/model-deployment-forger-internals.md`).
 
+## `docs/operate/external-device-plugins.md`
+
+**Owns** — the cross-vendor contract for reusing an external device plugin: the cluster-wide and
+per-manufacturer allocator switches, external shared mapping (Patterns A and B, the 10-share
+contract, workload request rewriting, capacity conditions), external mode boundaries, and the
+drain-and-switch runbook.
+
+**Never** — the recorded end-to-end NVIDIA example
+(`../../walkthroughs/devices/external-gpu-operator.md` owns that) or exhaustive chart-toggle
+inventory (`../../operate/installation-modes.md` owns that).
+
 ## `docs/contribute/internals.md`
 
 **Owns** — the contributor invariants: worker startup order, the two ensurers, the applications lock,
@@ -491,7 +502,8 @@ per-manufacturer overrides and vendor toolkit paths.
 **Owns** — the unified Third-Party Dependencies table (NFD, Kueue, Topograph, Mooncake, CSI, serving
 engines, vendor drivers); what to install on a node before GPUStack, per manufacturer; which of a
 vendor GPU Operator's components conflict with GPUStack's components and the switch that turns each
-off; what to change when one is already installed.
+off; what to change when one is already installed (a pointer to the
+external device-plugin runbook, `docs/operate/external-device-plugins.md`).
 
 **Never** — how GPUStack's allocator picks or renders a channel (device discovery owns that), the
 `GPUSTACK_*` variable that names one (settings owns it), or a vendor's own install procedure beyond
@@ -632,7 +644,7 @@ including `nvidia.com/gpu.deploy.operands=false` removal, unified single-contain
 shared-only switching.
 
 **Never** — the cross-vendor external-plugin contract or general mode-switching policy
-(`../../getting-started/vendor-prerequisites.md#external-plugin-reuse` owns those) or exhaustive
+(`../../operate/external-device-plugins.md` owns those) or exhaustive
 chart-toggle reference (`../../operate/installation-modes.md`).
 
 ## `docs/walkthroughs/model-deployment/scaling.md`

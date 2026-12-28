@@ -82,6 +82,7 @@ order:
     - operations
   /docs/operate/:
     - installation-modes
+    - external-device-plugins
     - high-availability
     - observability
     - migration
@@ -158,6 +159,7 @@ labels:
   /docs/modules/instances/configuration/: Configuration
   /docs/modules/instances/operations/: Operations
   /docs/operate/installation-modes/: Installation Modes
+  /docs/operate/external-device-plugins/: External Device Plugins
   /docs/operate/high-availability/: High Availability
   /docs/operate/observability/: Observability
   /docs/operate/migration/: Upgrades

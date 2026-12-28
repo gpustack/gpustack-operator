@@ -65,7 +65,7 @@ kubectl label node node-h100-a node-h100-b nvidia.com/gpu.deploy.operands-
 ```
 
 If GPUStack Operator previously managed `nvidia.com/gpu` on those `Node`s, cordon and drain live
-GPU `Pod`s before switching allocators ([Mode switching runbook](../../getting-started/vendor-prerequisites.md#mode-switching-runbook)).
+GPU `Pod`s before switching allocators ([Mode switching runbook](../../operate/external-device-plugins.md#mode-switching-runbook)).
 
 ### Step 2: Install NVIDIA GPU Operator
 
@@ -446,7 +446,7 @@ gpustack--nvidia-h100-80gb-hbm3-linux-amd64   gpustack-fnv64-e4768a65ca0ce96b   
 
 Under Pattern B, standalone Kueue `Pod`s requesting `nvidia.com/gpu.shared` are rewritten to
 `nvidia.com/gpu`, while `Job`, `Deployment`, and other controller templates must request
-`nvidia.com/gpu` directly ([External shared mapping](../../getting-started/vendor-prerequisites.md#external-shared-mapping)).
+`nvidia.com/gpu` directly ([External shared mapping](../../operate/external-device-plugins.md#external-shared-mapping)).
 
 ## Cleanup
 
@@ -485,13 +485,13 @@ When switching back from Pattern B to whole-card external mode, drain GPU `Node`
 | `nvidia-device-plugin` schedules zero `Pod`s | `Node` carries `nvidia.com/gpu.deploy.operands=false` | Remove `nvidia.com/gpu.deploy.operands-` on each GPU `Node` and wait for GPU Operator to reconcile. |
 | `nvidia-device-plugin` ignores `rename:` or `resources:` | Upstream `k8s-device-plugin` ignores `sharing.timeSlicing.resources[].rename` and custom `resources` fields | Use `sharing.timeSlicing.renameByDefault: true` so NVIDIA advertises `nvidia.com/gpu.shared`. |
 | `Devices` reports `AmbiguousExternalResources` | Both `nvidia.com/gpu` and `nvidia.com/gpu.shared` appear on one `Node` (including kubelet's 5-minute stale `Capacity` grace window) | Wait up to 5 minutes after switching plugin profiles, or verify only one config profile targets the `Node`. |
-| `Devices` reports `DrainRequired` | Un-drained `Pod`s from the prior allocator remain on the `Node` | Drain those `Pod`s before switching between `Managed` and `External` allocators ([Mode switching runbook](../../getting-started/vendor-prerequisites.md#mode-switching-runbook)). |
+| `Devices` reports `DrainRequired` | Un-drained `Pod`s from the prior allocator remain on the `Node` | Drain those `Pod`s before switching between `Managed` and `External` allocators ([Mode switching runbook](../../operate/external-device-plugins.md#mode-switching-runbook)). |
 | `Job` stays `Pending` in Kueue with a flavor or topology assignment failure | `Job` template requested `nvidia.com/gpu.shared` under Pattern B or a custom Pattern A resource name | Request `nvidia.com/gpu` (Pattern B) or the configured custom `resourceName` (Pattern A) directly in controller templates. |
 | No GPU `InstanceType`s appear | `deviceManager.enabled=false` omitted `device-manager` `DaemonSet`s | Keep `deviceManager.enabled=true` and disable only `deviceManager.allocator.accelerator.enabled` or `global.manufacturers.<mfr>.allocator.enabled`. |
 
 ---
 
-**See also** — [Vendor Prerequisites](../../getting-started/vendor-prerequisites.md#external-plugin-reuse)
+**See also** — [External Device Plugins](../../operate/external-device-plugins.md)
 (external allocator switches, shared mapping, and drain runbook) ·
 [Installation Modes](../../operate/installation-modes.md#configuration) (component opt-in and
 opt-out switches) · [Accelerator Requests](../../modules/devices/requests.md) (resource keys and
