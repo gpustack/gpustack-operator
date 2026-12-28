@@ -43,7 +43,10 @@ on:
       - ".agents/skills/**"
       - ".opencodereview/rule.json"
       - ".auto-sync/**"
+      - ".auto-gate/**"
       - ".github/workflows/auto-sync.yml"
+      - ".github/workflows/auto-gate.yml"
+      - ".github/workflows/base-image.yml"
       - "hack/check/autosync-selftest.sh"
       - "hack/check/skills.sh"
       - "hack/lint.sh"
@@ -77,7 +80,10 @@ on:
       - ".agents/skills/**"
       - ".opencodereview/rule.json"
       - ".auto-sync/**"
+      - ".auto-gate/**"
       - ".github/workflows/auto-sync.yml"
+      - ".github/workflows/auto-gate.yml"
+      - ".github/workflows/base-image.yml"
       - "hack/check/autosync-selftest.sh"
       - "hack/check/skills.sh"
       - "hack/lint.sh"
@@ -162,8 +168,8 @@ jobs:
             fi
             AGENTS_SHELL_BASE="${MERGE_BASE}" make lint docs
           fi
-          # Run the fast auto-sync static checks here to validate shell/Python syntax, the suite and
-          # taskpack YAML manifests, proposal/memory JSON schemas, holds schema, and auto-sync.yml syntax.
+          # Run the auto-sync and auto-gate static and behavioral self-tests here to validate
+          # manifests, digest lockfiles, workflow contracts, bump rules, slice extraction, and repair checks.
           bash hack/check/autosync-selftest.sh .
       - name: Check versioned build
         env:

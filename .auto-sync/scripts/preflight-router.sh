@@ -1019,8 +1019,23 @@ else:
                 "recentVersions": recent_tags[uid],
             })
 
+toolchain_info = disc.get("toolchain") or {}
 base_image_builds = recommend_for_preflight(
-    repo_root, "router", stage, stage_a_drifts, target_tags
+    repo_root,
+    "router",
+    stage,
+    stage_a_drifts,
+    target_tags,
+    baseline_versions=recipe,
+    planned_toolchain={
+        "recommended_go_version_arg": str(
+            toolchain_info.get("recommended_go_version_arg") or ""
+        ),
+        "retire_0001_epd_routing": bool(disc.get("retire_0001_epd_routing")),
+        "retire_0004_discovery_readiness": bool(
+            disc.get("retire_0004_discovery_readiness")
+        ),
+    },
 )
 
 with open(recs_path, "w", encoding="utf-8") as f:

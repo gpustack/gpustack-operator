@@ -1,0 +1,463 @@
+# Auto Gate automates post-merge Base Image dispatch, bounded build repair,
+# and fail-closed Stage B auto-sync promotion for Loopwright-managed base images.
+#
+# Handled scope:
+# - Post-merge dispatch (`dispatch-base-image`): same-repo `auto-sync-router/*`,
+#   `auto-sync-kv-transfer/*`, and `loopwright/repair/*` PRs merged into `main`
+#   that modify mapped `pack/` recipes (`llm-router`, `model-transfer`,
+#   `mirrored-mooncake`, `mirrored-modelexpress-server`).
+# - Automated repair and superseding (`repair-base-image`): `Base Image` runs
+#   on `main` tagged with `loopwright_chain:` completing with `failure`,
+#   `timed_out`, or `success`, plus authorized `workflow_dispatch` and
+#   read-only `/auto-gate status` PR comment commands on `loopwright/repair/*`.
+# - Fail-closed Stage B promotion (`promote-stage-b`): dispatches `auto-sync.yml`
+#   for the owning domain once every `(repository, target)` slice in the chain
+#   completes with `success`.
+#
+# Not handled (ignored or settled as no_change):
+# - `pack/thead-ppu-devel`, `pack/ssh-server`, `pack/gpustack-operator`, and
+#   `sync-image.yml`.
+# - Ordinary human-authored PRs or fork PRs.
+# - Manual `Base Image` runs without `loopwright_chain:`.
+
+name: Auto Gate
+
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - main
+  workflow_run:
+    workflows:
+      - Base Image
+    types: [completed]
+    branches:
+      - main
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      runner_profile:
+        description: 'Runner size profile (normal -> vars.AUTOSYNC_RUNNER or ubuntu-24.04, 4x -> ubuntu-24.04-4x, 8x -> ubuntu-24.04-8x).'
+        required: false
+        type: choice
+        default: 'normal'
+        options:
+          - normal
+          - 4x
+          - 8x
+      dry-run:
+        description: 'Compile and validate the auto-gate taskpack without invoking the model delegate or publishing a PR.'
+        required: false
+        type: boolean
+        default: false
+      force:
+        description: 'Force repair execution during manual dispatch.'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dispatch-base-image:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (startsWith(github.event.pull_request.head.ref, 'auto-sync-router/') ||
+       startsWith(github.event.pull_request.head.ref, 'auto-sync-kv-transfer/') ||
+       startsWith(github.event.pull_request.head.ref, 'loopwright/repair/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: ${{ github.repository }}-auto-gate-dispatch-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout merged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Dispatch Base Image handoffs
+        id: handoff
+        uses: gpustack/loopwright@main
+        with:
+          suite-path: .auto-gate/suite.yaml
+          resolve-suite-only: 'true'
+          allow-privileged-execution: 'false'
+          allow-workflow-writes: 'false'
+          allow-custom-base-url: 'true'
+          event-name: ${{ github.event_name }}
+          event-path: ${{ github.event_path }}
+          base-revision: ${{ github.event.pull_request.merge_commit_sha }}
+          run-root: ${{ runner.temp }}/loopwright-auto-gate-dispatch
+          run-id: auto-gate-dispatch-${{ github.run_id }}-${{ github.run_attempt }}
+          storage-profile: actions-basic
+          github-app-id: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_ID || vars.CI_GPUSTACK_LOOPWRIGHT_APP_ID || secrets.LOOPWRIGHT_APP_ID }}
+          github-app-private-key: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_PRIVATE_KEY || secrets.LOOPWRIGHT_APP_PRIVATE_KEY }}
+          output: json,github-step-summary
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  repair-base-image:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'workflow_dispatch' &&
+       github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       contains(github.event.workflow_run.display_title, 'loopwright_chain:') &&
+       (github.event.workflow_run.conclusion == 'failure' ||
+        github.event.workflow_run.conclusion == 'timed_out' ||
+        github.event.workflow_run.conclusion == 'success')) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.action == 'created' &&
+       github.event.issue.pull_request != null &&
+       github.event.issue.state == 'open' &&
+       github.event.comment.user.type != 'Bot' &&
+       !endsWith(github.event.comment.user.login, '[bot]') &&
+       startsWith(github.event.comment.body, '/auto-gate status') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ${{ inputs.runner_profile && inputs.runner_profile != 'normal' && format('ubuntu-24.04-{0}', inputs.runner_profile) || vars.AUTOSYNC_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 100
+    concurrency:
+      group: ${{ github.repository }}-auto-gate-repair
+      cancel-in-progress: false
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry-run == true || inputs.dry-run == 'true') && github.ref || github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify main ref
+        id: main_ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_DRY_RUN: ${{ (inputs.dry-run == true || inputs.dry-run == 'true') && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${DISPATCH_REF}" != "refs/heads/${DEFAULT_BRANCH}" && "${INPUT_DRY_RUN}" != "true" ]]; then
+            echo "Refusing workflow_dispatch from '${DISPATCH_REF}'; dispatch Auto Gate from refs/heads/${DEFAULT_BRANCH}." >&2
+            exit 1
+          fi
+          MAIN_SHA="$(git rev-parse --verify 'HEAD^{commit}')"
+          echo "sha=${MAIN_SHA}" >> "${GITHUB_OUTPUT}"
+      - name: Fetch PR head
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          EXPECTED_MAIN_SHA: ${{ steps.main_ref.outputs.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          API_URL: ${{ github.api_url }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid pull request number '${PR_NUMBER}' in issue_comment payload." >&2
+            exit 1
+          fi
+          EXPECTED_PR_HEAD_SHA="$(python3 -B - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+
+          api_url = os.environ["API_URL"].rstrip("/")
+          repo = os.environ["REPO_FULL_NAME"]
+          pr_number = os.environ["PR_NUMBER"]
+          token = os.environ.get("GH_TOKEN", "").strip()
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "gpustack-operator-auto-gate",
+          }
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          req = urllib.request.Request(
+              f"{api_url}/repos/{repo}/pulls/{pr_number}",
+              headers=headers,
+              method="GET",
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              pr = json.loads(resp.read().decode("utf-8"))
+
+          if pr.get("state") != "open":
+              print(f"ERROR: PR #{pr_number} is not open (state={pr.get('state')!r})", file=sys.stderr)
+              sys.exit(1)
+          head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+          head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
+          if head_repo.get("full_name") != repo:
+              print(f"ERROR: refusing cross-repository PR #{pr_number} from {head_repo.get('full_name')!r}", file=sys.stderr)
+              sys.exit(1)
+          head_ref = str(head.get("ref") or "")
+          if not head_ref.startswith("loopwright/repair/"):
+              print(f"ERROR: refusing PR #{pr_number} with non-repair head branch {head_ref!r}", file=sys.stderr)
+              sys.exit(1)
+          head_sha = str(head.get("sha") or "")
+          if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+              print(f"ERROR: invalid PR #{pr_number} head SHA {head_sha!r}", file=sys.stderr)
+              sys.exit(1)
+          print(head_sha)
+          PY
+          )"
+          if [[ ! "${EXPECTED_PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: missing or invalid expected PR head SHA '${EXPECTED_PR_HEAD_SHA}'." >&2
+            exit 1
+          fi
+          if [[ -n "${GH_TOKEN}" ]]; then
+            AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\r\n')"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules origin \
+              "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr/${PR_NUMBER}"
+          else
+            git -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules origin \
+              "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr/${PR_NUMBER}"
+          fi
+          FETCHED_PR_HEAD_SHA="$(git rev-parse --verify "refs/remotes/origin/pr/${PR_NUMBER}^{commit}")"
+          if [[ "${FETCHED_PR_HEAD_SHA}" != "${EXPECTED_PR_HEAD_SHA}" ]]; then
+            echo "ERROR: PR #${PR_NUMBER} head moved from ${EXPECTED_PR_HEAD_SHA} to ${FETCHED_PR_HEAD_SHA}." >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse --verify 'HEAD^{commit}')" != "${EXPECTED_MAIN_SHA}" ]]; then
+            echo "ERROR: HEAD moved unexpectedly during pull request head fetch." >&2
+            exit 1
+          fi
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "ERROR: working tree became dirty after pull request object fetch." >&2
+            exit 1
+          fi
+      - name: Check chain readiness before supersede
+        id: chain_ready
+        if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+        env:
+          REPOSITORY: ${{ github.repository }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          python3 -B .auto-gate/scripts/promote_stage_b.py --check-ready-only
+      - name: Setup bubblewrap and validator dependencies
+        if: ${{ !(inputs.dry-run == true || inputs.dry-run == 'true') && !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && steps.chain_ready.outputs.ready != 'true') }}
+        env:
+          ALLOW_USERNS_SYSCTL: ${{ vars.AUTOSYNC_ALLOW_USERNS_SYSCTL }}
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 update
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 install -y --no-install-recommends bubblewrap python3-yaml python3-packaging
+          /usr/bin/python3 -c 'import yaml, packaging.version'
+          bwrap --version
+          if ! bwrap --unshare-all --ro-bind / / "$(command -v true)" >/dev/null 2>&1; then
+            if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" || "${ALLOW_USERNS_SYSCTL:-false}" == "true" ]]; then
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            else
+              echo "ERROR: bubblewrap unprivileged user namespaces are restricted on this runner" >&2
+              exit 1
+            fi
+            bwrap --unshare-all --ro-bind / / "$(command -v true)"
+          fi
+      - name: Cache research tools
+        if: ${{ !(inputs.dry-run == true || inputs.dry-run == 'true') && !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/auto-sync-tools
+          key: auto-sync-tools-v2-${{ runner.os }}-${{ runner.arch }}-ghmcp-2.0.1
+      - name: Setup research tools
+        if: ${{ !(inputs.dry-run == true || inputs.dry-run == 'true') && !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') }}
+        run: |
+          set -euo pipefail
+          tool_dir="${RUNNER_TEMP}/auto-sync-tools"
+          mkdir -p "${tool_dir}"
+          arch="$(uname -m)"
+          case "${arch}" in
+            x86_64)
+              ghmcp_url="https://github.com/github/github-mcp-server/releases/download/v2.0.1/github-mcp-server_Linux_x86_64.tar.gz"
+              ghmcp_sha="f39c3cf56e9b2883b64e30215a48a120d911e4ed0cd6a83dddae1260279b02e6"
+              ;;
+            aarch64|arm64)
+              ghmcp_url="https://github.com/github/github-mcp-server/releases/download/v2.0.1/github-mcp-server_Linux_arm64.tar.gz"
+              ghmcp_sha="f7efcb41853153e2bf45df92a0a18b585b0bc21fcbf9c00bf667f48ff9743c87"
+              ;;
+            *)
+              echo "Unsupported runner architecture: ${arch}" >&2
+              exit 1
+              ;;
+          esac
+          archive="${tool_dir}/github-mcp-server.tar.gz"
+          if [[ ! -f "${archive}" ]] || ! echo "${ghmcp_sha}  ${archive}" | sha256sum -c - >/dev/null 2>&1; then
+            rm -f "${archive}"
+            curl -fsSL --retry 3 "${ghmcp_url}" -o "${archive}"
+          fi
+          echo "${ghmcp_sha}  ${archive}" | sha256sum -c -
+          tmp_ghmcp="$(mktemp -d)"
+          tar -xzf "${archive}" -C "${tmp_ghmcp}" github-mcp-server
+          sudo install -m 0755 "${tmp_ghmcp}/github-mcp-server" /usr/local/bin/github-mcp-server
+          rm -rf "${tmp_ghmcp}"
+          github-mcp-server --version
+      - name: Run Loopwright Auto Gate
+        id: loopwright
+        if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && steps.chain_ready.outputs.ready != 'true') }}
+        uses: gpustack/loopwright@main
+        with:
+          taskpack-path: .auto-gate/taskpack.yaml
+          mode: auto
+          allow-privileged-execution: 'false'
+          allow-workflow-writes: 'false'
+          allow-custom-base-url: 'true'
+          provider-token-env: LOOPWRIGHT_PROVIDER_TOKEN
+          event-name: ${{ github.event_name }}
+          event-path: ${{ github.event_path }}
+          base-revision: ${{ steps.main_ref.outputs.sha }}
+          run-root: ${{ runner.temp }}/loopwright-auto-gate
+          run-id: auto-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          storage-profile: actions-basic
+          github-app-id: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_ID || vars.CI_GPUSTACK_LOOPWRIGHT_APP_ID || secrets.LOOPWRIGHT_APP_ID }}
+          github-app-private-key: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_PRIVATE_KEY || secrets.LOOPWRIGHT_APP_PRIVATE_KEY }}
+          output: json,github-step-summary
+          dry-run: ${{ (inputs.dry-run == true || inputs.dry-run == 'true') && 'true' || 'false' }}
+          force: ${{ (inputs.force == true || inputs.force == 'true') && 'true' || 'false' }}
+        env:
+          LOOPWRIGHT_PROVIDER_TOKEN: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_LLM_AUTH_TOKEN || secrets.CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHON_BIN: /usr/bin/python3
+      - name: Sanitize diagnostics
+        if: always()
+        env:
+          DIAG_ROOT: ${{ runner.temp }}/loopwright-auto-gate
+          CHECK_PROVIDER_TOKEN: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_LLM_AUTH_TOKEN || secrets.CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN }}
+          CHECK_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -d "${DIAG_ROOT}" ]]; then
+            find "${DIAG_ROOT}" \( -name 'secrets.json' -o -name '*.sqlite*' \) -type f -delete
+            python3 -B - "${DIAG_ROOT}" <<'PY'
+          import glob
+          import inspect
+          import os
+          import re
+          import sys
+
+          diag_root = sys.argv[1]
+          patterns = [
+              os.path.join(diag_root, "**", "run.json"),
+              os.path.join(diag_root, "**", "run-eval.json"),
+              os.path.join(diag_root, "**", "memory-publication.json"),
+              os.path.join(diag_root, "**", "artifacts", "**", "*.json"),
+              os.path.join(diag_root, "**", "breakout-request.v1.json"),
+              os.path.join(diag_root, "lw-action*", "config", "config.yaml"),
+              os.path.join(diag_root, "lw-action*", "registry", "registry.yaml"),
+              os.path.join(diag_root, "lw-action*", "registry", ".loopwright-baseline", "conflicts.json"),
+          ]
+          secrets_to_block = [
+              val for key in ("CHECK_PROVIDER_TOKEN", "CHECK_GH_TOKEN")
+              if len(val := os.environ.get(key, "").strip()) >= 8
+          ]
+          pem_re = re.compile(r"BEGIN [A-Z0-9 ]*PRIVATE KEY")
+          gh_token_re = re.compile(
+              r"(?<![A-Za-z0-9_])(?:ghs_[A-Za-z0-9]{36}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_])"
+          )
+          glob_kwargs = {"recursive": True}
+          if "include_hidden" in inspect.signature(glob.glob).parameters:
+              glob_kwargs["include_hidden"] = True
+          leaked = []
+          for pat in patterns:
+              for path in glob.glob(pat, **glob_kwargs):
+                  if not os.path.isfile(path):
+                      continue
+                  with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                      txt = fh.read()
+                  if (
+                      pem_re.search(txt)
+                      or gh_token_re.search(txt)
+                      or any(tok in txt for tok in secrets_to_block)
+                  ):
+                      os.unlink(path)
+                      leaked.append(os.path.relpath(path, diag_root))
+          if leaked:
+              print(
+                  f"ERROR: removed diagnostic file(s) containing credential material: {', '.join(sorted(set(leaked)))}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+          fi
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-gate-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/loopwright-auto-gate/**/run.json
+            ${{ runner.temp }}/loopwright-auto-gate/**/run-eval.json
+            ${{ runner.temp }}/loopwright-auto-gate/**/memory-publication.json
+            ${{ runner.temp }}/loopwright-auto-gate/**/artifacts/**/*.json
+            ${{ runner.temp }}/loopwright-auto-gate/**/breakout-request.v1.json
+            ${{ runner.temp }}/loopwright-auto-gate/lw-action*/config/config.yaml
+            ${{ runner.temp }}/loopwright-auto-gate/lw-action*/registry/registry.yaml
+            ${{ runner.temp }}/loopwright-auto-gate/lw-action*/registry/.loopwright-baseline/conflicts.json
+            !${{ runner.temp }}/loopwright-auto-gate/**/secrets.json
+            !${{ runner.temp }}/loopwright-auto-gate/**/*.sqlite*
+          retention-days: 30
+          if-no-files-found: ignore
+
+  promote-stage-b:
+    needs:
+      - repair-base-image
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(github.event.workflow_run.display_title, 'loopwright_chain:')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: ${{ github.repository }}-auto-gate-promote
+      cancel-in-progress: false
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Mint Loopwright App token
+        id: app_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_ID || vars.CI_GPUSTACK_LOOPWRIGHT_APP_ID || secrets.LOOPWRIGHT_APP_ID }}
+          private-key: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_PRIVATE_KEY || secrets.LOOPWRIGHT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: write
+      - name: Evaluate chain and dispatch Stage B
+        env:
+          REPOSITORY: ${{ github.repository }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          python3 -B .auto-gate/scripts/promote_stage_b.py

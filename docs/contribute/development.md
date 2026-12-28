@@ -370,11 +370,23 @@ are under `hack/deploy/`. Set `GPUSTACK_DEPS_CACHE_DIR` to cache downloaded CLI 
 clones, and Helm tarballs across runs, and set `GPUSTACK_DEPS_OFFLINE=true` to refuse network fetches
 when the cache misses.
 
-Scheduled and manual upstream dependency refreshes across six domains (`priors`, `slicing`,
-`kv-transfer`, `router`, `charts`, and `k8s-deps`) live in `.auto-sync/` (coordinated by
-`.auto-sync/suite.yaml`) and `.github/workflows/auto-sync.yml`.
-Run `bash hack/check/autosync-selftest.sh` (also run by `.github/workflows/docs.yml` on `.auto-sync/` changes) to run fast static syntax,
-shellcheck, Python compile, and suite/manifest/schema checks for `.auto-sync/` and `auto-sync.yml`.
+Scheduled and manual upstream dependency refreshes across seven domains (`slicing`,
+`kv-transfer`, `router`, `priors`, `charts`, `k8s-deps`, and `vendor-libs`) live in `.auto-sync/`
+(coordinated by `.auto-sync/suite.yaml`) and `.github/workflows/auto-sync.yml`.
+
+Post-merge base-image dispatch, bounded build repair, and fail-closed Stage B promotion for
+`llm-router`, `model-transfer`, `mirrored-mooncake`, and `mirrored-modelexpress-server` live in
+`.auto-gate/` (`.auto-gate/suite.yaml`, `.auto-gate/taskpack.yaml`) and
+`.github/workflows/auto-gate.yml`.
+
+Both workflows authenticate through the `gpustack-loopwright` GitHub App
+(`CI_GPUSTACK_LOOPWRIGHT_APP_ID` and `CI_GPUSTACK_LOOPWRIGHT_APP_PRIVATE_KEY`), requiring
+organization-approved `Contents`, `Pull requests`, `Issues`, and `Actions` read-and-write
+permissions (`Metadata` read-only); missing `Actions` write fails with HTTP 422
+`TOKEN_BROKER_CONFIG_INVALID`.
+
+Run `bash hack/check/autosync-selftest.sh` (also run by `.github/workflows/docs.yml`) to validate
+`.auto-sync/`, `.auto-gate/`, digest lockfiles, and workflow contracts offline.
 
 ---
 

@@ -23,6 +23,7 @@
 # Dirs
 !.auto-sync
 .auto-sync/.stage
+!.auto-gate
 /.idea
 /.vscode
 /.kube

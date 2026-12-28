@@ -5,17 +5,17 @@
     {
       "path": ".auto-sync/checks",
       "kind": "directory",
-      "sha256": "c6523a26d7735b9a6134f4ec4c3d631b2cceafd986cf7f832ad3da7ef5bf52a7"
+      "sha256": "2121f91a6df8b52d77a3f353e35d36be382ec482ad23ac636cdf0431d9c121f1"
     },
     {
       "path": ".auto-sync/instructions/kv-transfer.md",
       "kind": "file",
-      "sha256": "784696ffa7d8c20dca9382b7e6bdb75e44e30942904b88d2edc0a58e7c16b393"
+      "sha256": "888cd6fe267c65a656d52494d96a19edee1ff48ddfdfac0bc100fbe3b285dbd9"
     },
     {
       "path": ".auto-sync/scripts/preflight-kv-transfer.sh",
       "kind": "file",
-      "sha256": "2f906e258a5f3d488b275aa21bb5dc2bd3b64e93cbe54ff9c33678a73618753e"
+      "sha256": "f95e243cf5de29765322b769f2619c9c9f5acf1d859d2bdc213359f56dc6bc2e"
     }
   ]
 }

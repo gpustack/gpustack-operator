@@ -60,6 +60,24 @@ Relates #
 
 #### Special notes for your reviewer:
 
+#### Base Image builds
+<!--
+Leave as "NONE" unless this PR modifies recipes under
+pack/{llm-router,model-transfer,mirrored-mooncake,mirrored-modelexpress-server}/.
+
+When modifying those recipes, list each intended build with:
+- repository, target (if any), recommended_tag, optional alias, and bump rationale (major | minor | patch | upstream)
+
+Deterministic versioning rules:
+- major (v(X+1).0.0): human-only for breaking contract changes; never auto-bumped.
+- minor (vX.(Y+1).0): composite images (llm-router, per-target model-transfer) when a bundled upstream component or base/toolchain ARG (UBUNTU_*, GO_VERSION, RUST_VERSION, CUDA_*, ROCM_*, CANN_*, NIXL_TORCH_*) bumps major or minor, or a component/patch is added or removed.
+- patch (vX.Y.(Z+1)): upstream patch/post-release bump within the same major.minor, commit-pin updates or commit-to-tag graduations within the same major.minor, or existing patch/Dockerfile build fixes.
+- upstream: upstream-mirrored images (mirrored-modelexpress-server tracks MODELEXPRESS_VERSION; mirrored-mooncake tracks <MOONCAKE_VERSION>-{cpu,cuda<X.Y>,rocm<X.Y>,cann<X.Y>-<soc>} with an -a2 alias on 910b).
+
+Two-stage publication gate: never update default image tags in pkg/worker/settings/value.go, deploy/gpustack-operator/chart/values.yaml, or docs/ in the same PR as a pack/ recipe change. Build and publish the image first (automated for auto-sync-* and loopwright/repair/* PRs via auto-gate).
+-->
+NONE
+
 #### Does this PR introduce a user-facing change?
 <!--
 If no, just write "NONE" in the release-note block below.

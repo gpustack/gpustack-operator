@@ -1,6 +1,14 @@
 # This workflow packs for dependent container images of the project.
 
 name: Base Image
+run-name: >-
+  ${{ inputs.loopwright_chain != ''
+  && (inputs.target != ''
+    && format('Base Image {0}/{1}:{2} (loopwright_chain:{3})', inputs.repository, inputs.target, inputs.tag, inputs.loopwright_chain)
+    || format('Base Image {0}:{1} (loopwright_chain:{2})', inputs.repository, inputs.tag, inputs.loopwright_chain))
+  || (inputs.target != ''
+    && format('Base Image {0}/{1}:{2}', inputs.repository, inputs.target, inputs.tag)
+    || format('Base Image {0}:{1}', inputs.repository, inputs.tag)) }}
 
 permissions:
   actions: read
@@ -61,6 +69,12 @@ on:
           - "true"
           - "false"
         default: "auto"
+      # Loopwright auto-gate handoff chain identifier propagated for repair-loop and Stage B promotion tracking.
+      loopwright_chain:
+        description: 'Optional Loopwright auto-gate handoff chain identifier used for repair-loop and Stage B promotion tracking.'
+        required: false
+        type: string
+        default: ""
 
 env:
   INPUT_REPOSITORY: ${{ inputs.repository }}
@@ -83,7 +97,12 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_ALIAS: ${{ inputs.alias }}
+          INPUT_LOOPWRIGHT_CHAIN: ${{ inputs.loopwright_chain }}
         run: |
+          if [[ -n "${INPUT_LOOPWRIGHT_CHAIN}" ]] && ! [[ "${INPUT_LOOPWRIGHT_CHAIN}" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+            echo "[ERROR] loopwright_chain must match ^[A-Za-z0-9._-]{1,128}$ (got '${INPUT_LOOPWRIGHT_CHAIN}')." >&2
+            exit 1
+          fi
           #
           # The manifest job publishes by tag: "docker manifest create --amend" plus a push
           # assembles the tag from whatever platforms this dispatch built. A variant
