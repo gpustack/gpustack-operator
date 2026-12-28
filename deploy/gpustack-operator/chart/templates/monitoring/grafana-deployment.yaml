@@ -96,6 +96,15 @@ spec:
             - name: dashboards-rdma
               mountPath: /etc/dashboards/rdma
               readOnly: true
+            - name: dashboards-kv-cache
+              mountPath: /etc/dashboards/kv-cache
+              readOnly: true
+            - name: dashboards-model-deployment
+              mountPath: /etc/dashboards/model-deployment
+              readOnly: true
+            - name: dashboards-model-delivery
+              mountPath: /etc/dashboards/model-delivery
+              readOnly: true
             - name: data
               mountPath: /var/lib/grafana
             - name: tmp
@@ -116,6 +125,15 @@ spec:
         - name: dashboards-rdma
           configMap:
             name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-rdma
+        - name: dashboards-kv-cache
+          configMap:
+            name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-kv-cache
+        - name: dashboards-model-deployment
+          configMap:
+            name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-model-deployment
+        - name: dashboards-model-delivery
+          configMap:
+            name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-model-delivery
         - name: data
           emptyDir: {}
         - name: tmp
