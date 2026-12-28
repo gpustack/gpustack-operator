@@ -1,9 +1,9 @@
 # Observability
 
-GPUStack Operator exposes Prometheus metrics from the `worker` control plane and per-node Device
-Managers, and ships four per-module Grafana dashboards. Enable the standalone monitoring stack for
-development, integrate an external Prometheus and Grafana stack in production, or disable
-telemetry collectors independently when external exporters run on your cluster.
+GPUStack Operator exposes Prometheus metrics from `worker`, Device Managers, Model Manager,
+managed `KVCacheBackend` leaders, and `ModelDeployment` workloads, and ships eight per-module
+Grafana dashboards across seven folders. Enable standalone monitoring for development, integrate
+an external stack in production, or disable collectors when external exporters run on your cluster.
 
 ## Contents
 
@@ -17,20 +17,26 @@ telemetry collectors independently when external exporters run on your cluster.
 
 ## Grafana dashboards
 
-The Helm chart ships four independent dashboard JSON files under
-`deploy/gpustack-operator/chart/files/dashboards/` and provisions them through four separate
-`ConfigMap`s into `/etc/dashboards/{forger,devices,instances,rdma}` (`foldersFromFilesStructure: true`,
-Prometheus datasource `uid: prometheus`).
+The Helm chart ships eight independent dashboard JSON files under
+`deploy/gpustack-operator/chart/files/dashboards/` and provisions them through seven separate
+`ConfigMap`s into
+`/etc/dashboards/{forger,devices,instances,rdma,kv-cache,model-deployment,model-delivery}`
+(`foldersFromFilesStructure: true`, Prometheus datasource `uid: prometheus`).
 
 | Module | Title | UID | Folder | ConfigMap suffix | Source file | Purpose |
 |---|---|---|---|---|---|---|
-| Forger | `GPUStack ModelDeploymentForger Live Observability` | `gpustack-forger-live-observability` | `forger` | `-dashboards-forger` | [forger-live-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json) | Live `ForgeSandbox` build jobs, queue and phase latency, kernel cache hit/miss rates, and Forger controller diagnostics from `gpustack-operator-worker` `/metrics`. |
-| Heterogeneous Devices | `GPUStack Heterogeneous Devices` | `gpustack-devices-observability` | `devices` | `-dashboards-devices` | [devices-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/devices-observability.json) | Fleet-to-single-device visibility across physical accelerators (`gpustack_accelerator_*`), hardware partitions (`Partitioned`, `gpustack_accelerator_partition_*`), logical slices (`Sliced`), and collapsible collector, capability, and health diagnostics for `ModelDeployment`, `Instance`, and idle `Node`s. |
+| Forger | `GPUStack ModelDeploymentForger Live Observability` | `gpustack-forger-live-observability` | `forger` | `-dashboards-forger` | [forger-live-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json) | Live per-target telemetry (`ForgeSandbox` build jobs, queue and phase latency, kernel cache hit/miss rates, budget/cost gauges) plus cluster-wide Controller Totals (`sum by` across HA workers) from `gpustack-operator-worker` `/metrics`. |
+| Heterogeneous Devices | `GPUStack Heterogeneous Devices` | `gpustack-devices-observability` | `devices` | `-dashboards-devices` | [devices-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/devices-observability.json) | Fleet-to-single-device visibility across physical accelerators (`gpustack_accelerator_*`), hardware partitions (`Partitioned`, `gpustack_accelerator_partition_*`, including parent-card temperature and power), logical slices (`Sliced`), and collapsible collector, capability, and health diagnostics for `ModelDeployment`, `Instance`, and idle `Node`s. |
 | GPU Instances | `GPUStack GPU Instances` | `gpustack-instances-observability` | `instances` | `-dashboards-instances` | [instances-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/instances-observability.json) | Per-`Instance` fleet overview and single-`Instance` drilldown across CPU, host RAM, ephemeral storage, and accelerator usage (`gpustack_instance_*`) for `Exclusive`, `Shared`, `Sliced` (including `> 100%` over-cap alerts), and `Partitioned` modes, plus collapsible exporter and capability diagnostics. |
 | RDMA Networking | `GPUStack RDMA Networking` | `gpustack-rdma-observability` | `rdma` | `-dashboards-rdma` | [rdma-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json) | Per-port Linux *RDMA* operational state, windowed link drops, *PCS* symbol errors, distinct *FEC* corrected bits/blocks and uncorrectable blocks, *RoCE* congestion, and RX/TX throughput (`gpustack_rdma_*`). |
+| KV Cache | `GPUStack KV Cache` | `gpustack-kv-cache-observability` | `kv-cache` | `-dashboards-kv-cache` | [kv-cache-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/kv-cache-observability.json) | Managed Mooncake master DRAM and local disk-tier capacity, put rates, multi-tenant quota pressure, and attached `ModelDeployment` external prefix cache hit rates. |
+| Model Deployment | `GPUStack Model Deployment` | `gpustack-model-deployment-observability` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json) | Serving fleet overview, request concurrency, token throughput, *time to first token (TTFT)*, *inter-token latency (ITL)*, and *time per output token (TPOT)* percentiles, KV cache utilization, and prefix cache hit rates across vLLM and SGLang. |
+| Model Deployment | `GPUStack Model Deployment P/D & Routing` | `gpustack-model-deployment-pd-observability` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-pd-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-pd-observability.json) | Disaggregated *prefill/decode (PD)* handoff queues, KV transfer latency and throughput, and managed router health, traffic, errors, and latency (`llm-d-router`, `vllm-router`, `sgl-router`, `sglang-gateway`). |
+| Model Delivery | `GPUStack Model Delivery` | `gpustack-model-delivery-observability` | `model-delivery` | `-dashboards-model-delivery` | [model-manager-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-manager-observability.json) | Per-node `NodeModelStore` cache usage vs. capacity, Hub vs. Peer download throughput, CSI mount outcomes, materializations, publish latency, and garbage-collection reclaimed bytes (`gpustack_model_manager_*`). |
 
 Each dashboard `ConfigMap` uses the prefix `<grafana-fullname>` (for example,
-`gpustack-operator-grafana-dashboards-forger`).
+`gpustack-operator-grafana-dashboards-forger`). Both `ModelDeployment` dashboards share the
+`-dashboards-model-deployment` `ConfigMap`.
 
 ## Telemetry and topology controls
 
@@ -175,7 +181,8 @@ conflicts.
 
 ### Enabling standalone monitoring
 
-Enable Prometheus `3.5.1` and Grafana `12.2.4` with the four per-module dashboards preloaded:
+Enable Prometheus `3.5.1` and Grafana `12.2.4` with the eight per-module dashboards preloaded across
+seven folders:
 
 ```bash
 helm upgrade gpustack-operator deploy/gpustack-operator/chart \
@@ -187,15 +194,34 @@ helm upgrade gpustack-operator deploy/gpustack-operator/chart \
 To require login instead of anonymous `Viewer` access in Grafana, add
 `--set observability.standaloneMonitoring.grafana.anonymousAuth=false`.
 
-- **Worker scrape job**: Scrapes `gpustack-operator-worker` over HTTPS (`:443`, `/metrics`) with a
-  Bearer token. Set `observability.standaloneMonitoring.prometheus.insecureSkipVerify=false` and
+- **Worker scrape job (`gpustack-operator-worker`)**: Scrapes `gpustack-operator-worker` over HTTPS
+  (`:443`, `/metrics`) with a Bearer token. Set
+  `observability.standaloneMonitoring.prometheus.insecureSkipVerify=false` and
   `observability.standaloneMonitoring.prometheus.caConfigMapName` to verify a custom worker CA.
-- **Device Manager scrape job**: Scrapes `gpustack-operator-device-manager` endpoints over HTTPS
-  (`:32443`, `/metrics`) with `insecure_skip_verify: true` and no Bearer token because Device Manager
-  serves ephemeral self-signed certificates.
-- **Automatic `NetworkPolicy` admission**: When both `deviceManager.networkPolicy.enabled=true` and
-  `observability.standaloneMonitoring.enabled=true` are set, the chart automatically admits
-  standalone Prometheus `Pod`s on `deviceManager.securePort` (default `32443`).
+- **Device Manager scrape job (`gpustack-operator-device-manager`)**: Scrapes
+  `gpustack-operator-device-manager` endpoints over HTTPS (`:32443`, `/metrics`) with
+  `insecure_skip_verify: true` and no Bearer token because Device Manager serves ephemeral
+  self-signed certificates.
+- **Model Manager scrape job (`gpustack-operator-model-manager`)**: Scrapes
+  `gpustack-operator-model-manager` endpoints over HTTPS (`:32444`, `/metrics`) with
+  `insecure_skip_verify: true` when `modelManager.enabled=true`, relabeling
+  `__meta_kubernetes_endpoint_node_name` to `node`.
+- **KV Cache Backend scrape job (`gpustack-operator-kv-cache-backend`)**: Discovers managed
+  `KVCacheBackend` leader `Service`s (`app.kubernetes.io/name=kv-cache-backend`,
+  `app.kubernetes.io/component=leader`) in the operator namespace only (`role: endpoints`, HTTP port
+  `admin` `:9003`, `/metrics`), relabeling `app.kubernetes.io/instance` to `kv_cache_backend`.
+  Scraping Ready endpoints targets only the active leader in HA mode; external backends are not
+  auto-discovered.
+- **Workload scrape job (`gpustack-operator-model-deployment`)**: Controlled by
+  `observability.standaloneMonitoring.prometheus.scrapeWorkloads` (default `true`). When `true`,
+  Prometheus gets cluster-wide read-only `get/list/watch` on `Pod`s and scrapes Running
+  `ModelDeployment` engine and router `Pod`s (`prometheus.io/scrape="true"`). Set `scrapeWorkloads=false`
+  to omit this job and restrict discovery to the operator namespace.
+- **Automatic `NetworkPolicy` admission**: When `observability.standaloneMonitoring.enabled=true` is
+  set alongside `deviceManager.networkPolicy.enabled=true` (default `false`) or
+  `modelManager.networkPolicy.enabled=true` (default `true`), the chart automatically admits
+  standalone Prometheus `Pod`s on `deviceManager.securePort` (default `32443`) and
+  `modelManager.securePort` (default `32444`).
 
 ### Accessing dashboards
 
@@ -212,8 +238,9 @@ kubectl -n gpustack-system port-forward svc/gpustack-operator-prometheus 9090:90
 
 ### Scrape configuration
 
-Configure an external Prometheus instance to scrape both HTTPS `/metrics` targets in the operator
-namespace (`gpustack-system` by default):
+Configure an external Prometheus instance to scrape the operator targets in `gpustack-system` (or
+your release namespace) and, optionally, `ModelDeployment` engine and router `Pod`s across
+namespaces:
 
 ```yaml
 scrape_configs:
@@ -262,18 +289,168 @@ scrape_configs:
           - __meta_kubernetes_endpoint_port_name
         action: keep
         regex: https
+
+  - job_name: gpustack-operator-model-manager
+    scheme: https
+    metrics_path: /metrics
+    honor_labels: false
+    tls_config:
+      insecure_skip_verify: true  # Model Manager TLS SANs match Service DNS names, not Pod IPs.
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+            - gpustack-system
+    relabel_configs:
+      - source_labels:
+          - __meta_kubernetes_service_name
+        action: keep
+        regex: gpustack-operator-model-manager
+      - source_labels:
+          - __meta_kubernetes_endpoint_port_name
+        action: keep
+        regex: https
+      - source_labels:
+          - __meta_kubernetes_endpoint_node_name
+        action: replace
+        target_label: node
+
+  - job_name: gpustack-operator-kv-cache-backend
+    scheme: http
+    metrics_path: /metrics
+    honor_labels: false
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+            - gpustack-system
+    relabel_configs:
+      - source_labels:
+          - __meta_kubernetes_service_label_app_kubernetes_io_name
+        action: keep
+        regex: kv-cache-backend
+      - source_labels:
+          - __meta_kubernetes_service_label_app_kubernetes_io_component
+        action: keep
+        regex: leader
+      - source_labels:
+          - __meta_kubernetes_endpoint_port_name
+        action: keep
+        regex: admin
+      - source_labels:
+          - __meta_kubernetes_service_label_app_kubernetes_io_instance
+        action: replace
+        target_label: kv_cache_backend
+
+  - job_name: gpustack-operator-model-deployment
+    honor_labels: false
+    scrape_timeout: 10s
+    sample_limit: 50000
+    body_size_limit: 10MB
+    tls_config:
+      insecure_skip_verify: true
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      - source_labels:
+          - __meta_kubernetes_pod_container_init
+        action: drop
+        regex: "true"
+      - source_labels:
+          - __meta_kubernetes_pod_phase
+        action: drop
+        regex: Pending|Succeeded|Failed|Unknown
+      - source_labels:
+          - __meta_kubernetes_pod_label_app_kubernetes_io_name
+        action: keep
+        regex: model-deployment
+      - source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scrape
+        action: keep
+        regex: "true"
+      - source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+        action: keep
+        regex: "^[0-9]+$"
+      - source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_path
+        action: keep
+        regex: "^(/metrics)?$"
+      - source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_path
+        action: replace
+        regex: "(.+)"
+        replacement: "$1"
+        target_label: __metrics_path__
+      - source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scheme
+        action: keep
+        regex: "^$|^https?$"
+      - source_labels:
+          - __meta_kubernetes_pod_annotation_prometheus_io_scheme
+        action: replace
+        regex: "(https?)"
+        replacement: "$1"
+        target_label: __scheme__
+      - source_labels:
+          - __address__
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+        action: replace
+        regex: '(\[[^\]]+\]|[^:]+)(?::\d+)?;(\d+)'
+        replacement: '$1:$2'
+        target_label: __address__
+      - source_labels:
+          - __meta_kubernetes_namespace
+        action: replace
+        target_label: namespace
+      - source_labels:
+          - __meta_kubernetes_pod_name
+        action: replace
+        target_label: pod
+      - source_labels:
+          - __meta_kubernetes_pod_node_name
+        action: replace
+        target_label: node
+      - source_labels:
+          - __meta_kubernetes_pod_label_app_kubernetes_io_instance
+        action: replace
+        target_label: model_deployment
+      - source_labels:
+          - __meta_kubernetes_pod_label_app_kubernetes_io_component
+        action: replace
+        target_label: role
+      - source_labels:
+          - __meta_kubernetes_pod_label_modeldeployment_gpustack_ai_role_kind
+        action: replace
+        target_label: role_kind
+      - source_labels:
+          - __meta_kubernetes_pod_label_modeldeployment_gpustack_ai_router
+        action: replace
+        target_label: router
 ```
 
-Use `role: endpoints` for Device Manager so Prometheus scrapes every per-node `Pod` directly on
-`deviceManager.securePort` (`32443`), and keep `honor_labels: false` so exposed `node` and
-`instance_name` labels never collide with Prometheus target labels.
+Use `role: endpoints` for Device Manager (`32443`), Model Manager (`32444`), and managed
+`KVCacheBackend` leader `Service`s (`admin` port `9003` on Ready leader endpoints only). Use
+`role: pod` with an IPv6-safe `__address__` rewrite, `prometheus.io/path` restricted to
+`^(/metrics)?$` (allowing `/metrics` or unset defaults), and unified labels for `ModelDeployment`
+workloads, keeping `honor_labels: false` on every job so target identity never collides.
 
 ### Scraper network policy
 
-When `deviceManager.networkPolicy.enabled=true` restricts port `32443`, admit your external
-Prometheus scraper `Pod`s through `deviceManager.networkPolicy.scrapers`:
+`modelManager.networkPolicy.enabled` defaults to `true` (restricting port `32444`), while
+`deviceManager.networkPolicy.enabled` defaults to `false` (restricting port `32443` when enabled).
+Admit external Prometheus scraper `Pod`s through `modelManager.networkPolicy.scrapers` and
+`deviceManager.networkPolicy.scrapers`:
 
 ```yaml
+modelManager:
+  networkPolicy:
+    enabled: true
+    scrapers:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+
 deviceManager:
   networkPolicy:
     enabled: true
@@ -285,16 +462,20 @@ deviceManager:
 
 ### Dashboard JSON import
 
-Import the four JSON files from `deploy/gpustack-operator/chart/files/dashboards/` into your
+Import the eight JSON files from `deploy/gpustack-operator/chart/files/dashboards/` into your
 external Grafana instance and configure a Prometheus datasource with `uid: prometheus`:
 
 - [forger-live-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json)
 - [devices-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/devices-observability.json)
 - [instances-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/instances-observability.json)
 - [rdma-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json)
+- [kv-cache-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/kv-cache-observability.json)
+- [model-deployment-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json)
+- [model-deployment-pd-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-pd-observability.json)
+- [model-manager-observability.json](../../deploy/gpustack-operator/chart/files/dashboards/model-manager-observability.json)
 
 ---
 
-**See also** — [Installation Modes](installation-modes.md) (chart deployment switches) · [Heterogeneous Devices](../modules/devices/_index.md) (device discovery and MIG operations) · [GPU Instance Operations](../modules/instances/operations.md) (`Instance` metrics subresource and exporter isolation) · [Model Deployment Forger](../modules/model-deployment/forger.md) (Forger metrics and progress)
+**See also** — [Installation Modes](installation-modes.md) (chart deployment switches) · [Heterogeneous Devices](../modules/devices/_index.md) (device discovery and MIG operations) · [GPU Instance Operations](../modules/instances/operations.md) (`Instance` metrics subresource and exporter isolation) · [KV Cache Backend](../modules/kv-cache/backend.md) (Mooncake leader and member operations) · [Model Store Operations](../modules/model-delivery/operations.md) (`NodeModelStore` cache operations) · [Model Deployment Forger](../modules/model-deployment/forger.md) (Forger metrics and progress)
 
 **Next** → [High Availability Operations](high-availability.md) — configure control-plane replicas and disruption budgets.

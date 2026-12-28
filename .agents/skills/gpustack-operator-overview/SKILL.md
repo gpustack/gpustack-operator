@@ -67,10 +67,12 @@ page is the `gpustack-operator-docs` skill. Every page is listed in
 
 ### Grafana dashboard inventory
 
-Four independent per-module Grafana dashboards ship under
-`deploy/gpustack-operator/chart/files/dashboards/` and are provisioned by separate `ConfigMap`s into
-`/etc/dashboards/{forger,devices,instances,rdma}` (`foldersFromFilesStructure: true`, datasource
-`uid: prometheus`; see [observability.md](../../../docs/operate/observability.md) and
+Eight independent per-module Grafana dashboards ship under
+`deploy/gpustack-operator/chart/files/dashboards/` and are provisioned by seven separate
+`ConfigMap`s into
+`/etc/dashboards/{forger,devices,instances,rdma,kv-cache,model-deployment,model-delivery}`
+(`foldersFromFilesStructure: true`, datasource `uid: prometheus`; see
+[observability.md](../../../docs/operate/observability.md) and
 [monitoring templates](../../../deploy/gpustack-operator/chart/templates/monitoring/)):
 
 | Folder | Owning module | Dashboard UID | ConfigMap | Source JSON |
@@ -79,6 +81,10 @@ Four independent per-module Grafana dashboards ship under
 | `devices` | [Heterogeneous Devices](../../../docs/README.md#heterogeneous-devices) | `gpustack-devices-observability` | `<grafana-fullname>-dashboards-devices` | [devices-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/devices-observability.json) |
 | `instances` | [GPU Instances](../../../docs/README.md#gpu-instances) | `gpustack-instances-observability` | `<grafana-fullname>-dashboards-instances` | [instances-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/instances-observability.json) |
 | `rdma` | [RDMA Networking](../../../docs/README.md#rdma-networking) | `gpustack-rdma-observability` | `<grafana-fullname>-dashboards-rdma` | [rdma-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json) |
+| `kv-cache` | [KV Cache](../../../docs/README.md#kv-cache) | `gpustack-kv-cache-observability` | `<grafana-fullname>-dashboards-kv-cache` | [kv-cache-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/kv-cache-observability.json) |
+| `model-deployment` | [Model Deployment](../../../docs/README.md#model-deployment) | `gpustack-model-deployment-observability` | `<grafana-fullname>-dashboards-model-deployment` | [model-deployment-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json) |
+| `model-deployment` | [Model Deployment](../../../docs/README.md#model-deployment) | `gpustack-model-deployment-pd-observability` | `<grafana-fullname>-dashboards-model-deployment` | [model-deployment-pd-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/model-deployment-pd-observability.json) |
+| `model-delivery` | [Model Delivery](../../../docs/README.md#model-delivery) | `gpustack-model-delivery-observability` | `<grafana-fullname>-dashboards-model-delivery` | [model-manager-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/model-manager-observability.json) |
 
 ## Contributor invariants
 
