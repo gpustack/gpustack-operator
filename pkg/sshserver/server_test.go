@@ -717,16 +717,9 @@ func TestServer_ListenAndServeGlobalRequestsAndSFTPStdio(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pick a free port, release it, and exercise ListenAndServe + ReadyNotifier.
-	tmpLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := tmpLn.Addr().String()
-	_ = tmpLn.Close()
-
+	// Bind an ephemeral port directly inside ListenAndServe so parallel tests cannot race for it.
 	srv, err := NewServer(Config{
-		ListenAddr:         addr,
+		ListenAddr:         "127.0.0.1:0",
 		HostKeyPath:        hostKeyPath,
 		AuthorizedKeysPath: authPath,
 		Workspace:          dir,
@@ -758,6 +751,11 @@ func TestServer_ListenAndServeGlobalRequestsAndSFTPStdio(t *testing.T) {
 	}
 	if strings.TrimSpace(string(readyBytes)) != readyOKPrefix {
 		t.Fatalf("ready signal = %q, want %q", string(readyBytes), readyOKPrefix)
+	}
+
+	addr := srv.Addr()
+	if addr == "" {
+		t.Fatal("expected non-empty bound address after ready signal")
 	}
 
 	cli, err := dialSSH(t, addr, "root", signer)

@@ -60,9 +60,19 @@ type Server struct {
 	cfg           Config
 	sshConfig     *ssh.ServerConfig
 	activeShells  atomic.Int64
+	boundAddr     atomic.Pointer[string]
 	handshakeSem  chan struct{}
 	authKeysCache authorizedKeysCache
 	logMu         sync.Mutex
+}
+
+// Addr returns the listener's bound network address once ListenAndServe has bound a socket,
+// or "" if the server has not yet started listening.
+func (s *Server) Addr() string {
+	if p := s.boundAddr.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // Process-wide registry of direct child PIDs managed by exec.Cmd.Wait() across all Server
@@ -185,6 +195,8 @@ func (s *Server) ListenAndServe(ctx context.Context, ready *ReadyNotifier) error
 		ready.NotifyErr(err)
 		return fmt.Errorf("listen %s: %w", s.cfg.ListenAddr, err)
 	}
+	bound := ln.Addr().String()
+	s.boundAddr.Store(&bound)
 	ready.NotifyOK()
 	return s.Serve(ctx, ln)
 }
