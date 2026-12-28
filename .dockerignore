@@ -24,7 +24,6 @@
 !.auto-sync
 .auto-sync/.stage
 !.auto-gate
-.auto-gate/memory
 /.idea
 /.vscode
 /.kube
