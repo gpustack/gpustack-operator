@@ -2303,3 +2303,179 @@ func TestPostDeployFeedbackSanitizerAndWireBounds(t *testing.T) {
 	}
 	require.ErrorContains(t, ValidatePostDeployFeedback(bigEntries), "65536-byte limit")
 }
+
+func TestDispatchManifestEntryTokenCoverageValidationAndPruning(t *testing.T) {
+	t.Parallel()
+	intPtr := func(v int) *int { return &v }
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+	digestC := "sha256:" + strings.Repeat("c", 64)
+	baseEntry := DispatchManifestEntry{
+		LocalKernelKey:    "sglang/0.5/nvidia/sm_90/moe_fused_block/58f32c0a85e29099",
+		Definition:        "moe_fused_block_58f32c0a85e29099",
+		SolutionPath:      "solutions/mfb.json",
+		SolutionSHA256:    digestA,
+		LibraryPath:       "kernels/mfb.py",
+		LibrarySHA256:     digestB,
+		Entrypoint:        "run",
+		TracePath:         "traces/mfb.json",
+		TraceSHA256:       digestC,
+		BaselineLatencyUs: 40.0,
+		ForgedLatencyUs:   29.0,
+		SpeedupRatio:      1.37,
+		CoveredTokenRanges: []DispatchTokenRange{
+			{MinInclusive: 1, MaxInclusive: intPtr(8)},
+		},
+		MaxApplicableTokens: intPtr(8),
+	}
+	manifest := &DispatchManifest{
+		SchemaVersion: DispatchManifestSchemaVersion,
+		Compatibility: DispatchCompatibility{
+			Engine:        "sglang",
+			EngineVersion: "0.5",
+			Manufacturer:  "nvidia",
+			Architecture:  "sm_90",
+		},
+		Entries: []DispatchManifestEntry{baseEntry},
+	}
+	require.NoError(t, ValidateDispatchManifest(manifest, 1.05))
+
+	// Pruned manifest re-serialization MUST preserve coveredTokenRanges and maxApplicableTokens.
+	rawFiltered, _, err := buildFilteredDispatchManifest(*manifest, map[int]struct{}{0: {}})
+	require.NoError(t, err)
+	var decoded DispatchManifest
+	require.NoError(t, json.Unmarshal(rawFiltered, &decoded))
+	require.Len(t, decoded.Entries, 1)
+	require.Equal(t, baseEntry.CoveredTokenRanges, decoded.Entries[0].CoveredTokenRanges)
+	require.NotNil(t, decoded.Entries[0].MaxApplicableTokens)
+	require.Equal(t, 8, *decoded.Entries[0].MaxApplicableTokens)
+
+	// Negative validation cases fail closed.
+	badCases := []struct {
+		name    string
+		mutate  func(*DispatchManifestEntry)
+		wantErr string
+	}{
+		{
+			name: "minInclusive below 1",
+			mutate: func(e *DispatchManifestEntry) {
+				e.CoveredTokenRanges = []DispatchTokenRange{{MinInclusive: 0, MaxInclusive: intPtr(8)}}
+			},
+			wantErr: "minInclusive must be >= 1",
+		},
+		{
+			name: "maxInclusive below minInclusive",
+			mutate: func(e *DispatchManifestEntry) {
+				e.CoveredTokenRanges = []DispatchTokenRange{{MinInclusive: 8, MaxInclusive: intPtr(4)}}
+				e.MaxApplicableTokens = intPtr(4)
+			},
+			wantErr: "maxInclusive must be >= minInclusive",
+		},
+		{
+			name: "overlapping ranges",
+			mutate: func(e *DispatchManifestEntry) {
+				e.CoveredTokenRanges = []DispatchTokenRange{
+					{MinInclusive: 1, MaxInclusive: intPtr(8)},
+					{MinInclusive: 8, MaxInclusive: intPtr(16)},
+				}
+				e.MaxApplicableTokens = intPtr(16)
+			},
+			wantErr: "overlaps or is not strictly sorted",
+		},
+		{
+			name: "maxApplicableTokens mismatches coveredTokenRanges upper bound",
+			mutate: func(e *DispatchManifestEntry) {
+				e.CoveredTokenRanges = []DispatchTokenRange{{MinInclusive: 1, MaxInclusive: intPtr(8)}}
+				e.MaxApplicableTokens = intPtr(16)
+			},
+			wantErr: "must match bounded coveredTokenRanges upper bound",
+		},
+		{
+			name: "maxApplicableTokens conflicts with unbounded tail",
+			mutate: func(e *DispatchManifestEntry) {
+				e.CoveredTokenRanges = []DispatchTokenRange{{MinInclusive: 1, MaxInclusive: nil}}
+				e.MaxApplicableTokens = intPtr(16)
+			},
+			wantErr: "must match bounded coveredTokenRanges upper bound",
+		},
+		{
+			name: "maxApplicableTokens below 1",
+			mutate: func(e *DispatchManifestEntry) {
+				e.CoveredTokenRanges = nil
+				e.MaxApplicableTokens = intPtr(0)
+			},
+			wantErr: "maxApplicableTokens must be >= 1",
+		},
+		{
+			name: "empty non-nil coveredTokenRanges slice",
+			mutate: func(e *DispatchManifestEntry) {
+				e.CoveredTokenRanges = []DispatchTokenRange{}
+			},
+			wantErr: "coveredTokenRanges must not be empty",
+		},
+		{
+			name: "interval following unbounded tail",
+			mutate: func(e *DispatchManifestEntry) {
+				e.CoveredTokenRanges = []DispatchTokenRange{
+					{MinInclusive: 1, MaxInclusive: nil},
+					{MinInclusive: 16, MaxInclusive: intPtr(32)},
+				}
+				e.MaxApplicableTokens = intPtr(32)
+			},
+			wantErr: "overlaps or is not strictly sorted",
+		},
+		{
+			name: "exceeds max coveredTokenRanges intervals",
+			mutate: func(e *DispatchManifestEntry) {
+				tooMany := make([]DispatchTokenRange, MaxDispatchCoveredTokenRanges+1)
+				for i := range tooMany {
+					v := i*2 + 1
+					tooMany[i] = DispatchTokenRange{MinInclusive: v, MaxInclusive: intPtr(v)}
+				}
+				e.CoveredTokenRanges = tooMany
+				e.MaxApplicableTokens = nil
+			},
+			wantErr: "exceeding max",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mCopy := *manifest
+			eCopy := baseEntry
+			tc.mutate(&eCopy)
+			mCopy.Entries = []DispatchManifestEntry{eCopy}
+			require.ErrorContains(t, ValidateDispatchManifest(&mCopy, 1.05), tc.wantErr)
+		})
+	}
+
+	// JSON unmarshal of explicit empty "coveredTokenRanges": [] MUST fail closed,
+	// whereas omitted or null coveredTokenRanges MUST pass.
+	rawEmptyRanges := `{
+		"schemaVersion": "` + DispatchManifestSchemaVersion + `",
+		"compatibility": {"engine":"sglang","engineVersion":"0.5","manufacturer":"nvidia","architecture":"sm_90"},
+		"entries": [{
+			"localKernelKey": "sglang/0.5/nvidia/sm_90/moe_fused_block/58f32c0a85e29099",
+			"definition": "moe_fused_block_58f32c0a85e29099",
+			"solutionPath": "solutions/mfb.json",
+			"solutionSha256": "` + digestA + `",
+			"libraryPath": "kernels/mfb.py",
+			"librarySha256": "` + digestB + `",
+			"entrypoint": "run",
+			"tracePath": "traces/mfb.json",
+			"traceSha256": "` + digestC + `",
+			"baselineLatencyUs": 40.0,
+			"forgedLatencyUs": 29.0,
+			"speedupRatio": 1.37,
+			"coveredTokenRanges": []
+		}]
+	}`
+	var emptyDecoded DispatchManifest
+	require.NoError(t, json.Unmarshal([]byte(rawEmptyRanges), &emptyDecoded))
+	require.ErrorContains(t, ValidateDispatchManifest(&emptyDecoded, 1.05), "coveredTokenRanges must not be empty")
+
+	rawNullRanges := strings.Replace(rawEmptyRanges, `"coveredTokenRanges": []`, `"coveredTokenRanges": null`, 1)
+	var nullDecoded DispatchManifest
+	require.NoError(t, json.Unmarshal([]byte(rawNullRanges), &nullDecoded))
+	require.NoError(t, ValidateDispatchManifest(&nullDecoded, 1.05))
+}

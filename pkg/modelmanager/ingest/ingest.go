@@ -230,18 +230,25 @@ type dispatchDeviceArtifact struct {
 	MaxWorkspaceBytes  int64  `json:"maxWorkspaceBytes,omitempty"`
 }
 
+type dispatchTokenRange struct {
+	MinInclusive int  `json:"minInclusive"`
+	MaxInclusive *int `json:"maxInclusive"`
+}
+
 type dispatchManifestEntry struct {
-	LocalKernelKey string                  `json:"localKernelKey"`
-	ArtifactFormat string                  `json:"artifactFormat,omitempty"`
-	LibraryPath    string                  `json:"libraryPath,omitempty"`
-	LibrarySHA256  string                  `json:"librarySha256,omitempty"`
-	SolutionPath   string                  `json:"solutionPath,omitempty"`
-	SolutionSHA256 string                  `json:"solutionSha256,omitempty"`
-	TracePath      string                  `json:"tracePath,omitempty"`
-	SourcePath     string                  `json:"sourcePath,omitempty"`
-	SourceSHA256   string                  `json:"sourceSha256,omitempty"`
-	DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
-	IRHash16       string                  `json:"irHash16,omitempty"`
+	LocalKernelKey      string                  `json:"localKernelKey"`
+	ArtifactFormat      string                  `json:"artifactFormat,omitempty"`
+	LibraryPath         string                  `json:"libraryPath,omitempty"`
+	LibrarySHA256       string                  `json:"librarySha256,omitempty"`
+	SolutionPath        string                  `json:"solutionPath,omitempty"`
+	SolutionSHA256      string                  `json:"solutionSha256,omitempty"`
+	TracePath           string                  `json:"tracePath,omitempty"`
+	SourcePath          string                  `json:"sourcePath,omitempty"`
+	SourceSHA256        string                  `json:"sourceSha256,omitempty"`
+	DeviceArtifact      *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
+	IRHash16            string                  `json:"irHash16,omitempty"`
+	CoveredTokenRanges  []dispatchTokenRange    `json:"coveredTokenRanges,omitempty"`
+	MaxApplicableTokens *int                    `json:"maxApplicableTokens,omitempty"`
 }
 
 type dispatchManifest struct {
@@ -1073,6 +1080,9 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) (validatedDis
 		if e.IRHash16 != "" && !irHash16Pattern.MatchString(e.IRHash16) {
 			return out, fmt.Errorf("entry %d irHash16 %q must be 16 lowercase hex characters", i, e.IRHash16)
 		}
+		if err := validateIngestTokenCoverage(i, e.CoveredTokenRanges, e.MaxApplicableTokens); err != nil {
+			return out, err
+		}
 
 		format := strings.TrimSpace(e.ArtifactFormat)
 		if format == "" {
@@ -1123,6 +1133,45 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) (validatedDis
 	slices.Sort(keys)
 	out.keys = keys
 	return out, nil
+}
+
+func validateIngestTokenCoverage(
+	index int, ranges []dispatchTokenRange, maxTokens *int,
+) error {
+	// Must stay in sync with modelforger.MaxDispatchCoveredTokenRanges and
+	// forge_verifier._MAX_COVERED_TOKEN_RANGES.
+	const maxCoveredRanges = 64
+	if ranges != nil && len(ranges) == 0 {
+		return fmt.Errorf("entry %d coveredTokenRanges must not be empty when specified", index)
+	}
+	if len(ranges) > maxCoveredRanges {
+		return fmt.Errorf("entry %d coveredTokenRanges has %d intervals, exceeding max %d", index, len(ranges), maxCoveredRanges)
+	}
+	var prevMax *int
+	for j, r := range ranges {
+		if r.MinInclusive < 1 {
+			return fmt.Errorf("entry %d coveredTokenRanges[%d].minInclusive must be >= 1", index, j)
+		}
+		if r.MaxInclusive != nil && *r.MaxInclusive < r.MinInclusive {
+			return fmt.Errorf("entry %d coveredTokenRanges[%d].maxInclusive must be >= minInclusive", index, j)
+		}
+		if j > 0 && (prevMax == nil || r.MinInclusive <= *prevMax) {
+			return fmt.Errorf("entry %d coveredTokenRanges[%d] overlaps or is not strictly sorted", index, j)
+		}
+		prevMax = r.MaxInclusive
+	}
+	if maxTokens != nil {
+		if *maxTokens < 1 {
+			return fmt.Errorf("entry %d maxApplicableTokens must be >= 1", index)
+		}
+		if len(ranges) > 0 {
+			last := ranges[len(ranges)-1]
+			if last.MaxInclusive == nil || *last.MaxInclusive != *maxTokens {
+				return fmt.Errorf("entry %d maxApplicableTokens (%d) must match bounded coveredTokenRanges upper bound", index, *maxTokens)
+			}
+		}
+	}
+	return nil
 }
 
 func validateDispatchDeviceArtifact(

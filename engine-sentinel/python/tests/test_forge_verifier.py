@@ -5281,3 +5281,323 @@ def test_forge_verifier_enforces_max_kernels_per_generation(tmp_path: Path) -> N
         assert res_bad.overall_status == "FAILED", f"bad_val={bad_val!r}"
         assert exec_calls == 0
         assert "maxKernelsPerGeneration" in (res_bad.error or "")
+
+
+def test_covered_token_ranges_parsing_filtering_and_call_count_weighting(
+    tmp_path: Path,
+) -> None:
+    """Verify coveredTokenRanges scoping and call_count-weighted speedup match eval_runner."""
+    from gpustack_engine_sentinel.forge_verifier import (
+        _build_performance_payload,
+        _check_per_bucket_non_regression,
+        _extract_entry_covered_token_ranges,
+        _filter_workloads_for_covered_token_ranges,
+    )
+
+    # 1. Parsing & validation
+    assert _extract_entry_covered_token_ranges({}) is None
+    assert _extract_entry_covered_token_ranges({"maxApplicableTokens": 8}) == [(1, 8)]
+    assert _extract_entry_covered_token_ranges(
+        {
+            "coveredTokenRanges": [
+                {"minInclusive": 1, "maxInclusive": 8},
+                {"minInclusive": 16, "maxInclusive": 32},
+            ],
+            "maxApplicableTokens": 32,
+        }
+    ) == [(1, 8), (16, 32)]
+    assert _extract_entry_covered_token_ranges(
+        {"coveredTokenRanges": [{"minInclusive": 1, "maxInclusive": None}]}
+    ) == [(1, None)]
+
+    for bad_entry, err_sub in (
+        ({"coveredTokenRanges": []}, "non-empty list"),
+        (
+            {"coveredTokenRanges": [{"minInclusive": 0, "maxInclusive": 4}]},
+            "minInclusive",
+        ),
+        (
+            {"coveredTokenRanges": [{"minInclusive": 8, "maxInclusive": 4}]},
+            "maxInclusive",
+        ),
+        (
+            {
+                "coveredTokenRanges": [
+                    {"minInclusive": 1, "maxInclusive": 8},
+                    {"minInclusive": 8, "maxInclusive": 16},
+                ]
+            },
+            "overlaps",
+        ),
+        (
+            {
+                "coveredTokenRanges": [{"minInclusive": 1, "maxInclusive": 8}],
+                "maxApplicableTokens": 16,
+            },
+            "must match bounded coveredTokenRanges upper bound",
+        ),
+        (
+            {
+                "coveredTokenRanges": [{"minInclusive": 1, "maxInclusive": None}],
+                "maxApplicableTokens": 8,
+            },
+            "must match bounded coveredTokenRanges upper bound",
+        ),
+        ({"maxApplicableTokens": 0}, "maxApplicableTokens"),
+        ({"maxApplicableTokens": True}, "maxApplicableTokens"),
+    ):
+        with pytest.raises(ValueError, match=err_sub):
+            _extract_entry_covered_token_ranges(bad_entry)
+
+    # 2. Filtering workloads to coveredTokenRanges
+    workloads = [
+        {"axes": {"num_tokens": 1}, "call_count": 320},
+        {"axes": {"num_tokens": 4}},
+        {"axes": {"num_tokens": 8}},
+        {"axes": {"num_tokens": 16}},
+        {"axes": {"num_tokens": 64}},
+    ]
+    scoped = _filter_workloads_for_covered_token_ranges(workloads, [(1, 8)])
+    assert [w["axes"]["num_tokens"] for w in scoped] == [1, 4, 8]
+
+    with pytest.raises(RuntimeError, match="TOKEN_RANGE_NO_BUCKET"):
+        _filter_workloads_for_covered_token_ranges(workloads, [(128, 256)])
+
+    # 3. Traffic-weighted aggregate speedup when call_count is present
+    # t1 has call_count=320 with 1.376x speedup; t4/t8 are synthetic (no call_count) at ~1.01x.
+    perf_weighted = _build_performance_payload(
+        ref_samples_by_wl=[
+            [0.040256, 0.040256, 0.040256],
+            [0.060, 0.060, 0.060],
+            [0.090, 0.090, 0.090],
+        ],
+        cand_samples_by_wl=[
+            [0.029248, 0.029248, 0.029248],
+            [0.0594, 0.0594, 0.0594],
+            [0.0891, 0.0891, 0.0891],
+        ],
+        effective_workloads=scoped,
+        baseline_source="engine_native",
+        baseline_detail="sglang",
+        telemetry_out={},
+        timing_mode="cuda_events",
+        device="cuda",
+    )
+    assert perf_weighted["speedup_factor"] == pytest.approx(40.256 / 29.248, rel=1e-4)
+    ok_nr, _ = _check_per_bucket_non_regression(perf_weighted)
+    assert ok_nr is True
+
+    # A covered synthetic bucket that genuinely regresses MUST still fail per-bucket non-regression!
+    perf_regressed_synth = _build_performance_payload(
+        ref_samples_by_wl=[
+            [0.040, 0.040, 0.040],
+            [0.060, 0.060, 0.060],
+        ],
+        cand_samples_by_wl=[
+            [0.028, 0.028, 0.028],
+            [0.075, 0.075, 0.075],
+        ],
+        effective_workloads=scoped[:2],
+        baseline_source="engine_native",
+        baseline_detail="sglang",
+        telemetry_out={},
+        timing_mode="cuda_events",
+        device="cuda",
+    )
+    assert perf_regressed_synth["speedup_factor"] > 1.4
+    ok_nr_bad, reason_bad = _check_per_bucket_non_regression(perf_regressed_synth)
+    assert ok_nr_bad is False
+    assert "EVAL_BUCKET_REGRESSION" in reason_bad
+
+    # 4. Unweighted fallback when no workload specifies positive call_count / callsPerStep
+    perf_unweighted = _build_performance_payload(
+        ref_samples_by_wl=[[0.040, 0.040], [0.080, 0.080]],
+        cand_samples_by_wl=[[0.020, 0.020], [0.080, 0.080]],
+        effective_workloads=[{"axes": {"num_tokens": 1}}, {"axes": {"num_tokens": 8}}],
+        baseline_source="engine_native",
+        baseline_detail="sglang",
+        telemetry_out={},
+        timing_mode="cuda_events",
+        device="cuda",
+    )
+    assert perf_unweighted["speedup_factor"] == pytest.approx(0.120 / 0.100, rel=1e-6)
+
+    # 5. verify_forge_output rejects malformed coveredTokenRanges fail-closed before execution
+    key = "vllm/0.8/nvidia/sm_90/rmsnorm/0123456789abcdef"
+    in_dir = tmp_path / "bad_ranges_in"
+    out_dir = tmp_path / "bad_ranges_out"
+    (in_dir / "definitions").mkdir(parents=True)
+    (in_dir / "workloads").mkdir(parents=True)
+    (out_dir / "solutions").mkdir(parents=True)
+    (out_dir / "kernels" / "rmsnorm_v1").mkdir(parents=True)
+    (out_dir / "traces").mkdir(parents=True)
+    (in_dir / "forge-request.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": "gpustack-forge-request/v1",
+                "engine": "vLLM",
+                "engineVersion": "0.8",
+                "manufacturer": "nvidia",
+                "architecture": "sm_90",
+                "targetKernelKeys": [key],
+                "minSpeedupRatio": 1.05,
+                "atol": 1e-2,
+                "rtol": 1e-2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (in_dir / "definitions" / "rmsnorm_8192.json").write_text(
+        json.dumps(
+            {"name": "rmsnorm_8192", "op_type": "rmsnorm", "local_kernel_key": key}
+        ),
+        encoding="utf-8",
+    )
+    lib_file = out_dir / "kernels" / "rmsnorm_v1" / "kernel.py"
+    lib_file.write_text("def run(x):\n    return x\n", encoding="utf-8")
+    sol_file = out_dir / "solutions" / "rmsnorm_v1.json"
+    sol_file.write_text(
+        json.dumps({"name": "rmsnorm_v1", "definition": "rmsnorm_8192"}),
+        encoding="utf-8",
+    )
+    trace_file = out_dir / "traces" / "rmsnorm_v1.json"
+    trace_file.write_text(
+        json.dumps(
+            {
+                "definition": "rmsnorm_8192",
+                "solution": "rmsnorm_v1",
+                "evaluation": {
+                    "status": "PASSED",
+                    "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+                    "performance": {"speedup_factor": 1.25},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": "gpustack-forge-dispatch/v1",
+                "compatibility": {
+                    "engine": "vLLM",
+                    "engineVersion": "0.8",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90",
+                },
+                "entries": [
+                    {
+                        "localKernelKey": key,
+                        "definition": "rmsnorm_8192",
+                        "solutionPath": "solutions/rmsnorm_v1.json",
+                        "libraryPath": "kernels/rmsnorm_v1/kernel.py",
+                        "entrypoint": "run",
+                        "tracePath": "traces/rmsnorm_v1.json",
+                        "librarySha256": _sha256(lib_file),
+                        "solutionSha256": _sha256(sol_file),
+                        "traceSha256": _sha256(trace_file),
+                        "coveredTokenRanges": [{"minInclusive": 1, "maxInclusive": 8}],
+                        "maxApplicableTokens": 16,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    exec_called = False
+
+    def _never_exec(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal exec_called
+        exec_called = True
+        return {}
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=tmp_path / "bad_ranges_report.json",
+        executor=_never_exec,
+    )
+    assert res.overall_status == "FAILED"
+    assert exec_called is False
+    assert "must match bounded coveredTokenRanges upper bound" in (
+        res.entries[0].get("reason") or ""
+    )
+
+    # 6. P0 observed-traffic coverage guard blocks zero-traffic & tiny-bucket cherry-picking
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.device_launcher import LaunchBucket
+    from gpustack_engine_sentinel.forge_verifier import (
+        _enforce_observed_traffic_coverage_gate,
+        _is_security_or_confinement_failure,
+        _parse_workload_call_weight,
+        _validate_covered_ranges_against_launch_table,
+    )
+
+    # Zero-traffic synthetic bucket [64, 64] when t=1 carries live traffic (320 calls)
+    synth_only = _filter_workloads_for_covered_token_ranges(workloads, [(64, 64)])
+    with pytest.raises(RuntimeError, match="TOKEN_RANGE_INSUFFICIENT_TRAFFIC_COVERAGE"):
+        _enforce_observed_traffic_coverage_gate(workloads, synth_only)
+
+    # Tiny-bucket cherry-picking [1, 1] (call_count=1) vs dominant t=16 (call_count=999)
+    skewed_wls = [
+        {"axes": {"num_tokens": 1}, "call_count": 1},
+        {"axes": {"num_tokens": 16}, "call_count": 999},
+    ]
+    cherry_picked = _filter_workloads_for_covered_token_ranges(skewed_wls, [(1, 1)])
+    with pytest.raises(RuntimeError, match="TOKEN_RANGE_INSUFFICIENT_TRAFFIC_COVERAGE"):
+        _enforce_observed_traffic_coverage_gate(skewed_wls, cherry_picked)
+
+    # Dominant bucket covered (t=16, 99.9% of traffic) passes cleanly
+    dominant_covered = _filter_workloads_for_covered_token_ranges(
+        skewed_wls, [(16, 16)]
+    )
+    _enforce_observed_traffic_coverage_gate(skewed_wls, dominant_covered)
+
+    # 7. _parse_workload_call_weight negative & fallback edge cases
+    assert _parse_workload_call_weight({"call_count": True}) is None
+    assert _parse_workload_call_weight({"call_count": float("nan")}) is None
+    assert _parse_workload_call_weight({"call_count": float("inf")}) is None
+    assert _parse_workload_call_weight({"call_count": -5}) is None
+    assert _parse_workload_call_weight({"call_count": 0, "callsPerStep": 50}) is None
+    assert _parse_workload_call_weight({"callsPerStep": 42}) == 42.0
+
+    # 8. Partial-pass marginal failure markers include token-range markers
+    assert (
+        _is_security_or_confinement_failure(
+            "TOKEN_RANGE_NO_BUCKET: coveredTokenRanges covers 0 of 3 workload bucket(s)"
+        )
+        is False
+    )
+    assert (
+        _is_security_or_confinement_failure(
+            "TOKEN_RANGE_INSUFFICIENT_TRAFFIC_COVERAGE: covered buckets carry 0.0%"
+        )
+        is False
+    )
+
+    # 9. device_aot launch_table vs coveredTokenRanges cross-check
+    def _make_lt(axis: str, spans: list[tuple[int, int | None]]) -> Any:
+        buckets = tuple(
+            LaunchBucket(
+                axis=axis,
+                min_inclusive=lo,
+                max_inclusive=hi,
+                kernel_symbol=f"k_{idx}",
+                grid_expr=("1", "1", "1"),
+                block_dims=(32, 1, 1),
+            )
+            for idx, (lo, hi) in enumerate(spans)
+        )
+        return SimpleNamespace(buckets=buckets)
+
+    lt_decode = _make_lt("num_tokens", [(1, 4), (5, 8)])
+    _validate_covered_ranges_against_launch_table([(1, 8)], lt_decode)
+    _validate_covered_ranges_against_launch_table([(1, 4), (5, 8)], lt_decode)
+    with pytest.raises(ValueError, match="disagrees with device_aot launch_table"):
+        _validate_covered_ranges_against_launch_table([(1, 64)], lt_decode)
+    with pytest.raises(ValueError, match="disagrees with device_aot launch_table"):
+        _validate_covered_ranges_against_launch_table([(1, 4)], lt_decode)
+    lt_hidden = _make_lt("hidden_size", [(2048, 2048)])
+    with pytest.raises(ValueError, match="non-token launch_table axis"):
+        _validate_covered_ranges_against_launch_table([(1, 8)], lt_hidden)

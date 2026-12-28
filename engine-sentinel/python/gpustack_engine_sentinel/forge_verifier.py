@@ -6280,6 +6280,229 @@ def _resolve_workload_axis_entry(
     return None, None
 
 
+_MAX_COVERED_TOKEN_RANGES = 64
+
+
+def _validate_covered_token_range_pairs(
+    raw_pairs: Sequence[tuple[Any, Any]],
+) -> list[tuple[int, int | None]]:
+    """Validate normalized ``(min_inclusive, max_inclusive)`` token-range pairs."""
+    if not raw_pairs or len(raw_pairs) > _MAX_COVERED_TOKEN_RANGES:
+        raise ValueError(
+            f"coveredTokenRanges must be a non-empty list of at most {_MAX_COVERED_TOKEN_RANGES} intervals"
+        )
+    parsed: list[tuple[int, int | None]] = []
+    prev_max: int | None = None
+    for idx, (raw_min, raw_hi) in enumerate(raw_pairs):
+        if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 1:
+            raise ValueError(
+                f"coveredTokenRanges[{idx}].minInclusive must be an integer >= 1"
+            )
+        hi_val: int | None
+        if raw_hi is None:
+            hi_val = None
+        elif (
+            isinstance(raw_hi, bool) or not isinstance(raw_hi, int) or raw_hi < raw_min
+        ):
+            raise ValueError(
+                f"coveredTokenRanges[{idx}].maxInclusive must be null or integer >= minInclusive"
+            )
+        else:
+            hi_val = raw_hi
+        if idx > 0 and (prev_max is None or raw_min <= prev_max):
+            raise ValueError(
+                f"coveredTokenRanges[{idx}] overlaps or is not strictly sorted after previous interval"
+            )
+        parsed.append((raw_min, hi_val))
+        prev_max = hi_val
+    return parsed
+
+
+def _extract_entry_covered_token_ranges(
+    entry: Mapping[str, Any],
+) -> list[tuple[int, int | None]] | None:
+    """Validate optional ``coveredTokenRanges`` / ``maxApplicableTokens`` on a manifest entry."""
+    has_ranges = (
+        "coveredTokenRanges" in entry and entry.get("coveredTokenRanges") is not None
+    )
+    has_max = (
+        "maxApplicableTokens" in entry and entry.get("maxApplicableTokens") is not None
+    )
+    if not has_ranges and not has_max:
+        return None
+
+    parsed_ranges: list[tuple[int, int | None]] = []
+    if has_ranges:
+        raw_ranges = entry.get("coveredTokenRanges")
+        if not isinstance(raw_ranges, list):
+            raise ValueError(
+                f"coveredTokenRanges must be a non-empty list of at most {_MAX_COVERED_TOKEN_RANGES} intervals"
+            )
+        raw_pairs: list[tuple[Any, Any]] = []
+        for idx, item in enumerate(raw_ranges):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"coveredTokenRanges[{idx}] must be an object")
+            raw_pairs.append((item.get("minInclusive"), item.get("maxInclusive")))
+        parsed_ranges = _validate_covered_token_range_pairs(raw_pairs)
+
+    if has_max:
+        raw_max = entry.get("maxApplicableTokens")
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
+            raise ValueError("maxApplicableTokens must be an integer >= 1")
+        if parsed_ranges:
+            last_max = parsed_ranges[-1][1]
+            if last_max is None or last_max != raw_max:
+                raise ValueError(
+                    f"maxApplicableTokens ({raw_max}) must match bounded coveredTokenRanges upper bound ({last_max!r})"
+                )
+        else:
+            parsed_ranges = [(1, raw_max)]
+
+    return parsed_ranges
+
+
+def _coalesce_token_ranges(
+    ranges: Sequence[tuple[int, int | None]],
+) -> list[tuple[int, int | None]]:
+    """Coalesce sorted or adjacent ``(min_inclusive, max_inclusive)`` intervals."""
+    raw = sorted(
+        ((int(lo), None if hi is None else int(hi)) for lo, hi in ranges),
+        key=lambda pair: pair[0],
+    )
+    merged: list[tuple[int, int | None]] = []
+    for lo, hi in raw:
+        if not merged:
+            merged.append((lo, hi))
+            continue
+        prev_lo, prev_hi = merged[-1]
+        if prev_hi is None:
+            continue
+        if lo <= prev_hi + 1:
+            next_hi = None if hi is None else max(prev_hi, hi)
+            merged[-1] = (prev_lo, next_hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _coalesce_launch_table_token_ranges(
+    launch_table: LaunchTable,
+) -> list[tuple[int, int | None]]:
+    """Coalesce sorted ``launch_table.buckets`` into canonical disjoint intervals."""
+    return _coalesce_token_ranges(
+        [
+            (
+                int(b.min_inclusive),
+                None if b.max_inclusive is None else int(b.max_inclusive),
+            )
+            for b in launch_table.buckets
+        ]
+    )
+
+
+def _validate_covered_ranges_against_launch_table(
+    covered_ranges: Sequence[tuple[int, int | None]],
+    launch_table: LaunchTable,
+) -> None:
+    """Ensure ``device_aot`` ``coveredTokenRanges`` matches token-axis ``launch_table`` buckets."""
+    if not launch_table.buckets:
+        raise ValueError(
+            "coveredTokenRanges requires non-empty launch_table buckets on device_aot entries"
+        )
+    primary_axis = launch_table.buckets[0].axis.strip().lower()
+    if primary_axis not in _DEVICE_AOT_TOKEN_AXIS_ALIAS_SET:
+        raise ValueError(
+            f"coveredTokenRanges is incompatible with non-token launch_table axis {launch_table.buckets[0].axis!r}"
+        )
+    expected = _coalesce_launch_table_token_ranges(launch_table)
+    normalized = _coalesce_token_ranges(covered_ranges)
+    if normalized != expected:
+        raise ValueError(
+            f"coveredTokenRanges {list(covered_ranges)!r} disagrees with device_aot launch_table intervals {expected!r}"
+        )
+
+
+def _enforce_observed_traffic_coverage_gate(
+    unfiltered_workloads: Sequence[Mapping[str, Any]],
+    filtered_workloads: Sequence[Mapping[str, Any]],
+) -> None:
+    """Fail closed if scoped workloads drop dominant or >=50% of observed workload traffic."""
+    unfiltered_weights = [
+        _parse_workload_call_weight(wl) for wl in unfiltered_workloads
+    ]
+    pos_unfiltered = [w for w in unfiltered_weights if w is not None]
+    if not pos_unfiltered:
+        return
+    total_obs_weight = sum(pos_unfiltered)
+    max_obs_weight = max(pos_unfiltered)
+    filtered_weights = [_parse_workload_call_weight(wl) for wl in filtered_workloads]
+    pos_filtered = [w for w in filtered_weights if w is not None]
+    covered_obs_weight = sum(pos_filtered)
+    covered_max_weight = max(pos_filtered, default=0.0)
+    if covered_obs_weight <= 0.0:
+        raise RuntimeError(
+            "TOKEN_RANGE_INSUFFICIENT_TRAFFIC_COVERAGE: covered buckets carry 0.0% of observed workload traffic"
+        )
+    covered_share = covered_obs_weight / total_obs_weight
+    if covered_share < 0.5 or covered_max_weight < max_obs_weight:
+        raise RuntimeError(
+            f"TOKEN_RANGE_INSUFFICIENT_TRAFFIC_COVERAGE: covered buckets carry {covered_share:.1%} "
+            f"of observed traffic (max_covered={covered_max_weight:g}, dominant={max_obs_weight:g}); "
+            "must cover >= 50.0% of observed traffic including the dominant bucket"
+        )
+
+
+def _filter_workloads_for_covered_token_ranges(
+    workloads: Sequence[dict[str, Any]],
+    covered_ranges: Sequence[tuple[int, int | None]],
+) -> list[dict[str, Any]]:
+    """Scope verification workloads to buckets covered by entry ``coveredTokenRanges``.
+
+    Bounded decode-regime entries intentionally leave uncovered larger token buckets
+    to stock engine fallback at serving time. Uncovered numeric token buckets are
+    skipped, while zero coverage across token-axis workloads fails closed.
+    """
+    if not covered_ranges:
+        return list(workloads)
+    filtered: list[dict[str, Any]] = []
+    saw_numeric_axis = False
+    matched_numeric_count = 0
+    for wl in workloads:
+        raw_axes = wl.get("axes") if isinstance(wl, Mapping) else None
+        _key, axis_val = _resolve_workload_axis_entry(raw_axes, "num_tokens")
+        if axis_val is None:
+            filtered.append(wl)
+            continue
+        saw_numeric_axis = True
+        if any(
+            lo <= axis_val and (hi is None or axis_val <= hi)
+            for lo, hi in covered_ranges
+        ):
+            matched_numeric_count += 1
+            filtered.append(wl)
+    if saw_numeric_axis and matched_numeric_count == 0:
+        raise RuntimeError(
+            f"TOKEN_RANGE_NO_BUCKET: coveredTokenRanges covers 0 of {len(workloads)} "
+            f"workload bucket(s)"
+        )
+    return filtered
+
+
+def _parse_workload_call_weight(wl: Mapping[str, Any] | Any) -> float | None:
+    """Return positive finite observed call weight for a workload, or None if synthetic/missing."""
+    if not isinstance(wl, Mapping):
+        return None
+    raw = wl.get("call_count")
+    if raw is None:
+        raw = wl.get("callsPerStep")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
 def _filter_device_aot_workloads_for_launch_table(
     workloads: Sequence[dict[str, Any]],
     launch_table: LaunchTable,
@@ -6318,6 +6541,7 @@ def _filter_device_aot_workloads_for_launch_table(
 def _select_graph_gate_workloads(
     effective_workloads: Sequence[dict[str, Any]],
     launch_table: LaunchTable | None,
+    covered_token_ranges: Sequence[tuple[int, int | None]] | None = None,
 ) -> list[dict[str, Any]]:
     """Select up to two covered workloads (preferring distinct buckets) for the CUDA Graph gate."""
     if not effective_workloads:
@@ -6356,27 +6580,33 @@ def _select_graph_gate_workloads(
                     break
         bucket_wls.append(second_wl)
     elif len(launch_table.buckets) >= 2:
-        alt_bucket = (
-            launch_table.buckets[1]
-            if first_bucket_idx is None
-            else next(
-                (
-                    b
-                    for idx, b in enumerate(launch_table.buckets)
-                    if idx != first_bucket_idx
-                ),
-                launch_table.buckets[1],
+
+        def _bucket_in_covered(val: int) -> bool:
+            if not covered_token_ranges:
+                return True
+            return any(
+                lo <= val and (hi is None or val <= hi)
+                for lo, hi in covered_token_ranges
             )
+
+        alt_bucket = next(
+            (
+                b
+                for idx, b in enumerate(launch_table.buckets)
+                if idx != first_bucket_idx and _bucket_in_covered(int(b.min_inclusive))
+            ),
+            None,
         )
-        alt_val = int(alt_bucket.min_inclusive)
-        synth_axes = dict(first_axes)
-        if first_key is not None and first_key != alt_bucket.axis:
-            if first_key.strip().lower() == alt_bucket.axis.strip().lower():
-                synth_axes.pop(first_key, None)
-            else:
-                synth_axes[first_key] = alt_val
-        synth_axes[alt_bucket.axis] = alt_val
-        bucket_wls.append({"axes": synth_axes})
+        if alt_bucket is not None:
+            alt_val = int(alt_bucket.min_inclusive)
+            synth_axes = dict(first_axes)
+            if first_key is not None and first_key != alt_bucket.axis:
+                if first_key.strip().lower() == alt_bucket.axis.strip().lower():
+                    synth_axes.pop(first_key, None)
+                else:
+                    synth_axes[first_key] = alt_val
+            synth_axes[alt_bucket.axis] = alt_val
+            bucket_wls.append({"axes": synth_axes})
     return bucket_wls
 
 
@@ -6586,9 +6816,27 @@ def _build_performance_payload(
     """Assemble aggregate performance metrics and per-bucket median latencies."""
     ref_medians = [float(statistics.median(s)) for s in ref_samples_by_wl]
     cand_medians = [float(statistics.median(s)) for s in cand_samples_by_wl]
-    n_wl = max(1, len(cand_medians))
-    avg_ref_ms = sum(ref_medians) / n_wl
-    avg_cand_ms = sum(cand_medians) / n_wl
+    parsed_weights = [
+        _parse_workload_call_weight(effective_workloads[idx])
+        if idx < len(effective_workloads)
+        else None
+        for idx in range(len(cand_medians))
+    ]
+    if any(w is not None for w in parsed_weights):
+        weights = [w if w is not None else 0.0 for w in parsed_weights]
+        total_weight = sum(weights)
+        avg_ref_ms = (
+            sum(w * r for w, r in zip(weights, ref_medians, strict=False))
+            / total_weight
+        )
+        avg_cand_ms = (
+            sum(w * c for w, c in zip(weights, cand_medians, strict=False))
+            / total_weight
+        )
+    else:
+        n_wl = max(1, len(cand_medians))
+        avg_ref_ms = sum(ref_medians) / n_wl
+        avg_cand_ms = sum(cand_medians) / n_wl
     speedup = (avg_ref_ms / avg_cand_ms) if avg_cand_ms > 0.0 else 0.0
 
     bucket_medians: list[dict[str, Any]] = []
@@ -6665,6 +6913,7 @@ def _evaluate_entry_with_isolated_candidate(
     capture_unit: dict[str, Any] | None = None,
     engine_plugin: LoadedEnginePlugin | None = None,
     require_engine_native_baseline: bool | None = None,
+    covered_token_ranges: Sequence[tuple[int, int | None]] | None = None,
 ) -> dict[str, Any]:
     """Generate inputs & reference outputs in trusted process, run child, and verify outputs."""
     del engine
@@ -6718,11 +6967,22 @@ def _evaluate_entry_with_isolated_candidate(
             launch_table_path.read_text(encoding="utf-8"),
             max_workspace_cap=max_workspace_bytes,
         )
-    effective_workloads = list(workloads) if workloads else [{"axes": {}}]
+    unfiltered_workloads = list(workloads) if workloads else [{"axes": {}}]
+    effective_workloads = list(unfiltered_workloads)
     if launch_table_obj is not None:
         effective_workloads = _filter_device_aot_workloads_for_launch_table(
             effective_workloads,
             launch_table_obj,
+        )
+    if covered_token_ranges:
+        effective_workloads = _filter_workloads_for_covered_token_ranges(
+            effective_workloads,
+            covered_token_ranges,
+        )
+    if launch_table_obj is not None or covered_token_ranges:
+        _enforce_observed_traffic_coverage_gate(
+            unfiltered_workloads,
+            effective_workloads,
         )
     recipe_threshold = _resolve_seeded_recipe_threshold_bytes()
 
@@ -7047,6 +7307,7 @@ def _evaluate_entry_with_isolated_candidate(
                     bucket_wls = _select_graph_gate_workloads(
                         effective_workloads,
                         launch_table_obj,
+                        covered_token_ranges=covered_token_ranges,
                     )
                     bucket_init_paths: list[list[str]] = []
                     bucket_round_paths: list[list[list[str]]] = []
@@ -7359,6 +7620,7 @@ def _default_live_gpu_executor(
             )
 
     entrypoint = str(entry.get("entrypoint") or "run").strip() or "run"
+    covered_token_ranges = _extract_entry_covered_token_ranges(entry)
     eff_thresholds = thresholds or VerificationThresholds()
     eff_warmup, eff_bench = _resolve_iter_counts(warmup_iters, bench_iters)
 
@@ -7381,6 +7643,7 @@ def _default_live_gpu_executor(
             capture_unit=capture_unit,
             engine_plugin=engine_plugin,
             require_engine_native_baseline=require_engine_native_baseline,
+            covered_token_ranges=covered_token_ranges,
         )
 
     driver_payload: dict[str, Any] = {
@@ -7412,6 +7675,10 @@ def _default_live_gpu_executor(
         driver_payload["device_binary_path"] = str(device_binary_path)
     if launch_table_path is not None:
         driver_payload["launch_table_path"] = str(launch_table_path)
+    if covered_token_ranges is not None:
+        driver_payload["covered_token_ranges"] = [
+            [lo, hi] for lo, hi in covered_token_ranges
+        ]
     return _run_trusted_driver_subprocess(driver_payload)
 
 
@@ -7914,6 +8181,8 @@ _PHASE_C_MARGINAL_FAILURE_MARKERS: tuple[str, ...] = (
     "zero-token",
     "zero token",
     "launch_no_bucket",
+    "token_range_no_bucket",
+    "token_range_insufficient_traffic_coverage",
     "parity failed",
     "evaluation status is 'failed'",
     "evaluation status is 'incorrect'",
@@ -8226,6 +8495,11 @@ def _validate_device_aot_entry(
     if eff_arch and not arch_compatible(eff_mfr, launch_table.architecture, eff_arch):
         raise ValueError(
             f"LaunchTable architecture {launch_table.architecture!r} is incompatible with {eff_arch!r}"
+        )
+    entry_covered_ranges = _extract_entry_covered_token_ranges(entry)
+    if entry_covered_ranges is not None:
+        _validate_covered_ranges_against_launch_table(
+            entry_covered_ranges, launch_table
         )
 
     backend: Literal["cuda", "rocm"] = "rocm" if is_rocm else "cuda"
@@ -8650,6 +8924,7 @@ def verify_forge_output(
                 solution_obj = _load_json_file(sol_file)
                 dps_flag = _extract_destination_passing_style(entry, solution_obj)
                 _validate_destination_passing_style(dps_flag)
+                _extract_entry_covered_token_ranges(entry)
 
                 trace_rel = str(entry.get("tracePath") or "")
                 if trace_rel:
@@ -9625,6 +9900,17 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             validate_capture_unit(raw_cu) if isinstance(raw_cu, dict) else None
         )
         active_plugin = load_engine_plugin() if capture_unit is not None else None
+        raw_ctr = spec.get("covered_token_ranges")
+        covered_token_ranges: list[tuple[int, int | None]] | None = None
+        if raw_ctr is not None:
+            if not isinstance(raw_ctr, list):
+                raise ValueError("covered_token_ranges must be a list")
+            raw_pairs: list[tuple[Any, Any]] = []
+            for pair in raw_ctr:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError("covered_token_ranges entries must be [min, max]")
+                raw_pairs.append((pair[0], pair[1]))
+            covered_token_ranges = _validate_covered_token_range_pairs(raw_pairs)
         evaluation = _evaluate_entry_with_isolated_candidate(
             lib_path=Path(str(spec["library_path"])),
             entrypoint=str(spec.get("entrypoint") or "run"),
@@ -9649,6 +9935,7 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             capture_unit=capture_unit,
             engine_plugin=active_plugin,
             require_engine_native_baseline=spec.get("require_engine_native_baseline"),
+            covered_token_ranges=covered_token_ranges,
         )
         _write_json_line(res_fd, evaluation)
         return 0

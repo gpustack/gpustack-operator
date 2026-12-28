@@ -674,24 +674,36 @@ type DispatchDeviceArtifact struct {
 	MaxWorkspaceBytes  int64  `json:"maxWorkspaceBytes"`
 }
 
+// MaxDispatchCoveredTokenRanges caps DispatchManifestEntry.CoveredTokenRanges intervals.
+const MaxDispatchCoveredTokenRanges = 64
+
+// DispatchTokenRange represents an inclusive token/batch interval [minInclusive, maxInclusive]
+// (with nil maxInclusive meaning unbounded above) where a specialized kernel applies.
+type DispatchTokenRange struct {
+	MinInclusive int  `json:"minInclusive"`
+	MaxInclusive *int `json:"maxInclusive"`
+}
+
 // DispatchManifestEntry maps one canonical LocalKernelKey to its solution, artifact, and trace.
 type DispatchManifestEntry struct {
-	ArtifactFormat    string                  `json:"artifactFormat,omitempty"`
-	LocalKernelKey    string                  `json:"localKernelKey"`
-	Definition        string                  `json:"definition"`
-	Mock              bool                    `json:"mock,omitempty"`
-	SolutionPath      string                  `json:"solutionPath"`
-	SolutionSHA256    string                  `json:"solutionSha256,omitempty"`
-	LibraryPath       string                  `json:"libraryPath,omitempty"`
-	LibrarySHA256     string                  `json:"librarySha256,omitempty"`
-	DeviceArtifact    *DispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
-	Entrypoint        string                  `json:"entrypoint"`
-	TracePath         string                  `json:"tracePath"`
-	TraceSHA256       string                  `json:"traceSha256,omitempty"`
-	BaselineLatencyUs float64                 `json:"baselineLatencyUs"`
-	ForgedLatencyUs   float64                 `json:"forgedLatencyUs"`
-	SpeedupRatio      float64                 `json:"speedupRatio"`
-	IRHash16          string                  `json:"irHash16,omitempty"`
+	ArtifactFormat      string                  `json:"artifactFormat,omitempty"`
+	LocalKernelKey      string                  `json:"localKernelKey"`
+	Definition          string                  `json:"definition"`
+	Mock                bool                    `json:"mock,omitempty"`
+	SolutionPath        string                  `json:"solutionPath"`
+	SolutionSHA256      string                  `json:"solutionSha256,omitempty"`
+	LibraryPath         string                  `json:"libraryPath,omitempty"`
+	LibrarySHA256       string                  `json:"librarySha256,omitempty"`
+	DeviceArtifact      *DispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
+	Entrypoint          string                  `json:"entrypoint"`
+	TracePath           string                  `json:"tracePath"`
+	TraceSHA256         string                  `json:"traceSha256,omitempty"`
+	BaselineLatencyUs   float64                 `json:"baselineLatencyUs"`
+	ForgedLatencyUs     float64                 `json:"forgedLatencyUs"`
+	SpeedupRatio        float64                 `json:"speedupRatio"`
+	IRHash16            string                  `json:"irHash16,omitempty"`
+	CoveredTokenRanges  []DispatchTokenRange    `json:"coveredTokenRanges,omitempty"`
+	MaxApplicableTokens *int                    `json:"maxApplicableTokens,omitempty"`
 }
 
 // DispatchManifestValidationOptions configures admission policy for ValidateDispatchManifestWithOptions.
@@ -3094,6 +3106,53 @@ func validateDispatchManifestEntry(
 	if entry.IRHash16 != "" {
 		if err := ValidateIRHash16(entry.IRHash16); err != nil {
 			return fmt.Errorf("entries[%d].irHash16: %w", index, err)
+		}
+	}
+	if err := validateDispatchEntryTokenCoverage(index, entry.CoveredTokenRanges, entry.MaxApplicableTokens); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateDispatchEntryTokenCoverage(
+	index int,
+	ranges []DispatchTokenRange,
+	maxTokens *int,
+) error {
+	if ranges != nil && len(ranges) == 0 {
+		return fmt.Errorf("entries[%d].coveredTokenRanges must not be empty when specified", index)
+	}
+	if len(ranges) > MaxDispatchCoveredTokenRanges {
+		return fmt.Errorf("entries[%d].coveredTokenRanges has %d intervals, exceeding max %d",
+			index, len(ranges), MaxDispatchCoveredTokenRanges)
+	}
+	var prevMax *int
+	for i, r := range ranges {
+		if r.MinInclusive < 1 {
+			return fmt.Errorf("entries[%d].coveredTokenRanges[%d].minInclusive must be >= 1", index, i)
+		}
+		if r.MaxInclusive != nil && *r.MaxInclusive < r.MinInclusive {
+			return fmt.Errorf("entries[%d].coveredTokenRanges[%d].maxInclusive must be >= minInclusive", index, i)
+		}
+		if i > 0 {
+			if prevMax == nil || r.MinInclusive <= *prevMax {
+				return fmt.Errorf("entries[%d].coveredTokenRanges[%d] overlaps or is not strictly sorted", index, i)
+			}
+		}
+		prevMax = r.MaxInclusive
+	}
+	if maxTokens != nil {
+		if *maxTokens < 1 {
+			return fmt.Errorf("entries[%d].maxApplicableTokens must be >= 1", index)
+		}
+		if len(ranges) > 0 {
+			last := ranges[len(ranges)-1]
+			if last.MaxInclusive == nil || *last.MaxInclusive != *maxTokens {
+				return fmt.Errorf(
+					"entries[%d].maxApplicableTokens (%d) must match bounded coveredTokenRanges upper bound",
+					index, *maxTokens,
+				)
+			}
 		}
 	}
 	return nil

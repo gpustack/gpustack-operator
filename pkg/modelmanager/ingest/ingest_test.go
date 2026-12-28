@@ -3045,3 +3045,81 @@ func TestIngestSourceSHA256ByKeyExtractionAndReuse(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestValidateIngestTokenCoverage(t *testing.T) {
+	t.Parallel()
+	intPtr := func(v int) *int { return &v }
+
+	require.NoError(t, validateIngestTokenCoverage(0, nil, nil))
+	require.NoError(t, validateIngestTokenCoverage(0, []dispatchTokenRange{
+		{MinInclusive: 1, MaxInclusive: intPtr(8)},
+		{MinInclusive: 16, MaxInclusive: intPtr(32)},
+	}, intPtr(32)))
+	require.NoError(t, validateIngestTokenCoverage(0, []dispatchTokenRange{
+		{MinInclusive: 1, MaxInclusive: nil},
+	}, nil))
+
+	tooMany := make([]dispatchTokenRange, 65)
+	for i := range tooMany {
+		v := i*2 + 1
+		tooMany[i] = dispatchTokenRange{MinInclusive: v, MaxInclusive: intPtr(v)}
+	}
+	cases := []struct {
+		name      string
+		ranges    []dispatchTokenRange
+		maxTokens *int
+		wantErr   string
+	}{
+		{
+			name:    "empty non-nil slice",
+			ranges:  []dispatchTokenRange{},
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "exceeds max intervals",
+			ranges:  tooMany,
+			wantErr: "exceeding max",
+		},
+		{
+			name:    "minInclusive below 1",
+			ranges:  []dispatchTokenRange{{MinInclusive: 0, MaxInclusive: intPtr(4)}},
+			wantErr: "minInclusive must be >= 1",
+		},
+		{
+			name:    "maxInclusive below minInclusive",
+			ranges:  []dispatchTokenRange{{MinInclusive: 8, MaxInclusive: intPtr(4)}},
+			wantErr: "maxInclusive must be >= minInclusive",
+		},
+		{
+			name: "overlapping ranges",
+			ranges: []dispatchTokenRange{
+				{MinInclusive: 1, MaxInclusive: intPtr(8)},
+				{MinInclusive: 8, MaxInclusive: intPtr(16)},
+			},
+			wantErr: "overlaps or is not strictly sorted",
+		},
+		{
+			name:      "maxApplicableTokens mismatches upper bound",
+			ranges:    []dispatchTokenRange{{MinInclusive: 1, MaxInclusive: intPtr(8)}},
+			maxTokens: intPtr(16),
+			wantErr:   "must match bounded coveredTokenRanges upper bound",
+		},
+		{
+			name:      "maxApplicableTokens conflicts with unbounded tail",
+			ranges:    []dispatchTokenRange{{MinInclusive: 1, MaxInclusive: nil}},
+			maxTokens: intPtr(8),
+			wantErr:   "must match bounded coveredTokenRanges upper bound",
+		},
+		{
+			name:      "maxApplicableTokens below 1",
+			maxTokens: intPtr(0),
+			wantErr:   "maxApplicableTokens must be >= 1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.ErrorContains(t, validateIngestTokenCoverage(0, tc.ranges, tc.maxTokens), tc.wantErr)
+		})
+	}
+}
