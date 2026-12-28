@@ -5608,6 +5608,7 @@ def test_resolve_verifier_precision_tier_w8a16_and_w4a8_from_registry() -> None:
     import gpustack_engine_sentinel.forge_verifier as fv
     from gpustack_engine_sentinel.dtype_quant_registry import (
         TIER_QUANT_4BIT_W4A8,
+        TIER_QUANT_8BIT,
         TIER_QUANT_8BIT_WEIGHT_ONLY,
     )
 
@@ -5677,12 +5678,16 @@ def test_resolve_verifier_precision_tier_w8a16_and_w4a8_from_registry() -> None:
             "bfloat16",
         ),
     ]
+    fp8_weight_only = {"w8a16_fp8", "w8a16_fp8_marlin", "w8a16_mxfp8_marlin"}
     for qfmt, cu_inputs, out_dt in w8a16_cases:
         tier = fv.resolve_verifier_precision_tier(
             capture_unit={"quantFormat": qfmt, "inputs": cu_inputs},
             output_dtype=out_dt,
         )
-        assert tier == TIER_QUANT_8BIT_WEIGHT_ONLY, qfmt
+        expected_tier = (
+            TIER_QUANT_8BIT if qfmt in fp8_weight_only else TIER_QUANT_8BIT_WEIGHT_ONLY
+        )
+        assert tier == expected_tier, qfmt
         assert tier.requires_dual_reference is False, qfmt
 
     w4a8_cases = [

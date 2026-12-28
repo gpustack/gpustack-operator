@@ -800,7 +800,7 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "ccac14e9aabd1b9eb0c27d2b74664664fbdafc602ca68fe36df59631b375eadd"
+        == "64c6d8da2e11c56d6bb4a0ac2ed433781418923ac037251138dad063c71f329c"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
