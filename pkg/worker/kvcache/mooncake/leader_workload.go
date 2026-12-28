@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -537,6 +538,12 @@ func RenderLeaderService(kvcb *workercore.KVCacheBackend) *core.Service {
 			Name:      LeaderObjectName(kvcb),
 			Namespace: kuberess.SystemNamespaceName,
 			Labels:    leaderPodLabels(kvcb),
+			Annotations: map[string]string{
+				"prometheus.io/scrape": "true",
+				"prometheus.io/port":   strconv.Itoa(LeaderMetricsPort),
+				"prometheus.io/path":   "/metrics",
+				"prometheus.io/scheme": "http",
+			},
 		},
 		Spec: core.ServiceSpec{
 			// Reached from inside the cluster only. Nothing in this scope publishes a KV cache

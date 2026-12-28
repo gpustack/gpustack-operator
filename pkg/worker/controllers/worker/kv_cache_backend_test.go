@@ -5135,6 +5135,74 @@ func TestKVCacheBackendReconciler_RestoresDiscoveryLabels(t *testing.T) {
 		"and labels this operator did not put there are left alone")
 }
 
+// TestKVCacheBackendReconciler_ConvergesLeaderServiceAnnotations verifies that existing leader
+// Services acquire rendered Prometheus annotations on upgrade and recover from drift, while
+// third-party annotations and the assigned ClusterIP remain untouched.
+func TestKVCacheBackendReconciler_ConvergesLeaderServiceAnnotations(t *testing.T) {
+	cases := []struct {
+		name      string
+		clusterIP string
+		mutate    func(svc *core.Service)
+	}{
+		{
+			name:      "upgraded service missing prometheus annotations",
+			clusterIP: "10.43.0.42",
+			mutate: func(svc *core.Service) {
+				delete(svc.Annotations, "prometheus.io/scrape")
+				delete(svc.Annotations, "prometheus.io/port")
+				delete(svc.Annotations, "prometheus.io/path")
+				delete(svc.Annotations, "prometheus.io/scheme")
+				svc.Annotations["custom.io/keep"] = "1"
+			},
+		},
+		{
+			name:      "drifted prometheus annotations restored",
+			clusterIP: "10.43.0.43",
+			mutate: func(svc *core.Service) {
+				svc.Annotations["prometheus.io/scrape"] = "false"
+				svc.Annotations["prometheus.io/port"] = "1234"
+				svc.Annotations["prometheus.io/path"] = "/wrong"
+				svc.Annotations["prometheus.io/scheme"] = "https"
+				svc.Annotations["custom.io/keep"] = "1"
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			kvcb := newKVCacheBackendObject()
+
+			existingSvc := mooncake.RenderLeaderService(kvcb)
+			existingSvc.Spec.ClusterIP = tc.clusterIP
+			existingSvc.Spec.ClusterIPs = []string{tc.clusterIP}
+			if existingSvc.Annotations == nil {
+				existingSvc.Annotations = map[string]string{}
+			}
+			tc.mutate(existingSvc)
+
+			cli := newKVCacheBackendClient(kvcb, existingSvc)
+
+			require.NotNil(t, reconcileKVCacheBackend(t, cli, kvcb.Name))
+
+			after := new(core.Service)
+			require.NoError(t, cli.Get(ctx, leaderObjectKey(kvcb), after))
+			assert.Equal(t, "true", after.Annotations["prometheus.io/scrape"])
+			assert.Equal(t, "9003", after.Annotations["prometheus.io/port"])
+			assert.Equal(t, "/metrics", after.Annotations["prometheus.io/path"])
+			assert.Equal(t, "http", after.Annotations["prometheus.io/scheme"])
+			assert.Equal(t, "1", after.Annotations["custom.io/keep"])
+			assert.Equal(t, tc.clusterIP, after.Spec.ClusterIP)
+
+			// A second reconcile over converged annotations must settle without another write.
+			require.NotNil(t, reconcileKVCacheBackend(t, cli, kvcb.Name))
+			settled := new(core.Service)
+			require.NoError(t, cli.Get(ctx, leaderObjectKey(kvcb), settled))
+			assert.Equal(t, after.ResourceVersion, settled.ResourceVersion)
+		})
+	}
+}
+
 // TestKVCacheBackendReconciler_TeardownFindsAMemberMissingItsIdentityLabels is why the sweep lists on
 // the resource-type label rather than on the backend's own two.
 //
