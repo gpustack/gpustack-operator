@@ -2499,6 +2499,10 @@ func alignLeaderServiceFn(
 			skip = false
 		}
 
+		if restoreRenderedAnnotations(aSvc, eSvc) {
+			skip = false
+		}
+
 		if !systemmeta.EqualResourceTypeAndNotes(eSvc, aSvc) {
 			systemmeta.SyncResourceTypeAndNotes(eSvc, aSvc)
 			skip = false
@@ -2994,6 +2998,21 @@ func restoreRenderedLabels(actual, expected ctrlcli.Object) (changed bool) {
 	for k, v := range expected.GetLabels() {
 		if !kubemeta.IsLabeled(actual, k, v) {
 			kubemeta.SetLabel(actual, k, v)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// restoreRenderedAnnotations puts the rendered annotations back on a live object and reports
+// whether anything moved.
+//
+// Restored key by key rather than wholesale: a workload in a real cluster carries annotations put
+// there by things that are not this operator, and removing those is not this reconciler's business.
+func restoreRenderedAnnotations(actual, expected ctrlcli.Object) (changed bool) {
+	for k, v := range expected.GetAnnotations() {
+		if !kubemeta.IsAnnotated(actual, k, v) {
+			kubemeta.SetAnnotation(actual, k, v)
 			changed = true
 		}
 	}

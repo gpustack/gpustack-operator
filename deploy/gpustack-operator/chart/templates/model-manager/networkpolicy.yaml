@@ -1,4 +1,4 @@
-{{- if and .Values.modelManager.enabled (gt (.Values.modelManager.port | int) 0) .Values.modelManager.networkPolicy.enabled }}
+{{- if and .Values.modelManager.enabled .Values.modelManager.networkPolicy.enabled }}
 {{- $name := include "gpustack-operator.modelManager.fullname" . }}
 {{- $peerPort := .Values.modelManager.port }}
 {{- $securePort := .Values.modelManager.securePort }}
@@ -21,6 +21,7 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    {{- if and (not (kindIs "invalid" $peerPort)) (gt ($peerPort | int) 0) }}
     # The plugins pull each other's published trees on the peer port.
     - from:
         - podSelector:
@@ -29,6 +30,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $peerPort }}
+    {{- end }}
     # The worker reads the running downloads on the secure port for the progress subresource.
     - from:
         - podSelector:
@@ -37,6 +39,16 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $securePort }}
+    {{- if .Values.observability.standaloneMonitoring.enabled }}
+    # Standalone Prometheus scrapes /metrics when enabled.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gpustack-operator.prometheus.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $securePort }}
+    {{- end }}
     {{- with .Values.modelManager.networkPolicy.scrapers }}
     # Whoever scrapes /metrics.
     - from:

@@ -68,4 +68,154 @@ data:
             action: keep
             regex: https
       {{- end }}
+      {{- if .Values.modelManager.enabled }}
+      - job_name: gpustack-operator-model-manager
+        scheme: https
+        metrics_path: /metrics
+        honor_labels: false
+        tls_config:
+          insecure_skip_verify: true
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - {{ include "gpustack-operator.namespace" . }}
+        relabel_configs:
+          - source_labels:
+              - __meta_kubernetes_service_name
+            action: keep
+            regex: {{ include "gpustack-operator.modelManager.fullname" . }}
+          - source_labels:
+              - __meta_kubernetes_endpoint_port_name
+            action: keep
+            regex: https
+          - source_labels:
+              - __meta_kubernetes_endpoint_node_name
+            action: replace
+            target_label: node
+      {{- end }}
+      - job_name: gpustack-operator-kv-cache-backend
+        scheme: http
+        metrics_path: /metrics
+        honor_labels: false
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - {{ include "gpustack-operator.namespace" . }}
+        relabel_configs:
+          - source_labels:
+              - __meta_kubernetes_service_label_app_kubernetes_io_name
+            action: keep
+            regex: kv-cache-backend
+          - source_labels:
+              - __meta_kubernetes_service_label_app_kubernetes_io_component
+            action: keep
+            regex: leader
+          - source_labels:
+              - __meta_kubernetes_endpoint_port_name
+            action: keep
+            regex: admin
+          - source_labels:
+              - __meta_kubernetes_service_label_app_kubernetes_io_instance
+            action: replace
+            target_label: kv_cache_backend
+      {{- if .Values.observability.standaloneMonitoring.prometheus.scrapeWorkloads }}
+      - job_name: gpustack-operator-model-deployment
+        honor_labels: false
+        sample_limit: 50000
+        body_size_limit: 10MB
+        tls_config:
+          insecure_skip_verify: true
+        kubernetes_sd_configs:
+          - role: pod
+        relabel_configs:
+          - source_labels:
+              - __meta_kubernetes_pod_container_init
+            action: drop
+            regex: "true"
+          - source_labels:
+              - __meta_kubernetes_pod_phase
+            action: drop
+            regex: Pending|Succeeded|Failed|Unknown
+          - source_labels:
+              - __meta_kubernetes_pod_label_app_kubernetes_io_name
+            action: keep
+            regex: model-deployment
+          - source_labels:
+              - __meta_kubernetes_pod_annotation_prometheus_io_scrape
+            action: keep
+            regex: "true"
+          - source_labels:
+              - __meta_kubernetes_pod_annotation_prometheus_io_port
+            action: keep
+            regex: "^[0-9]+$"
+          - source_labels:
+              - __meta_kubernetes_pod_annotation_prometheus_io_path
+            action: keep
+            regex: "^/metrics$"
+          - source_labels:
+              - __meta_kubernetes_pod_annotation_prometheus_io_path
+            action: replace
+            regex: "(.+)"
+            replacement: "$1"
+            target_label: __metrics_path__
+          - source_labels:
+              - __meta_kubernetes_pod_annotation_prometheus_io_scheme
+            action: keep
+            regex: "^https?$"
+          - source_labels:
+              - __meta_kubernetes_pod_annotation_prometheus_io_scheme
+            action: replace
+            regex: "(https?)"
+            replacement: "$1"
+            target_label: __scheme__
+          - source_labels:
+              - __meta_kubernetes_pod_ip
+              - __meta_kubernetes_pod_annotation_prometheus_io_port
+            action: replace
+            regex: '([^:]+);([0-9]+)'
+            replacement: '$1:$2'
+            target_label: __address__
+          - source_labels:
+              - __meta_kubernetes_pod_ip
+              - __meta_kubernetes_pod_annotation_prometheus_io_port
+            action: replace
+            regex: '(.+:.+);([0-9]+)'
+            replacement: '[$1]:$2'
+            target_label: __address__
+          - source_labels:
+              - __meta_kubernetes_namespace
+            action: replace
+            target_label: namespace
+          - source_labels:
+              - __meta_kubernetes_pod_name
+            action: replace
+            target_label: pod
+          - source_labels:
+              - __meta_kubernetes_pod_node_name
+            action: replace
+            target_label: node
+          - source_labels:
+              - __meta_kubernetes_pod_label_app_kubernetes_io_instance
+            action: replace
+            target_label: model_deployment
+          - source_labels:
+              - __meta_kubernetes_pod_label_app_kubernetes_io_component
+            action: replace
+            target_label: role
+          - source_labels:
+              - __meta_kubernetes_pod_label_modeldeployment_gpustack_ai_role_kind
+            action: replace
+            target_label: role_kind
+          - source_labels:
+              - __meta_kubernetes_pod_label_modeldeployment_gpustack_ai_router
+            action: replace
+            target_label: router
+        metric_relabel_configs:
+          - source_labels:
+              - __name__
+            action: keep
+            regex: '^(vllm:|sglang:|llm_d_epp_|vllm_router_|sgl_router_|smg_).*'
+      {{- end }}
 {{- end }}

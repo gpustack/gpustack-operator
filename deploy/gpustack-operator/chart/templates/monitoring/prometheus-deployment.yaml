@@ -21,6 +21,8 @@ spec:
     metadata:
       labels:
         {{- include "gpustack-operator.prometheus.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/monitoring/prometheus-configmap.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ include "gpustack-operator.prometheus.fullname" . }}
       {{- with .Values.global.imagePullSecrets }}

@@ -1,0 +1,1864 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "ModelDeployment disaggregated Prefill/Decode (P/D) handoff queues, KV cache transfer performance, and managed router observability across llm-d-router, vllm-router, sgl-router, and sglang-gateway.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 101,
+      "type": "stat",
+      "title": "Router Pods",
+      "description": "Healthy scraped managed router Pods matching the selected filters.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "dark-blue",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(up{job=\"gpustack-operator-model-deployment\",router!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"} == 1)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "type": "stat",
+      "title": "Ready Backends",
+      "description": "Total ready backends/workers reported across llm-d-router, vllm-router, sgl-router, and sglang-gateway.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum({__name__=~\"llm_d_epp_ready_endpoints|vllm_router_active_workers|sgl_router_workers|smg_worker_pool_size\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "type": "stat",
+      "title": "In-Flight",
+      "description": "Aggregate requests currently in flight across selected managed routers.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 8,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum({__name__=~\"llm_d_epp_request_running|vllm_router_running_requests|sgl_router_worker_inflight_requests|smg_worker_requests_active\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 104,
+      "type": "stat",
+      "title": "Request Rate",
+      "description": "Aggregate request rate (req/s) across selected managed routers (excluding sgl-router infrastructure routes).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate({__name__=~\"llm_d_epp_request_total|vllm_router_requests_total|vllm_router_pd_requests_total|sgl_router_requests_total|smg_router_requests_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 105,
+      "type": "stat",
+      "title": "Error Rate",
+      "description": "Aggregate router error, exhausted retry, and HTTP 5xx response rate across selected managed routers.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 16,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 3,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.01
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate({__name__=~\"llm_d_epp_request_error_total|vllm_router_request_errors_total|vllm_router_pd_errors_total|smg_router_request_errors_total|sgl_router_responses_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",status_code=~\"5..|\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 106,
+      "type": "stat",
+      "title": "Transfer Queue",
+      "description": "Requests on SGLang decode Pods waiting for KV block transfer from prefill (rank-0 filtered).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 5
+              },
+              {
+                "color": "red",
+                "value": 20
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(sglang:num_decode_transfer_queue_reqs{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 200,
+      "type": "row",
+      "title": "$target_id",
+      "collapsed": false,
+      "repeat": "target_id",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "panels": []
+    },
+    {
+      "id": 201,
+      "type": "timeseries",
+      "title": "Prefill Handoff",
+      "description": "SGLang prefill bootstrap and inflight handoff queue depths (rank-0 filtered).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (sglang:num_prefill_bootstrap_queue_reqs{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) bootstrap",
+          "refId": "Bootstrap"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (sglang:num_prefill_inflight_queue_reqs{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) inflight",
+          "refId": "Inflight"
+        }
+      ]
+    },
+    {
+      "id": 202,
+      "type": "timeseries",
+      "title": "Decode & Waiting Queues",
+      "description": "SGLang decode prealloc/transfer queue depths and vLLM waiting requests split by role_kind (rank-0 filtered).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 5
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (sglang:num_decode_prealloc_queue_reqs{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) prealloc (SGLang)",
+          "refId": "DecodePrealloc"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (sglang:num_decode_transfer_queue_reqs{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) transfer (SGLang)",
+          "refId": "DecodeTransfer"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (vllm:num_requests_waiting{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) waiting (vLLM)",
+          "refId": "VLLMWaiting"
+        }
+      ]
+    },
+    {
+      "id": 203,
+      "type": "timeseries",
+      "title": "KV Transfer Latency",
+      "description": "SGLang prefill-to-decode KV transfer latency mean and p95 in milliseconds.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "decimals": 2,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (rate(sglang:kv_transfer_latency_ms_sum{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, role_kind, pod) (rate(sglang:kv_transfer_latency_ms_count{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) mean",
+          "refId": "Mean"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.95, sum by (le, namespace, model_deployment, role_kind, pod) (rate(sglang:kv_transfer_latency_ms_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) p95",
+          "refId": "P95"
+        }
+      ]
+    },
+    {
+      "id": 204,
+      "type": "timeseries",
+      "title": "KV Transfer Speed",
+      "description": "SGLang prefill-to-decode KV transfer speed mean and p50 in GB/s.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: GB/s",
+          "min": 0,
+          "decimals": 2,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (rate(sglang:kv_transfer_speed_gb_s_sum{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, role_kind, pod) (rate(sglang:kv_transfer_speed_gb_s_count{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) mean",
+          "refId": "Mean"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.50, sum by (le, namespace, model_deployment, role_kind, pod) (rate(sglang:kv_transfer_speed_gb_s_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) p50",
+          "refId": "P50"
+        }
+      ]
+    },
+    {
+      "id": 205,
+      "type": "timeseries",
+      "title": "KV Transfer Volume",
+      "description": "SGLang KV transfer volume rate (MB/s, left axis) and failed transfer request rate (req/s, right axis).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: MB/s",
+          "min": 0,
+          "decimals": 2,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*failed req/s$"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "ops"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (rate(sglang:kv_transfer_total_mb_sum{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) MB/s",
+          "refId": "VolumeRate"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, pod) (rate(sglang:num_transfer_failed_reqs_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] ({{pod}}) failed req/s",
+          "refId": "FailureRate"
+        }
+      ]
+    },
+    {
+      "id": 206,
+      "type": "timeseries",
+      "title": "Mooncake Transfers",
+      "description": "Rate of vLLM Mooncake KV connector transfer operations (save_put and load_get) grouped by status.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, operation, status) (rate(vllm:mooncake_store_operation_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] {{operation}} ({{status}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 207,
+      "type": "timeseries",
+      "title": "Mooncake Failure Rate",
+      "description": "Fraction of failed keys out of total keys for vLLM Mooncake store save_put and load_get operations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role_kind, operation) (rate(vllm:mooncake_store_operation_failed_keys_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, role_kind, operation) (rate(vllm:mooncake_store_operation_keys_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role_kind=~\"$role_kind\",pod=~\"$pod\",operation=~\"save_put|load_get\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role_kind}}] {{operation}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 301,
+      "type": "timeseries",
+      "title": "Router In-Flight",
+      "description": "In-flight requests tracked by llm-d-router, vllm-router, sgl-router, and sglang-gateway.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (llm_d_epp_request_running{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "LLMD"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (vllm_router_running_requests{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "VLLM"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (sgl_router_worker_inflight_requests{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "SGLRouter"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (smg_worker_requests_active{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "SMG"
+        }
+      ]
+    },
+    {
+      "id": 302,
+      "type": "timeseries",
+      "title": "Router Backends",
+      "description": "Ready endpoints or active workers reported by llm-d-router, vllm-router, sgl-router, and sglang-gateway.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (llm_d_epp_ready_endpoints{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "LLMD"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (vllm_router_active_workers{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "VLLM"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (sgl_router_workers{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "SGLRouter"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (smg_worker_pool_size{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "SMG"
+        }
+      ]
+    },
+    {
+      "id": 303,
+      "type": "timeseries",
+      "title": "Router RPS",
+      "description": "Routed request rate (req/s) across llm-d-router, vllm-router (regular + PD), sgl-router (excluding infra routes), and sglang-gateway.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(llm_d_epp_request_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "LLMD"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(vllm_router_requests_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) requests",
+          "refId": "VLLM"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(vllm_router_pd_requests_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) pd",
+          "refId": "VLLMPD"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(sgl_router_requests_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "SGLRouter"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(smg_router_requests_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}})",
+          "refId": "SMG"
+        }
+      ]
+    },
+    {
+      "id": 304,
+      "type": "timeseries",
+      "title": "Router Errors & 5xx",
+      "description": "Router-side request errors, exhausted retries, worker request errors, and HTTP 5xx response rates (excluding sgl-router infra routes).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(llm_d_epp_request_error_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) errors",
+          "refId": "LLMDErrors"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(vllm_router_request_errors_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) errors",
+          "refId": "VLLMErrors"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(vllm_router_pd_errors_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) pd errors",
+          "refId": "VLLMPDErrors"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(vllm_router_retries_exhausted_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) retries exhausted",
+          "refId": "VLLMRetriesExhausted"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(sgl_router_worker_requests_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",outcome=\"error\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) worker errors",
+          "refId": "SGLRouterWorkerErrors"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(sgl_router_responses_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",status_code=~\"5..\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) 5xx",
+          "refId": "SGLRouter5xx"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(smg_router_request_errors_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) errors",
+          "refId": "SMGErrors"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, router, pod) (rate(smg_http_responses_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",status_code=~\"5..\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) 5xx",
+          "refId": "SMG5xx"
+        }
+      ]
+    },
+    {
+      "id": 305,
+      "type": "timeseries",
+      "title": "Router TTFT & TPOT",
+      "description": "End-to-end TTFT and streaming TPOT percentiles (s) observed at llm-d-router.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "decimals": 4,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.50, sum by (le, namespace, model_deployment, router, pod) (rate(llm_d_epp_request_ttft_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) TTFT p50",
+          "refId": "TTFT_p50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.95, sum by (le, namespace, model_deployment, router, pod) (rate(llm_d_epp_request_ttft_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) TTFT p95",
+          "refId": "TTFT_p95"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.50, sum by (le, namespace, model_deployment, router, pod) (rate(llm_d_epp_request_streaming_tpot_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) TPOT p50",
+          "refId": "TPOT_p50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.95, sum by (le, namespace, model_deployment, router, pod) (rate(llm_d_epp_request_streaming_tpot_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{router}}] ({{pod}}) TPOT p95",
+          "refId": "TPOT_p95"
+        }
+      ]
+    },
+    {
+      "id": 400,
+      "type": "row",
+      "title": "Diagnostics",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 40
+      },
+      "panels": [
+        {
+          "id": 401,
+          "type": "timeseries",
+          "title": "Scrape Health",
+          "description": "Prometheus scrape up status (1 = UP, 0 = DOWN) per ModelDeployment router Pod.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 41
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "min": 0,
+              "max": 1,
+              "decimals": 0,
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "index": 0,
+                      "text": "DOWN"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "UP"
+                    }
+                  }
+                }
+              ],
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 15,
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "asc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "up{job=\"gpustack-operator-model-deployment\",router!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"}",
+              "legendFormat": "{{namespace}}/{{model_deployment}} [{{router}}] ({{pod}})",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 402,
+          "type": "table",
+          "title": "Router Summary",
+          "description": "Per-router Pod scrape health, ready backends, in-flight requests, request rate, and error/5xx rate.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 47
+          },
+          "options": {
+            "cellHeight": "sm",
+            "enablePagination": true,
+            "showHeader": true,
+            "sortBy": [
+              {
+                "desc": false,
+                "displayName": "ModelDeployment"
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (namespace, model_deployment, router, pod) (up{job=\"gpustack-operator-model-deployment\",router!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})",
+              "format": "table",
+              "instant": true,
+              "refId": "Up"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (namespace, model_deployment, router, pod) ({__name__=~\"llm_d_epp_ready_endpoints|vllm_router_active_workers|sgl_router_workers|smg_worker_pool_size\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})",
+              "format": "table",
+              "instant": true,
+              "refId": "Backends"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (namespace, model_deployment, router, pod) ({__name__=~\"llm_d_epp_request_running|vllm_router_running_requests|sgl_router_worker_inflight_requests|smg_worker_requests_active\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\"})",
+              "format": "table",
+              "instant": true,
+              "refId": "InFlight"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (namespace, model_deployment, router, pod) (rate({__name__=~\"llm_d_epp_request_total|vllm_router_requests_total|vllm_router_pd_requests_total|sgl_router_requests_total|smg_router_requests_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))",
+              "format": "table",
+              "instant": true,
+              "refId": "ReqRate"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (namespace, model_deployment, router, pod) (rate({__name__=~\"llm_d_epp_request_error_total|vllm_router_request_errors_total|vllm_router_pd_errors_total|smg_router_request_errors_total|sgl_router_responses_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",status_code=~\"5..|\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))",
+              "format": "table",
+              "instant": true,
+              "refId": "ErrRate"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "merge",
+              "options": {}
+            },
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true
+                },
+                "indexByName": {
+                  "namespace": 0,
+                  "model_deployment": 1,
+                  "router": 2,
+                  "pod": 3,
+                  "Value #Up": 4,
+                  "Value #Backends": 5,
+                  "Value #InFlight": 6,
+                  "Value #ReqRate": 7,
+                  "Value #ErrRate": 8
+                },
+                "renameByName": {
+                  "namespace": "Namespace",
+                  "model_deployment": "ModelDeployment",
+                  "router": "Router",
+                  "pod": "Pod",
+                  "Value #Up": "Up",
+                  "Value #Backends": "Ready Backends",
+                  "Value #InFlight": "In-Flight",
+                  "Value #ReqRate": "Req/s",
+                  "Value #ErrRate": "Err/5xx/s"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "inspect": false
+              },
+              "decimals": 0,
+              "noValue": "-"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Up"
+                },
+                "properties": [
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "0": {
+                            "color": "red",
+                            "index": 0,
+                            "text": "DOWN"
+                          },
+                          "1": {
+                            "color": "green",
+                            "index": 1,
+                            "text": "UP"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "mode": "basic",
+                      "type": "color-background"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Req/s"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "reqps"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 2
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Err/5xx/s"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "ops"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 3
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": [
+    "gpustack",
+    "model-deployment",
+    "pd",
+    "routing"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\"}, namespace)",
+        "includeAll": true,
+        "label": "Namespace",
+        "multi": true,
+        "name": "namespace",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\"}, namespace)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",namespace=~\"$namespace\"}, model_deployment)",
+        "includeAll": true,
+        "label": "Model Deployment",
+        "multi": true,
+        "name": "model_deployment",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",namespace=~\"$namespace\"}, model_deployment)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": "ALL",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "query_result(count by (target_id) (label_join(max_over_time(up{job=\"gpustack-operator-model-deployment\",router!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}[$__range]) or max_over_time(up{job=\"gpustack-operator-model-deployment\",role_kind=~\"prefill|decode\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}[$__range]), \"target_id\", \"/\", \"namespace\", \"model_deployment\")))",
+        "includeAll": true,
+        "label": "Target",
+        "multi": false,
+        "name": "target_id",
+        "query": {
+          "qryType": 3,
+          "query": "query_result(count by (target_id) (label_join(max_over_time(up{job=\"gpustack-operator-model-deployment\",router!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}[$__range]) or max_over_time(up{job=\"gpustack-operator-model-deployment\",role_kind=~\"prefill|decode\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}[$__range]), \"target_id\", \"/\", \"namespace\", \"model_deployment\")))",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "regex": "/target_id=\"([^\"]+)\"/",
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}, role_kind)",
+        "includeAll": true,
+        "label": "Role Kind",
+        "multi": true,
+        "name": "role_kind",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}, role_kind)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",router!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}, router)",
+        "includeAll": true,
+        "label": "Router",
+        "multi": true,
+        "name": "router",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",router!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}, router)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}, pod)",
+        "includeAll": true,
+        "label": "Pod",
+        "multi": true,
+        "name": "pod",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}, pod)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "GPUStack Model Deployment P/D & Routing",
+  "uid": "gpustack-model-deployment-pd",
+  "version": 1
+}

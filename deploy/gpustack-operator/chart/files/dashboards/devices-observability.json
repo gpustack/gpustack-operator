@@ -1010,7 +1010,7 @@
       "id": 202,
       "type": "table",
       "title": "Partitioned",
-      "description": "Live hardware partitions (for example NVIDIA or T-Head MIG instances) reported via gpustack_accelerator_partition_*.",
+      "description": "Live hardware partitions (for example NVIDIA or T-Head MIG instances) reported via gpustack_accelerator_partition_*. Parent Temp (°C) and Parent Power (W) reflect the host physical accelerator; do not sum Parent Power across MIG partitions on the same physical card.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1082,6 +1082,26 @@
           "format": "table",
           "instant": true,
           "refId": "Unhealthy"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, parent_id, id, gpu_instance_id) (gpustack_accelerator_partition_temperature_celsius{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "ParentTemp"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, parent_id, id, gpu_instance_id) (gpustack_accelerator_partition_power_usage_watts{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "ParentPower"
         }
       ],
       "transformations": [
@@ -1107,7 +1127,9 @@
               "Value #MemUsed": 8,
               "Value #MemTotal": 9,
               "Value #MemUtil": 10,
-              "Value #Unhealthy": 11
+              "Value #ParentTemp": 11,
+              "Value #ParentPower": 12,
+              "Value #Unhealthy": 13
             },
             "renameByName": {
               "node": "Node",
@@ -1121,7 +1143,9 @@
               "Value #MemUsed": "VRAM Used",
               "Value #MemTotal": "VRAM Total",
               "Value #MemUtil": "VRAM %",
-              "Value #Unhealthy": "Health"
+              "Value #Unhealthy": "Health",
+              "Value #ParentTemp": "Parent Temp (°C)",
+              "Value #ParentPower": "Parent Power (W)"
             }
           }
         }
@@ -1295,6 +1319,72 @@
               {
                 "id": "custom.width",
                 "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Parent Temp (°C)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "celsius"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 75
+                    },
+                    {
+                      "color": "red",
+                      "value": 85
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Parent Power (W)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "watt"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 135
               }
             ]
           }

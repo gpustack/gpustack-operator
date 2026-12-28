@@ -92,4 +92,51 @@ metadata:
 data:
   rdma-observability.json: |-
 {{ .Files.Get "files/dashboards/rdma-observability.json" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-kv-cache
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  kv-cache-observability.json: |-
+{{ .Files.Get "files/dashboards/kv-cache-observability.json" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-model-deployment
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  model-deployment-observability.json: |-
+{{ .Files.Get "files/dashboards/model-deployment-observability.json" | indent 4 }}
+  model-deployment-pd-observability.json: |-
+{{ .Files.Get "files/dashboards/model-deployment-pd-observability.json" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-model-delivery
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  model-manager-observability.json: |-
+{{ .Files.Get "files/dashboards/model-manager-observability.json" | indent 4 }}
 {{- end }}

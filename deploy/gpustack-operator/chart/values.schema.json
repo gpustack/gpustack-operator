@@ -2744,7 +2744,7 @@
           "properties": {
             "enabled": {
               "default": false,
-              "description": "Deploy standalone Prometheus 3.5.1 (scraping both worker and device-manager HTTPS\n/metrics endpoints, and automatically admitted by device-manager NetworkPolicy when\ndeviceManager.networkPolicy.enabled is true) and Grafana 12.2.4 with per-module dashboards\npreloaded under /etc/dashboards/{forger,devices,instances,rdma}. Keep false in production clusters\nthat already provide monitoring.",
+              "description": "Deploy standalone Prometheus 3.5.1 (scraping worker, device-manager, model-manager,\nkv-cache-backend, and optional model-deployment workload /metrics endpoints, and\nautomatically admitted by device-manager and model-manager NetworkPolicies when enabled)\nand Grafana 12.2.4 with per-module dashboards preloaded under\n/etc/dashboards/{forger,devices,instances,rdma,kv-cache,model-deployment,model-delivery}.\nKeep false in production clusters that already provide monitoring.",
               "title": "enabled",
               "type": "boolean"
             },
@@ -2879,7 +2879,7 @@
                 },
                 "insecureSkipVerify": {
                   "default": true,
-                  "description": "Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in\nstandalone dev/test clusters with self-signed certificates. When false, caConfigMapName must\nbe set for the worker job; the device-manager job always uses insecure_skip_verify: true\nbecause device-manager serves ephemeral self-signed certificates.",
+                  "description": "Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in\nstandalone dev/test clusters with self-signed certificates. When false, caConfigMapName must\nbe set for the worker job; the device-manager, model-manager, and model-deployment jobs\nalways use insecure_skip_verify: true because caConfigMapName is scoped strictly to the\nworker CA.",
                   "title": "insecureSkipVerify",
                   "type": "boolean"
                 },
@@ -2939,9 +2939,15 @@
                 },
                 "scrapeInterval": {
                   "default": "15s",
-                  "description": "Scrape interval for the worker and device-manager HTTPS /metrics endpoints.",
+                  "description": "Scrape interval for standalone Prometheus jobs (worker, device-manager, model-manager,\nkv-cache-backend, and optional model-deployment workloads).",
                   "title": "scrapeInterval",
                   "type": "string"
+                },
+                "scrapeWorkloads": {
+                  "default": true,
+                  "description": "Discover and scrape ModelDeployment engine and router Pods across namespaces via\nKubernetes pod service discovery (requires cluster-wide read-only get/list/watch on\npods in the standalone Prometheus ClusterRole). Set false to omit the model-deployment\nscrape job and restrict standalone Prometheus discovery to the operator namespace.",
+                  "title": "scrapeWorkloads",
+                  "type": "boolean"
                 }
               },
               "required": [],

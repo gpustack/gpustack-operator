@@ -730,6 +730,11 @@ func TestLeaderWorkload_Service(t *testing.T) {
 		"rpc":   LeaderRPCPort,
 		"admin": LeaderMetricsPort,
 	}, ports, "both ports are published: one is what engines connect to, one is what this operator reads")
+
+	assert.Equal(t, "true", svc.Annotations["prometheus.io/scrape"])
+	assert.Equal(t, "9003", svc.Annotations["prometheus.io/port"])
+	assert.Equal(t, "/metrics", svc.Annotations["prometheus.io/path"])
+	assert.Equal(t, "http", svc.Annotations["prometheus.io/scheme"])
 }
 
 // TestLeaderWorkload_Endpoints pins what status.endpoints publishes for a managed backend: a Client address

@@ -1,0 +1,1815 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "ModelDeployment engine serving observability across vLLM and SGLang: request concurrency, token throughput, TTFT/ITL/E2E request latency percentiles, KV cache utilization, local/external prefix cache hit rates, and vLLM TPOT diagnostics.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 101,
+      "type": "stat",
+      "title": "Engine Pods",
+      "description": "Healthy scraped ModelDeployment engine Pods matching the selected filters.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "dark-blue",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\"} == 1)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "type": "stat",
+      "title": "Running",
+      "description": "Total active requests currently running across selected vLLM and SGLang engine Pods (rank-0 filtered).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 3,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum({__name__=~\"vllm:num_requests_running|sglang:num_running_reqs\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "type": "stat",
+      "title": "Waiting",
+      "description": "Total queued requests waiting for scheduling across selected vLLM and SGLang engine Pods (rank-0 filtered).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 6,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 10
+              },
+              {
+                "color": "red",
+                "value": 50
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum({__name__=~\"vllm:num_requests_waiting|sglang:num_queue_reqs\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 104,
+      "type": "stat",
+      "title": "KV Cache",
+      "description": "Mean KV cache utilization fraction across selected vLLM and SGLang engine Pods (rank-0 filtered).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 9,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.75
+              },
+              {
+                "color": "red",
+                "value": 0.9
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "avg({__name__=~\"vllm:kv_cache_usage_perc|sglang:token_usage\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 105,
+      "type": "stat",
+      "title": "Prompt Rate",
+      "description": "Aggregate prompt token throughput (tok/s) across selected engine Pods.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "decimals": 1,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate({__name__=~\"vllm:prompt_tokens_total|sglang:prompt_tokens_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 106,
+      "type": "stat",
+      "title": "Gen Rate",
+      "description": "Aggregate output token generation throughput (tok/s) across selected engine Pods.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 15,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "decimals": 1,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate({__name__=~\"vllm:generation_tokens_total|sglang:generation_tokens_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 107,
+      "type": "stat",
+      "title": "P95 TTFT",
+      "description": "95th percentile engine time-to-first-token (s) across selected engine Pods.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 18,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 3,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 5
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(histogram_quantile(0.95, sum by (le, __name__) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|sglang:time_to_first_token_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))))",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 108,
+      "type": "stat",
+      "title": "P95 ITL",
+      "description": "95th percentile engine inter-token latency (s) across selected engine Pods.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 21,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 4,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.05
+              },
+              {
+                "color": "red",
+                "value": 0.2
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(histogram_quantile(0.95, sum by (le, __name__) (rate({__name__=~\"vllm:inter_token_latency_seconds_bucket|sglang:inter_token_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))))",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 201,
+      "type": "table",
+      "title": "Fleet",
+      "description": "Per-role concurrency, KV cache utilization, and token throughput grouped by (namespace, model_deployment, role, role_kind).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": true,
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": false,
+            "displayName": "ModelDeployment"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (namespace, model_deployment, role, role_kind) ({__name__=~\"vllm:num_requests_running|sglang:num_running_reqs\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "Running"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (namespace, model_deployment, role, role_kind) ({__name__=~\"vllm:num_requests_waiting|sglang:num_queue_reqs\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "Waiting"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "avg by (namespace, model_deployment, role, role_kind) ({__name__=~\"vllm:kv_cache_usage_perc|sglang:token_usage\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "KVCache"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:prompt_tokens_total|sglang:prompt_tokens_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))",
+          "format": "table",
+          "instant": true,
+          "refId": "PromptTPS"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:generation_tokens_total|sglang:generation_tokens_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))",
+          "format": "table",
+          "instant": true,
+          "refId": "GenTPS"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "namespace": 0,
+              "model_deployment": 1,
+              "role": 2,
+              "role_kind": 3,
+              "Value #Running": 4,
+              "Value #Waiting": 5,
+              "Value #KVCache": 6,
+              "Value #PromptTPS": 7,
+              "Value #GenTPS": 8
+            },
+            "renameByName": {
+              "namespace": "Namespace",
+              "model_deployment": "ModelDeployment",
+              "role": "Role",
+              "role_kind": "Role Kind",
+              "Value #Running": "Running",
+              "Value #Waiting": "Waiting",
+              "Value #KVCache": "KV Cache Usage",
+              "Value #PromptTPS": "Prompt (tok/s)",
+              "Value #GenTPS": "Generation (tok/s)"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "decimals": 0,
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "KV Cache Usage"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Prompt (tok/s)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: tok/s"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Generation (tok/s)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: tok/s"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 250,
+      "type": "row",
+      "title": "$target_id",
+      "collapsed": false,
+      "repeat": "target_id",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 11
+      },
+      "panels": []
+    },
+    {
+      "id": 301,
+      "type": "timeseries",
+      "title": "Requests",
+      "description": "Running batch and waiting queue counts per role across vLLM and SGLang (rank-0 filtered).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (vllm:num_requests_running{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] running (vLLM)",
+          "refId": "VLLMRunning"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (vllm:num_requests_waiting{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] waiting (vLLM)",
+          "refId": "VLLMWaiting"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (sglang:num_running_reqs{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] running (SGLang)",
+          "refId": "SGLangRunning"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (sglang:num_queue_reqs{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] waiting (SGLang)",
+          "refId": "SGLangWaiting"
+        }
+      ]
+    },
+    {
+      "id": 302,
+      "type": "timeseries",
+      "title": "Token Throughput",
+      "description": "Prompt and generation token throughput (tok/s) per role across vLLM and SGLang (rank-0 filtered).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:prompt_tokens_total|sglang:prompt_tokens_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] prompt",
+          "refId": "Prompt"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:generation_tokens_total|sglang:generation_tokens_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] generation",
+          "refId": "Generation"
+        }
+      ]
+    },
+    {
+      "id": 303,
+      "type": "timeseries",
+      "title": "TTFT",
+      "description": "Time-to-first-token p50, p95, and p99 percentiles (s) computed from native engine TTFT histograms.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "decimals": 3,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.50, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|sglang:time_to_first_token_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p50",
+          "refId": "P50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.95, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|sglang:time_to_first_token_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p95",
+          "refId": "P95"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.99, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|sglang:time_to_first_token_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p99",
+          "refId": "P99"
+        }
+      ]
+    },
+    {
+      "id": 304,
+      "type": "timeseries",
+      "title": "ITL",
+      "description": "Inter-token latency p50, p95, and p99 percentiles (s) computed from native engine ITL histograms.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "decimals": 4,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.50, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:inter_token_latency_seconds_bucket|sglang:inter_token_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p50",
+          "refId": "P50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.95, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:inter_token_latency_seconds_bucket|sglang:inter_token_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p95",
+          "refId": "P95"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.99, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:inter_token_latency_seconds_bucket|sglang:inter_token_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p99",
+          "refId": "P99"
+        }
+      ]
+    },
+    {
+      "id": 305,
+      "type": "timeseries",
+      "title": "E2E Latency",
+      "description": "End-to-end request latency p50, p95, and p99 percentiles (s) across vLLM and SGLang.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "decimals": 3,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.50, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:e2e_request_latency_seconds_bucket|sglang:e2e_request_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p50",
+          "refId": "P50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.95, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:e2e_request_latency_seconds_bucket|sglang:e2e_request_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p95",
+          "refId": "P95"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((histogram_quantile(0.99, sum by (le, namespace, model_deployment, role, role_kind) (rate({__name__=~\"vllm:e2e_request_latency_seconds_bucket|sglang:e2e_request_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] p99",
+          "refId": "P99"
+        }
+      ]
+    },
+    {
+      "id": 306,
+      "type": "timeseries",
+      "title": "KV Cache Usage",
+      "description": "KV cache occupancy ratio in [0, 1] for vLLM (kv_cache_usage_perc) and SGLang (token_usage).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((avg by (namespace, model_deployment, role, role_kind) (vllm:kv_cache_usage_perc{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] (vLLM)",
+          "refId": "VLLM"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((avg by (namespace, model_deployment, role, role_kind) (sglang:token_usage{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] (SGLang)",
+          "refId": "SGLang"
+        }
+      ]
+    },
+    {
+      "id": 307,
+      "type": "timeseries",
+      "title": "Local Prefix Hit Rate",
+      "description": "Device/host local prefix cache hit ratio for vLLM (prefix_cache_hits_total / prefix_cache_queries_total) and SGLang (device_hit and host_hit over total prefill_effective_tokens_total).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (rate(vllm:prefix_cache_hits_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, role, role_kind) (rate(vllm:prefix_cache_queries_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] local (vLLM)",
+          "refId": "VLLMLocal"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",mode=\"device_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, role, role_kind) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",mode=~\"input|device_hit|host_hit|storage_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] device_hit (SGLang)",
+          "refId": "SGLangDevice"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",mode=\"host_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, role, role_kind) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",mode=~\"input|device_hit|host_hit|storage_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] host_hit (SGLang)",
+          "refId": "SGLangHost"
+        }
+      ]
+    },
+    {
+      "id": 308,
+      "type": "timeseries",
+      "title": "External Prefix Hit Rate",
+      "description": "External KV store prefix cache hit ratio (vLLM external_prefix_cache_* and SGLang storage_hit). Decode replicas are intentionally excluded because disaggregated vLLM decode reports P/D direct transfers on external_prefix_cache_*; selecting Role Kind = decode yields empty by design.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (rate(vllm:external_prefix_cache_hits_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"decode\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, role, role_kind) (rate(vllm:external_prefix_cache_queries_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"decode\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] external (vLLM)",
+          "refId": "VLLMExternal"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "label_join((sum by (namespace, model_deployment, role, role_kind) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"decode\",pod=~\"$pod\",mode=\"storage_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) / (sum by (namespace, model_deployment, role, role_kind) (rate(sglang:prefill_effective_tokens_total{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"decode\",pod=~\"$pod\",mode=~\"input|device_hit|host_hit|storage_hit\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])) > 0)), \"target_id\", \"/\", \"namespace\", \"model_deployment\") and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")",
+          "legendFormat": "[{{role}}/{{role_kind}}] storage_hit (SGLang)",
+          "refId": "SGLangStorage"
+        }
+      ]
+    },
+    {
+      "id": 400,
+      "type": "row",
+      "title": "Diagnostics",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 33
+      },
+      "panels": [
+        {
+          "id": 401,
+          "type": "timeseries",
+          "title": "Scrape Health",
+          "description": "Prometheus scrape up status (1 = UP, 0 = DOWN) per ModelDeployment engine Pod.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 34
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "min": 0,
+              "max": 1,
+              "decimals": 0,
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "index": 0,
+                      "text": "DOWN"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "UP"
+                    }
+                  }
+                }
+              ],
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 15,
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "asc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\"}",
+              "legendFormat": "{{namespace}}/{{model_deployment}} [{{role}}] ({{pod}})",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 402,
+          "type": "table",
+          "title": "Per-Pod Breakdown",
+          "description": "Per-Pod running requests, waiting requests, and KV cache utilization across selected engine Pods.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 40
+          },
+          "options": {
+            "cellHeight": "sm",
+            "enablePagination": true,
+            "showHeader": true,
+            "sortBy": [
+              {
+                "desc": false,
+                "displayName": "Pod"
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (namespace, model_deployment, role, role_kind, pod, node) ({__name__=~\"vllm:num_requests_running|sglang:num_running_reqs\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+              "format": "table",
+              "instant": true,
+              "refId": "Running"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum by (namespace, model_deployment, role, role_kind, pod, node) ({__name__=~\"vllm:num_requests_waiting|sglang:num_queue_reqs\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+              "format": "table",
+              "instant": true,
+              "refId": "Waiting"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "avg by (namespace, model_deployment, role, role_kind, pod, node) ({__name__=~\"vllm:kv_cache_usage_perc|sglang:token_usage\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"})",
+              "format": "table",
+              "instant": true,
+              "refId": "KVCache"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "merge",
+              "options": {}
+            },
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true
+                },
+                "indexByName": {
+                  "namespace": 0,
+                  "model_deployment": 1,
+                  "role": 2,
+                  "role_kind": 3,
+                  "pod": 4,
+                  "node": 5,
+                  "Value #Running": 6,
+                  "Value #Waiting": 7,
+                  "Value #KVCache": 8
+                },
+                "renameByName": {
+                  "namespace": "Namespace",
+                  "model_deployment": "ModelDeployment",
+                  "role": "Role",
+                  "role_kind": "Role Kind",
+                  "pod": "Pod",
+                  "node": "Node",
+                  "Value #Running": "Running",
+                  "Value #Waiting": "Waiting",
+                  "Value #KVCache": "KV Cache Usage"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "inspect": false
+              },
+              "decimals": 0,
+              "noValue": "-"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "KV Cache Usage"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percentunit"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": 403,
+          "type": "timeseries",
+          "title": "vLLM TPOT",
+          "description": "vLLM request time-per-output-token p50, p95, and p99 percentiles (s).",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 47
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "decimals": 4,
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "opacity",
+                "lineInterpolation": "linear",
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "max",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "histogram_quantile(0.50, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"prefill\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
+              "legendFormat": "{{namespace}}/{{model_deployment}} [{{role}}/{{role_kind}}] p50",
+              "refId": "P50"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "histogram_quantile(0.95, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"prefill\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
+              "legendFormat": "{{namespace}}/{{model_deployment}} [{{role}}/{{role_kind}}] p95",
+              "refId": "P95"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "histogram_quantile(0.99, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"prefill\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
+              "legendFormat": "{{namespace}}/{{model_deployment}} [{{role}}/{{role_kind}}] p99",
+              "refId": "P99"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": [
+    "gpustack",
+    "model-deployment",
+    "serving"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\"}, namespace)",
+        "includeAll": true,
+        "label": "Namespace",
+        "multi": true,
+        "name": "namespace",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\"}, namespace)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\"}, model_deployment)",
+        "includeAll": true,
+        "label": "Model Deployment",
+        "multi": true,
+        "name": "model_deployment",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\"}, model_deployment)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": "ALL",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "query_result(count by (target_id) (label_join(max_over_time(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}[$__range]), \"target_id\", \"/\", \"namespace\", \"model_deployment\")))",
+        "includeAll": true,
+        "label": "Target",
+        "multi": false,
+        "name": "target_id",
+        "query": {
+          "qryType": 3,
+          "query": "query_result(count by (target_id) (label_join(max_over_time(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}[$__range]), \"target_id\", \"/\", \"namespace\", \"model_deployment\")))",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "regex": "/target_id=\"([^\"]+)\"/",
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}, role)",
+        "includeAll": true,
+        "label": "Role",
+        "multi": true,
+        "name": "role",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\"}, role)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\"}, role_kind)",
+        "includeAll": true,
+        "label": "Role Kind",
+        "multi": true,
+        "name": "role_kind",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\"}, role_kind)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\"}, pod)",
+        "includeAll": true,
+        "label": "Pod",
+        "multi": true,
+        "name": "pod",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(up{job=\"gpustack-operator-model-deployment\",role!=\"\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\"}, pod)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "GPUStack Model Deployment",
+  "uid": "gpustack-model-deployment-observability",
+  "version": 1
+}

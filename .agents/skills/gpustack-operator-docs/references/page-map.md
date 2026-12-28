@@ -116,9 +116,10 @@ boundary.
 
 ## `docs/operate/observability.md`
 
-**Owns** — the per-module Grafana dashboard inventory (`forger`, `devices`, `instances`, `rdma`), standalone
-Prometheus and Grafana enablement, `port-forward` access, `anonymousAuth` toggle, automatic
-`NetworkPolicy` admission, and external Prometheus/Grafana scraping and dashboard import.
+**Owns** — the per-module Grafana dashboard inventory (`forger`, `devices`, `instances`, `rdma`,
+`kv-cache`, `model-deployment`, `model-delivery`), standalone Prometheus and Grafana enablement,
+`scrapeWorkloads` toggle, `port-forward` access, `anonymousAuth` toggle, automatic `NetworkPolicy`
+admission, and external Prometheus/Grafana scraping and dashboard import.
 
 **Never** — exhaustive Prometheus exporter gauge catalogs (`docs/reference/instances-metrics.md`
 owns those off the public site) or Forger internals (`docs/reference/model-deployment-forger-internals.md`).
