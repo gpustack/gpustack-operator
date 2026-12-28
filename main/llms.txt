@@ -2,7 +2,7 @@
 
 > GPUStack Operator discovers accelerators, organizes capacity into pools, and schedules Kubernetes workloads for interactive use and model serving.
 
-Documentation version: main. Source revision: 0269119bfd25b994ba2bec7789310914d85b089b.
+Documentation version: main. Source revision: 38bf87dd560be2494965160c76c941d111397ab7.
 These pages come from the repository's docs/ sources. For version-specific behavior, use the
 documentation and code for your release. This index routes questions; follow its links for evidence.
 
@@ -15,7 +15,7 @@ documentation and code for your release. This index routes questions; follow its
 
 - [Walkthroughs](https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/index.md): Select a complete cross-module example
 - [Heterogeneous Devices Walkthrough](https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/devices/scheduling/index.md): Follow a recorded accelerator scheduling run
-- [External NVIDIA GPU Operator Walkthrough](https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/index.md): Reuse NVIDIA GPU Operator's device plugin with GPUStack discovery, SSH `Instance`s, and shared pools
+- [External Device Plugin Walkthrough](https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/index.md): Reuse NVIDIA GPU Operator's device plugin with GPUStack discovery, SSH `Instance`s, and shared pools
 - [RDMA Networking Walkthrough](https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/rdma/network-endpoints/index.md): Request and verify RDMA endpoints and NUMA alignment
 - [Hierarchical Placement Walkthrough](https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/topology/hierarchical-placement/index.md): Place serving replicas across zones and racks
 - [Shared Cache Walkthrough](https://docs.gpustack.ai/gpustack-operator/main/docs/walkthroughs/kv-cache/shared-cache/index.md): Stand up a shared KV cache from backend to workload
@@ -94,6 +94,7 @@ documentation and code for your release. This index routes questions; follow its
 ## Operations
 
 - [Installation Modes](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/installation-modes/index.md): Choose Helm chart mode or image mode
+- [External Device Plugins](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/external-device-plugins/index.md): Reuse a vendor device plugin with GPUStack discovery and shared pools
 - [High Availability Operations](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/high-availability/index.md): Configure control-plane replicas and failover
 - [Observability](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/observability/index.md): Deploy standalone monitoring, scrape metrics, and import Grafana dashboards
 - [Migrating from v0.5.x](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/migration/from-v0.5/index.md): Upgrade across the queue refactor
@@ -114,6 +115,7 @@ documentation and code for your release. This index routes questions; follow its
 - [NVIDIA MIG Transcripts](https://docs.gpustack.ai/gpustack-operator/main/reference/devices-mig-transcripts.md): Review recorded three-configuration H100 MIG transcripts
 - [Devices Scheduling Capture](https://docs.gpustack.ai/gpustack-operator/main/reference/devices-scheduling-capture.md): Review captured multi-object scheduling YAML dumps
 - [Network Topology](https://docs.gpustack.ai/gpustack-operator/main/reference/rdma-network-topology.md): Inspect NIC discovery, PCI roots, and link states
+- [RDMA Metrics](https://docs.gpustack.ai/gpustack-operator/main/reference/rdma-metrics.md): Inspect `gpustack_rdma_*` port families, labels, and source priorities
 - [Topology-Aware Scheduling](https://docs.gpustack.ai/gpustack-operator/main/reference/topology-scheduling.md): Map topology snapshots into Kueue TAS placement
 - [KV Cache Backend Internals](https://docs.gpustack.ai/gpustack-operator/main/reference/kv-cache-backend-internals.md): Inspect Mooncake rendering, condition algebra and teardown
 - [KV Cache Injection Reference](https://docs.gpustack.ai/gpustack-operator/main/reference/kv-cache-injection.md): Attach a Pod to a KV cache pool
@@ -132,7 +134,7 @@ documentation and code for your release. This index routes questions; follow its
 
 ## Optional
 
-- [Repository navigation](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/docs/README.md): Module relationships, design records, code entry points and applicable skills for contributors.
-- [Development](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/docs/contribute/development.md): Build, generate, test, and lint the repository
-- [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/docs/contribute/local-cluster-setup.md): Provision a local kind cluster and CPU-only mock devices for tests
-- [Internals](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/docs/contribute/internals.md): Review startup order, bindings, and naming limits
+- [Repository navigation](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/docs/README.md): Module relationships, design records, code entry points and applicable skills for contributors.
+- [Development](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/docs/contribute/development.md): Build, generate, test, and lint the repository
+- [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/docs/contribute/local-cluster-setup.md): Provision a local kind cluster and CPU-only mock devices for tests
+- [Internals](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/docs/contribute/internals.md): Review startup order, bindings, and naming limits

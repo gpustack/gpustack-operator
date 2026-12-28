@@ -25,14 +25,14 @@ The Helm chart ships eight independent dashboard JSON files under
 
 | Module | Title | UID | Folder | ConfigMap suffix | Source file | Purpose |
 |---|---|---|---|---|---|---|
-| Forger | `GPUStack ModelDeploymentForger Live Observability` | `gpustack-forger-live-observability` | `forger` | `-dashboards-forger` | [forger-live-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json) | Live per-target telemetry (`ForgeSandbox` build jobs, queue and phase latency, kernel cache hit/miss rates, budget/cost gauges) plus cluster-wide Controller Totals (`sum by` across HA workers) from `gpustack-operator-worker` `/metrics`. |
-| Heterogeneous Devices | `GPUStack Heterogeneous Devices` | `gpustack-devices-observability` | `devices` | `-dashboards-devices` | [devices-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json) | Fleet-to-single-device visibility across physical accelerators (`gpustack_accelerator_*`), hardware partitions (`Partitioned`, `gpustack_accelerator_partition_*`, including parent-card temperature and power), logical slices (`Sliced`), and collapsible collector, capability, and health diagnostics for `ModelDeployment`, `Instance`, and idle `Node`s. |
-| GPU Instances | `GPUStack GPU Instances` | `gpustack-instances-observability` | `instances` | `-dashboards-instances` | [instances-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json) | Per-`Instance` fleet overview and single-`Instance` drilldown across CPU, host RAM, ephemeral storage, and accelerator usage (`gpustack_instance_*`) for `Exclusive`, `Shared`, `Sliced` (including `> 100%` over-cap alerts), and `Partitioned` modes, plus collapsible exporter and capability diagnostics. |
-| RDMA Networking | `GPUStack RDMA Networking` | `gpustack-rdma-observability` | `rdma` | `-dashboards-rdma` | [rdma-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json) | Per-port Linux *RDMA* operational state, windowed link drops, *PCS* symbol errors, distinct *FEC* corrected bits/blocks and uncorrectable blocks, *RoCE* congestion, and RX/TX throughput (`gpustack_rdma_*`). |
-| KV Cache | `GPUStack KV Cache` | `gpustack-kv-cache-observability` | `kv-cache` | `-dashboards-kv-cache` | [kv-cache-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/kv-cache-observability.json) | Managed Mooncake master DRAM and local disk-tier capacity, put rates, multi-tenant quota pressure, and attached `ModelDeployment` external prefix cache hit rates. |
-| Model Deployment | `GPUStack Model Deployment` | `gpustack-model-deployment-observability` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json) | Serving fleet overview, request concurrency, token throughput, *time to first token (TTFT)*, *inter-token latency (ITL)*, and end-to-end request latency percentiles, KV cache utilization, prefix cache hit rates across vLLM and SGLang, and vLLM *time per output token (TPOT)* diagnostics. |
-| Model Deployment | `GPUStack Model Deployment P/D & Routing` | `gpustack-model-deployment-pd` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-pd-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/model-deployment-pd-observability.json) | Disaggregated *prefill/decode (PD)* handoff queues, KV transfer latency and throughput, and managed router health, traffic, errors, and latency (`llm-d-router`, `vllm-router`, `sgl-router`, `sglang-gateway`). |
-| Model Delivery | `GPUStack Model Delivery` | `gpustack-model-delivery-observability` | `model-delivery` | `-dashboards-model-delivery` | [model-manager-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/model-manager-observability.json) | Per-node `NodeModelStore` cache usage vs. capacity, Hub vs. Peer download throughput, CSI mount outcomes, materializations, publish latency, and garbage-collection reclaimed bytes (`gpustack_model_manager_*`). |
+| Forger | `GPUStack ModelDeploymentForger Live Observability` | `gpustack-forger-live-observability` | `forger` | `-dashboards-forger` | [forger-live-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json) | Live per-target telemetry (`ForgeSandbox` build jobs, queue and phase latency, kernel cache hit/miss rates, budget/cost gauges) plus cluster-wide Controller Totals (`sum by` across HA workers) from `gpustack-operator-worker` `/metrics`. |
+| Heterogeneous Devices | `GPUStack Heterogeneous Devices` | `gpustack-devices-observability` | `devices` | `-dashboards-devices` | [devices-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json) | Fleet-to-single-device visibility across physical accelerators (`gpustack_accelerator_*`), hardware partitions (`Partitioned`, `gpustack_accelerator_partition_*`, including parent-card temperature and power), logical slices (`Sliced`), and collapsible collector, capability, and health diagnostics for `ModelDeployment`, `Instance`, and idle `Node`s. |
+| GPU Instances | `GPUStack GPU Instances` | `gpustack-instances-observability` | `instances` | `-dashboards-instances` | [instances-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json) | Per-`Instance` fleet overview and single-`Instance` drilldown across CPU, host RAM, ephemeral storage, and accelerator usage (`gpustack_instance_*`) for `Exclusive`, `Shared`, `Sliced` (including `> 100%` over-cap alerts), and `Partitioned` modes, plus collapsible exporter and capability diagnostics. |
+| RDMA Networking | `GPUStack RDMA Networking` | `gpustack-rdma-observability` | `rdma` | `-dashboards-rdma` | [rdma-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json) | Per-port Linux *RDMA* operational state, windowed link drops, *PCS* symbol errors, distinct *FEC* corrected bits/blocks and uncorrectable blocks, *RoCE* congestion, and RX/TX throughput (`gpustack_rdma_*`). |
+| KV Cache | `GPUStack KV Cache` | `gpustack-kv-cache-observability` | `kv-cache` | `-dashboards-kv-cache` | [kv-cache-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/kv-cache-observability.json) | Managed Mooncake master DRAM and local disk-tier capacity, put rates, multi-tenant quota pressure, and attached `ModelDeployment` external prefix cache hit rates. |
+| Model Deployment | `GPUStack Model Deployment` | `gpustack-model-deployment-observability` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json) | Serving fleet overview, request concurrency, token throughput, *time to first token (TTFT)*, *inter-token latency (ITL)*, and end-to-end request latency percentiles, KV cache utilization, prefix cache hit rates across vLLM and SGLang, and vLLM *time per output token (TPOT)* diagnostics. |
+| Model Deployment | `GPUStack Model Deployment P/D & Routing` | `gpustack-model-deployment-pd` | `model-deployment` | `-dashboards-model-deployment` | [model-deployment-pd-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/model-deployment-pd-observability.json) | Disaggregated *prefill/decode (PD)* handoff queues, KV transfer latency and throughput, and managed router health, traffic, errors, and latency (`llm-d-router`, `vllm-router`, `sgl-router`, `sglang-gateway`). |
+| Model Delivery | `GPUStack Model Delivery` | `gpustack-model-delivery-observability` | `model-delivery` | `-dashboards-model-delivery` | [model-manager-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/model-manager-observability.json) | Per-node `NodeModelStore` cache usage vs. capacity, Hub vs. Peer download throughput, CSI mount outcomes, materializations, publish latency, and garbage-collection reclaimed bytes (`gpustack_model_manager_*`). |
 
 Each dashboard `ConfigMap` uses the prefix `<grafana-fullname>` (for example,
 `gpustack-operator-grafana-dashboards-forger`). Both `ModelDeployment` dashboards share the
@@ -82,56 +82,16 @@ rolling-sample GPM `SM_UTIL` pass per monitor tick. Both node-level
 `gpustack_instance_accelerator_cores_utilization_percent` (and `instances/<name>/metrics`) reuse
 that sample pass, degrading gracefully when the host NVML or HGML driver lacks GPM support.
 
-### Node metric families
-
-<!-- Keep synchronized with pkg/devicemanager/exporter/collector.go and the node accelerator table in instances-metrics.md. -->
-
-Each Device Manager exposes node-level physical accelerator and live partition gauges on `/metrics`
-(HTTPS port `32443` by default):
-
-| Family prefix | Labels | Gauges | Omission rule |
-|---|---|---|---|
-| `gpustack_accelerator_` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | `memory_total_mib`, `memory_used_mib`, `memory_utilization_percent`, `cores_utilization_percent`, `temperature_celsius`, `power_usage_watts`, `unhealthy` | `cores_utilization_percent` is omitted when `mig_enabled="true"`. |
-| `gpustack_accelerator_partition_` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | `memory_total_mib`, `memory_used_mib`, `memory_utilization_percent`, `cores_utilization_percent`, `temperature_celsius`, `power_usage_watts`, `unhealthy` | `cores_utilization_percent` is omitted when unmeasured. |
-
 ## RDMA port metrics
 
 Device Manager exports 15 `gpustack_rdma_*` Prometheus metric families on `/metrics` (HTTPS port
-`32443` by default) from an atomic in-memory snapshot with zero scrape-time I/O. On multi-vendor
-`Node`s, the Ready `device-manager` `Pod` whose `gpustack.ai/manufacturer` label sorts first acts
-as the single node exporter so each physical port is emitted once.
+`32443` by default) from an atomic in-memory snapshot with zero scrape-time I/O.
 
-### Port info and state
-
-| Metric | Type | Labels | Semantics |
-|---|---|---|---|
-| `gpustack_rdma_port_info` | Gauge (`1`) | `node`, `adapter`, `port`, `link_layer`, `netdev`, `pci_bdf`, `rate_gbps` | Physical PCIe and *UB* Host *RoCE* port metadata |
-| `gpustack_rdma_port_state` | Gauge (`0..5`) | `node`, `adapter`, `port`, `link_layer` | `0=UNKNOWN`, `1=DOWN`, `2=INIT`, `3=ARMED`, `4=ACTIVE`, `5=ACTIVE_DEFER` |
-
-Mutable attributes (`netdev`, `pci_bdf`, `rate_gbps`) stay isolated on `gpustack_rdma_port_info` so
-link-rate changes or interface moves never split counter series.
-
-### Cumulative port counters
-
-All 13 cumulative `gpustack_rdma_<counter>_total` counters share the immutable 4-label key (`node`,
-`adapter`, `port`, `link_layer`). Unsupported, unreadable, or `UINT64_MAX` counters are omitted
-rather than emitted as `0`, and *forward error correction (FEC)* bit and block counters stay separate:
-
-| Metric | Source priority | Unit / Scope |
-|---|---|---|
-| `gpustack_rdma_link_down_total` | `hw_counters/link_downed`, Ethernet `carrier_down_count`, `counters/link_downed` | Link-down transitions |
-| `gpustack_rdma_pcs_symbol_errors_total` | Generic Netlink `ethtool` `ETH_PHY`, `hw_counters`, `counters/symbol_error` | Physical-layer symbol errors |
-| `gpustack_rdma_fec_corrected_bits_total` | Generic Netlink `ethtool` `CORR_BITS`, `hw_counters` | Corrected *FEC* bits |
-| `gpustack_rdma_fec_corrected_blocks_total` | Generic Netlink `ethtool` `CORRECTED`, `hw_counters` | Corrected *FEC* blocks |
-| `gpustack_rdma_fec_uncorrectable_blocks_total` | Generic Netlink `ethtool` `UNCORR`, `hw_counters` | Uncorrectable *FEC* blocks |
-| `gpustack_rdma_port_rcv_errors_total` | `hw_counters/port_rcv_errors`, `counters/port_rcv_errors` | Port receive errors |
-| `gpustack_rdma_port_xmit_discards_total` | `hw_counters/port_xmit_discards`, `counters/port_xmit_discards` | Port transmit discards |
-| `gpustack_rdma_excessive_buffer_overrun_errors_total` | `hw_counters/excessive_buffer_overrun_errors`, `counters/...` | Buffer overrun errors |
-| `gpustack_rdma_np_cnp_sent_total` | `hw_counters/np_cnp_sent` | *RoCE* notification CNPs sent |
-| `gpustack_rdma_rp_cnp_handled_total` | `hw_counters/rp_cnp_handled` | *RoCE* reaction CNPs handled |
-| `gpustack_rdma_out_of_buffer_total` | `hw_counters/out_of_buffer` | Out-of-buffer drops |
-| `gpustack_rdma_rx_bytes_total` | `port_rcv_data` (`× 4` bytes), Ethernet `statistics/rx_bytes` | Received bytes |
-| `gpustack_rdma_tx_bytes_total` | `port_xmit_data` (`× 4` bytes), Ethernet `statistics/tx_bytes` | Transmitted bytes |
+`gpustack_rdma_port_info` carries physical port metadata (`netdev`, `pci_bdf`, `rate_gbps`) and
+`gpustack_rdma_port_state` carries link state (`0=UNKNOWN` through `5=ACTIVE_DEFER`). The 13
+cumulative counter families share one immutable 4-label key per port; unsupported counters are
+omitted rather than emitted as `0`. A Ready `device-manager` `Pod` per multi-vendor `Node` acts as
+the single exporter so each physical port is emitted once.
 
 ## Prometheus alerting rules
 
@@ -484,14 +444,14 @@ deviceManager:
 Import the eight JSON files from `deploy/gpustack-operator/chart/files/dashboards/` into your
 external Grafana instance and configure a Prometheus datasource with `uid: prometheus`:
 
-- [forger-live-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json)
-- [devices-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json)
-- [instances-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json)
-- [rdma-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json)
-- [kv-cache-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/kv-cache-observability.json)
-- [model-deployment-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json)
-- [model-deployment-pd-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/model-deployment-pd-observability.json)
-- [model-manager-observability.json](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/files/dashboards/model-manager-observability.json)
+- [forger-live-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json)
+- [devices-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json)
+- [instances-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json)
+- [rdma-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json)
+- [kv-cache-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/kv-cache-observability.json)
+- [model-deployment-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/model-deployment-observability.json)
+- [model-deployment-pd-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/model-deployment-pd-observability.json)
+- [model-manager-observability.json](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/files/dashboards/model-manager-observability.json)
 
 ---
 

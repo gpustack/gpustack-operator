@@ -22,7 +22,7 @@
   
   <link rel="icon" type="image/png" sizes="32x32" href="/gpustack-operator/main/images/logo_hu_c3a4ab394c37ecda.b5741ebf9b174108af7308b4c46a130da0d4880f26ef21ef1fb0d18784f543cb.png">
   <meta name="robots" content="noindex, follow">
-  <title>External NVIDIA GPU Operator Walkthrough · GPUStack Operator</title>
+  <title>External Device Plugin Walkthrough · GPUStack Operator</title>
   
   <link rel="alternate" type="text/markdown" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/index.md">
   
@@ -220,7 +220,7 @@
       
         
         
-          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" aria-current="page">External NVIDIA GPU Operator</a>
+          <a title="External Device Plugin Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" aria-current="page">External Device Plugin</a>
           
           
         
@@ -1131,7 +1131,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -1151,6 +1156,16 @@
         
         
           <a title="Installation Modes" href="/gpustack-operator/main/docs/operate/installation-modes/" >Installation Modes</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External Device Plugins" href="/gpustack-operator/main/docs/operate/external-device-plugins/" >External Device Plugins</a>
           
           
         
@@ -1274,20 +1289,18 @@
             <a href="/gpustack-operator/main/docs/walkthroughs/">Walkthroughs</a><span aria-hidden="true">/</span>
           
         
-        <span aria-current="page">External NVIDIA GPU Operator Walkthrough</span>
+        <span aria-current="page">External Device Plugin Walkthrough</span>
       </div>
       
       <article>
         
-  <h1 id="external-nvidia-gpu-operator-walkthrough">External NVIDIA GPU Operator Walkthrough</h1>
+  <h1 id="external-device-plugin-walkthrough">External Device Plugin Walkthrough</h1>
 <p>Run GPUStack Operator alongside NVIDIA GPU Operator so NVIDIA&rsquo;s <code>nvidia-device-plugin</code> allocates
 <code>nvidia.com/gpu</code> while GPUStack still discovers hardware, publishes Kueue scheduling pools, and
 runs unified single-container SSH GPU <code>Instance</code>s.</p>
 <p>Keep <code>deviceManager.enabled: true</code> and disable only GPUStack&rsquo;s accelerator allocator
 (<code>deviceManager.allocator.accelerator.enabled: false</code> or
-<code>global.manufacturers.nvidia.allocator.enabled: false</code>). Setting <code>deviceManager.enabled: false</code>
-omits node hardware discovery completely, so GPU <code>Devices</code> objects and derived GPU <code>InstanceType</code>s
-never materialize.</p>
+<code>global.manufacturers.nvidia.allocator.enabled: false</code>).</p>
 <h2 id="contents">Contents</h2>
 <ul>
 <li><a href="#summary">Summary</a>
@@ -1411,13 +1424,14 @@ that label on every GPU <code>Node</code> that should run <code>nvidia-device-pl
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl label node node-h100-a node-h100-b nvidia.com/gpu.deploy.operands-</span></span></code></pre></div>
 </div>
 <p>If GPUStack Operator previously managed <code>nvidia.com/gpu</code> on those <code>Node</code>s, cordon and drain live
-GPU <code>Pod</code>s before switching allocators (<a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#mode-switching-runbook">Mode switching runbook</a>
+GPU <code>Pod</code>s before switching allocators (<a href="/gpustack-operator/main/docs/operate/external-device-plugins/#mode-switching-runbook">Mode switching runbook</a>
 ).</p>
 <h3 id="step-2-install-nvidia-gpu-operator">Step 2: Install NVIDIA GPU Operator</h3>
 <p>Create a <code>ConfigMap</code> in <code>gpu-operator</code> carrying the device-plugin profiles used across Steps 2–8:
 whole-card <code>exclusive</code>, Pattern A (<code>renameByDefault: true</code>, advertising <code>nvidia.com/gpu.shared</code> at
-10 shares per card), and Pattern B (advertising <code>nvidia.com/gpu</code> at 10 shares per card). Save
-<code>time-slicing-config.yaml</code>:</p>
+10 shares per card), and Pattern B (advertising <code>nvidia.com/gpu</code> at 10 shares per card).</p>
+<p>Each <code>data</code> key names one profile, and Steps 6 and 8 select a <code>Node</code>&rsquo;s profile through the
+<code>nvidia.com/device-plugin.config</code> label. Save <code>time-slicing-config.yaml</code>:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
@@ -1759,7 +1773,7 @@ leave <code>allocator.external.shared.resourceName</code> empty:</p>
 </div>
 <p>Under Pattern B, standalone Kueue <code>Pod</code>s requesting <code>nvidia.com/gpu.shared</code> are rewritten to
 <code>nvidia.com/gpu</code>, while <code>Job</code>, <code>Deployment</code>, and other controller templates must request
-<code>nvidia.com/gpu</code> directly (<a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#external-shared-mapping">External shared mapping</a>
+<code>nvidia.com/gpu</code> directly (<a href="/gpustack-operator/main/docs/operate/external-device-plugins/#external-shared-mapping">External shared mapping</a>
 ).</p>
 <h2 id="cleanup">Cleanup</h2>
 <p>Remove demo workloads and the SSH key <code>Secret</code>, and revert <code>nvidia.com/device-plugin.config</code> to
@@ -1771,23 +1785,13 @@ leave <code>allocator.external.shared.resourceName</code> empty:</p>
 </span></span><span class="line"><span class="cl">kubectl -n default delete secret ext-ssh-pubkey --ignore-not-found
 </span></span><span class="line"><span class="cl">rm -f /tmp/ext-ssh-key /tmp/ext-ssh-key.pub</span></span></code></pre></div>
 </div>
-<p>When switching back from Pattern B to whole-card external mode, drain GPU <code>Node</code>s and revert
-<code>nvidia-device-plugin</code> to <code>exclusive</code> (<code>replicas: 1</code>) before or alongside setting
-<code>allocator.external.shared.enabled=false</code>.</p>
+<p>When switching back from Pattern B to whole-card external mode, follow the Pattern B revert in the
+<a href="/gpustack-operator/main/docs/operate/external-device-plugins/#mode-switching-runbook">Mode switching runbook</a>
+.</p>
 <h2 id="limitations">Limitations</h2>
-<ul>
-<li><strong>No logical slicing or GPUStack MIG</strong>: <code>.sliced*</code> and <code>.partitioned*</code> requests are rejected on
-<code>External</code> pools; vendor-managed MIG resources (<code>nvidia.com/mig-*</code>) are not modeled as GPUStack
-partitioning pools.</li>
-<li><strong>Fixed 10-share contract</strong>: External shared mode assumes 10 shares per physical card. Fewer
-advertised shares report <code>ExternalCapacityDegraded=True</code> (<code>PartialExternalSharedCapacity</code>), while
-more than <code>10 × physicalCards</code> cap usable shares at <code>10 × physicalCards</code> with
-<code>ExternalCapacityWarning=True</code> (<code>ExternalSharedCapacityOverAdvertised</code>).</li>
-<li><strong>No distinct-card spread guarantee</strong>: Multi-share external requests count total free shares on a
-node; <code>nvidia-device-plugin</code> may place multiple shares onto the same physical GPU.</li>
-<li><strong>No whole-card workloads on Pattern B</strong>: Whole-card <code>Instance</code>, <code>ModelDeployment</code>, and
-<code>ModelDeploymentForger</code> submissions are rejected on shared-only (<code>EX == 0 &amp;&amp; SH &gt; 0</code>) pools.</li>
-</ul>
+<p>External pools reject <code>.sliced*</code> and <code>.partitioned*</code> requests and cap shared mode at 10 shares per
+card; see <a href="/gpustack-operator/main/docs/operate/external-device-plugins/#external-mode-boundaries">External mode boundaries</a>
+.</p>
 <h2 id="troubleshooting">Troubleshooting</h2>
 <table>
 	<thead>
@@ -1816,7 +1820,7 @@ node; <code>nvidia-device-plugin</code> may place multiple shares onto the same 
 			<tr>
 					<td><code>Devices</code> reports <code>DrainRequired</code></td>
 					<td>Un-drained <code>Pod</code>s from the prior allocator remain on the <code>Node</code></td>
-					<td>Drain those <code>Pod</code>s before switching between <code>Managed</code> and <code>External</code> allocators (<a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#mode-switching-runbook">Mode switching runbook</a>
+					<td>Drain those <code>Pod</code>s before switching between <code>Managed</code> and <code>External</code> allocators (<a href="/gpustack-operator/main/docs/operate/external-device-plugins/#mode-switching-runbook">Mode switching runbook</a>
 ).</td>
 			</tr>
 			<tr>
@@ -1834,7 +1838,7 @@ node; <code>nvidia-device-plugin</code> may place multiple shares onto the same 
 <nav class="reading-footer" aria-label="Further reading">
     <section>
       <h2>See also</h2>
-      <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#external-plugin-reuse">Vendor Prerequisites</a>
+      <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/operate/external-device-plugins/">External Device Plugins</a>
 
 (external allocator switches, shared mapping, and drain runbook)</li><li><a href="/gpustack-operator/main/docs/operate/installation-modes/#configuration">Installation Modes</a>
  (component opt-in and

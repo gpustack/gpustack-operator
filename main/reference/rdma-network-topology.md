@@ -604,5 +604,6 @@ to check when a selector on the gate stops picking a node that still has the har
 [Accelerator Requests](../docs/modules/devices/requests/index.md) (the request rules the *RDMA* keys obey) ·
 [RDMA Operations](../docs/modules/rdma/operations/index.md) (how many endpoints a workload asks for, and the kubelet
 policy that aligns them with its accelerators) ·
-[Observability](../docs/operate/observability/index.md) (RDMA metrics, opt-out flags, Grafana dashboard, and alerting rules) ·
+[RDMA Metrics](rdma-metrics.md) (the `gpustack_rdma_*` port families) ·
+[Observability](../docs/operate/observability/index.md) (opt-out flags, Grafana dashboard, and alerting rules) ·
 [Preflight Checks](../docs/modules/devices/preflight/index.md) (the same link check, before anything is installed)

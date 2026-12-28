@@ -19,7 +19,7 @@ contracts and benchmarks.
 | Module | Walkthrough | Task |
 |---|---|---|
 | Heterogeneous Devices | [Heterogeneous Devices](/gpustack-operator/main/docs/walkthroughs/devices/scheduling/index.md) | Inspect pool derivation, node opt-out, logical slicing, custom `InstanceType`s, CPU awareness, and node pinning. |
-| Heterogeneous Devices | [External NVIDIA GPU Operator](/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/index.md) | Reuse NVIDIA GPU Operator's device plugin with GPUStack discovery, unified SSH GPU `Instance`s, and Pattern A/B external shared pools. |
+| Heterogeneous Devices | [External Device Plugin](/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/index.md) | Reuse NVIDIA GPU Operator's device plugin with GPUStack discovery, unified SSH GPU `Instance`s, and Pattern A/B external shared pools. |
 | RDMA Networking | [RDMA Networking](/gpustack-operator/main/docs/walkthroughs/rdma/network-endpoints/index.md) | Request shared and exclusive *RDMA* endpoints, align *NUMA* with kubelet, and attach fabric to KV cache or *PD* roles. |
 | Topology | [Hierarchical Placement](/gpustack-operator/main/docs/walkthroughs/topology/hierarchical-placement/index.md) | Publish zone and rack hierarchies and constrain multi-`Pod` replicas to one failure domain. |
 | KV Cache | [Shared Cache](/gpustack-operator/main/docs/walkthroughs/kv-cache/shared-cache/index.md) | Stand up a backend, pool, namespace binding, HA leader, local disk tier, and attached serving workload. |

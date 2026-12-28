@@ -392,7 +392,7 @@ giving it `Instance` labels would publish that one answer twice.
 
 ### Node accelerator families
 
-<!-- Keep synchronized with pkg/devicemanager/exporter/collector.go and the node metric families table in docs/operate/observability.md. -->
+<!-- Keep synchronized with pkg/devicemanager/exporter/collector.go. -->
 
 Every Device Manager also publishes node-level gauges for physical accelerators and live NVIDIA or
 T-Head MIG partitions independently of whether any `Instance` runs on the `Node`:
@@ -583,4 +583,4 @@ it is accepted and never enforced, so the port stays open.
 
 **See also** — [Observability](../docs/operate/observability/index.md) (dashboards, standalone stack, and external scraping) · [Architecture](../docs/getting-started/architecture/index.md) · [Device
 Discovery](devices-discovery.md) for how the Device Manager samples accelerators ·
-[Internals](https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/docs/contribute/internals.md) for the Device Manager's subcommands and flags.
+[Internals](https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/docs/contribute/internals.md) for the Device Manager's subcommands and flags.

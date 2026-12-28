@@ -220,7 +220,7 @@
       
         
         
-          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
+          <a title="External Device Plugin Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External Device Plugin</a>
           
           
         
@@ -1131,7 +1131,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -1151,6 +1156,16 @@
         
         
           <a title="Installation Modes" href="/gpustack-operator/main/docs/operate/installation-modes/" >Installation Modes</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External Device Plugins" href="/gpustack-operator/main/docs/operate/external-device-plugins/" >External Device Plugins</a>
           
           
         
@@ -1889,129 +1904,13 @@ HGGCRT v3 (backward compatible with v2), and verify with <code>ppu-smi</code> an
 , GPUStack injects <code>/dev/alixpu</code>, <code>/dev/alixpu_ctl</code>, and
 <code>/dev/alixpu_ppu&lt;N&gt;</code> (plus MIG partition nodes) directly without a vendor container runtime.</p>
 <h2 id="external-plugin-reuse">External plugin reuse</h2>
-<p>GPUStack&rsquo;s managed accelerator allocator (<code>deviceManager.allocator.accelerator.enabled: true</code>) stays
-the default and recommended mode because it provides logical slicing and hardware partitioning.</p>
-<p>Clusters that already run a vendor device plugin (such as NVIDIA or MetaX GPU Operator) can opt out
-of GPUStack&rsquo;s allocator to reuse the external plugin, while unified <code>gpustack-sshd</code> provides
-accelerated SSH <code>Instance</code>s across both <code>Managed</code> and <code>External</code> pools.</p>
-<h3 id="allocator-switches">Allocator switches</h3>
-<p>Disable GPUStack&rsquo;s accelerator device plugins cluster-wide or per manufacturer while keeping
-discovery, single-node topology, metrics, and <em>RDMA</em> allocation active:</p>
-<div class="code-block">
-  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
-  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">deviceManager</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">allocator</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">accelerator</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w">   </span><span class="c"># default; set false to reuse external vendor plugins cluster-wide</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">rdma</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w">   </span><span class="c"># default; independent of accelerator allocation</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="nt">global</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">manufacturers</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">nvidia</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">allocator</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">null</span><span class="w">  </span><span class="c"># null inherits cluster-wide; false uses external, true forces managed</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">external</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">shared</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">resourceName</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;&#34;</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">ascend</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resourceName</span><span class="p">:</span><span class="w"> </span><span class="l">huawei.com/Ascend910 </span><span class="w"> </span><span class="c"># override for external Ascend910 (Ascend310P uses huawei.com/Ascend310P)</span></span></span></code></pre></div>
-</div>
-<ul>
-<li><strong>Per-manufacturer override</strong>: <code>global.manufacturers.&lt;mfr&gt;.allocator.enabled</code> accepts <code>true</code>,
-<code>false</code>, or <code>null</code> (default, inherits <code>deviceManager.allocator.accelerator.enabled</code>), letting mixed
-clusters run one vendor in external mode and another in managed mode. To clear a prior override
-back to <code>null</code> in Helm 3, pass <code>--reset-then-reuse-values --set global.manufacturers.&lt;mfr&gt;.allocator.enabled=null</code>
-(plain <code>--reuse-values --set ...=null</code> preserves the stored boolean override).</li>
-<li><strong>Independent <em>RDMA</em> allocation</strong>: <code>deviceManager.allocator.rdma.enabled</code> controls
-<code>device.gpustack.ai/rdma*</code> plugins separately from accelerator allocation.</li>
-<li><strong>Ascend and Intel resource names</strong>: Override <code>global.manufacturers.&lt;mfr&gt;.resourceName</code> for a
-matching external key (for example <code>huawei.com/Ascend910</code>, <code>huawei.com/Ascend310P</code>,
-<code>gpu.intel.com/i915</code>, or <code>gpu.intel.com/xe</code>). Only one extended resource name per manufacturer is
-supported per cluster; heterogeneous multi-resource-name Ascend or Intel pools are unsupported.</li>
-<li><strong>CDI-only vendor operators</strong>: On clusters where an external operator uses Container Device
-Interface (CDI) without a <code>RuntimeClass</code> handler (such as NVIDIA GPU Operator with
-<code>cdi.enabled: true</code>), set <code>global.manufacturers.&lt;mfr&gt;.runtimeInjectsDriver: false</code> and
-<code>deviceManager.runtimeClasses.enabled: false</code> so <code>device-manager</code> omits <code>runtimeClassName</code> and
-the chart does not create an unused <code>RuntimeClass</code>.</li>
-</ul>
-<h3 id="external-shared-mapping">External shared mapping</h3>
-<p>When a manufacturer runs in external mode, set
-<code>global.manufacturers.&lt;mfr&gt;.allocator.external.shared.enabled=true</code> to borrow a vendor plugin
-configured for <strong>10 shares per physical card</strong> (<code>SharedResourceMaxSize = 10</code>, <code>160,000</code> credits).</p>
-<p>Setting <code>external.shared.enabled=true</code> while the manufacturer&rsquo;s effective mode is <code>Managed</code> fails
-Helm template validation, even when <code>deviceManager.enabled=false</code>.</p>
-<ul>
-<li><strong>Pattern A (dedicated shared resource name)</strong>: Set <code>allocator.external.shared.resourceName</code> to
-the vendor shared key (NVIDIA <code>sharing.timeSlicing.renameByDefault: true</code> for
-<code>nvidia.com/gpu.shared</code>, or MetaX <code>metax-tech.com/shared-gpu</code> with <code>shareNum: 10</code>). Exclusive
-and shared nodes coexist; advertising both <code>&lt;base&gt; &gt; 0</code> and <code>&lt;sharedRes&gt; &gt; 0</code> on one <code>Node</code>
-fails closed (<code>AmbiguousExternalResources</code>). See
-<a href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/">External NVIDIA GPU Operator Walkthrough</a>
-.</li>
-<li><strong>Pattern B (same-name overcommit)</strong>: Leave <code>allocator.external.shared.resourceName</code> empty (or
-equal to <code>&lt;base&gt;</code>) for plugins advertising 10 shares under <code>&lt;base&gt;</code> (NVIDIA un-renamed
-time-slicing, Ascend 310B/310P <code>--shareDevCount=10</code>, Cambricon <code>--mode=env-share</code>, Iluvatar
-<code>timeSlicing</code>). Kueue maps <code>&lt;base&gt;</code> to <code>0.1</code> card (<code>160,000</code> credits), making external nodes
-shared-only (<code>EX=0</code>, <code>SH=10 * physicalCards</code>).</li>
-<li><strong>Workload request contract</strong>: Standalone Kueue <code>Pod</code>s requesting <code>&lt;base&gt;.shared</code> are rewritten to
-<code>&lt;sharedRes&gt;</code> (or <code>&lt;base&gt;</code> in Pattern B) at <code>Pod</code> creation. Because Kueue TAS evaluates <code>Job</code>,
-<code>Deployment</code>, and other controller <code>Workload</code> templates before any <code>Pod</code> exists, those templates
-must request <code>&lt;sharedRes&gt;</code> (Pattern A) or <code>&lt;base&gt;</code> (Pattern B) directly.</li>
-<li><strong>Multi-share and capacity conditions</strong>: Multi-share external requests (<code>qty &gt; 1</code>) count total
-free shares on a node and do not guarantee distinct-card spread (vendor plugins may place shares
-on the same card). Advertising fewer than <code>10 * physicalCards</code> shares reports
-<code>ExternalCapacityDegraded=True</code> (<code>PartialExternalSharedCapacity</code>); advertising more caps usable
-shares at <code>10 * physicalCards</code> with <code>ExternalCapacityWarning=True</code>
-(<code>ExternalSharedCapacityOverAdvertised</code>).</li>
-</ul>
-<h3 id="external-mode-boundaries">External mode boundaries</h3>
-<p>External mode supports whole-card <code>Exclusive</code> and (when opted in) 10-shares-per-card <code>Shared</code>
-allocations:</p>
-<ul>
-<li><strong>Supported workloads</strong>: Whole-card <code>Pod</code>s and external <code>.shared</code> / <code>&lt;sharedRes&gt;</code> <code>Pod</code>s (including
-foreign non-Kueue <code>Pod</code>s), <code>Instance</code>s (with or without SSH), <code>ModelDeployment</code>s (create, rollout,
-graceful retirement, Elastic <em>EP</em>), and <code>ModelDeploymentForger</code>.</li>
-<li><strong>Rejected capabilities</strong>: Requests for <code>.sliced*</code> and <code>.partitioned*</code> are rejected at admission
-on <code>External</code> pools.</li>
-<li><strong>Shared vs exclusive pool boundaries</strong>: Requests for <code>.shared</code> / <code>&lt;sharedRes&gt;</code> are rejected on
-External <code>Exclusive</code>-only pools (<code>SH == 0</code>). Whole-card <code>Exclusive</code> submissions (<code>Pod</code>, <code>Instance</code>,
-<code>ModelDeployment</code>, and <code>ModelDeploymentForger</code>) are rejected on External <code>Shared</code>-only pools
-(<code>EX == 0 &amp;&amp; SH &gt; 0</code>).</li>
-<li><strong>Unified SSH support</strong>: Newly created SSH-enabled <code>Instance</code>s run static <code>gpustack-sshd</code> inside
-<code>main</code>, so accelerated SSH <code>Instance</code>s work on <code>External</code>, <code>Mixed</code>, and <code>Managed</code> pools alike. The
-legacy <code>device.gpustack.ai/&lt;mfr&gt;.visibility</code> resource is deprecated for two releases (tracked in
-<a href="https://github.com/gpustack/gpustack-operator/issues/1043">gpustack/gpustack-operator#1043</a>
-).</li>
-<li><strong>Vendor MIG</strong>: Vendor-managed MIG resources (<code>nvidia.com/mig-*</code>) are not modeled as GPUStack
-partitioning pools.</li>
-</ul>
-<h3 id="mode-switching-runbook">Mode switching runbook</h3>
-<p>Same-node, same-manufacturer <code>Managed</code> and <code>External</code> plugins cannot share kubelet simultaneously.
-Live hot-swap without draining is unsupported because kubelet does not transfer live device leases
-between device plugins, and un-drained <code>Pod</code>s fail <code>Devices</code> reconciliation closed:</p>
-<ol>
-<li>Cordon every <code>Node</code> of the switched manufacturer: <code>kubectl cordon &lt;node&gt;</code>.</li>
-<li>Drain live accelerated <code>Pod</code>s off those nodes:
-<code>kubectl drain &lt;node&gt; --ignore-daemonsets --delete-emptydir-data</code>.</li>
-<li>Update Helm values (<code>deviceManager.allocator.accelerator.enabled</code> or
-<code>global.manufacturers.&lt;mfr&gt;.allocator.enabled</code>) and start or stop the external vendor plugin, then
-wait until <code>Node.status.allocatable</code> reflects the target plugin.</li>
-<li>Uncordon the <code>Node</code>s: <code>kubectl uncordon &lt;node&gt;</code>.</li>
-</ol>
-<p>Because the chart hardcodes <code>RollingUpdate</code> (<code>maxUnavailable: 1</code>) on <code>device-manager</code> <code>DaemonSet</code>s
-with no <code>updateStrategy</code> value, a <code>helm upgrade</code> rolls every node of that manufacturer together —
-drain all of them before upgrading. On clusters with pre-installed NVIDIA drivers, verify nodes
-omit <code>nvidia.com/gpu.deploy.operands=false</code> when reusing NVIDIA GPU Operator&rsquo;s device plugin.</p>
-<p>When switching a manufacturer that used a custom Pattern A <code>allocator.external.shared.resourceName</code>
-(such as <code>metax-tech.com/shared-gpu</code>) back to <code>Managed</code> mode, keep <code>resourceName</code> set while setting
-<code>allocator.external.shared.enabled=false</code> during the transition upgrade so <code>device-manager</code> catches
-any un-drained external shared <code>Pod</code>s with <code>DrainRequired</code>.</p>
-<p>When switching a Pattern B manufacturer (<code>allocator.external.shared.resourceName</code> empty or equal to
-<code>&lt;base&gt;</code>) back to whole-card external mode, drain active GPU <code>Pod</code>s and revert the vendor device
-plugin to <code>replicas: 1</code> before or alongside setting <code>allocator.external.shared.enabled=false</code>.
-Leaving <code>replicas: 10</code> active under <code>&lt;base&gt;</code> while <code>external.shared.enabled=false</code> makes GPUStack
-treat <code>&lt;base&gt;</code> as whole cards and flag <code>ExternalCapacityWarning</code>.</p>
+<p>GPUStack&rsquo;s managed accelerator allocator (<code>deviceManager.allocator.accelerator.enabled: true</code>)
+stays the default and recommended mode because it provides logical slicing and hardware
+partitioning. Clusters that already run a vendor device plugin (such as NVIDIA or MetaX GPU
+Operator) can opt out of GPUStack&rsquo;s allocator and reuse that plugin.</p>
+<p><a href="/gpustack-operator/main/docs/operate/external-device-plugins/">External Device Plugins</a>
+ owns the allocator switches,
+external shared mapping, mode boundaries, and the drain-and-switch runbook.</p>
 <h2 id="shared-cluster-requirements">Shared cluster requirements</h2>
 <h3 id="container-toolkit-requirements">Container toolkit requirements</h3>
 <p>Whether a host needs a vendor container toolkit depends on what GPUStack&rsquo;s allocator returns to
@@ -2093,7 +1992,7 @@ set and zero accelerators visible.</p>
 Node capacity then oscillates between both plugins, and <code>Allocate</code> calls fail when kubelet sends one
 plugin&rsquo;s device IDs to the other. Stop competing vendor plugins before deploying GPUStack in managed
 mode, or opt out of GPUStack&rsquo;s accelerator allocator under
-<a href="#external-plugin-reuse">External plugin reuse</a>
+<a href="/gpustack-operator/main/docs/operate/external-device-plugins/">External Device Plugins</a>
 .</p>
 <h3 id="single-nfd-per-cluster">Single NFD per cluster</h3>
 <p>Run exactly one NFD master per cluster. Two masters garbage-collect each other&rsquo;s
@@ -2188,14 +2087,7 @@ lifecycle)</li></ul>
         <li><a href="#t-head">T-Head</a></li>
       </ul>
     </li>
-    <li><a href="#external-plugin-reuse">External plugin reuse</a>
-      <ul>
-        <li><a href="#allocator-switches">Allocator switches</a></li>
-        <li><a href="#external-shared-mapping">External shared mapping</a></li>
-        <li><a href="#external-mode-boundaries">External mode boundaries</a></li>
-        <li><a href="#mode-switching-runbook">Mode switching runbook</a></li>
-      </ul>
-    </li>
+    <li><a href="#external-plugin-reuse">External plugin reuse</a></li>
     <li><a href="#shared-cluster-requirements">Shared cluster requirements</a>
       <ul>
         <li><a href="#container-toolkit-requirements">Container toolkit requirements</a></li>

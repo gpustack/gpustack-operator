@@ -220,7 +220,7 @@
       
         
         
-          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
+          <a title="External Device Plugin Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External Device Plugin</a>
           
           
         
@@ -1131,7 +1131,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -1151,6 +1156,16 @@
         
         
           <a title="Installation Modes" href="/gpustack-operator/main/docs/operate/installation-modes/" >Installation Modes</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External Device Plugins" href="/gpustack-operator/main/docs/operate/external-device-plugins/" >External Device Plugins</a>
           
           
         
@@ -1305,7 +1320,7 @@ component&rsquo;s <em><code>tolerations</code></em>.</p>
 <p>If you are upgrading from an older release where Kueue controller manager, NFD master, and NFD GC
 tolerated all taints, add explicit <em><code>tolerations</code></em> first and run <code>helm upgrade</code> with
 <code>--reset-then-reuse-values</code> rather than <code>--reuse-values</code>; see
-<a href="https://github.com/gpustack/gpustack-operator/blob/0269119bfd25b994ba2bec7789310914d85b089b/deploy/gpustack-operator/chart/README.md#upgrading-the-chart">Upgrading the Chart</a>
+<a href="https://github.com/gpustack/gpustack-operator/blob/38bf87dd560be2494965160c76c941d111397ab7/deploy/gpustack-operator/chart/README.md#upgrading-the-chart">Upgrading the Chart</a>
 .</p>
 <h2 id="configuration">Configuration</h2>
 <p>Save these values as <code>ha.yaml</code> and apply them with <code>helm upgrade</code> (chart mode is required because

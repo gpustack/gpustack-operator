@@ -220,7 +220,7 @@
       
         
         
-          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External NVIDIA GPU Operator</a>
+          <a title="External Device Plugin Walkthrough" href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/" >External Device Plugin</a>
           
           
         
@@ -1131,7 +1131,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -1151,6 +1156,16 @@
         
         
           <a title="Installation Modes" href="/gpustack-operator/main/docs/operate/installation-modes/" aria-current="page">Installation Modes</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External Device Plugins" href="/gpustack-operator/main/docs/operate/external-device-plugins/" >External Device Plugins</a>
           
           
         
@@ -1371,7 +1386,7 @@ installs). With <code>worker.disableApplications: [&quot;*&quot;]</code>, the wo
 <li><strong><code>deviceManager.allocator.accelerator.enabled=false</code></strong>: disables GPUStack&rsquo;s accelerator device
 plugins cluster-wide to reuse external vendor plugins (or set
 <code>global.manufacturers.&lt;mfr&gt;.allocator.enabled</code> per vendor; see
-<a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#external-plugin-reuse">External plugin reuse</a>
+<a href="/gpustack-operator/main/docs/operate/external-device-plugins/">External Device Plugins</a>
 ).</li>
 <li><strong><code>deviceManager.allocator.rdma.enabled=false</code></strong>: disables GPUStack&rsquo;s <em>RDMA</em> device plugins
 independently of accelerator allocation.</li>
@@ -1623,8 +1638,8 @@ control-plane configuration)</li><li><a href="/gpustack-operator/main/docs/modul
 (Topograph and generic topology sources)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>
-        <div><a href="/gpustack-operator/main/docs/operate/high-availability/">High Availability Operations</a>
- — configure control-plane replicas and disruption budgets.</div>
+        <div><a href="/gpustack-operator/main/docs/operate/external-device-plugins/">External Device Plugins</a>
+ — reuse a vendor device plugin with GPUStack discovery.</div>
       </section></nav>
 
       </article>

@@ -17,6 +17,7 @@ tables, raw captures and deterministic simulations; public guides own operator p
 | Read verbatim three-configuration H100 MIG transcripts | [NVIDIA MIG Transcripts](devices-mig-transcripts.md) | [NVIDIA MIG Operations](../docs/modules/devices/nvidia-mig/index.md) |
 | Inspect raw multi-object scheduling `kubectl` captures | [Devices Scheduling Capture](devices-scheduling-capture.md) | [Heterogeneous Devices Walkthrough](../docs/walkthroughs/devices/scheduling/index.md) |
 | Inspect NIC inventory, PCI topology and *RDMA* link states | [Network Topology](rdma-network-topology.md) | [RDMA Operations](../docs/modules/rdma/operations/index.md) |
+| Look up `gpustack_rdma_*` port metric families | [RDMA Metrics](rdma-metrics.md) | [Observability](../docs/operate/observability/index.md) |
 | Map `TopologySource` snapshots into Kueue *TAS* profiles | [Topology-Aware Scheduling](topology-scheduling.md) | [Topology-Aware Scheduling Operations](../docs/modules/topology/operations/index.md) |
 | Inspect Mooncake rendering, condition algebra and teardown | [KV Cache Backend Internals](kv-cache-backend-internals.md) | [KV Cache Backend](../docs/modules/kv-cache/backend/index.md) |
 | Inspect `Pod` *KV* cache injection keys and refusals | [KV Cache Injection Reference](kv-cache-injection.md) | [KV Cache Pools and Bindings](../docs/modules/kv-cache/pool/index.md), [Shared Cache Walkthrough](../docs/walkthroughs/kv-cache/shared-cache/index.md) |
@@ -105,6 +106,7 @@ opening paragraph.
 | [NVIDIA MIG Transcripts](devices-mig-transcripts.md) | `recorded capture` | Verbatim three-configuration H100 MIG transcripts |
 | [Devices Scheduling Capture](devices-scheduling-capture.md) | `recorded capture` | Raw multi-object `kubectl` YAML scheduling captures |
 | [Network Topology](rdma-network-topology.md) | `contract` | NIC inventory, link checks and *RDMA* resource keys |
+| [RDMA Metrics](rdma-metrics.md) | `contract` | 15 `gpustack_rdma_*` port families, label keys, source priorities and selection rules |
 | [Topology-Aware Scheduling](topology-scheduling.md) | `contract` | `TopologySource` profiles and Kueue *TAS* placement |
 | [KV Cache Backend Internals](kv-cache-backend-internals.md) | `contract` | Mooncake env/argv mapping, fabric privileges and condition catalog |
 | [KV Cache Injection Reference](kv-cache-injection.md) | `contract` | `Pod` mutating webhook contract and per-engine flags |
