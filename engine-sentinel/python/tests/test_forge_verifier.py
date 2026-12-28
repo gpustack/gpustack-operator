@@ -5601,3 +5601,408 @@ def test_covered_token_ranges_parsing_filtering_and_call_count_weighting(
     lt_hidden = _make_lt("hidden_size", [(2048, 2048)])
     with pytest.raises(ValueError, match="non-token launch_table axis"):
         _validate_covered_ranges_against_launch_table([(1, 8)], lt_hidden)
+
+
+def test_resolve_verifier_precision_tier_w8a16_and_w4a8_from_registry() -> None:
+    """resolve_verifier_precision_tier resolves 8-bit weight-only and W4A8 tiers from registry."""
+    import gpustack_engine_sentinel.forge_verifier as fv
+    from gpustack_engine_sentinel.dtype_quant_registry import (
+        TIER_QUANT_4BIT_W4A8,
+        TIER_QUANT_8BIT_WEIGHT_ONLY,
+    )
+
+    w8a16_cases = [
+        (
+            "w8a16_fp8",
+            [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "float8_e4m3fn", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float32", "role": "scale"},
+            ],
+            "bfloat16",
+        ),
+        (
+            "w8a16_int8_per_channel",
+            [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "int8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float32", "role": "scale"},
+            ],
+            "bfloat16",
+        ),
+        (
+            "w8a16_uint8_wna16_sym",
+            [
+                {"name": "x", "dtype": "float16", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+            ],
+            "float16",
+        ),
+        (
+            "w8a16_uint8_wna16_asym",
+            [
+                {"name": "x", "dtype": "float16", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+                {"name": "qzeros", "dtype": "uint8", "role": "zero_point"},
+            ],
+            "float16",
+        ),
+        (
+            "w8a16_int8_marlin",
+            [
+                {"name": "x", "dtype": "float16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+            ],
+            "float16",
+        ),
+        (
+            "w8a16_fp8_marlin",
+            [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "bfloat16", "role": "scale"},
+            ],
+            "bfloat16",
+        ),
+        (
+            "w8a16_mxfp8_marlin",
+            [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float8_e8m0fnu", "role": "scale"},
+            ],
+            "bfloat16",
+        ),
+    ]
+    for qfmt, cu_inputs, out_dt in w8a16_cases:
+        tier = fv.resolve_verifier_precision_tier(
+            capture_unit={"quantFormat": qfmt, "inputs": cu_inputs},
+            output_dtype=out_dt,
+        )
+        assert tier == TIER_QUANT_8BIT_WEIGHT_ONLY, qfmt
+        assert tier.requires_dual_reference is False, qfmt
+
+    w4a8_cases = [
+        (
+            "w4a8_fp8_sglang_int8",
+            [
+                {"name": "x", "dtype": "float8_e4m3fn", "role": "activation"},
+                {"name": "weight", "dtype": "int8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "bfloat16", "role": "scale"},
+            ],
+            "bfloat16",
+        ),
+        (
+            "w4a8_mxfp4_fp8",
+            [
+                {"name": "x", "dtype": "float8_e4m3fn", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float8_e8m0fnu", "role": "scale"},
+            ],
+            "bfloat16",
+        ),
+        (
+            "w4a8_int8_rdna3_sym",
+            [
+                {"name": "x", "dtype": "int8", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+            ],
+            "bfloat16",
+        ),
+    ]
+    for qfmt, cu_inputs, out_dt in w4a8_cases:
+        tier = fv.resolve_verifier_precision_tier(
+            capture_unit={"quantFormat": qfmt, "inputs": cu_inputs},
+            output_dtype=out_dt,
+        )
+        assert tier == TIER_QUANT_4BIT_W4A8, qfmt
+        assert tier.requires_dual_reference is True, qfmt
+
+
+def test_opus_g1_normalize_and_guard_row_canary_positional_zero_hole_12_and_4_tensors() -> (
+    None
+):
+    """Opus G1 regression: normalize + guard-row canary bind 12-tensor MoE and 4-tensor dense_gemv positionally."""
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.forge_verifier import (
+        DEFAULT_GUARD_CANARY_ROWS,
+        _normalize_plugin_generated_inputs,
+        _run_with_guard_row_canary,
+    )
+
+    class _TaggedGuardTensor:
+        _NEXT_PTR = 0x700000
+
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            *,
+            dtype: str = "bfloat16",
+            tag: str = "",
+            backing: list[Any] | None = None,
+            offset: int = 0,
+            ptr: int | None = None,
+        ) -> None:
+            self.shape = tuple(int(d) for d in shape)
+            self.dtype = dtype
+            self.device = "cuda"
+            self.tag = tag
+            self._offset = offset
+            n = 1
+            for d in self.shape:
+                n *= d
+            self._backing = backing if backing is not None else [0] * n
+            if ptr is None:
+                ptr = _TaggedGuardTensor._NEXT_PTR
+                _TaggedGuardTensor._NEXT_PTR += 0x10000
+            self._ptr = ptr
+
+        @property
+        def _vals(self) -> list[Any]:
+            return self._backing[self._offset : self._offset + self.numel()]
+
+        def numel(self) -> int:
+            n = 1
+            for d in self.shape:
+                n *= d
+            return n
+
+        def element_size(self) -> int:
+            if self.dtype in ("float32", "int32"):
+                return 4
+            if self.dtype in ("float16", "bfloat16"):
+                return 2
+            return 1
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def fill_(self, val: Any) -> _TaggedGuardTensor:
+            for i in range(self._offset, self._offset + self.numel()):
+                self._backing[i] = val
+            return self
+
+        def __getitem__(self, key: Any) -> _TaggedGuardTensor:
+            if isinstance(key, slice):
+                start = 0 if key.start is None else int(key.start)
+                stop = self.shape[0] if key.stop is None else int(key.stop)
+                row_width = self.numel() // max(1, self.shape[0])
+                return _TaggedGuardTensor(
+                    (stop - start, *self.shape[1:]),
+                    dtype=self.dtype,
+                    tag=self.tag,
+                    backing=self._backing,
+                    offset=self._offset + start * row_width,
+                    ptr=self._ptr + start * row_width * self.element_size(),
+                )
+            raise TypeError(f"Unsupported slice: {key!r}")
+
+        def clone(self) -> _TaggedGuardTensor:
+            return _TaggedGuardTensor(
+                self.shape, dtype=self.dtype, tag=self.tag, backing=list(self._vals)
+            )
+
+        def detach(self) -> _TaggedGuardTensor:
+            return self
+
+        def cpu(self) -> _TaggedGuardTensor:
+            return self
+
+    fake_torch = SimpleNamespace(
+        empty=lambda shape, dtype="bfloat16", device="cuda": _TaggedGuardTensor(
+            tuple(shape), dtype=dtype
+        )
+    )
+
+    # 1. Dense zero-hole 12-tensor moe_fused_block quant_wa_alpha candidate.
+    moe_cu = {
+        "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+        "captureId": "cap_moe_quant_wa_alpha_12",
+        "kind": "custom_op",
+        "localKernelKey": "vllm/0.36/nvidia/sm_100a/moe_fused_block/0123456789abcdef",
+        "targetOp": "vllm::fused_moe",
+        "quantFormat": "nvfp4_w4a4",
+        "moeLayoutContract": {
+            "quantFormat": "nvfp4_w4a4",
+            "weightLayout": "packed_k",
+            "scaleLayout": "nvfp4_swizzled_128x4",
+            "auxLayout": "none",
+            "actQuantMode": "dynamic_nvfp4",
+            "w13Order": "gate_up",
+            "abiVariant": "quant_wa_alpha",
+        },
+        "inputs": [
+            {"name": "hidden_states", "dtype": "bfloat16", "role": "activation"},
+            {"name": "w1", "dtype": "uint8", "role": "weight"},
+            {"name": "w2", "dtype": "uint8", "role": "weight"},
+            {"name": "topk_weights", "dtype": "float32", "role": "topk_weights"},
+            {"name": "topk_ids", "dtype": "int32", "role": "routing"},
+            {"name": "expert_map", "dtype": "int32", "role": "routing_index"},
+            {"name": "w1_scale", "dtype": "float8_e4m3fn", "role": "scale"},
+            {"name": "w2_scale", "dtype": "float8_e4m3fn", "role": "scale"},
+            {"name": "a1_gscale", "dtype": "float32", "role": "global_scale"},
+            {"name": "a2_gscale", "dtype": "float32", "role": "global_scale"},
+            {"name": "w1_alpha", "dtype": "float32", "role": "global_scale"},
+            {"name": "w2_alpha", "dtype": "float32", "role": "global_scale"},
+        ],
+        "outputs": [{"name": "out", "dtype": "bfloat16", "role": "output"}],
+    }
+    moe_tags = [str(inp["name"]) for inp in moe_cu["inputs"]]
+    moe_tensors = {
+        str(inp["name"]): _TaggedGuardTensor(
+            (4, 2) if inp["name"] == "hidden_states" else (2, 2),
+            dtype=str(inp["dtype"]),
+            tag=str(inp["name"]),
+            backing=(
+                [float(k + 1) for k in range(8)]
+                if inp["name"] == "hidden_states"
+                else [float(i + 1)] * 4
+            ),
+        )
+        for i, inp in enumerate(moe_cu["inputs"])
+    }
+    moe_pos_args = _normalize_plugin_generated_inputs(
+        (
+            [moe_tensors[t] for t in moe_tags[:6]],
+            {t: moe_tensors[t] for t in reversed(moe_tags[6:])},
+        ),
+        moe_cu,
+    )
+    assert [t.tag for t in moe_pos_args] == moe_tags
+
+    seen_moe_bindings: list[list[str]] = []
+
+    def _moe_cand(
+        hidden_states: _TaggedGuardTensor,
+        w1: _TaggedGuardTensor,
+        w2: _TaggedGuardTensor,
+        topk_weights: _TaggedGuardTensor,
+        topk_ids: _TaggedGuardTensor,
+        expert_map: _TaggedGuardTensor,
+        w1_scale: _TaggedGuardTensor,
+        w2_scale: _TaggedGuardTensor,
+        a1_gscale: _TaggedGuardTensor,
+        a2_gscale: _TaggedGuardTensor,
+        w1_alpha: _TaggedGuardTensor,
+        w2_alpha: _TaggedGuardTensor,
+        *,
+        out: _TaggedGuardTensor | None = None,
+    ) -> _TaggedGuardTensor:
+        bound = [
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            expert_map,
+            w1_scale,
+            w2_scale,
+            a1_gscale,
+            a2_gscale,
+            w1_alpha,
+            w2_alpha,
+        ]
+        seen_moe_bindings.append([t.tag for t in bound])
+        res = (
+            out
+            if out is not None
+            else _TaggedGuardTensor(hidden_states.shape, dtype="bfloat16", tag="out")
+        )
+        for i, val in enumerate(hidden_states._vals):
+            res._backing[res._offset + i] = float(val) + float(w2_alpha._vals[0])
+        return res
+
+    moe_out = _run_with_guard_row_canary(
+        fake_torch, _moe_cand, moe_pos_args, label="moe_quant_wa_alpha"
+    )
+    assert seen_moe_bindings == [moe_tags, moe_tags]
+    assert moe_out.shape == (4, 2)
+    assert len(moe_out._backing) == (4 + DEFAULT_GUARD_CANARY_ROWS) * 2
+    assert moe_out._vals == [float(i + 1) + 12.0 for i in range(8)]
+
+    # 2. Dense zero-hole 4-tensor dense_gemv dense_quant_wzp ([x, weight, weight_scale, qzeros]) candidate.
+    dense_cu = {
+        "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+        "captureId": "cap_dense_gemv_wzp_4",
+        "kind": "custom_op",
+        "localKernelKey": "vllm/0.36/nvidia/sm_80/dense_gemv/fedcba9876543210",
+        "targetOp": "vllm::dense_gemv",
+        "quantFormat": "w4a16_marlin_asym_int32",
+        "denseLayoutContract": {
+            "quantFormat": "w4a16_marlin_asym_int32",
+            "weightLayout": "marlin_repacked",
+            "scaleLayout": "group1d_fp16",
+            "auxLayout": "zero_point",
+            "actQuantMode": "none",
+            "abiVariant": "dense_quant_wzp",
+            "packingFactorK": 8,
+            "groupSizeK": 128,
+        },
+        "inputs": [
+            {"name": "x", "dtype": "float16", "role": "activation"},
+            {"name": "weight", "dtype": "int32", "role": "weight"},
+            {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+            {"name": "qzeros", "dtype": "int32", "role": "zero_point"},
+        ],
+        "outputs": [{"name": "out", "dtype": "float16", "role": "output"}],
+    }
+    dense_tags = ["x", "weight", "weight_scale", "qzeros"]
+    dense_tensors = {
+        "x": _TaggedGuardTensor(
+            (4, 2), dtype="float16", tag="x", backing=[float(i + 1) for i in range(8)]
+        ),
+        "weight": _TaggedGuardTensor(
+            (2, 2), dtype="int32", tag="weight", backing=[1, 2, 3, 4]
+        ),
+        "weight_scale": _TaggedGuardTensor(
+            (1, 2), dtype="float16", tag="weight_scale", backing=[0.5, 0.5]
+        ),
+        "qzeros": _TaggedGuardTensor(
+            (1, 2), dtype="int32", tag="qzeros", backing=[8, 8]
+        ),
+    }
+    dense_pos_args = _normalize_plugin_generated_inputs(
+        (
+            [dense_tensors["x"]],
+            {
+                "qzeros": dense_tensors["qzeros"],
+                "weight_scale": dense_tensors["weight_scale"],
+                "weight": dense_tensors["weight"],
+            },
+        ),
+        dense_cu,
+    )
+    assert [t.tag for t in dense_pos_args] == dense_tags
+
+    seen_dense_bindings: list[list[str]] = []
+
+    def _dense_cand(
+        x: _TaggedGuardTensor,
+        weight: _TaggedGuardTensor,
+        weight_scale: _TaggedGuardTensor,
+        qzeros: _TaggedGuardTensor,
+        *,
+        out: _TaggedGuardTensor | None = None,
+    ) -> _TaggedGuardTensor:
+        seen_dense_bindings.append([x.tag, weight.tag, weight_scale.tag, qzeros.tag])
+        res = (
+            out
+            if out is not None
+            else _TaggedGuardTensor(x.shape, dtype="float16", tag="out")
+        )
+        for i, val in enumerate(x._vals):
+            res._backing[res._offset + i] = float(val) * float(weight_scale._vals[0])
+        return res
+
+    dense_out = _run_with_guard_row_canary(
+        fake_torch, _dense_cand, dense_pos_args, label="dense_quant_wzp"
+    )
+    assert seen_dense_bindings == [dense_tags, dense_tags]
+    assert dense_out.shape == (4, 2)
+    assert len(dense_out._backing) == (4 + DEFAULT_GUARD_CANARY_ROWS) * 2
+    assert dense_out._vals == [float(i + 1) * 0.5 for i in range(8)]

@@ -824,3 +824,327 @@ def test_sanitize_model_profile_normalizes_camel_and_enforces_bounds() -> None:
     assert (
         probe_mod.sanitize_model_profile({"plugin_extensions": {"bad\nkey": 1}}) is None
     )
+
+
+def test_validate_capture_unit_accepts_all_5_family_formats_and_layout_contracts() -> (
+    None
+):
+    from gpustack_engine_sentinel.dtype_quant_registry import (
+        resolve_tensor_role_and_quant_spec,
+    )
+
+    # All 16 newly added quant formats spanning all 5 quantization families.
+    format_cases: list[dict[str, Any]] = [
+        # Family 1: W8A8
+        {
+            "quant_format": "int8_w8a8_block",
+            "op_family": "moe_fused_block",
+            "manufacturer": "nvidia",
+            "arch": "sm_90a",
+            "target_op": "vllm::fused_moe",
+            "inputs": [
+                {"name": "hidden_states", "dtype": "bfloat16", "role": "activation"},
+                {"name": "w1", "dtype": "int8", "role": "weight"},
+                {"name": "w2", "dtype": "int8", "role": "weight"},
+                {"name": "w1_scale", "dtype": "float32", "role": "scale"},
+                {"name": "w2_scale", "dtype": "float32", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+            "layout_key": "moeLayoutContract",
+            "layout_contract": {
+                "quantFormat": "int8_w8a8_block",
+                "weightLayout": "packed_k",
+                "scaleLayout": "block2d_fp32",
+                "auxLayout": "none",
+                "actQuantMode": "dynamic_int8_per_token",
+                "w13Order": "gate_up",
+                "abiVariant": "quant_wa",
+            },
+        },
+        # Family 2: W8A16 (FP8, INT8 per-channel, WNA16 sym/asym, Marlin)
+        {
+            "quant_format": "w8a16_fp8",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_89",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "float8_e4m3fn", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float32", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+            "layout_key": "denseLayoutContract",
+            "layout_contract": {
+                "quantFormat": "w8a16_fp8",
+                "weightLayout": "row_major",
+                "scaleLayout": "per_channel_fp32",
+                "auxLayout": "none",
+                "actQuantMode": "none",
+                "abiVariant": "dense_quant_w",
+                "packingFactorK": 1,
+                "groupSizeK": 0,
+            },
+        },
+        {
+            "quant_format": "w8a16_int8_per_channel",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_89",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "int8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float32", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+        },
+        {
+            "quant_format": "w8a16_uint8_wna16_sym",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_80",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "float16", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+            ],
+            "output_dtype": "float16",
+        },
+        {
+            "quant_format": "w8a16_uint8_wna16_asym",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_80",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "float16", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+                {"name": "qzeros", "dtype": "uint8", "role": "zero_point"},
+            ],
+            "output_dtype": "float16",
+            "expect_zero_point": "qzeros",
+        },
+        {
+            "quant_format": "w8a16_int8_marlin",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_80",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "float16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+            ],
+            "output_dtype": "float16",
+        },
+        {
+            "quant_format": "w8a16_fp8_marlin",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_80",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "bfloat16", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+        },
+        {
+            "quant_format": "w8a16_mxfp8_marlin",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_89",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float8_e8m0fnu", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+        },
+        # Family 3: W4A16 (WNA16 sym/asym, Marlin asym int32, FP4 Marlin)
+        {
+            "quant_format": "w4a16_uint8_wna16_sym",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_80",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "float16", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+            ],
+            "output_dtype": "float16",
+        },
+        {
+            "quant_format": "w4a16_uint8_wna16_asym",
+            "op_family": "moe_fused_block",
+            "manufacturer": "nvidia",
+            "arch": "sm_80",
+            "target_op": "vllm::fused_moe",
+            "inputs": [
+                {"name": "hidden_states", "dtype": "float16", "role": "activation"},
+                {"name": "w1", "dtype": "uint8", "role": "weight"},
+                {"name": "w2", "dtype": "uint8", "role": "weight"},
+                {"name": "w1_scale", "dtype": "float16", "role": "scale"},
+                {"name": "w2_scale", "dtype": "float16", "role": "scale"},
+                {"name": "qzeros", "dtype": "uint8", "role": "zero_point"},
+            ],
+            "output_dtype": "float16",
+            "layout_key": "moeLayoutContract",
+            "layout_contract": {
+                "quantFormat": "w4a16_uint8_wna16_asym",
+                "weightLayout": "packed_k",
+                "scaleLayout": "group1d_fp16",
+                "auxLayout": "zero_point",
+                "actQuantMode": "none",
+                "w13Order": "gate_up",
+                "abiVariant": "quant_wzp",
+            },
+            "expect_zero_point": "qzeros",
+        },
+        {
+            "quant_format": "w4a16_marlin_asym_int32",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_80",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "float16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+                {"name": "qzeros", "dtype": "int32", "role": "zero_point"},
+            ],
+            "output_dtype": "float16",
+            "layout_key": "denseLayoutContract",
+            "layout_contract": {
+                "quantFormat": "w4a16_marlin_asym_int32",
+                "weightLayout": "marlin_repacked",
+                "scaleLayout": "group1d_fp16",
+                "auxLayout": "zero_point",
+                "actQuantMode": "none",
+                "abiVariant": "dense_quant_wzp",
+                "packingFactorK": 8,
+                "groupSizeK": 128,
+            },
+            "expect_zero_point": "qzeros",
+        },
+        # Family 5 / FP4 W4A16 Marlin
+        {
+            "quant_format": "nvfp4_w4a16_marlin",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_90a",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float8_e4m3fn", "role": "scale"},
+                {"name": "global_scale", "dtype": "bfloat16", "role": "global_scale"},
+            ],
+            "output_dtype": "bfloat16",
+        },
+        {
+            "quant_format": "mxfp4_w4a16_marlin",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_90a",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "bfloat16", "role": "activation"},
+                {"name": "weight", "dtype": "int32", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float8_e8m0fnu", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+        },
+        # Family 4: W4A8
+        {
+            "quant_format": "w4a8_fp8_sglang_int8",
+            "op_family": "dense_gemv",
+            "manufacturer": "nvidia",
+            "arch": "sm_90a",
+            "target_op": "sglang::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "float8_e4m3fn", "role": "activation"},
+                {"name": "weight", "dtype": "int8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "bfloat16", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+        },
+        {
+            "quant_format": "w4a8_mxfp4_fp8",
+            "op_family": "moe_fused_block",
+            "manufacturer": "amd",
+            "arch": "gfx950",
+            "target_op": "sglang::fused_moe",
+            "inputs": [
+                {
+                    "name": "hidden_states",
+                    "dtype": "float8_e4m3fn",
+                    "role": "activation",
+                },
+                {"name": "w1", "dtype": "uint8", "role": "weight"},
+                {"name": "w2", "dtype": "uint8", "role": "weight"},
+                {"name": "w1_scale", "dtype": "float8_e8m0fnu", "role": "scale"},
+                {"name": "w2_scale", "dtype": "float8_e8m0fnu", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+        },
+        {
+            "quant_format": "w4a8_int8_rdna3_sym",
+            "op_family": "dense_gemv",
+            "manufacturer": "amd",
+            "arch": "gfx1101",
+            "target_op": "vllm::dense_gemv",
+            "inputs": [
+                {"name": "x", "dtype": "int8", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "weight_scale", "dtype": "float16", "role": "scale"},
+            ],
+            "output_dtype": "bfloat16",
+        },
+    ]
+
+    for idx, case in enumerate(format_cases):
+        qfmt = str(case["quant_format"])
+        key = format_local_kernel_key(
+            engine="vllm",
+            engine_version="0.36.0",
+            manufacturer=str(case["manufacturer"]),
+            arch=str(case["arch"]),
+            op_family=str(case["op_family"]),
+            const_axes={"hidden_size": 2048},
+            input_dtypes=[str(inp["dtype"]) for inp in case["inputs"]],
+            output_dtypes=[str(case["output_dtype"])],
+            constants={"quant_format": qfmt},
+        )
+        cu: dict[str, Any] = {
+            "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+            "captureId": f"cap_5family_{idx}_{qfmt}",
+            "kind": "custom_op",
+            "localKernelKey": key,
+            "targetOp": str(case["target_op"]),
+            "quantFormat": qfmt,
+            "inputs": case["inputs"],
+            "outputs": [
+                {"name": "out", "dtype": case["output_dtype"], "role": "output"}
+            ],
+        }
+        if "layout_key" in case:
+            cu[str(case["layout_key"])] = case["layout_contract"]
+
+        validated = validate_capture_unit(cu)
+        assert validated["quantFormat"] == qfmt
+        if "layout_key" in case:
+            assert validated[str(case["layout_key"])] == case["layout_contract"]
+
+        roles, resolved_qspec = resolve_tensor_role_and_quant_spec(
+            capture_unit=validated
+        )
+        assert resolved_qspec is not None and resolved_qspec.name == qfmt
+        if "expect_zero_point" in case:
+            assert roles[str(case["expect_zero_point"])] == "zero_point"
