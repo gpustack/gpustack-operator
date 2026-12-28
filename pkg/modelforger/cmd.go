@@ -1359,6 +1359,14 @@ func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *Dev
 	if err := checkExpectedChecksum(entry.TracePath, traceDigest, entry.TraceSHA256, vctx.manifestChecksums, vctx.isV2); err != nil {
 		return fail(err.Error(), nil)
 	}
+	if entry.IRHash16 != "" {
+		if err := ValidateIRHash16(entry.IRHash16); err != nil {
+			return fail(fmt.Sprintf("irHash16: %v", err), nil)
+		}
+	}
+	if err := validateDispatchEntryTokenCoverage(vctx.index, entry.CoveredTokenRanges, entry.MaxApplicableTokens); err != nil {
+		return fail(err.Error(), nil)
+	}
 	var trace Trace
 	if err := json.Unmarshal(traceBytes, &trace); err != nil {
 		return fail(fmt.Sprintf("parse trace %q: %v", entry.TracePath, err), nil)
