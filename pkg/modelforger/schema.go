@@ -1075,7 +1075,7 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	}
 	if req.MaxKernelsPerGeneration < 0 || req.MaxKernelsPerGeneration > MaxKernelsPerGenerationLimit {
 		return fmt.Errorf(
-			"maxKernelsPerGeneration %d must be between 1 and %d when set",
+			"maxKernelsPerGeneration %d must be between 1 and %d when set (0 or omitted means uncapped)",
 			req.MaxKernelsPerGeneration, MaxKernelsPerGenerationLimit,
 		)
 	}

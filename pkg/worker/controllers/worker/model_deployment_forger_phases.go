@@ -1387,6 +1387,18 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		return r.skipGenerationSLOMet(mdf, rs, startedAt, now, cooldown), nil
 	}
 
+	candidateKeys, effectiveMaxKernels, perKernelTimeoutSeconds := effectiveForgeSchedule(
+		selectedKeys,
+		int32(effectiveMaxKernelsPerGeneration(roleSpec)),
+		int32(effectiveSandboxTimeoutSeconds(mdf)),
+	)
+	schedule := forgeGenerationSchedule{
+		candidateKeys:           candidateKeys,
+		effectiveMaxKernels:     effectiveMaxKernels,
+		perKernelTimeoutSeconds: perKernelTimeoutSeconds,
+		trimmedCount:            len(selectedKeys) - len(candidateKeys),
+	}
+
 	if hasTarget && !sloMet {
 		if unreachable, why := kernelAmdahlGapUnreachable(trafficSnap, deficitRatio); unreachable {
 			if rs.ActiveGeneration < 1 {
@@ -1416,13 +1428,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			return ctrl.Result{RequeueAfter: cooldown}, nil
 		}
 		if len(coveredKeys) > 0 && !sloChanged && !sustainedDeficit {
-			_, effectiveMaxKernels, _ := effectiveForgeSchedule(
-				selectedKeys,
-				int32(effectiveMaxKernelsPerGeneration(roleSpec)),
-				int32(effectiveSandboxTimeoutSeconds(mdf)),
-			)
-			topActiveKeys := selectedKeys[:min(len(selectedKeys), int(effectiveMaxKernels))]
-			if sHighUnforged, hasBound := selectedShareUpperBound(trafficSnap, probeResp.Payload, topActiveKeys); hasBound {
+			if sHighUnforged, hasBound := selectedShareUpperBound(trafficSnap, probeResp.Payload, schedule.topActiveKeys()); hasBound {
 				if unreachable, maxSpeedup := amdahlGapUnreachableForShare(sHighUnforged, deficitRatio); unreachable {
 					restoreUnburnedActiveGeneration(mdf, rs)
 					rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
@@ -1472,7 +1478,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 
 	return r.launchForgeSandbox(
 		ctx, before, mdf, md, roleSpec, mdRole, rs, block,
-		hw, normVer, selectedKeys, baselineLatencies, probeResp.Payload,
+		hw, normVer, schedule, baselineLatencies, probeResp.Payload,
 		topo, sloCtx, trafficSnap, now,
 	)
 }
@@ -1487,7 +1493,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	block *forgerBlockState,
 	hw modelkernelkey.NodeHardware,
 	normEngineVersion string,
-	selectedKeys []string,
+	schedule forgeGenerationSchedule,
 	baselineLatencies map[string]float64,
 	payload *runtimecontrol.ProbePayload,
 	topo *modelforger.ForgeTopologyContext,
@@ -1535,11 +1541,10 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	thresholds := modelforger.DefaultVerificationThresholds()
 	thresholds.MinSpeedupRatio = minSpeedup
 
-	deadlineSeconds := int32(effectiveSandboxTimeoutSeconds(mdf))
-	forgeKeys, effectiveMaxKernels, perKernelTimeoutSeconds := effectiveForgeSchedule(
-		selectedKeys, int32(effectiveMaxKernelsPerGeneration(roleSpec)), deadlineSeconds,
-	)
-	if trimmed := len(selectedKeys) - len(forgeKeys); trimmed > 0 {
+	forgeKeys := schedule.candidateKeys
+	effectiveMaxKernels := schedule.effectiveMaxKernels
+	perKernelTimeoutSeconds := schedule.perKernelTimeoutSeconds
+	if schedule.trimmedCount > 0 {
 		keptLatencies := make(map[string]float64, len(forgeKeys))
 		for _, key := range forgeKeys {
 			if latency, ok := baselineLatencies[key]; ok {
@@ -1550,7 +1555,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		if r.Recorder != nil {
 			r.Recorder.Eventf(mdf, core.EventTypeNormal, "ForgeKeysTrimmed",
 				"trimmed %d forge keys for role %s generation %d: candidate pool holds %d keys (%d active slots at %d seconds each)",
-				trimmed, roleSpec.Name, rs.ActiveGeneration, len(forgeKeys), effectiveMaxKernels, perKernelTimeoutSeconds)
+				schedule.trimmedCount, roleSpec.Name, rs.ActiveGeneration, len(forgeKeys), effectiveMaxKernels, perKernelTimeoutSeconds)
 		}
 	}
 
@@ -2669,6 +2674,21 @@ func (r *ModelDeploymentForgerReconciler) commitForgeStateMount(
 // perKernelTimeoutSeconds, and ForgeRequest.wallTimeBudgetSeconds share one source of truth.
 func forgeRunnerBudget(deadlineSeconds int32) int32 {
 	return int32(modelforger.DeriveRunnerWallTimeBudgetSeconds(int64(deadlineSeconds)))
+}
+
+type forgeGenerationSchedule struct {
+	candidateKeys           []string
+	effectiveMaxKernels     int32
+	perKernelTimeoutSeconds int32
+	trimmedCount            int
+}
+
+func (s forgeGenerationSchedule) topActiveKeys() []string {
+	n := min(len(s.candidateKeys), int(s.effectiveMaxKernels))
+	if n <= 0 {
+		return nil
+	}
+	return s.candidateKeys[:n]
 }
 
 // effectiveForgeSchedule returns the ordered candidate pool, active per-generation kernel slot

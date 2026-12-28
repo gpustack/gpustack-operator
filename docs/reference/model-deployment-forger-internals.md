@@ -93,15 +93,11 @@ poolCap = min(len(keys), min(16, max(effectiveMaxKernels, 8)))
 perKernelTimeoutSeconds = runnerBudget / effectiveMaxKernels   (0 when effectiveMaxKernels == 0)
 ```
 
-`keys` are the probe-selected eligible kernel keys sorted by descending GPU time share (op-agnostic).
-`effectiveForgeSchedule` forwards `targetKernelKeys = keys[:poolCap]` as an ordered candidate pool
-(up to 8 by default, or up to 16 when `effectiveMaxKernels > 8`), sets
-`maxKernelsPerGeneration = effectiveMaxKernels`, and divides `runnerBudget` strictly by
-`effectiveMaxKernels` so fallback candidates beyond the active slot cap never dilute
-`perKernelTimeoutSeconds` (`effectiveMaxKernels × perKernelTimeoutSeconds <= runnerBudget`).
-Both the Go and Python `forge-verifier` paths enforce fail-closed that `dispatch-manifest.json`
-never emits more than `maxKernelsPerGeneration` entries. Keys trimmed beyond `poolCap` emit
-`ForgeKeysTrimmed`; a verifier overrun ends the generation as `SandboxTimeout`.
+- `keys` are the probe-selected eligible kernel keys sorted by descending GPU time share (op-agnostic).
+- `effectiveForgeSchedule` forwards `targetKernelKeys = keys[:poolCap]` (up to 8 by default, or up to 16 when `effectiveMaxKernels > 8`) and sets `maxKernelsPerGeneration = effectiveMaxKernels`.
+- `perKernelTimeoutSeconds` divides `runnerBudget` strictly by `effectiveMaxKernels`, so fallback candidates never dilute per-kernel wall-time budgets (`effectiveMaxKernels × perKernelTimeoutSeconds <= runnerBudget`).
+- Both Go and Python `forge-verifier` paths enforce fail-closed that `dispatch-manifest.json` emits at most `maxKernelsPerGeneration` entries.
+- Keys trimmed beyond `poolCap` emit `ForgeKeysTrimmed`; a verifier overrun ends the generation as `SandboxTimeout`.
 
 ### Output manifest and report
 

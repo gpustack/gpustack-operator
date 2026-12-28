@@ -8425,8 +8425,8 @@ def verify_forge_output(
                     ):
                         raise ValueError(
                             "forge-request.json maxKernelsPerGeneration must be an integer "
-                            f"between 0 and {MAX_KERNELS_PER_GENERATION_LIMIT}, "
-                            f"got {raw_max_kernels!r}"
+                            f"between 1 and {MAX_KERNELS_PER_GENERATION_LIMIT} when set "
+                            f"(0 or omitted means uncapped), got {raw_max_kernels!r}"
                         )
                     max_kernels_per_generation = raw_max_kernels
             except Exception as exc:

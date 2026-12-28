@@ -846,7 +846,7 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 				Thresholds:             thresholds,
 				Entries:                []VerificationEntryReport{},
 				Error: fmt.Sprintf(
-					"invalid forge request maxKernelsPerGeneration %d: must be between 1 and %d when set",
+					"invalid forge request maxKernelsPerGeneration %d: must be between 1 and %d when set (0 or omitted means uncapped)",
 					req.MaxKernelsPerGeneration, MaxKernelsPerGenerationLimit,
 				),
 			})
