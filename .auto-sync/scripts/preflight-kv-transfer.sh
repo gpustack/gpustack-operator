@@ -61,7 +61,11 @@ import urllib.request
 
 repo_root, stage_dir, fixture_dir, discovery_path, probe_list_path, base_sha = sys.argv[1:7]
 sys.path.insert(0, os.path.join(repo_root, ".auto-sync", "checks"))
-from base_image_builds import extract_cann_minor_from_image, normalize_cann_minor
+from base_image_builds import (
+    extract_cann_minor_from_image,
+    extract_model_transfer_expected_minors,
+    normalize_cann_minor,
+)
 from dockerfile_arg import has_dockerfile_arg, read_dockerfile_arg
 from setting_image_holds import (
     domain_holds,
@@ -1047,10 +1051,15 @@ def discover_newer_mx_tag(current_image: str) -> str:
     return best_tag
 
 
-def discover_newer_mt_tags(current_images: dict[str, str], tags_list: list[str]) -> dict[str, str]:
+def discover_newer_mt_tags(
+    current_images: dict[str, str],
+    tags_list: list[str],
+    expected_minors: dict[str, str] | None = None,
+) -> dict[str, str]:
     discovered: dict[str, str] = {}
     mt_tag_re = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-([A-Za-z0-9._-]+)$")
-    fam_re = re.compile(r"^(cuda\d+|rocm\d+|cann\d+)")
+    flavor_re = re.compile(r"^(cuda|rocm|cann)(\d+)\.(\d+)(.*)$")
+    exp_minors = expected_minors or {}
     for vendor in ("nvidia", "amd", "ascend"):
         cur_ref = current_images.get(vendor, "")
         cur_tag = extract_ref_tag(cur_ref)
@@ -1059,26 +1068,44 @@ def discover_newer_mt_tags(current_images: dict[str, str], tags_list: list[str])
             continue
         cur_tuple = (int(m_cur.group(1)), int(m_cur.group(2)), int(m_cur.group(3)))
         cur_flavor = m_cur.group(4)
-        fam_m = fam_re.match(cur_flavor)
-        cur_fam = fam_m.group(1) if fam_m else ""
-        best_key = (cur_tuple, 0, "")
+        cur_fm = flavor_re.fullmatch(cur_flavor)
+        exp_minor_str = str(exp_minors.get(vendor) or "").strip()
+        exp_flavor = ""
+        if cur_fm and exp_minor_str:
+            exp_flavor = f"{cur_fm.group(1)}{exp_minor_str}{cur_fm.group(4)}"
+        best_key: tuple[tuple[int, int, int], int, tuple[int, int]] = (
+            cur_tuple,
+            -1,
+            (-1, -1),
+        )
         best_tag = ""
         for tag in tags_list:
             m = mt_tag_re.fullmatch(tag)
             if not m:
                 continue
             cand_tuple = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            cand_flavor = m.group(4)
-            if cand_flavor != cur_flavor:
-                # Non-numbered flavors (without a cudaXX/rocmXX/cannXX family) require an exact flavor match.
-                if not cur_fam:
-                    continue
-                cand_fam_m = fam_re.match(cand_flavor)
-                if not cand_fam_m or cand_fam_m.group(1) != cur_fam:
-                    continue
             if cand_tuple <= cur_tuple:
                 continue
-            cand_key = (cand_tuple, 1 if cand_flavor == cur_flavor else 0, cand_flavor)
+            cand_flavor = m.group(4)
+            if not cur_fm:
+                if cand_flavor != cur_flavor:
+                    continue
+                cand_minor_t = (0, 0)
+            else:
+                cand_fm = flavor_re.fullmatch(cand_flavor)
+                if not cand_fm:
+                    continue
+                # Enforce vendor prefix and trailing SoC parity (e.g. -a5 vs -910b).
+                if cand_fm.group(1) != cur_fm.group(1) or cand_fm.group(4) != cur_fm.group(4):
+                    continue
+                cur_minor_t = (int(cur_fm.group(2)), int(cur_fm.group(3)))
+                cand_minor_t = (int(cand_fm.group(2)), int(cand_fm.group(3)))
+                if cand_minor_t < cur_minor_t:
+                    continue
+                if exp_flavor and cand_flavor not in (exp_flavor, cur_flavor):
+                    continue
+            pref_exp = 1 if (exp_flavor and cand_flavor == exp_flavor) else 0
+            cand_key = (cand_tuple, pref_exp, cand_minor_t)
             if cand_key > best_key:
                 best_key = cand_key
                 best_tag = tag
@@ -1138,7 +1165,10 @@ else:
     )
 
 mt_repo_tags = list_repo_tags("gpustack/model-transfer")
-discovered_mt_tags = discover_newer_mt_tags(defaults["model_transfer_images"], mt_repo_tags)
+mt_expected_minors = extract_model_transfer_expected_minors(mt_df)
+discovered_mt_tags = discover_newer_mt_tags(
+    defaults["model_transfer_images"], mt_repo_tags, mt_expected_minors
+)
 
 explicit_mt_raw = os.environ.get("AUTOSYNC_MODEL_TRANSFER_TARGET_TAG", "").strip()
 if not explicit_mt_raw and isinstance(upstream_override.get("model_transfer_target_tag"), str):
@@ -1602,6 +1632,20 @@ base_image_builds = recommend_for_preflight(
         "ucx-rocm": up["ucx_rocm"],
         "hixl": effective_hixl_target,
         "modelexpress": up["modelexpress"],
+    },
+    baseline_versions={
+        "mooncake": recipe["mooncake_version"],
+        "nixl-pypi": recipe["nixl_version"],
+        "nixl-rocm": recipe["nixl_rocm_ref"],
+        "nixl-rocm-version": recipe["nixl_rocm_version"],
+        "ucx-rocm": recipe["ucx_rocm_ref"],
+        "hixl": recipe["hixl_commit"],
+        "cann_minor": recipe.get("cann_minor", ""),
+        "modelexpress": recipe["modelexpress_version"],
+    },
+    planned_toolchain={
+        "runner_cann_minor": runner_cann_minor,
+        "runner_cann_minor_drift": runner_cann_minor_drift,
     },
 )
 

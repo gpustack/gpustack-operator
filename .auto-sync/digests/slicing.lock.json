@@ -5,7 +5,7 @@
     {
       "path": ".auto-sync/checks",
       "kind": "directory",
-      "sha256": "c6523a26d7735b9a6134f4ec4c3d631b2cceafd986cf7f832ad3da7ef5bf52a7"
+      "sha256": "6658fa3d7ba1cafaaedfe02242e4c7210f16cd84d81622346e730efd05f6ee99"
     },
     {
       "path": ".auto-sync/instructions/slicing.md",

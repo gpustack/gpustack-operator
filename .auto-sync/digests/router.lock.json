@@ -5,17 +5,17 @@
     {
       "path": ".auto-sync/checks",
       "kind": "directory",
-      "sha256": "c6523a26d7735b9a6134f4ec4c3d631b2cceafd986cf7f832ad3da7ef5bf52a7"
+      "sha256": "6658fa3d7ba1cafaaedfe02242e4c7210f16cd84d81622346e730efd05f6ee99"
     },
     {
       "path": ".auto-sync/instructions/router.md",
       "kind": "file",
-      "sha256": "2532da8d2c1a99a26a4b2c04a14d8448c1db06886b48da2e33fa8c1bb7203a5e"
+      "sha256": "84fe48f921d03f87864ec76c60fadb27c9de703c819f31a535c6e5b161e25e79"
     },
     {
       "path": ".auto-sync/scripts/preflight-router.sh",
       "kind": "file",
-      "sha256": "e5f89d52064c61e0177c360cfbe4d22ad098e23c82709cf931971569d9b761d6"
+      "sha256": "32706e643e19d34520e4877e66ab981a9cc5f1b6f338320246fa58bb91f77216"
     }
   ]
 }
