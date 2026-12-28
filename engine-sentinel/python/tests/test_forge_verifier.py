@@ -5684,7 +5684,9 @@ def test_resolve_verifier_precision_tier_w8a16_and_w4a8_from_registry() -> None:
             capture_unit={"quantFormat": qfmt, "inputs": cu_inputs},
             output_dtype=out_dt,
         )
-        expected_tier = TIER_QUANT_8BIT if qfmt in fp8_weight_only else TIER_QUANT_8BIT_WEIGHT_ONLY
+        expected_tier = (
+            TIER_QUANT_8BIT if qfmt in fp8_weight_only else TIER_QUANT_8BIT_WEIGHT_ONLY
+        )
         assert tier == expected_tier, qfmt
         assert tier.requires_dual_reference is False, qfmt
 
