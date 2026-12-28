@@ -373,6 +373,20 @@ missing_ctrl = {
 }
 assert not missing_ctrl, f"forger Controller Totals row missing controller metrics: {sorted(missing_ctrl)}"
 
+# Guard against PromQL precedence bug where `/` binds tighter than `or` on micro-USD live cost.
+live_cost_targets = [
+    t.get("expr", "")
+    for p in iter_leaf_panels(forger)
+    for t in p.get("targets", [])
+    if "gpustack_forger_live_cost_microusd" in t.get("expr", "")
+]
+assert live_cost_targets, "forger dashboard must query gpustack_forger_live_cost_microusd"
+for expr in live_cost_targets:
+    if "/ 1e6" in expr and " or " in expr:
+        assert expr.strip().startswith("((") and expr.strip().endswith(") / 1e6"), (
+            f"forger live_cost_microusd expression must wrap `or` branches in outer parens before `/ 1e6`: {expr}"
+        )
+
 for var in forger.get("templating", {}).get("list", []):
     q = get_var_query(var)
     assert "gpustack_forger_role_info" in q, var.get("name")
@@ -700,6 +714,14 @@ for label, doc, req_vars in [
                 assert "+" not in unquoted, (
                     f"{label}/{title}/{t.get('refId')}: must not use binary '+' across vLLM and SGLang series: {expr}"
                 )
+                if "histogram_quantile(" in expr:
+                    assert not re.search(r'sum\s+by\s*\(\s*le\s*\)', expr), (
+                        f"{label}/{title}/{t.get('refId')}: mixed-engine histogram_quantile must preserve __name__ (not bare `sum by (le)`): {expr}"
+                    )
+            if "request_time_per_output_token_seconds_bucket" in expr:
+                assert 'role_kind!="prefill"' in expr, (
+                    f"{label}/{title}/{t.get('refId')}: vLLM TPOT must exclude role_kind!=\"prefill\": {expr}"
+                )
             assert_vllm_external_prefix_excludes_decode(label, title, expr)
 
             if "sgl_router_requests_total" in expr or "sgl_router_responses_total" in expr:
@@ -966,7 +988,9 @@ for src_lbl, action, regex, target in [
 md = jobs["gpustack-operator-model-deployment"]
 assert md.get("tls_config") == {"insecure_skip_verify": True}
 assert "authorization" not in md
-assert md.get("scrape_timeout"), "model-deployment job must set scrape_timeout"
+assert "scrape_timeout" not in md, (
+    "model-deployment job must omit hardcoded scrape_timeout so short scrapeInterval values work"
+)
 assert isinstance(md.get("sample_limit"), int) and md["sample_limit"] > 0, (
     f"model-deployment job must set positive sample_limit, got {md.get('sample_limit')!r}"
 )
@@ -975,6 +999,32 @@ assert md["kubernetes_sd_configs"] == [{"role": "pod"}], (
     f"model-deployment job must use cluster-wide role: pod, got {md['kubernetes_sd_configs']}"
 )
 md_relabels = md.get("relabel_configs", [])
+md_metric_relabels = md.get("metric_relabel_configs", [])
+name_keeps = [
+    r for r in md_metric_relabels
+    if r.get("source_labels") == ["__name__"] and r.get("action") == "keep"
+]
+assert name_keeps, "model-deployment job must allowlist workload metric names via metric_relabel_configs"
+name_re = re.compile(name_keeps[0]["regex"])
+for allowed_metric in (
+    "vllm:num_requests_running",
+    "sglang:num_running_reqs",
+    "llm_d_epp_request_total",
+    "vllm_router_requests_total",
+    "sgl_router_requests_total",
+    "smg_router_requests_total",
+):
+    assert name_re.fullmatch(allowed_metric), f"metric_relabel allowlist must permit {allowed_metric}"
+for spoofed_metric in (
+    "gpustack_rdma_port_state",
+    "gpustack_forger_role_info",
+    "gpustack_model_manager_stored_bytes",
+    "master_total_capacity_bytes",
+    "mooncake_tenant_quota_over_quota",
+):
+    assert not name_re.fullmatch(spoofed_metric), (
+        f"metric_relabel allowlist must block tenant-spoofed {spoofed_metric}"
+    )
 
 assert any(
     r.get("source_labels") == ["__meta_kubernetes_pod_container_init"]
@@ -1013,8 +1063,8 @@ scheme_keeps = [
 ]
 assert scheme_keeps, "model-deployment job must restrict prometheus.io/scheme"
 scheme_re = re.compile(scheme_keeps[0]["regex"])
-assert scheme_re.fullmatch("") and scheme_re.fullmatch("http") and scheme_re.fullmatch("https")
-assert not scheme_re.fullmatch("ftp") and not scheme_re.fullmatch("file")
+assert scheme_re.fullmatch("http") and scheme_re.fullmatch("https")
+assert not scheme_re.fullmatch("") and not scheme_re.fullmatch("ftp") and not scheme_re.fullmatch("file")
 
 phase_drops = [
     r for r in md_relabels
@@ -1033,31 +1083,33 @@ path_keeps = [
 ]
 assert path_keeps, "model-deployment job must restrict prometheus.io/path"
 path_re = re.compile(path_keeps[0]["regex"])
-assert path_re.fullmatch("/metrics") and path_re.fullmatch(""), (
-    f"prometheus.io/path keep regex must allow /metrics and empty, got {path_keeps[0]['regex']}"
+assert path_re.fullmatch("/metrics"), (
+    f"prometheus.io/path keep regex must allow /metrics, got {path_keeps[0]['regex']}"
 )
-for bad_path in ("/debug/pprof", "/metrics/extra", "/healthz", "/../etc/passwd"):
+for bad_path in ("", "/debug/pprof", "/metrics/extra", "/healthz", "/../etc/passwd"):
     assert not path_re.fullmatch(bad_path), f"prometheus.io/path regex must reject {bad_path}"
 
 addr_rewrites = [
     r for r in md_relabels
-    if r.get("source_labels") == ["__address__", "__meta_kubernetes_pod_annotation_prometheus_io_port"]
+    if r.get("source_labels") == ["__meta_kubernetes_pod_ip", "__meta_kubernetes_pod_annotation_prometheus_io_port"]
     and r.get("action") == "replace"
     and r.get("target_label") == "__address__"
 ]
-assert addr_rewrites, "model-deployment job missing __address__ port rewrite relabel"
-addr_re = re.compile(addr_rewrites[0]["regex"])
-assert addr_rewrites[0].get("replacement") == "$1:$2", "unexpected __address__ replacement"
-for sample, expected in [
-    ("10.0.0.5:8080;8000", "10.0.0.5:8000"),
-    ("10.0.0.5;8000", "10.0.0.5:8000"),
-    ("[fd00::1]:8080;8000", "[fd00::1]:8000"),
-    ("[fd00::1];8000", "[fd00::1]:8000"),
-]:
-    m = addr_re.fullmatch(sample)
-    assert m and f"{m.group(1)}:{m.group(2)}" == expected, (
-        f"__address__ rewrite regex failed IPv4/IPv6 test for {sample!r}"
-    )
+assert len(addr_rewrites) == 2, (
+    f"model-deployment job must rewrite __address__ from __meta_kubernetes_pod_ip for IPv4 and IPv6, got {addr_rewrites}"
+)
+def apply_pod_ip_rewrite(pod_ip, port):
+    sample = f"{pod_ip};{port}"
+    out = None
+    for rule in addr_rewrites:
+        m = re.compile(rule["regex"]).fullmatch(sample)
+        if m:
+            rep = rule["replacement"].replace("$1", m.group(1)).replace("$2", m.group(2))
+            out = rep
+    return out
+assert apply_pod_ip_rewrite("10.0.0.5", "8000") == "10.0.0.5:8000"
+assert apply_pod_ip_rewrite("fd00::1", "8000") == "[fd00::1]:8000"
+assert apply_pod_ip_rewrite("2001:db8::42", "9090") == "[2001:db8::42]:9090"
 
 target_labels = {r.get("target_label") for r in md_relabels if r.get("target_label")}
 for req_lbl in ("namespace", "pod", "node", "model_deployment", "role", "role_kind", "router"):

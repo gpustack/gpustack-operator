@@ -457,7 +457,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|sglang:time_to_first_token_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
+          "expr": "max(histogram_quantile(0.95, sum by (le, __name__) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|sglang:time_to_first_token_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))))",
           "instant": true,
           "refId": "A"
         }
@@ -524,7 +524,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate({__name__=~\"vllm:inter_token_latency_seconds_bucket|sglang:inter_token_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
+          "expr": "max(histogram_quantile(0.95, sum by (le, __name__) (rate({__name__=~\"vllm:inter_token_latency_seconds_bucket|sglang:inter_token_latency_seconds_bucket\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval]))))",
           "instant": true,
           "refId": "A"
         }
@@ -1073,7 +1073,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.50, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.50, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"prefill\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
           "legendFormat": "{{namespace}}/{{model_deployment}} [{{role}}/{{role_kind}}] p50",
           "refId": "P50"
         },
@@ -1082,7 +1082,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"prefill\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
           "legendFormat": "{{namespace}}/{{model_deployment}} [{{role}}/{{role_kind}}] p95",
           "refId": "P95"
         },
@@ -1091,7 +1091,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le, namespace, model_deployment, role, role_kind) (rate(vllm:request_time_per_output_token_seconds_bucket{namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",role=~\"$role\",role_kind=~\"$role_kind\",role_kind!=\"prefill\",pod=~\"$pod\",tp_rank=~\"0|\",pp_rank=~\"0|\",moe_ep_rank=~\"0|\"}[$__rate_interval])))",
           "legendFormat": "{{namespace}}/{{model_deployment}} [{{role}}/{{role_kind}}] p99",
           "refId": "P99"
         }

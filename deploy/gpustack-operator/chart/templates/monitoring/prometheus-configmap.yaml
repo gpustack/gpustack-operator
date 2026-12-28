@@ -123,7 +123,6 @@ data:
       {{- if .Values.observability.standaloneMonitoring.prometheus.scrapeWorkloads }}
       - job_name: gpustack-operator-model-deployment
         honor_labels: false
-        scrape_timeout: 10s
         sample_limit: 50000
         body_size_limit: 10MB
         tls_config:
@@ -154,7 +153,7 @@ data:
           - source_labels:
               - __meta_kubernetes_pod_annotation_prometheus_io_path
             action: keep
-            regex: "^(/metrics)?$"
+            regex: "^/metrics$"
           - source_labels:
               - __meta_kubernetes_pod_annotation_prometheus_io_path
             action: replace
@@ -164,7 +163,7 @@ data:
           - source_labels:
               - __meta_kubernetes_pod_annotation_prometheus_io_scheme
             action: keep
-            regex: "^$|^https?$"
+            regex: "^https?$"
           - source_labels:
               - __meta_kubernetes_pod_annotation_prometheus_io_scheme
             action: replace
@@ -172,11 +171,18 @@ data:
             replacement: "$1"
             target_label: __scheme__
           - source_labels:
-              - __address__
+              - __meta_kubernetes_pod_ip
               - __meta_kubernetes_pod_annotation_prometheus_io_port
             action: replace
-            regex: '(\[[^\]]+\]|[^:]+)(?::\d+)?;(\d+)'
+            regex: '([^:]+);([0-9]+)'
             replacement: '$1:$2'
+            target_label: __address__
+          - source_labels:
+              - __meta_kubernetes_pod_ip
+              - __meta_kubernetes_pod_annotation_prometheus_io_port
+            action: replace
+            regex: '(.+:.+);([0-9]+)'
+            replacement: '[$1]:$2'
             target_label: __address__
           - source_labels:
               - __meta_kubernetes_namespace
@@ -206,5 +212,10 @@ data:
               - __meta_kubernetes_pod_label_modeldeployment_gpustack_ai_router
             action: replace
             target_label: router
+        metric_relabel_configs:
+          - source_labels:
+              - __name__
+            action: keep
+            regex: '^(vllm:|sglang:|llm_d_epp_|vllm_router_|sgl_router_|smg_).*'
       {{- end }}
 {{- end }}

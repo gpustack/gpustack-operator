@@ -327,7 +327,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate({__name__=~\"llm_d_epp_request_error_total|vllm_router_request_errors_total|vllm_router_pd_errors_total|vllm_router_retries_exhausted_total|smg_router_request_errors_total|sgl_router_worker_requests_total|sgl_router_responses_total|smg_http_responses_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",outcome=~\"error|\",status_code=~\"5..|\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))",
+          "expr": "sum(rate({__name__=~\"llm_d_epp_request_error_total|vllm_router_request_errors_total|vllm_router_pd_errors_total|smg_router_request_errors_total|sgl_router_responses_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",status_code=~\"5..|\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))",
           "instant": true,
           "refId": "A"
         }
@@ -1552,7 +1552,7 @@
                 "type": "prometheus",
                 "uid": "prometheus"
               },
-              "expr": "sum by (namespace, model_deployment, router, pod) (rate({__name__=~\"llm_d_epp_request_error_total|vllm_router_request_errors_total|vllm_router_pd_errors_total|vllm_router_retries_exhausted_total|smg_router_request_errors_total|sgl_router_worker_requests_total|sgl_router_responses_total|smg_http_responses_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",outcome=~\"error|\",status_code=~\"5..|\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))",
+              "expr": "sum by (namespace, model_deployment, router, pod) (rate({__name__=~\"llm_d_epp_request_error_total|vllm_router_request_errors_total|vllm_router_pd_errors_total|smg_router_request_errors_total|sgl_router_responses_total\",namespace=~\"$namespace\",model_deployment=~\"$model_deployment\",router=~\"$router\",pod=~\"$pod\",status_code=~\"5..|\",route!~\"/healthz|/readyz|/health|/liveness|/readiness|/health_generate|/metrics|/observer/endpoints\"}[$__rate_interval]))",
               "format": "table",
               "instant": true,
               "refId": "ErrRate"

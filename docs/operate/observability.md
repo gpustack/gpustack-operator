@@ -344,7 +344,6 @@ scrape_configs:
 
   - job_name: gpustack-operator-model-deployment
     honor_labels: false
-    scrape_timeout: 10s
     sample_limit: 50000
     body_size_limit: 10MB
     tls_config:
@@ -375,7 +374,7 @@ scrape_configs:
       - source_labels:
           - __meta_kubernetes_pod_annotation_prometheus_io_path
         action: keep
-        regex: "^(/metrics)?$"
+        regex: "^/metrics$"
       - source_labels:
           - __meta_kubernetes_pod_annotation_prometheus_io_path
         action: replace
@@ -385,7 +384,7 @@ scrape_configs:
       - source_labels:
           - __meta_kubernetes_pod_annotation_prometheus_io_scheme
         action: keep
-        regex: "^$|^https?$"
+        regex: "^https?$"
       - source_labels:
           - __meta_kubernetes_pod_annotation_prometheus_io_scheme
         action: replace
@@ -393,11 +392,18 @@ scrape_configs:
         replacement: "$1"
         target_label: __scheme__
       - source_labels:
-          - __address__
+          - __meta_kubernetes_pod_ip
           - __meta_kubernetes_pod_annotation_prometheus_io_port
         action: replace
-        regex: '(\[[^\]]+\]|[^:]+)(?::\d+)?;(\d+)'
+        regex: '([^:]+);([0-9]+)'
         replacement: '$1:$2'
+        target_label: __address__
+      - source_labels:
+          - __meta_kubernetes_pod_ip
+          - __meta_kubernetes_pod_annotation_prometheus_io_port
+        action: replace
+        regex: '(.+:.+);([0-9]+)'
+        replacement: '[$1]:$2'
         target_label: __address__
       - source_labels:
           - __meta_kubernetes_namespace
@@ -427,13 +433,20 @@ scrape_configs:
           - __meta_kubernetes_pod_label_modeldeployment_gpustack_ai_router
         action: replace
         target_label: router
+    metric_relabel_configs:
+      - source_labels:
+          - __name__
+        action: keep
+        regex: '^(vllm:|sglang:|llm_d_epp_|vllm_router_|sgl_router_|smg_).*'
 ```
 
 Use `role: endpoints` for Device Manager (`32443`), Model Manager (`32444`), and managed
-`KVCacheBackend` leader `Service`s (`admin` port `9003` on Ready leader endpoints only). Use
-`role: pod` with an IPv6-safe `__address__` rewrite, `prometheus.io/path` restricted to
-`^(/metrics)?$` (allowing `/metrics` or unset defaults), and unified labels for `ModelDeployment`
-workloads, keeping `honor_labels: false` on every job so target identity never collides.
+`KVCacheBackend` leader `Service`s (`admin` port `9003` on Ready leader endpoints only). Keep
+`honor_labels: false` on every job so workload labels never collide with Prometheus target identity.
+
+For `ModelDeployment` workloads, use `role: pod` with IPv4/IPv6 `__meta_kubernetes_pod_ip`
+rewriting, `prometheus.io/path` restricted to `^/metrics$`, and `metric_relabel_configs`
+allowlisting engine and router metric prefixes.
 
 ### Scraper network policy
 
