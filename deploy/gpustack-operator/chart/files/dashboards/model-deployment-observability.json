@@ -1262,7 +1262,7 @@
       "id": 308,
       "type": "timeseries",
       "title": "External Prefix Hit Rate",
-      "description": "External KV store prefix cache hit ratio excluding decode role_kind (vLLM external_prefix_cache_* and SGLang storage_hit).",
+      "description": "External KV store prefix cache hit ratio (vLLM external_prefix_cache_* and SGLang storage_hit). Decode replicas are intentionally excluded because disaggregated vLLM decode reports P/D direct transfers on external_prefix_cache_*; selecting Role Kind = decode yields empty by design.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
