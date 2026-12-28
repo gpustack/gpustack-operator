@@ -131,7 +131,7 @@ jobs:
     runs-on: ${{ inputs.runner_profile && inputs.runner_profile != 'normal' && format('ubuntu-24.04-{0}', inputs.runner_profile) || vars.AUTOSYNC_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 100
     concurrency:
-      group: ${{ github.repository }}-auto-gate-repair
+      group: ${{ github.repository }}-auto-gate-${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && 'supersede' || 'repair' }}
       cancel-in-progress: false
     steps:
       - name: Checkout main
