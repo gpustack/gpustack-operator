@@ -1,0 +1,1897 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <script>
+    (() => {
+      try {
+        const theme = localStorage.getItem("theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+        document.documentElement.dataset.themeChoice = theme === "light" || theme === "dark" ? theme : "system";
+        if (localStorage.getItem("sidebar-collapsed") === "true") {
+          document.documentElement.dataset.sidebarCollapsed = "true";
+        }
+      } catch {
+        document.documentElement.dataset.themeChoice = "system";
+      }
+    })();
+  </script>
+  
+  
+  <link rel="icon" type="image/png" sizes="32x32" href="/gpustack-operator/v0.14.0-rc1/images/logo_hu_c3a4ab394c37ecda.b5741ebf9b174108af7308b4c46a130da0d4880f26ef21ef1fb0d18784f543cb.png">
+  <meta name="robots" content="noindex, follow">
+  <title>External NVIDIA GPU Operator Walkthrough · GPUStack Operator</title>
+  
+  <link rel="alternate" type="text/markdown" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/devices/external-gpu-operator/index.md">
+  
+  <link rel="describedby" href="/gpustack-operator/v0.14.0-rc1/llms.txt">
+  <link rel="stylesheet" href="/gpustack-operator/v0.14.0-rc1/css/site.b1fdc6af165ce7fbb10ebc91a579913dc99eac181655e5aae84dbe714d354a09.css">
+  <link rel="stylesheet" href="/gpustack-operator/v0.14.0-rc1/css/code.d2570c1cc6480f9c62bc31ec538eef2578ce80980588c469638a5f95416bfc7b.css">
+</head>
+<body class="docs-page">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="topbar">
+    
+    <a class="brand" href="/gpustack-operator/v0.14.0-rc1/" aria-label="GPUStack Operator home"><img src="/gpustack-operator/v0.14.0-rc1/images/logo_hu_a437ff499ee4e378.47210af4015bb5bd13742c222995900070c6649233431804f39bf2e001be3ddb.png" width="32" height="32" alt=""><span>GPUStack Operator</span></a>
+    <nav class="top-links" aria-label="Main navigation">
+      <a class="top-devin-link" href="https://deepwiki.com/gpustack/gpustack-operator" target="_blank" rel="noopener noreferrer" aria-label="Ask Devin on DeepWiki (opens in a new tab)">
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 1.5c.31 3.02 1.67 4.38 4.69 4.69-3.02.31-4.38 1.67-4.69 4.69-.31-3.02-1.67-4.38-4.69-4.69 3.02-.31 4.38-1.67 4.69-4.69Zm5.06 8.19c.16 1.51.84 2.19 2.34 2.34-1.51.16-2.19.84-2.34 2.34-.16-1.51-.84-2.19-2.34-2.34 1.51-.16 2.19-.84 2.34-2.34Z"/></svg>
+        <span>Ask Devin</span>
+      </a>
+      <a class="top-github-link" href="https://github.com/gpustack/gpustack-operator" aria-label="GitHub repository">
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>
+        <span>GitHub</span>
+      </a>
+      
+  <details class="picker version-picker" id="version-picker"
+    data-root="https://docs.gpustack.ai/gpustack-operator/" data-version="v0.14.0-rc1"
+    data-home="/gpustack-operator/v0.14.0-rc1/" data-page="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/devices/external-gpu-operator/">
+    <summary>
+      <svg class="picker-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/></svg>
+      <span class="visually-hidden">Documentation version: </span><span class="picker-value">v0.14.0-rc1</span>
+      <svg class="picker-caret" aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>
+    </summary>
+    <div class="picker-panel">
+      <span class="picker-row is-current" aria-current="true">v0.14.0-rc1</span>
+      <p class="picker-note">Enable JavaScript to list other versions.</p>
+    </div>
+  </details>
+  <span id="version-status" class="visually-hidden" role="status"></span>
+
+
+<details class="picker theme-picker">
+  <summary>
+    <span class="theme-icons" aria-hidden="true">
+      <svg class="theme-icon theme-icon-light" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 12a4 4 0 1 1 0-8 4 4 0 0 1 0 8Zm0-1.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Zm5.657-8.157a.75.75 0 0 1 0 1.061l-1.061 1.06a.749.749 0 1 1-1.06-1.06l1.06-1.06a.75.75 0 0 1 1.06 0Zm-9.193 9.193a.75.75 0 0 1 0 1.06l-1.06 1.061a.75.75 0 1 1-1.061-1.06l1.06-1.061a.75.75 0 0 1 1.061 0ZM8 0a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0V.75A.75.75 0 0 1 8 0Zm0 13a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 13ZM2.343 2.343a.75.75 0 0 1 1.061 0l1.06 1.061a.749.749 0 1 1-1.06 1.06l-1.06-1.06a.75.75 0 0 1 0-1.061Zm9.193 9.193a.75.75 0 0 1 1.06 0l1.061 1.06a.75.75 0 1 1-1.06 1.061l-1.061-1.06a.75.75 0 0 1 0-1.061ZM16 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 16 8ZM3 8a.75.75 0 0 1-.75.75H.75a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 3 8Z"/></svg>
+      <svg class="theme-icon theme-icon-dark" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.598 1.591a.749.749 0 0 1 .785-.175 7.001 7.001 0 1 1-8.967 8.967.75.75 0 0 1 .961-.96 5.5 5.5 0 0 0 7.046-7.046.75.75 0 0 1 .175-.786Zm1.616 1.945a7 7 0 0 1-7.678 7.678 5.499 5.499 0 1 0 7.678-7.678Z"/></svg>
+      <svg class="theme-icon theme-icon-system" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 14.25 13H8.75v2h1.5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1 0-1.5h1.5v-2H1.75A1.75 1.75 0 0 1 0 11.25v-7.5C0 2.784.784 2 1.75 2Zm0 1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+    </span>
+    <span class="visually-hidden">Theme</span>
+    <svg class="picker-caret" aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>
+  </summary>
+  <div class="picker-panel">
+    <button class="picker-row theme-row" type="button" data-theme-choice="light">
+      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 12a4 4 0 1 1 0-8 4 4 0 0 1 0 8Zm0-1.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Zm5.657-8.157a.75.75 0 0 1 0 1.061l-1.061 1.06a.749.749 0 1 1-1.06-1.06l1.06-1.06a.75.75 0 0 1 1.06 0Zm-9.193 9.193a.75.75 0 0 1 0 1.06l-1.06 1.061a.75.75 0 1 1-1.061-1.06l1.06-1.061a.75.75 0 0 1 1.061 0ZM8 0a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0V.75A.75.75 0 0 1 8 0Zm0 13a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 13ZM2.343 2.343a.75.75 0 0 1 1.061 0l1.06 1.061a.749.749 0 1 1-1.06 1.06l-1.06-1.06a.75.75 0 0 1 0-1.061Zm9.193 9.193a.75.75 0 0 1 1.06 0l1.061 1.06a.75.75 0 1 1-1.06 1.061l-1.061-1.06a.75.75 0 0 1 0-1.061ZM16 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 16 8ZM3 8a.75.75 0 0 1-.75.75H.75a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 3 8Z"/></svg>
+      <span>Light</span>
+    </button>
+    <button class="picker-row theme-row" type="button" data-theme-choice="dark">
+      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.598 1.591a.749.749 0 0 1 .785-.175 7.001 7.001 0 1 1-8.967 8.967.75.75 0 0 1 .961-.96 5.5 5.5 0 0 0 7.046-7.046.75.75 0 0 1 .175-.786Zm1.616 1.945a7 7 0 0 1-7.678 7.678 5.499 5.499 0 1 0 7.678-7.678Z"/></svg>
+      <span>Dark</span>
+    </button>
+    <button class="picker-row theme-row" type="button" data-theme-choice="system" aria-current="true">
+      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 14.25 13H8.75v2h1.5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1 0-1.5h1.5v-2H1.75A1.75 1.75 0 0 1 0 11.25v-7.5C0 2.784.784 2 1.75 2Zm0 1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+      <span>System</span>
+    </button>
+  </div>
+</details>
+
+      <form class="top-search" role="search" action="/gpustack-operator/v0.14.0-rc1/search/" method="get">
+        <label class="visually-hidden" for="top-query">Search documentation</label>
+        <input id="top-query" name="q" type="search" placeholder="Search docs" autocomplete="off" spellcheck="false">
+        <button type="submit" aria-label="Search"><svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg></button>
+      </form>
+    </nav>
+  </header>
+  <div class="layout">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <button class="nav-toggle" type="button" aria-controls="docs-navigation" aria-expanded="false">Browse documentation</button>
+      <button class="sidebar-toggle" type="button" aria-controls="docs-navigation" aria-expanded="true" aria-label="Collapse sidebar" title="Collapse sidebar">
+        <svg class="sidebar-toggle-icon" aria-hidden="true" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+          <line x1="6" y1="2.5" x2="6" y2="13.5"/>
+          <polyline class="sidebar-icon-arrow" points="10.5 6 8.5 8 10.5 10"/>
+        </svg>
+      </button>
+      <nav id="docs-navigation" class="sidebar-inner">
+        <a class="nav-home" href="/gpustack-operator/v0.14.0-rc1/" >Overview</a>
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Getting Started">Getting Started</summary>
+  <div class="nav-children">
+    
+    
+      
+      
+        
+        
+          <a title="Architecture" href="/gpustack-operator/v0.14.0-rc1/docs/getting-started/architecture/" >Architecture</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Vendor Prerequisites" href="/gpustack-operator/v0.14.0-rc1/docs/getting-started/vendor-prerequisites/" >Vendor Prerequisites</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" open>
+  <summary title="Walkthroughs">Walkthroughs</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Walkthroughs" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External NVIDIA GPU Operator Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/devices/external-gpu-operator/" aria-current="page">External NVIDIA GPU Operator</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="RDMA Networking Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/rdma/network-endpoints/" >RDMA Networking</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Hierarchical Placement Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/topology/hierarchical-placement/" >Topology</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Shared Cache Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/kv-cache/shared-cache/" >KV Cache</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Prefetch Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-delivery/prefetch/" >Model Delivery</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Model Deployment Walkthroughs">Model Deployment</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Model Deployment Walkthroughs" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-deployment/" >Preparation and Choices</a>
+    
+    
+      
+      
+        
+        
+          <a title="Prefill and Decode Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-deployment/prefill-decode/" >Prefill and Decode</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Encode, Prefill and Decode Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-deployment/encode-prefill-decode/" >Encode, Prefill and Decode</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Elastic EP Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-deployment/elastic-ep/" >Elastic EP</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External DP Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-deployment/external-dp/" >External DP</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Deployment Scaling Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-deployment/scaling/" >Scaling</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Online Runtime Control Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-deployment/runtime-control/" >Online Runtime Control</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Multi-Host Serving Walkthrough" href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/model-deployment/multi-host/" >Multi-Host Serving</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Heterogeneous Devices">Heterogeneous Devices</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Heterogeneous Devices" href="/gpustack-operator/v0.14.0-rc1/docs/modules/devices/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Preflight Checks" href="/gpustack-operator/v0.14.0-rc1/docs/modules/devices/preflight/" >Preflight Checks</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Accelerator Requests" href="/gpustack-operator/v0.14.0-rc1/docs/modules/devices/requests/" >Requests</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="NVIDIA MIG Operations" href="/gpustack-operator/v0.14.0-rc1/docs/modules/devices/nvidia-mig/" >NVIDIA MIG</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Hygon MIG Operations" href="/gpustack-operator/v0.14.0-rc1/docs/modules/devices/hygon-mig/" >Hygon MIG</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="T-Head MIG Operations" href="/gpustack-operator/v0.14.0-rc1/docs/modules/devices/thead-mig/" >T-Head MIG</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+
+
+  
+
+<details class="nav-section" >
+  <summary title="RDMA Networking">RDMA Networking</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="RDMA Networking" href="/gpustack-operator/v0.14.0-rc1/docs/modules/rdma/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="RDMA Operations" href="/gpustack-operator/v0.14.0-rc1/docs/modules/rdma/operations/" >Operations</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+
+
+  
+
+<details class="nav-section" >
+  <summary title="Topology">Topology</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Topology" href="/gpustack-operator/v0.14.0-rc1/docs/modules/topology/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Topology-Aware Scheduling Operations" href="/gpustack-operator/v0.14.0-rc1/docs/modules/topology/operations/" >Operations</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="KV Cache">KV Cache</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="KV Cache" href="/gpustack-operator/v0.14.0-rc1/docs/modules/kv-cache/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="KV Cache Backend" href="/gpustack-operator/v0.14.0-rc1/docs/modules/kv-cache/backend/" >Backends</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="KV Cache Pools and Bindings" href="/gpustack-operator/v0.14.0-rc1/docs/modules/kv-cache/pool/" >Pools and Bindings</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="KV Cache Election and Failover" href="/gpustack-operator/v0.14.0-rc1/docs/modules/kv-cache/leader/" >Leader Election</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="KV Cache Local Disk Tier" href="/gpustack-operator/v0.14.0-rc1/docs/modules/kv-cache/local-disk-tier/" >Local Disk Tier</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Model Delivery">Model Delivery</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Model Delivery" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-delivery/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Model Artifact" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-delivery/artifact/" >Artifact</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Prefetch" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-delivery/prefetch/" >Prefetch</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Remote Weight Delivery" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-delivery/remote/" >Remote Delivery</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Store Operations" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-delivery/operations/" >Operations</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+<details class="nav-section" >
+  <summary title="Model Deployment">Model Deployment</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Model Deployment" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Configuration" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/configuration/" >Configuration</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Engine Compatibility" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/engine-versions/" >Compatibility</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Prefill and Decode" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/prefill-decode/" >Prefill and Decode</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Prefill and Decode Benchmark" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Encode, Prefill and Decode" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/encode-prefill-decode/" >Encode, Prefill and Decode</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Disaggregated Tokenization" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/disaggregated-tokenization/" >Disaggregated Tokenization</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Disaggregated Tokenization Benchmark" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/disaggregated-tokenization-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Elastic EP" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/elastic-ep/" >Elastic EP</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Elastic EP Benchmark" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/elastic-ep-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="External DP" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/external-dp/" >External DP</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="External DP Benchmark" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/external-dp-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Model Deployment Scaling" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/scaling/" >Scaling</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Model Deployment Scaling Benchmark" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/scaling-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Model Deployment Forger" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/forger/" >Forger</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Online Runtime Control" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/runtime-control/" >Online Runtime Control</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Deployment Routing" href="/gpustack-operator/v0.14.0-rc1/docs/modules/model-deployment/routing/" >Routing</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="GPU Instances">GPU Instances</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="GPU Instances" href="/gpustack-operator/v0.14.0-rc1/docs/modules/instances/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="GPU Instance Configuration" href="/gpustack-operator/v0.14.0-rc1/docs/modules/instances/configuration/" >Configuration</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="GPU Instance Operations" href="/gpustack-operator/v0.14.0-rc1/docs/modules/instances/operations/" >Operations</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Operations">Operations</summary>
+  <div class="nav-children">
+    
+    
+      
+      
+        
+        
+          <a title="Installation Modes" href="/gpustack-operator/v0.14.0-rc1/docs/operate/installation-modes/" >Installation Modes</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="High Availability Operations" href="/gpustack-operator/v0.14.0-rc1/docs/operate/high-availability/" >High Availability</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Observability" href="/gpustack-operator/v0.14.0-rc1/docs/operate/observability/" >Observability</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Upgrades">Upgrades</summary>
+  <div class="nav-children">
+    
+    
+      
+      
+        
+        
+          <a title="Migrating from v0.5.x" href="/gpustack-operator/v0.14.0-rc1/docs/operate/migration/from-v0.5/" >From v0.5.x</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Migrating to Bundled Subcharts" href="/gpustack-operator/v0.14.0-rc1/docs/operate/migration/bundled-subcharts/" >Bundled Subcharts</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Upgrading to an Enforced Binding Dtype" href="/gpustack-operator/v0.14.0-rc1/docs/operate/migration/enforced-binding-dtype/" >Enforced Binding Dtype</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Migration Troubleshooting" href="/gpustack-operator/v0.14.0-rc1/docs/operate/migration/troubleshooting/" >Troubleshooting</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+      
+    
+  </div>
+</details>
+
+        
+      </nav>
+    </aside>
+    <main id="main-content">
+      
+      <div class="breadcrumbs">
+        <a href="/gpustack-operator/v0.14.0-rc1/docs/">Docs</a><span aria-hidden="true">/</span>
+        
+          
+            <a href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/">Walkthroughs</a><span aria-hidden="true">/</span>
+          
+        
+        <span aria-current="page">External NVIDIA GPU Operator Walkthrough</span>
+      </div>
+      
+      <article>
+        
+  <h1 id="external-nvidia-gpu-operator-walkthrough">External NVIDIA GPU Operator Walkthrough</h1>
+<p>Run GPUStack Operator alongside NVIDIA GPU Operator so NVIDIA&rsquo;s <code>nvidia-device-plugin</code> allocates
+<code>nvidia.com/gpu</code> while GPUStack still discovers hardware, publishes Kueue scheduling pools, and
+runs unified single-container SSH GPU <code>Instance</code>s.</p>
+<p>Keep <code>deviceManager.enabled: true</code> and disable only GPUStack&rsquo;s accelerator allocator
+(<code>deviceManager.allocator.accelerator.enabled: false</code> or
+<code>global.manufacturers.nvidia.allocator.enabled: false</code>). Setting <code>deviceManager.enabled: false</code>
+omits node hardware discovery completely, so GPU <code>Devices</code> objects and derived GPU <code>InstanceType</code>s
+never materialize.</p>
+<h2 id="contents">Contents</h2>
+<ul>
+<li><a href="#summary">Summary</a>
+</li>
+<li><a href="#cluster-setup">Cluster setup</a>
+</li>
+<li><a href="#exclusive-and-ssh-workloads">Exclusive and SSH workloads</a>
+</li>
+<li><a href="#external-shared-pools">External shared pools</a>
+</li>
+<li><a href="#cleanup">Cleanup</a>
+</li>
+<li><a href="#limitations">Limitations</a>
+</li>
+<li><a href="#troubleshooting">Troubleshooting</a>
+</li>
+</ul>
+<h2 id="summary">Summary</h2>
+<p>This walkthrough keeps NVIDIA GPU Operator in charge of device allocation while GPUStack&rsquo;s
+<code>device-manager</code> continues to detect hardware, maintain each node&rsquo;s <code>Devices</code> ledger, export
+metrics, and serve <em>RDMA</em> device plugins when enabled:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Layer</th>
+					<th>Owner</th>
+					<th>Responsibility</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Driver and container toolkit</td>
+					<td>Host or NVIDIA GPU Operator</td>
+					<td>Provides NVIDIA driver libraries and <code>nvidia</code> runtime handler</td>
+			</tr>
+			<tr>
+					<td>Accelerator device plugin</td>
+					<td>NVIDIA GPU Operator (<code>nvidia-device-plugin</code>)</td>
+					<td>Advertises <code>nvidia.com/gpu</code> (or <code>nvidia.com/gpu.shared</code>) to kubelet</td>
+			</tr>
+			<tr>
+					<td>Hardware discovery and <em>RDMA</em></td>
+					<td>GPUStack <code>device-manager</code> (<code>allocator.accelerator.enabled=false</code>)</td>
+					<td>Publishes NFD labels, <code>Devices</code> objects, topology, metrics, and <em>RDMA</em></td>
+			</tr>
+			<tr>
+					<td>Scheduling and workloads</td>
+					<td>GPUStack <code>worker</code> + Kueue</td>
+					<td>Derives <code>External</code> <code>InstanceType</code>s, <code>AcceleratorType</code>s, <code>ClusterQueue</code>s, and <code>Instance</code>s</td>
+			</tr>
+	</tbody>
+</table>
+<h3 id="switch-comparison">Switch comparison</h3>
+<p>Choose the chart switch that matches what GPUStack should skip on GPU <code>Node</code>s:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Switch</th>
+					<th><code>device-manager</code> <code>DaemonSet</code></th>
+					<th>Accelerator plugin</th>
+					<th>Derived GPU pools</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Default (<code>allocator.accelerator.enabled: true</code>)</td>
+					<td>Deployed</td>
+					<td>GPUStack managed (<code>EX</code>, <code>SH</code>, <code>SL</code>, <code>PT</code>)</td>
+					<td><code>Managed</code></td>
+			</tr>
+			<tr>
+					<td><code>deviceManager.allocator.accelerator.enabled: false</code></td>
+					<td>Deployed</td>
+					<td>External vendor plugin cluster-wide</td>
+					<td><code>External</code></td>
+			</tr>
+			<tr>
+					<td><code>global.manufacturers.nvidia.allocator.enabled: false</code></td>
+					<td>Deployed</td>
+					<td>External NVIDIA plugin only; other vendors stay managed</td>
+					<td><code>External</code> (NVIDIA)</td>
+			</tr>
+			<tr>
+					<td><code>deviceManager.enabled: false</code></td>
+					<td>Omitted</td>
+					<td>None from GPUStack</td>
+					<td>CPU-only (no GPU <code>Devices</code>)</td>
+			</tr>
+	</tbody>
+</table>
+<h3 id="environment">Environment</h3>
+<table>
+	<thead>
+			<tr>
+					<th>Item</th>
+					<th>Value</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Cluster</td>
+					<td>Three <code>linux/amd64</code> Kubernetes <code>v1.35.12</code> <code>Node</code>s with pre-installed NVIDIA drivers and container toolkit</td>
+			</tr>
+			<tr>
+					<td>Operators</td>
+					<td>NVIDIA GPU Operator <code>v26.7.3</code> (<code>nvidia/gpu-operator</code>) and GPUStack Operator</td>
+			</tr>
+			<tr>
+					<td>Genericized <code>Node</code>s</td>
+					<td><code>node-cpu</code> (CPU control-plane/general), <code>node-h100-a</code> (8 × NVIDIA H100 80GB), <code>node-h100-b</code> (8 × NVIDIA H100 80GB)</td>
+			</tr>
+	</tbody>
+</table>
+<h2 id="cluster-setup">Cluster setup</h2>
+<h3 id="step-1-prepare-gpu-nodes">Step 1: Prepare GPU nodes</h3>
+<p>Check whether cloud-provisioned GPU <code>Node</code>s carry <code>nvidia.com/gpu.deploy.operands=false</code>, which
+suppresses all NVIDIA GPU Operator operands while <code>ClusterPolicy</code> still reports <code>ready</code>. Remove
+that label on every GPU <code>Node</code> that should run <code>nvidia-device-plugin</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl label node node-h100-a node-h100-b nvidia.com/gpu.deploy.operands-</span></span></code></pre></div>
+</div>
+<p>If GPUStack Operator previously managed <code>nvidia.com/gpu</code> on those <code>Node</code>s, cordon and drain live
+GPU <code>Pod</code>s before switching allocators (<a href="/gpustack-operator/v0.14.0-rc1/docs/getting-started/vendor-prerequisites/#mode-switching-runbook">Mode switching runbook</a>
+).</p>
+<h3 id="step-2-install-nvidia-gpu-operator">Step 2: Install NVIDIA GPU Operator</h3>
+<p>Create a <code>ConfigMap</code> in <code>gpu-operator</code> carrying the device-plugin profiles used across Steps 2–8:
+whole-card <code>exclusive</code>, Pattern A (<code>renameByDefault: true</code>, advertising <code>nvidia.com/gpu.shared</code> at
+10 shares per card), and Pattern B (advertising <code>nvidia.com/gpu</code> at 10 shares per card). Save
+<code>time-slicing-config.yaml</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">ConfigMap</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">time-slicing-config</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">gpu-operator</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">data</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">exclusive</span><span class="p">:</span><span class="w"> </span><span class="p">|-</span><span class="sd">
+</span></span></span><span class="line"><span class="cl"><span class="sd">    version: v1
+</span></span></span><span class="line"><span class="cl"><span class="sd">    flags:
+</span></span></span><span class="line"><span class="cl"><span class="sd">      migStrategy: none</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">pattern-a-10</span><span class="p">:</span><span class="w"> </span><span class="p">|-</span><span class="sd">
+</span></span></span><span class="line"><span class="cl"><span class="sd">    version: v1
+</span></span></span><span class="line"><span class="cl"><span class="sd">    flags:
+</span></span></span><span class="line"><span class="cl"><span class="sd">      migStrategy: none
+</span></span></span><span class="line"><span class="cl"><span class="sd">    sharing:
+</span></span></span><span class="line"><span class="cl"><span class="sd">      timeSlicing:
+</span></span></span><span class="line"><span class="cl"><span class="sd">        renameByDefault: true
+</span></span></span><span class="line"><span class="cl"><span class="sd">        resources:
+</span></span></span><span class="line"><span class="cl"><span class="sd">          - name: nvidia.com/gpu
+</span></span></span><span class="line"><span class="cl"><span class="sd">            replicas: 10</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">pattern-b-10</span><span class="p">:</span><span class="w"> </span><span class="p">|-</span><span class="sd">
+</span></span></span><span class="line"><span class="cl"><span class="sd">    version: v1
+</span></span></span><span class="line"><span class="cl"><span class="sd">    flags:
+</span></span></span><span class="line"><span class="cl"><span class="sd">      migStrategy: none
+</span></span></span><span class="line"><span class="cl"><span class="sd">    sharing:
+</span></span></span><span class="line"><span class="cl"><span class="sd">      timeSlicing:
+</span></span></span><span class="line"><span class="cl"><span class="sd">        resources:
+</span></span></span><span class="line"><span class="cl"><span class="sd">          - name: nvidia.com/gpu
+</span></span></span><span class="line"><span class="cl"><span class="sd">            replicas: 10</span></span></span></code></pre></div>
+</div>
+<p>Apply the <code>ConfigMap</code>, label both GPU <code>Node</code>s for <code>exclusive</code> first, and install NVIDIA GPU
+Operator with its bundled NFD disabled so GPUStack runs the single cluster NFD master
+(<a href="/gpustack-operator/v0.14.0-rc1/docs/getting-started/vendor-prerequisites/#single-nfd-per-cluster">Single NFD per cluster</a>
+):</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl create namespace gpu-operator
+</span></span><span class="line"><span class="cl">kubectl apply -f time-slicing-config.yaml
+</span></span><span class="line"><span class="cl">kubectl label node node-h100-a node-h100-b nvidia.com/device-plugin.config<span class="o">=</span>exclusive --overwrite
+</span></span><span class="line"><span class="cl">
+</span></span><span class="line"><span class="cl">helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
+</span></span><span class="line"><span class="cl">helm repo update
+</span></span><span class="line"><span class="cl">helm install gpu-operator nvidia/gpu-operator <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --namespace gpu-operator <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --version v26.7.3 <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set driver.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set toolkit.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set nfd.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set gfd.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set dcgm.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set dcgmExporter.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set migManager.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set devicePlugin.enabled<span class="o">=</span><span class="nb">true</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set devicePlugin.config.name<span class="o">=</span>time-slicing-config <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set devicePlugin.config.default<span class="o">=</span>exclusive <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --wait --timeout 8m</span></span></code></pre></div>
+</div>
+<p>Keep <code>driver.enabled=true</code> and <code>toolkit.enabled=true</code> when the host does not pre-install the NVIDIA
+driver and container toolkit. Confirm <code>nvidia-device-plugin</code> advertises 8 <code>nvidia.com/gpu</code> per GPU
+<code>Node</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n gpu-operator get pods -o wide
+</span></span><span class="line"><span class="cl">kubectl get nodes -o custom-columns<span class="o">=</span>NAME:.metadata.name,GPU:.status.allocatable.<span class="s1">&#39;nvidia\.com/gpu&#39;</span></span></span></code></pre></div>
+</div>
+<p>Captured output:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME                                   READY   STATUS      RESTARTS   AGE   NODE
+</span></span><span class="line"><span class="cl">gpu-operator-87bb846cc-224wz           1/1     Running     0          2m    node-cpu
+</span></span><span class="line"><span class="cl">nvidia-device-plugin-daemonset-8kxhl   2/2     Running     0          2m    node-h100-a
+</span></span><span class="line"><span class="cl">nvidia-device-plugin-daemonset-mxlbb   2/2     Running     0          2m    node-h100-b
+</span></span><span class="line"><span class="cl">nvidia-operator-validator-h8n6l        1/1     Running     0          2m    node-h100-a
+</span></span><span class="line"><span class="cl">nvidia-operator-validator-lvfng        1/1     Running     0          2m    node-h100-b</span></span></code></pre></div>
+</div>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME          GPU
+</span></span><span class="line"><span class="cl">node-cpu      &lt;none&gt;
+</span></span><span class="line"><span class="cl">node-h100-a   8
+</span></span><span class="line"><span class="cl">node-h100-b   8</span></span></code></pre></div>
+</div>
+<h3 id="step-3-install-gpustack-operator">Step 3: Install GPUStack Operator</h3>
+<p>Install GPUStack Operator with <code>deviceManager.enabled=true</code> (default) and NVIDIA&rsquo;s accelerator
+allocator disabled via <code>global.manufacturers.nvidia.allocator.enabled=false</code> (or use
+<code>deviceManager.allocator.accelerator.enabled=false</code> to disable GPUStack&rsquo;s accelerator allocator for
+every vendor):</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">helm upgrade --install gpustack-operator gpustack/gpustack-operator <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --namespace gpustack-system --create-namespace <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set global.manufacturers.nvidia.allocator.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --wait --timeout 8m</span></span></code></pre></div>
+</div>
+<p>Verify that <code>gpustack-operator-device-manager-nvidia</code> runs on both GPU <code>Node</code>s alongside
+<code>nvidia-device-plugin</code> with zero restart loops:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n gpustack-system get pods -l app.kubernetes.io/component<span class="o">=</span>device-manager -o wide</span></span></code></pre></div>
+</div>
+<p>Captured output:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME                                            READY   STATUS    RESTARTS   AGE   NODE
+</span></span><span class="line"><span class="cl">gpustack-operator-device-manager-nvidia-n8mcp   1/1     Running   0          1m    node-h100-a
+</span></span><span class="line"><span class="cl">gpustack-operator-device-manager-nvidia-vw645   1/1     Running   0          1m    node-h100-b</span></span></code></pre></div>
+</div>
+<h2 id="exclusive-and-ssh-workloads">Exclusive and SSH workloads</h2>
+<h3 id="step-4-verify-derived-pools">Step 4: Verify derived pools</h3>
+<p>Confirm that GPUStack derived <code>External</code> pools from NVIDIA&rsquo;s <code>nvidia.com/gpu</code> capacity while
+reporting <code>0/0</code> for <code>SH</code>, <code>SL</code>, and <code>PT</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl get instancetypes
+</span></span><span class="line"><span class="cl">kubectl get instancetype gpustack--nvidia-h100-80gb-hbm3-linux-amd64 <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -o <span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.detail.allocatorMode}{&#34;\n&#34;}&#39;</span></span></span></code></pre></div>
+</div>
+<p>Captured output:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME                                          ENTRANCE                          UNIT(CPU/RAM)/STORAGE   ACCELERATOR(EX/SH/SL/PT)   CPU       PHASE
+</span></span><span class="line"><span class="cl">gpustack--generic-linux-amd64                 gpustack-fnv64-3b93966fd73eb9ec   1/2Gi/100Gi             0/0 0/0 0/0 0/0            128/260   Active
+</span></span><span class="line"><span class="cl">gpustack--nvidia-h100-80gb-hbm3-linux-amd64   gpustack-fnv64-e4768a65ca0ce96b   12/192Gi/100Gi          8/16 0/0 0/0 0/0           0/0       Active</span></span></code></pre></div>
+</div>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">External</span></span></code></pre></div>
+</div>
+<p>Each GPU <code>Node</code> still gets a <code>Devices</code> ledger and, on <em>RDMA</em>-capable hosts, continues to advertise
+<code>device.gpustack.ai/rdma</code> and <code>device.gpustack.ai/rdma.shared</code> because
+<code>deviceManager.allocator.rdma.enabled</code> defaults to <code>true</code>.</p>
+<h3 id="step-5-launch-ssh-gpu-instance">Step 5: Launch SSH GPU Instance</h3>
+<p>Unified single-container <code>gpustack-sshd</code> stages into <code>main</code> via an init container without needing
+GPUStack&rsquo;s <code>.visibility</code> device plugin, so accelerated SSH <code>Instance</code>s run directly on <code>External</code>
+pools. Create an SSH key <code>Secret</code> and save <code>external-ssh-instance.yaml</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">ssh-keygen -t ed25519 -N <span class="s1">&#39;&#39;</span> -f /tmp/ext-ssh-key
+</span></span><span class="line"><span class="cl">kubectl -n default create secret generic ext-ssh-pubkey <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --from-file<span class="o">=</span><span class="nv">authorized_keys</span><span class="o">=</span>/tmp/ext-ssh-key.pub</span></span></code></pre></div>
+</div>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">worker.gpustack.ai/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Instance</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">ext-gpu-ssh</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">default</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack--nvidia-h100-80gb-hbm3-linux-amd64</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">nvcr.io/nvidia/cuda:12.4.1-base-ubuntu22.04</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">command</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="l">sleep</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="s2">&#34;3600&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">sshPublicKey</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">ext-ssh-pubkey</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">resources</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">volume</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">ephemeral</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">capacity</span><span class="p">:</span><span class="w"> </span><span class="l">10Gi</span></span></span></code></pre></div>
+</div>
+<p>Apply <code>external-ssh-instance.yaml</code>, wait for <code>1/1 Running</code>, and connect over SSH to confirm whole
+GPU access inside the SSH session:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl apply -f external-ssh-instance.yaml
+</span></span><span class="line"><span class="cl">kubectl -n default <span class="nb">wait</span> --for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.phase}&#39;</span><span class="o">=</span>Ready instance/ext-gpu-ssh --timeout<span class="o">=</span>180s
+</span></span><span class="line"><span class="cl">kubectl -n default get pod ext-gpu-ssh
+</span></span><span class="line"><span class="cl">kubectl -n default port-forward pod/ext-gpu-ssh 2222:22 <span class="p">&amp;</span>
+</span></span><span class="line"><span class="cl"><span class="nv">PF_PID</span><span class="o">=</span><span class="nv">$!</span>
+</span></span><span class="line"><span class="cl">sleep <span class="m">2</span>
+</span></span><span class="line"><span class="cl">ssh -i /tmp/ext-ssh-key -o <span class="nv">IdentitiesOnly</span><span class="o">=</span>yes -o <span class="nv">StrictHostKeyChecking</span><span class="o">=</span>no -p <span class="m">2222</span> root@127.0.0.1 <span class="se">\
+</span></span></span><span class="line"><span class="cl">  <span class="s1">&#39;nvidia-smi --query-gpu=name,memory.total --format=csv,noheader&#39;</span>
+</span></span><span class="line"><span class="cl"><span class="nb">kill</span> <span class="s2">&#34;</span><span class="si">${</span><span class="nv">PF_PID</span><span class="si">}</span><span class="s2">&#34;</span></span></span></code></pre></div>
+</div>
+<p>Captured output:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME          READY   STATUS    RESTARTS   AGE
+</span></span><span class="line"><span class="cl">ext-gpu-ssh   1/1     Running   0          25s</span></span></code></pre></div>
+</div>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NVIDIA H100 80GB HBM3, 81559 MiB</span></span></code></pre></div>
+</div>
+<p>Delete <code>ext-gpu-ssh</code> before reconfiguring <code>node-h100-b</code> for shared pooling in Step 6:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n default delete instance ext-gpu-ssh</span></span></code></pre></div>
+</div>
+<h2 id="external-shared-pools">External shared pools</h2>
+<h3 id="step-6-enable-pattern-a-sharing">Step 6: Enable Pattern A sharing</h3>
+<p>Pattern A lets exclusive whole-card <code>Node</code>s (<code>nvidia.com/gpu</code>) and shared time-sliced <code>Node</code>s
+(<code>nvidia.com/gpu.shared</code> at 10 shares per card) coexist in one <code>InstanceType</code> pool. Keep
+<code>node-h100-a</code> on <code>exclusive</code>, switch <code>node-h100-b</code> to <code>pattern-a-10</code>, and enable Pattern A in Helm:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl cordon node-h100-b
+</span></span><span class="line"><span class="cl">kubectl drain node-h100-b --ignore-daemonsets --delete-emptydir-data
+</span></span><span class="line"><span class="cl">kubectl label node node-h100-b nvidia.com/device-plugin.config<span class="o">=</span>pattern-a-10 --overwrite
+</span></span><span class="line"><span class="cl">kubectl uncordon node-h100-b
+</span></span><span class="line"><span class="cl">
+</span></span><span class="line"><span class="cl">helm upgrade gpustack-operator gpustack/gpustack-operator <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --namespace gpustack-system <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set global.manufacturers.nvidia.allocator.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set global.manufacturers.nvidia.allocator.external.shared.enabled<span class="o">=</span><span class="nb">true</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set global.manufacturers.nvidia.allocator.external.shared.resourceName<span class="o">=</span>nvidia.com/gpu.shared <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --wait --timeout 8m</span></span></code></pre></div>
+</div>
+<p>Kubelet retains a stale <code>nvidia.com/gpu</code> entry in <code>Node.status.capacity</code> for up to 5 minutes after
+a device plugin drops a resource. During that grace window GPUStack fails <code>node-h100-b</code> closed with
+<code>AmbiguousExternalResources</code>; once kubelet clears the stale key, inspect both <code>Node</code>s and the pool:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl get nodes -o custom-columns<span class="o">=</span>NAME:.metadata.name,EX:.status.allocatable.<span class="s1">&#39;nvidia\.com/gpu&#39;</span>,SH:.status.allocatable.<span class="s1">&#39;nvidia\.com/gpu\.shared&#39;</span>
+</span></span><span class="line"><span class="cl">kubectl get instancetypes</span></span></code></pre></div>
+</div>
+<p>Captured output:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME          EX       SH
+</span></span><span class="line"><span class="cl">node-cpu      &lt;none&gt;   &lt;none&gt;
+</span></span><span class="line"><span class="cl">node-h100-a   8        0
+</span></span><span class="line"><span class="cl">node-h100-b   0        80</span></span></code></pre></div>
+</div>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME                                          ENTRANCE                          UNIT(CPU/RAM)/STORAGE   ACCELERATOR(EX/SH/SL/PT)   CPU       PHASE
+</span></span><span class="line"><span class="cl">gpustack--generic-linux-amd64                 gpustack-fnv64-3b93966fd73eb9ec   1/2Gi/100Gi             0/0 0/0 0/0 0/0            128/260   Active
+</span></span><span class="line"><span class="cl">gpustack--nvidia-h100-80gb-hbm3-linux-amd64   gpustack-fnv64-e4768a65ca0ce96b   12/192Gi/100Gi          8/8 80/80 0/0 0/0          0/0       Active</span></span></code></pre></div>
+</div>
+<p><code>EX</code> reports <code>8/8</code> from <code>node-h100-a</code> and <code>SH</code> reports <code>80/80</code> from <code>node-h100-b</code> in one unified
+pool.</p>
+<h3 id="step-7-run-exclusive-and-shared">Step 7: Run exclusive and shared</h3>
+<p>Submit one whole-card <code>Pod</code> (<code>nvidia.com/gpu: &quot;1&quot;</code>) and one 12-share <code>Pod</code>
+(<code>nvidia.com/gpu.shared: &quot;12&quot;</code>, exceeding the 8 physical GPUs on one host) to the pool&rsquo;s
+<code>LocalQueue</code> (<code>ENTRANCE</code> from Step 6). Save <code>pattern-a-workloads.yaml</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Pod</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">ext-whole-card</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">default</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">labels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">kueue.x-k8s.io/queue-name</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack-fnv64-e4768a65ca0ce96b</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">restartPolicy</span><span class="p">:</span><span class="w"> </span><span class="l">Never</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">containers</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">main</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">nvcr.io/nvidia/cuda:12.4.1-base-ubuntu22.04</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">command</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">sleep</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="s2">&#34;300&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">limits</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">nvidia.com/gpu</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nn">---</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Pod</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">ext-shared-12</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">default</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">labels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">kueue.x-k8s.io/queue-name</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack-fnv64-e4768a65ca0ce96b</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">restartPolicy</span><span class="p">:</span><span class="w"> </span><span class="l">Never</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">containers</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">main</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">nvcr.io/nvidia/cuda:12.4.1-base-ubuntu22.04</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">command</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">sleep</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="s2">&#34;300&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">limits</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">nvidia.com/gpu.shared</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;12&#34;</span></span></span></code></pre></div>
+</div>
+<p>Apply <code>pattern-a-workloads.yaml</code> and confirm whole-card traffic routes to <code>node-h100-a</code> while
+shared traffic routes to <code>node-h100-b</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl apply -f pattern-a-workloads.yaml
+</span></span><span class="line"><span class="cl">kubectl -n default get pod ext-whole-card ext-shared-12 -o wide</span></span></code></pre></div>
+</div>
+<p>Captured output:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME             READY   STATUS    RESTARTS   AGE   NODE
+</span></span><span class="line"><span class="cl">ext-whole-card   1/1     Running   0          15s   node-h100-a
+</span></span><span class="line"><span class="cl">ext-shared-12    1/1     Running   0          15s   node-h100-b</span></span></code></pre></div>
+</div>
+<p>Delete both <code>Pod</code>s before testing Pattern B:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n default delete pod ext-whole-card ext-shared-12</span></span></code></pre></div>
+</div>
+<h3 id="step-8-switch-to-pattern-b">Step 8: Switch to Pattern B</h3>
+<p>Use Pattern B when every external GPU <code>Node</code> advertises 10 time-sliced shares directly under
+<code>nvidia.com/gpu</code> (<code>renameByDefault</code> omitted). Drain both GPU <code>Node</code>s, apply <code>pattern-b-10</code>, and
+leave <code>allocator.external.shared.resourceName</code> empty:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl cordon node-h100-a node-h100-b
+</span></span><span class="line"><span class="cl">kubectl drain node-h100-a --ignore-daemonsets --delete-emptydir-data
+</span></span><span class="line"><span class="cl">kubectl drain node-h100-b --ignore-daemonsets --delete-emptydir-data
+</span></span><span class="line"><span class="cl">kubectl label node node-h100-a node-h100-b nvidia.com/device-plugin.config<span class="o">=</span>pattern-b-10 --overwrite
+</span></span><span class="line"><span class="cl">kubectl uncordon node-h100-a node-h100-b
+</span></span><span class="line"><span class="cl">
+</span></span><span class="line"><span class="cl">helm upgrade gpustack-operator gpustack/gpustack-operator <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --namespace gpustack-system <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set global.manufacturers.nvidia.allocator.enabled<span class="o">=</span><span class="nb">false</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set global.manufacturers.nvidia.allocator.external.shared.enabled<span class="o">=</span><span class="nb">true</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --set global.manufacturers.nvidia.allocator.external.shared.resourceName<span class="o">=</span><span class="s2">&#34;&#34;</span> <span class="se">\
+</span></span></span><span class="line"><span class="cl">  --wait --timeout 8m</span></span></code></pre></div>
+</div>
+<p>Verify that <code>InstanceType</code> exposes a shared-only pool (<code>EX=0/0</code>, <code>SH=80/160</code>) and Kueue maps
+<code>nvidia.com/gpu</code> to <code>160000</code> credits (<code>0.1</code> card):</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl get instancetypes
+</span></span><span class="line"><span class="cl">kubectl -n gpustack-system get cm kueue-manager-config -o yaml <span class="p">|</span> grep -A4 <span class="s1">&#39;input: nvidia.com/gpu$&#39;</span></span></span></code></pre></div>
+</div>
+<p>Captured output:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>text</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-text" data-lang="text"><span class="line"><span class="cl">NAME                                          ENTRANCE                          UNIT(CPU/RAM)/STORAGE   ACCELERATOR(EX/SH/SL/PT)   CPU       PHASE
+</span></span><span class="line"><span class="cl">gpustack--generic-linux-amd64                 gpustack-fnv64-3b93966fd73eb9ec   1/2Gi/100Gi             0/0 0/0 0/0 0/0            128/260   Active
+</span></span><span class="line"><span class="cl">gpustack--nvidia-h100-80gb-hbm3-linux-amd64   gpustack-fnv64-e4768a65ca0ce96b   12/192Gi/100Gi          0/0 80/160 0/0 0/0         0/0       Active</span></span></code></pre></div>
+</div>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="w">      </span>- <span class="nt">input</span><span class="p">:</span><span class="w"> </span><span class="l">nvidia.com/gpu</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">outputs</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">credits.gpustack.ai/nvidia</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;160000&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">strategy</span><span class="p">:</span><span class="w"> </span><span class="l">Replace</span></span></span></code></pre></div>
+</div>
+<p>Under Pattern B, standalone Kueue <code>Pod</code>s requesting <code>nvidia.com/gpu.shared</code> are rewritten to
+<code>nvidia.com/gpu</code>, while <code>Job</code>, <code>Deployment</code>, and other controller templates must request
+<code>nvidia.com/gpu</code> directly (<a href="/gpustack-operator/v0.14.0-rc1/docs/getting-started/vendor-prerequisites/#external-shared-mapping">External shared mapping</a>
+).</p>
+<h2 id="cleanup">Cleanup</h2>
+<p>Remove demo workloads and the SSH key <code>Secret</code>, and revert <code>nvidia.com/device-plugin.config</code> to
+<code>exclusive</code> if keeping the cluster for whole-card workloads:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n default delete instance ext-gpu-ssh --ignore-not-found
+</span></span><span class="line"><span class="cl">kubectl -n default delete pod ext-whole-card ext-shared-12 --ignore-not-found
+</span></span><span class="line"><span class="cl">kubectl -n default delete secret ext-ssh-pubkey --ignore-not-found
+</span></span><span class="line"><span class="cl">rm -f /tmp/ext-ssh-key /tmp/ext-ssh-key.pub</span></span></code></pre></div>
+</div>
+<p>When switching back from Pattern B to whole-card external mode, drain GPU <code>Node</code>s and revert
+<code>nvidia-device-plugin</code> to <code>exclusive</code> (<code>replicas: 1</code>) before or alongside setting
+<code>allocator.external.shared.enabled=false</code>.</p>
+<h2 id="limitations">Limitations</h2>
+<ul>
+<li><strong>No logical slicing or GPUStack MIG</strong>: <code>.sliced*</code> and <code>.partitioned*</code> requests are rejected on
+<code>External</code> pools; vendor-managed MIG resources (<code>nvidia.com/mig-*</code>) are not modeled as GPUStack
+partitioning pools.</li>
+<li><strong>Fixed 10-share contract</strong>: External shared mode assumes 10 shares per physical card. Fewer
+advertised shares report <code>ExternalCapacityDegraded=True</code> (<code>PartialExternalSharedCapacity</code>), while
+more than <code>10 × physicalCards</code> cap usable shares at <code>10 × physicalCards</code> with
+<code>ExternalCapacityWarning=True</code> (<code>ExternalSharedCapacityOverAdvertised</code>).</li>
+<li><strong>No distinct-card spread guarantee</strong>: Multi-share external requests count total free shares on a
+node; <code>nvidia-device-plugin</code> may place multiple shares onto the same physical GPU.</li>
+<li><strong>No whole-card workloads on Pattern B</strong>: Whole-card <code>Instance</code>, <code>ModelDeployment</code>, and
+<code>ModelDeploymentForger</code> submissions are rejected on shared-only (<code>EX == 0 &amp;&amp; SH &gt; 0</code>) pools.</li>
+</ul>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<table>
+	<thead>
+			<tr>
+					<th>Symptom</th>
+					<th>Cause</th>
+					<th>Action</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>nvidia-device-plugin</code> schedules zero <code>Pod</code>s</td>
+					<td><code>Node</code> carries <code>nvidia.com/gpu.deploy.operands=false</code></td>
+					<td>Remove <code>nvidia.com/gpu.deploy.operands-</code> on each GPU <code>Node</code> and wait for GPU Operator to reconcile.</td>
+			</tr>
+			<tr>
+					<td><code>nvidia-device-plugin</code> ignores <code>rename:</code> or <code>resources:</code></td>
+					<td>Upstream <code>k8s-device-plugin</code> ignores <code>sharing.timeSlicing.resources[].rename</code> and custom <code>resources</code> fields</td>
+					<td>Use <code>sharing.timeSlicing.renameByDefault: true</code> so NVIDIA advertises <code>nvidia.com/gpu.shared</code>.</td>
+			</tr>
+			<tr>
+					<td><code>Devices</code> reports <code>AmbiguousExternalResources</code></td>
+					<td>Both <code>nvidia.com/gpu</code> and <code>nvidia.com/gpu.shared</code> appear on one <code>Node</code> (including kubelet&rsquo;s 5-minute stale <code>Capacity</code> grace window)</td>
+					<td>Wait up to 5 minutes after switching plugin profiles, or verify only one config profile targets the <code>Node</code>.</td>
+			</tr>
+			<tr>
+					<td><code>Devices</code> reports <code>DrainRequired</code></td>
+					<td>Un-drained <code>Pod</code>s from the prior allocator remain on the <code>Node</code></td>
+					<td>Drain those <code>Pod</code>s before switching between <code>Managed</code> and <code>External</code> allocators (<a href="/gpustack-operator/v0.14.0-rc1/docs/getting-started/vendor-prerequisites/#mode-switching-runbook">Mode switching runbook</a>
+).</td>
+			</tr>
+			<tr>
+					<td><code>Job</code> stays <code>Pending</code> in Kueue with a flavor or topology assignment failure</td>
+					<td><code>Job</code> template requested <code>nvidia.com/gpu.shared</code> under Pattern B or a custom Pattern A resource name</td>
+					<td>Request <code>nvidia.com/gpu</code> (Pattern B) or the configured custom <code>resourceName</code> (Pattern A) directly in controller templates.</td>
+			</tr>
+			<tr>
+					<td>No GPU <code>InstanceType</code>s appear</td>
+					<td><code>deviceManager.enabled=false</code> omitted <code>device-manager</code> <code>DaemonSet</code>s</td>
+					<td>Keep <code>deviceManager.enabled=true</code> and disable only <code>deviceManager.allocator.accelerator.enabled</code> or <code>global.manufacturers.&lt;mfr&gt;.allocator.enabled</code>.</td>
+			</tr>
+	</tbody>
+</table>
+<nav class="reading-footer" aria-label="Further reading">
+    <section>
+      <h2>See also</h2>
+      <ul class="related-pages"><li><a href="/gpustack-operator/v0.14.0-rc1/docs/getting-started/vendor-prerequisites/#external-plugin-reuse">Vendor Prerequisites</a>
+
+(external allocator switches, shared mapping, and drain runbook)</li><li><a href="/gpustack-operator/v0.14.0-rc1/docs/operate/installation-modes/#configuration">Installation Modes</a>
+ (component opt-in and
+opt-out switches)</li><li><a href="/gpustack-operator/v0.14.0-rc1/docs/modules/devices/requests/">Accelerator Requests</a>
+ (resource keys and
+request rules)</li></ul>
+    </section><section class="next-page">
+        <h2>Next</h2>
+        <div><a href="/gpustack-operator/v0.14.0-rc1/docs/walkthroughs/devices/scheduling/">Heterogeneous Devices Walkthrough</a>
+ — explore GPUStack managed logical
+slicing, node opt-out, and custom <code>InstanceType</code>s.</div>
+      </section></nav>
+
+      </article>
+    </main>
+    <aside class="toc-panel" aria-label="Page navigation">
+      <div class="toc-inner">
+        
+          <nav id="TableOfContents">
+  <ul>
+    <li><a href="#contents">Contents</a></li>
+    <li><a href="#summary">Summary</a>
+      <ul>
+        <li><a href="#switch-comparison">Switch comparison</a></li>
+        <li><a href="#environment">Environment</a></li>
+      </ul>
+    </li>
+    <li><a href="#cluster-setup">Cluster setup</a>
+      <ul>
+        <li><a href="#step-1-prepare-gpu-nodes">Step 1: Prepare GPU nodes</a></li>
+        <li><a href="#step-2-install-nvidia-gpu-operator">Step 2: Install NVIDIA GPU Operator</a></li>
+        <li><a href="#step-3-install-gpustack-operator">Step 3: Install GPUStack Operator</a></li>
+      </ul>
+    </li>
+    <li><a href="#exclusive-and-ssh-workloads">Exclusive and SSH workloads</a>
+      <ul>
+        <li><a href="#step-4-verify-derived-pools">Step 4: Verify derived pools</a></li>
+        <li><a href="#step-5-launch-ssh-gpu-instance">Step 5: Launch SSH GPU Instance</a></li>
+      </ul>
+    </li>
+    <li><a href="#external-shared-pools">External shared pools</a>
+      <ul>
+        <li><a href="#step-6-enable-pattern-a-sharing">Step 6: Enable Pattern A sharing</a></li>
+        <li><a href="#step-7-run-exclusive-and-shared">Step 7: Run exclusive and shared</a></li>
+        <li><a href="#step-8-switch-to-pattern-b">Step 8: Switch to Pattern B</a></li>
+      </ul>
+    </li>
+    <li><a href="#cleanup">Cleanup</a></li>
+    <li><a href="#limitations">Limitations</a></li>
+    <li><a href="#troubleshooting">Troubleshooting</a></li>
+  </ul>
+</nav>
+        
+      </div>
+    </aside>
+  </div>
+  
+  <script src="/gpustack-operator/v0.14.0-rc1/js/site.e362041170f1762d2935c1ef4d8ca5f494983b230101e1b6536544c195645f10.js" defer></script>
+</body>
+</html>
