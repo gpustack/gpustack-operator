@@ -13637,4 +13637,3 @@ func TestModelDeploymentForger_Window1DeferralCapsUnforgedShareToEffectiveMaxKer
 	}
 	assert.True(t, sawDefer, "Window 1 must emit AwaitingSustainedSLODeficit event")
 }
-
