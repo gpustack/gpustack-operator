@@ -12,7 +12,7 @@ metadata:
     # address is already podIP:securePort, and the conventional annotation relabel overwrites
     # its port with whatever this says — so naming 443 here pointed every scrape at a port
     # nothing listens on.
-    prometheus.io/port: {{ .Values.modelManager.securePort | default 32444 | quote }}
+    prometheus.io/port: {{ .Values.modelManager.securePort | quote }}
     prometheus.io/path: "/metrics"
     prometheus.io/scheme: "https"
     {{- with .Values.commonAnnotations }}
