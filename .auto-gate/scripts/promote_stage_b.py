@@ -162,9 +162,14 @@ def evaluate_chain_runs(
     Groups matching runs by `(repository, target)`, picks the newest run for each
     slice, and returns `(ready, reason, latest_updated_at, slice_summary)`.
     Ready is True only when at least one slice matches and every slice's newest
-    run has `status == "completed"` and `conclusion == "success"`.
+    run has `status == "completed"` and `conclusion == "success"`, or a failed /
+    timed-out slice is superseded by a newer passing run on the same branch for
+    the exact same `(repository, target, tag)`.
     """
     grouped: dict[tuple[str, str], list[tuple[ParsedDisplayTitle, Mapping[str, Any]]]] = {}
+    passing_by_slice_tag: dict[
+        tuple[str, str, str], list[tuple[ParsedDisplayTitle, Mapping[str, Any]]]
+    ] = {}
 
     for run in runs:
         if not isinstance(run, Mapping):
@@ -179,9 +184,17 @@ def evaluate_chain_runs(
         parsed = parse_display_title(str(run.get("display_title") or ""))
         if parsed is None:
             continue
-        if parsed.chain_id != chain_id:
-            continue
         if repository_to_domain(parsed.repository) != domain:
+            continue
+
+        status = str(run.get("status") or "").strip().lower()
+        conclusion = str(run.get("conclusion") or "").strip().lower()
+        if status == "completed" and conclusion == "success":
+            passing_by_slice_tag.setdefault(
+                (parsed.repository, parsed.target, parsed.tag), []
+            ).append((parsed, run))
+
+        if parsed.chain_id != chain_id:
             continue
 
         grouped.setdefault(parsed.slice_key, []).append((parsed, run))
@@ -215,6 +228,7 @@ def evaluate_chain_runs(
     for slice_key in sorted(grouped):
         entries = grouped[slice_key]
         newest_parsed, newest_run = max(entries, key=lambda item: _run_sort_key(item[1]))
+        newest_sort_key = _run_sort_key(newest_run)
 
         run_id = _safe_int(newest_run.get("id"))
         status = str(newest_run.get("status") or "").strip().lower()
@@ -223,7 +237,7 @@ def evaluate_chain_runs(
         updated_at = str(newest_run.get("updated_at") or "").strip() or created_at
 
         slice_label = newest_parsed.slice_label
-        slice_summary[slice_label] = {
+        summary_entry: dict[str, Any] = {
             "id": run_id,
             "repository": newest_parsed.repository,
             "target": newest_parsed.target,
@@ -233,6 +247,7 @@ def evaluate_chain_runs(
             "created_at": created_at,
             "updated_at": updated_at,
         }
+        slice_summary[slice_label] = summary_entry
 
         ts_dt = parse_iso8601(updated_at)
         if ts_dt is not None and (latest_dt is None or ts_dt > latest_dt):
@@ -250,6 +265,35 @@ def evaluate_chain_runs(
                 f"{slice_label} (triggering run {triggering_run_id} newer than listed run {run_id})"
             )
             continue
+
+        if status == "completed" and conclusion in ("failure", "timed_out"):
+            newer_passing = [
+                item
+                for item in passing_by_slice_tag.get(
+                    (newest_parsed.repository, newest_parsed.target, newest_parsed.tag),
+                    (),
+                )
+                if _run_sort_key(item[1]) > newest_sort_key
+            ]
+            if newer_passing:
+                rec_parsed, rec_run = max(
+                    newer_passing, key=lambda item: _run_sort_key(item[1])
+                )
+                rec_id = _safe_int(rec_run.get("id"))
+                rec_created_at = str(rec_run.get("created_at") or "").strip()
+                rec_updated_at = (
+                    str(rec_run.get("updated_at") or "").strip() or rec_created_at
+                )
+                status = "completed"
+                conclusion = "success"
+                summary_entry["status"] = status
+                summary_entry["conclusion"] = conclusion
+                summary_entry["recovered_by_run_id"] = rec_id
+                summary_entry["recovered_chain_id"] = rec_parsed.chain_id
+                rec_dt = parse_iso8601(rec_updated_at)
+                if rec_dt is not None and (latest_dt is None or rec_dt > latest_dt):
+                    latest_dt = rec_dt
+                    latest_updated_at = rec_updated_at
 
         if status != "completed" or conclusion != "success":
             not_ready.append(
@@ -272,12 +316,14 @@ def evaluate_chain_runs(
     )
 
 
-def _autosync_run_matches_domain(run: Mapping[str, Any], domain: str) -> bool:
-    """Return True if an auto-sync run targets `domain` or has a generic title."""
-    title = str(run.get("display_title") or run.get("name") or "").strip().lower()
+def _extract_mentioned_autosync_domains(
+    title: str,
+    target_domain: str,
+) -> tuple[bool, set[str]]:
+    """Return `(mentions_all, mentioned_domains)` parsed from an auto-sync title."""
     if not title:
-        return True
-    target_domain = domain.strip().lower()
+        return False, set()
+    mentions_all = bool(re.search(r"(?<![a-z0-9-])all(?![a-z0-9-])", title))
     candidates = set(KNOWN_AUTOSYNC_DOMAINS)
     if target_domain:
         candidates.add(target_domain)
@@ -286,10 +332,46 @@ def _autosync_run_matches_domain(run: Mapping[str, Any], domain: str) -> bool:
     for candidate in candidates:
         if re.search(rf"(?<![a-z0-9-]){re.escape(candidate)}(?![a-z0-9-])", title):
             mentioned.add(candidate)
+    return mentions_all, mentioned
 
-    if not mentioned:
+
+def _autosync_run_matches_domain(
+    run: Mapping[str, Any],
+    domain: str,
+    *,
+    allow_generic_title: bool = False,
+) -> bool:
+    """Return True if an auto-sync run explicitly targets `domain` or `all`."""
+    title = str(run.get("display_title") or run.get("name") or "").strip().lower()
+    target_domain = domain.strip().lower()
+    mentions_all, mentioned = _extract_mentioned_autosync_domains(title, target_domain)
+    if mentions_all:
         return True
-    return target_domain in mentioned
+    if mentioned:
+        return target_domain in mentioned
+    return bool(allow_generic_title)
+
+
+def _autosync_run_has_generic_title(run: Mapping[str, Any], domain: str) -> bool:
+    """Return True when an auto-sync run title omits both `all` and known domains."""
+    title = str(run.get("display_title") or run.get("name") or "").strip().lower()
+    target_domain = domain.strip().lower()
+    mentions_all, mentioned = _extract_mentioned_autosync_domains(title, target_domain)
+    return not mentions_all and not mentioned
+
+
+def _autosync_jobs_match_domain(jobs: Sequence[Mapping[str, Any]], domain: str) -> bool:
+    """Return True when at least one workflow job name contains `({domain})`."""
+    needle = f"({domain.strip().lower()})"
+    if needle == "()":
+        return False
+    for job in jobs:
+        if not isinstance(job, Mapping):
+            continue
+        name = str(job.get("name") or "").strip().lower()
+        if needle in name:
+            return True
+    return False
 
 
 def should_skip_autosync_dispatch(
@@ -298,12 +380,17 @@ def should_skip_autosync_dispatch(
     latest_sibling_updated_at: str,
     *,
     default_branch: str = "main",
+    client: Any = None,
+    repository: str | None = None,
+    allow_generic_title: bool = False,
 ) -> tuple[bool, str]:
     """Decide whether to skip dispatching auto-sync.yml to avoid duplicate runs.
 
     Skips when a matching `workflow_dispatch` `auto-sync.yml` run on `main` is
     currently active, or already completed with `success` with a start time at
-    or after `latest_sibling_updated_at`.
+    or after `latest_sibling_updated_at`. Generic titles without an explicit
+    domain or `all` token do not suppress another domain unless job inspection
+    confirms a job targeting `domain` (or `allow_generic_title=True`).
     """
     latest_sibling_dt = parse_iso8601(latest_sibling_updated_at)
 
@@ -316,28 +403,50 @@ def should_skip_autosync_dispatch(
         event = str(run.get("event") or "").strip()
         if event and event != "workflow_dispatch":
             continue
-        if not _autosync_run_matches_domain(run, domain):
-            continue
 
         run_id = _safe_int(run.get("id"))
         status = str(run.get("status") or "").strip().lower()
         conclusion = str(run.get("conclusion") or "").strip().lower()
 
+        skip_reason = ""
         if status in ACTIVE_STATUSES:
-            return (
-                True,
-                f"skipping dispatch: auto-sync.yml run {run_id} is already {status} on {default_branch}",
+            skip_reason = (
+                f"skipping dispatch: auto-sync.yml run {run_id} is already {status} on {default_branch}"
             )
-
-        if status == "completed" and conclusion == "success" and latest_sibling_dt is not None:
+        elif (
+            status == "completed"
+            and conclusion == "success"
+            and latest_sibling_dt is not None
+        ):
             created_raw = str(run.get("created_at") or "").strip()
             ts_raw = created_raw or str(run.get("updated_at") or "").strip()
             run_dt = parse_iso8601(ts_raw)
             if run_dt is not None and run_dt >= latest_sibling_dt:
-                return (
-                    True,
-                    f"skipping dispatch: auto-sync.yml run {run_id} already succeeded after latest sibling ({ts_raw} >= {latest_sibling_updated_at})",
+                skip_reason = (
+                    f"skipping dispatch: auto-sync.yml run {run_id} already succeeded after latest sibling ({ts_raw} >= {latest_sibling_updated_at})"
                 )
+
+        if not skip_reason:
+            continue
+
+        if _autosync_run_matches_domain(
+            run, domain, allow_generic_title=allow_generic_title
+        ):
+            return (True, skip_reason)
+
+        if (
+            _autosync_run_has_generic_title(run, domain)
+            and client is not None
+            and repository
+            and run_id > 0
+            and hasattr(client, "list_run_jobs")
+        ):
+            try:
+                jobs = client.list_run_jobs(repository, run_id)
+            except (GitHubAPIError, ValueError):
+                jobs = []
+            if _autosync_jobs_match_domain(jobs, domain):
+                return (True, skip_reason)
 
     return (
         False,
@@ -436,6 +545,22 @@ class GitHubClient:
             )
         return [item for item in obj["workflow_runs"] if isinstance(item, dict)]
 
+    def list_run_jobs(
+        self,
+        repository: str,
+        run_id: int,
+        *,
+        per_page: int = 100,
+    ) -> list[dict[str, Any]]:
+        if not REPO_FULL_NAME_RE.fullmatch(repository):
+            raise ValueError(f"invalid repository name: {repository!r}")
+        query = urllib.parse.urlencode({"per_page": str(per_page)})
+        path = f"/repos/{repository}/actions/runs/{run_id}/jobs?{query}"
+        obj = self._request_json("GET", path)
+        if not isinstance(obj, dict) or not isinstance(obj.get("jobs"), list):
+            raise GitHubAPIError(f"unexpected jobs payload from {path}")
+        return [item for item in obj["jobs"] if isinstance(item, dict)]
+
     def dispatch_workflow(
         self,
         repository: str,
@@ -452,6 +577,63 @@ class GitHubClient:
         if inputs:
             body["inputs"] = inputs
         self._request_json("POST", path, payload=body)
+
+
+def check_chain_ready(
+    *,
+    repository: str,
+    display_title: str,
+    client: Any,
+    workflow_run_id: int | None = None,
+    branch: str = "main",
+) -> dict[str, Any]:
+    """Evaluate chain readiness on base-image.yml without querying auto-sync.yml."""
+    parsed = parse_display_title(display_title)
+    if parsed is None:
+        return {
+            "ready": False,
+            "action": "skipped",
+            "domain": None,
+            "chain_id": None,
+            "reason": f"display_title does not match chained Base Image format: {display_title!r}",
+            "slices": {},
+        }
+
+    domain = repository_to_domain(parsed.repository)
+    if domain is None:
+        return {
+            "ready": False,
+            "action": "skipped",
+            "domain": None,
+            "chain_id": parsed.chain_id,
+            "reason": f"repository '{parsed.repository}' is not mapped to an auto-sync Stage B domain",
+            "slices": {},
+        }
+
+    base_runs = client.list_workflow_runs(
+        repository,
+        BASE_IMAGE_WORKFLOW,
+        branch=branch,
+        event="workflow_dispatch",
+        per_page=100,
+    )
+    ready, eval_reason, latest_updated_at, slice_summary = evaluate_chain_runs(
+        parsed.chain_id,
+        domain,
+        base_runs,
+        expected_slice=parsed.slice_key,
+        triggering_run_id=workflow_run_id,
+        default_branch=branch,
+    )
+    return {
+        "ready": ready,
+        "action": "ready" if ready else "deferred",
+        "domain": domain,
+        "chain_id": parsed.chain_id,
+        "latest_updated_at": latest_updated_at,
+        "reason": eval_reason,
+        "slices": slice_summary,
+    }
 
 
 def promote_stage_b(
@@ -519,6 +701,8 @@ def promote_stage_b(
         domain,
         latest_updated_at,
         default_branch=branch,
+        client=client,
+        repository=repository,
     )
     if skip:
         return {
@@ -585,6 +769,14 @@ def _write_step_summary(result: Mapping[str, Any]) -> None:
         fh.write("\n".join(lines))
 
 
+def _write_github_output_ready(ready: bool) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+    if not output_path:
+        return
+    with open(output_path, "a", encoding="utf-8") as fh:
+        fh.write(f"ready={'true' if ready else 'false'}\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -617,6 +809,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Evaluate readiness and deduplication without dispatching auto-sync.yml.",
     )
+    parser.add_argument(
+        "--check-ready-only",
+        action="store_true",
+        help="Evaluate base-image.yml chain readiness only, emit ready output, and exit 0.",
+    )
     args = parser.parse_args(argv)
 
     repository = args.repository.strip()
@@ -634,6 +831,17 @@ def main(argv: list[str] | None = None) -> int:
 
     parsed = parse_display_title(args.display_title)
     if parsed is None or repository_to_domain(parsed.repository) is None:
+        if args.check_ready_only:
+            result = check_chain_ready(
+                repository=repository,
+                display_title=args.display_title,
+                client=None,
+                workflow_run_id=workflow_run_id,
+                branch=args.branch,
+            )
+            print(json.dumps(result, sort_keys=True))
+            _write_github_output_ready(bool(result.get("ready")))
+            return 0
         result = promote_stage_b(
             repository=repository,
             display_title=args.display_title,
@@ -653,20 +861,32 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         client = GitHubClient(token=token, api_url=args.api_url)
-        result = promote_stage_b(
-            repository=repository,
-            display_title=args.display_title,
-            client=client,
-            workflow_run_id=workflow_run_id,
-            branch=args.branch,
-            dry_run=args.dry_run,
-        )
+        if args.check_ready_only:
+            result = check_chain_ready(
+                repository=repository,
+                display_title=args.display_title,
+                client=client,
+                workflow_run_id=workflow_run_id,
+                branch=args.branch,
+            )
+        else:
+            result = promote_stage_b(
+                repository=repository,
+                display_title=args.display_title,
+                client=client,
+                workflow_run_id=workflow_run_id,
+                branch=args.branch,
+                dry_run=args.dry_run,
+            )
     except (GitHubAPIError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     print(json.dumps(result, sort_keys=True))
-    _write_step_summary(result)
+    if args.check_ready_only:
+        _write_github_output_ready(bool(result.get("ready")))
+    else:
+        _write_step_summary(result)
     return 0
 
 

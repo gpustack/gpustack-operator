@@ -86,15 +86,14 @@ def _require(condition: bool, message: str) -> None:
 
 
 def _load_dockerfile_arg_helpers(
-    root: Path,
     base_dir: Path | None,
 ) -> tuple[Callable[[str, str], bool], Callable[..., str]]:
-    candidates: list[Path] = [
-        Path(__file__).resolve().parents[2] / ".auto-sync" / "checks",
-    ]
+    candidates: list[Path] = []
+    resolved = Path(__file__).resolve()
+    if len(resolved.parents) > 2:
+        candidates.append(resolved.parents[2] / ".auto-sync" / "checks")
     if base_dir is not None:
         candidates.append(base_dir / ".auto-sync" / "checks")
-    candidates.append(root / ".auto-sync" / "checks")
 
     for checks_dir in candidates:
         if (checks_dir / "dockerfile_arg.py").is_file():
@@ -104,7 +103,7 @@ def _load_dockerfile_arg_helpers(
 
             return has_dockerfile_arg, read_dockerfile_arg
 
-    raise ValueError("unable to locate .auto-sync/checks/dockerfile_arg.py")
+    raise ValueError("unable to locate trusted .auto-sync/checks/dockerfile_arg.py")
 
 
 def _read_arg_checked(
@@ -165,6 +164,22 @@ def _validate_pack_trees_for_markers(root: Path) -> None:
             )
 
 
+def _count_arg_assignments(df_text: str, arg_name: str) -> int:
+    """Count value-assigning `ARG <NAME>=...` declarations, ignoring bare stage imports."""
+    count = 0
+    arg_line_re = re.compile(r"^[ \t]*ARG[ \t]+(.+)$", re.IGNORECASE)
+    prefix = f"{arg_name}="
+    for raw_line in df_text.splitlines():
+        code = _strip_unquoted_comment(raw_line).strip()
+        match = arg_line_re.match(code)
+        if not match:
+            continue
+        for _, tok in _tokenize_shell_words(match.group(1)):
+            if tok.startswith(prefix):
+                count += 1
+    return count
+
+
 def _validate_dockerfiles_and_args(
     root: Path,
     has_dockerfile_arg: Callable[[str, str], bool],
@@ -182,6 +197,11 @@ def _validate_dockerfiles_and_args(
         )
         _require(has_from, f"{rel} is missing a FROM instruction")
         for arg_name in REQUIRED_ARGS_BY_PACK[pack_name]:
+            arg_count = _count_arg_assignments(text, arg_name)
+            _require(
+                arg_count <= 1,
+                f"duplicate ARG {arg_name}= declaration in {rel} (found {arg_count})",
+            )
             _read_arg_checked(read_dockerfile_arg, text, arg_name, rel)
         texts[pack_name] = text
 
@@ -191,6 +211,11 @@ def _validate_dockerfiles_and_args(
         "pack/llm-router/Dockerfile must not declare SGLANG_GATEWAY_COMMIT",
     )
     for commit_arg in LLM_ROUTER_OPTIONAL_COMMIT_ARGS:
+        commit_count = _count_arg_assignments(llm_df, commit_arg)
+        _require(
+            commit_count <= 1,
+            f"duplicate ARG {commit_arg}= declaration in pack/llm-router/Dockerfile (found {commit_count})",
+        )
         if has_dockerfile_arg(llm_df, commit_arg):
             val = _read_arg_checked(
                 read_dockerfile_arg,
@@ -205,6 +230,31 @@ def _validate_dockerfiles_and_args(
                     f"invalid commit SHA in ARG {commit_arg}={val!r} in pack/llm-router/Dockerfile",
                 )
     return texts
+
+
+def _validate_patch_file(root: Path, patch_file: Path) -> None:
+    rel = patch_file.relative_to(root).as_posix()
+    _require(
+        patch_file.is_file() and not patch_file.is_symlink(),
+        f"patch must be a regular file: {rel}",
+    )
+    text = patch_file.read_text(encoding="utf-8", errors="strict")
+    _require(bool(text.strip()), f"patch must not be empty: {rel}")
+
+    lines = text.splitlines()
+    has_file_pair = False
+    for idx in range(len(lines) - 1):
+        if lines[idx].startswith("--- ") and lines[idx + 1].startswith("+++ "):
+            has_file_pair = True
+            break
+    _require(
+        has_file_pair,
+        f"patch is missing paired unified diff '--- '/'+++ ' headers: {rel}",
+    )
+    _require(
+        bool(HUNK_HEADER_RE.search(text)),
+        f"patch is missing unified diff '@@ ' hunk header: {rel}",
+    )
 
 
 def _validate_patches(root: Path) -> None:
@@ -223,28 +273,17 @@ def _validate_patches(root: Path) -> None:
             f"no *.patch files found under {patches_root.relative_to(root).as_posix()}",
         )
         for patch_file in patch_files:
-            rel = patch_file.relative_to(root).as_posix()
-            _require(
-                patch_file.is_file() and not patch_file.is_symlink(),
-                f"patch must be a regular file: {rel}",
-            )
-            text = patch_file.read_text(encoding="utf-8", errors="strict")
-            _require(bool(text.strip()), f"patch must not be empty: {rel}")
+            _validate_patch_file(root, patch_file)
 
-            lines = text.splitlines()
-            has_file_pair = False
-            for idx in range(len(lines) - 1):
-                if lines[idx].startswith("--- ") and lines[idx + 1].startswith("+++ "):
-                    has_file_pair = True
-                    break
-            _require(
-                has_file_pair,
-                f"patch is missing paired unified diff '--- '/'+++ ' headers: {rel}",
-            )
-            _require(
-                bool(HUNK_HEADER_RE.search(text)),
-                f"patch is missing unified diff '@@ ' hunk header: {rel}",
-            )
+    optional_patch_roots = (
+        root / "pack" / "mirrored-mooncake",
+        root / "pack" / "mirrored-modelexpress-server",
+    )
+    for optional_root in optional_patch_roots:
+        if not optional_root.is_dir():
+            continue
+        for patch_file in sorted(optional_root.rglob("*.patch")):
+            _validate_patch_file(root, patch_file)
 
 
 def _extract_stage_section(df_text: str, target_stage: str) -> list[str]:
@@ -373,6 +412,58 @@ def _validate_llm_router_invariants(
             marker in sgl_combined,
             f"pack/llm-router/patches/sgl-router/ missing required observer marker {marker!r}",
         )
+
+    llmd_dir = root / "pack" / "llm-router" / "patches" / "llm-d"
+    _require(
+        llmd_dir.is_dir(),
+        "missing pack/llm-router/patches/llm-d directory",
+    )
+    llmd_patches = sorted(llmd_dir.glob("*.patch"))
+    _require(
+        len(llmd_patches) > 0,
+        "pack/llm-router/patches/llm-d must contain at least one *.patch file",
+    )
+    llmd_combined = "\n".join(
+        pf.read_text(encoding="utf-8", errors="strict") for pf in llmd_patches
+    )
+    for marker in ("pkg/epp/observer", "ObserverSnapshot"):
+        _require(
+            marker in llmd_combined,
+            f"pack/llm-router/patches/llm-d/ missing required observer marker {marker!r}",
+        )
+
+    vllm_router_dir = root / "pack" / "llm-router" / "patches" / "vllm-router"
+    _require(
+        vllm_router_dir.is_dir(),
+        "missing pack/llm-router/patches/vllm-router directory",
+    )
+    vllm_patches = sorted(vllm_router_dir.glob("*.patch"))
+    _require(
+        len(vllm_patches) > 0,
+        "pack/llm-router/patches/vllm-router must contain at least one *.patch file",
+    )
+    vllm_combined = "\n".join(
+        pf.read_text(encoding="utf-8", errors="strict") for pf in vllm_patches
+    )
+    for marker in ("pub mod observer;", "/observer/endpoints"):
+        _require(
+            marker in vllm_combined,
+            f"pack/llm-router/patches/vllm-router/ missing required observer marker {marker!r}",
+        )
+
+    gw_copy_re = re.compile(
+        r"^\s*COPY\s+--from=sglang-gateway-builder\s+/out/sgl-model-gateway\s+/usr/local/bin/sgl-model-gateway\s*$",
+        re.IGNORECASE,
+    )
+    has_gw_copy = any(
+        gw_copy_re.match(_strip_unquoted_comment(line))
+        for line in llm_df.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    _require(
+        has_gw_copy,
+        "pack/llm-router/Dockerfile must retain executable COPY --from=sglang-gateway-builder /out/sgl-model-gateway /usr/local/bin/sgl-model-gateway",
+    )
 
 
 def _parse_mooncake_case_arms(
@@ -910,7 +1001,7 @@ def _validate_model_transfer_and_modelexpress_invariants(
 def validate_candidate(root: Path, base_dir: Path | None = None) -> None:
     """Validate an auto-gate Base Image repair candidate directory offline."""
     _require(root.is_dir(), f"candidate directory missing: {root}")
-    has_dockerfile_arg, read_dockerfile_arg = _load_dockerfile_arg_helpers(root, base_dir)
+    has_dockerfile_arg, read_dockerfile_arg = _load_dockerfile_arg_helpers(base_dir)
     _validate_pack_trees_for_markers(root)
     dockerfiles = _validate_dockerfiles_and_args(
         root, has_dockerfile_arg, read_dockerfile_arg

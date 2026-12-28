@@ -2,6 +2,13 @@
 
 name: Auto Sync
 
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+  && format('Auto Sync ({0})', inputs.domain || 'all')
+  || (github.event_name == 'issue_comment'
+    && format('Auto Sync (PR #{0})', github.event.issue.number)
+    || 'Auto Sync') }}
+
 permissions:
   contents: read
   pull-requests: read

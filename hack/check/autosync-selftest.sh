@@ -837,6 +837,12 @@ for req_dom in ("slicing", "kv-transfer", "router", "vendor-libs"):
     if f"'{req_dom}'" not in buildx_if:
         raise AssertionError(f"auto-sync.yml: Setup Buildx step must include domain {req_dom!r}, got {buildx_if!r}")
 
+wf_run_name = str(wf_doc.get("run-name") or "")
+if "Auto Sync" not in wf_run_name or "inputs.domain" not in wf_run_name:
+    raise AssertionError(
+        f"auto-sync.yml: run-name must expose inputs.domain under Auto Sync, got {wf_run_name!r}"
+    )
+
 print("PASS  workflow .github/workflows/auto-sync.yml")
 
 if len(seen_lockfiles) != 7:
@@ -1076,25 +1082,38 @@ rep_conc = rep_job.get("concurrency") or {}
 rep_conc_group = str(rep_conc.get("group") or "")
 if (
     "github.repository" not in rep_conc_group
-    or "-auto-gate-" not in rep_conc_group
-    or "'supersede'" not in rep_conc_group
-    or "'repair'" not in rep_conc_group
+    or "-auto-gate-repair" not in rep_conc_group
+    or "'supersede'" in rep_conc_group
     or rep_conc.get("cancel-in-progress") is not False
 ):
     raise AssertionError(
-        f"auto-gate.yml: repair-base-image concurrency must split supersede vs repair without cancellation, got {rep_conc!r}"
+        f"auto-gate.yml: repair-base-image concurrency must use single serialized -auto-gate-repair group without cancellation, got {rep_conc!r}"
     )
 rep_if = str(rep_job.get("if") or "")
-for req_guard in ("head_branch", "head_repository.full_name == github.repository", "loopwright_chain:"):
+for req_guard in (
+    "head_branch",
+    "head_repository.full_name == github.repository",
+    "loopwright_chain:",
+    "/auto-gate status",
+):
     if req_guard not in rep_if:
         raise AssertionError(f"auto-gate.yml: repair-base-image.if missing guard {req_guard!r}")
 rep_steps = rep_job.get("steps") or []
 rep_fetch = [s for s in rep_steps if isinstance(s, dict) and s.get("name") == "Fetch PR head"]
-if len(rep_fetch) != 1 or "EXPECTED_PR_HEAD_SHA" not in str(rep_fetch[0].get("run") or ""):
-    raise AssertionError("auto-gate.yml: repair-base-image Fetch PR head must enforce EXPECTED_PR_HEAD_SHA")
+rep_fetch_run = str(rep_fetch[0].get("run") or "") if len(rep_fetch) == 1 else ""
+if len(rep_fetch) != 1 or "EXPECTED_PR_HEAD_SHA" not in rep_fetch_run or "loopwright/repair/" not in rep_fetch_run:
+    raise AssertionError("auto-gate.yml: repair-base-image Fetch PR head must enforce EXPECTED_PR_HEAD_SHA and loopwright/repair/ branch")
+rep_ready = [s for s in rep_steps if isinstance(s, dict) and s.get("name") == "Check chain readiness before supersede"]
+if len(rep_ready) != 1 or rep_ready[0].get("id") != "chain_ready":
+    raise AssertionError("auto-gate.yml: repair-base-image must have Check chain readiness before supersede step with id chain_ready")
+rep_ready_run = str(rep_ready[0].get("run") or "")
+if "promote_stage_b.py" not in rep_ready_run or "--check-ready-only" not in rep_ready_run:
+    raise AssertionError("auto-gate.yml: Check chain readiness before supersede must invoke promote_stage_b.py --check-ready-only")
 rep_lw = [s for s in rep_steps if isinstance(s, dict) and str(s.get("uses") or "").startswith("gpustack/loopwright@")]
 if len(rep_lw) != 1:
     raise AssertionError("auto-gate.yml: repair-base-image must have one gpustack/loopwright step")
+if "steps.chain_ready.outputs.ready != 'true'" not in str(rep_lw[0].get("if") or ""):
+    raise AssertionError("auto-gate.yml: repair-base-image Loopwright step must gate supersede on steps.chain_ready.outputs.ready")
 rep_with = rep_lw[0].get("with") or {}
 if rep_with.get("taskpack-path") != ".auto-gate/taskpack.yaml":
     raise AssertionError("auto-gate.yml: repair-base-image must set taskpack-path: .auto-gate/taskpack.yaml")
@@ -1116,12 +1135,21 @@ prom_if = str(prom_job.get("if") or "")
 for req_guard in ("conclusion == 'success'", "head_branch", "head_repository.full_name == github.repository", "loopwright_chain:"):
     if req_guard not in prom_if:
         raise AssertionError(f"auto-gate.yml: promote-stage-b.if missing guard {req_guard!r}")
-prom_runs = " ".join(str(s.get("run") or "") for s in (prom_job.get("steps") or []) if isinstance(s, dict))
+prom_steps = prom_job.get("steps") or []
+prom_app_tok = [s for s in prom_steps if isinstance(s, dict) and str(s.get("uses") or "").startswith("actions/create-github-app-token@")]
+if (
+    len(prom_app_tok) != 1
+    or prom_app_tok[0].get("uses") != "actions/create-github-app-token@v2"
+    or (prom_app_tok[0].get("with") or {}).get("permission-actions") != "write"
+):
+    raise AssertionError("auto-gate.yml: promote-stage-b must use actions/create-github-app-token@v2 with permission-actions: write")
+prom_runs = " ".join(str(s.get("run") or "") for s in prom_steps if isinstance(s, dict))
 if ".auto-gate/scripts/promote_stage_b.py" not in prom_runs:
     raise AssertionError("auto-gate.yml: promote-stage-b must invoke .auto-gate/scripts/promote_stage_b.py")
 for wf_rel, wf_abs in (
     (".github/workflows/base-image.yml", bi_wf_path),
     (".github/workflows/auto-gate.yml", ag_wf_path),
+    (".github/workflows/auto-sync.yml", workflow_path),
 ):
     raw_wf = open(wf_abs, "r", encoding="utf-8").read()
     if re.search(r"&&\s*(?:''|\"\")", raw_wf):
@@ -1930,7 +1958,9 @@ root = sys.argv[1]
 sys.path.insert(0, os.path.join(root, ".auto-sync", "checks"))
 from base_image_builds import (
     format_workflow_command,
+    is_tag_newer,
     recommend_from_diff,
+    split_dockerfile_stages,
     validate_proposal_builds,
 )
 
@@ -2272,7 +2302,146 @@ with tempfile.TemporaryDirectory(prefix="autosync-bib-selftest-") as tmp:
         else:
             mc_cmd_missing_alias.append(item)
     check_val("mooncake-cmd-missing-alias", mc_b, mc_c, "kv-transfer", mc_cmd_missing_alias, False, "command alias input")
+
+    # 5. Review regressions: empty-alias rejection, tag format, bump ceiling, split_dockerfile_stages, is_tag_newer.
+    check_val(
+        "router-unexpected-alias",
+        vp_patch_b,
+        vp_patch_c,
+        "router",
+        [{
+            **router_patch_entry,
+            "alias": "v0.6.5",
+            "command": format_workflow_command("llm-router", "v0.6.5", alias="v0.6.5"),
+        }],
+        False,
+        "unexpected when expected alias is empty",
+    )
+    mc_non910b_b = os.path.join(tmp, "mc-cann-non-910b/base")
+    mc_non910b_c = os.path.join(tmp, "mc-cann-non-910b/cand")
+    write_text(os.path.join(mc_non910b_b, "pack/mirrored-mooncake/Dockerfile"), mc_df_base)
+    write_text(
+        os.path.join(mc_non910b_c, "pack/mirrored-mooncake/Dockerfile"),
+        set_arg(mc_df_base, "CANN_RUNTIME_IMAGE", "quay.io/ascend/cann:9.3.0-950-ubuntu22.04-py3.12", quoted=True),
+    )
+    mc_non910b_entry = recommend_from_diff(mc_non910b_b, mc_non910b_c, domain="kv-transfer")[0]
+    check_val(
+        "mooncake-unexpected-alias-non-910b",
+        mc_non910b_b,
+        mc_non910b_c,
+        "kv-transfer",
+        [{
+            **mc_non910b_entry,
+            "alias": "0.3.14-cann9.3-a2",
+            "command": format_workflow_command(
+                "mirrored-mooncake", mc_non910b_entry["recommended_tag"], "cann", alias="0.3.14-cann9.3-a2"
+            ),
+        }],
+        False,
+        "unexpected when expected alias is empty",
+    )
+    check_val(
+        "router-uppercase-tag",
+        vp_patch_b,
+        vp_patch_c,
+        "router",
+        [{
+            **router_patch_entry,
+            "recommended_tag": "V0.6.5",
+            "command": format_workflow_command("llm-router", "V0.6.5"),
+        }],
+        False,
+        "must match",
+    )
+    check_val(
+        "router-patch-exceeds-ceiling",
+        vp_patch_b,
+        vp_patch_c,
+        "router",
+        [{
+            **router_patch_entry,
+            "bump_level": "patch",
+            "recommended_tag": "v2.0.0",
+            "command": format_workflow_command("llm-router", "v2.0.0"),
+        }],
+        False,
+        "exceeds patch bump ceiling",
+    )
+    check_val(
+        "router-minor-exceeds-ceiling",
+        vp_minor_b,
+        vp_minor_c,
+        "router",
+        [{
+            **router_minor_entry,
+            "bump_level": "minor",
+            "recommended_tag": "v1.0.0",
+            "command": format_workflow_command("llm-router", "v1.0.0"),
+        }],
+        False,
+        "exceeds minor bump ceiling",
+    )
     print("PASS  base_image_builds.py validate_proposal_builds contracts")
+
+    split_cases = [
+        (
+            "quoted-bitshift",
+            (
+                "FROM ubuntu:24.04 AS wheel-builder\n"
+                'RUN python3 -c "mask = 1 << width"\n'
+                "FROM ubuntu:24.04 AS cuda\n"
+                "RUN echo ok\n"
+            ),
+            ["wheel-builder", "cuda"],
+            {"wheel-builder": 2, "cuda": 2},
+        ),
+        (
+            "hyphen-heredoc",
+            (
+                "FROM ubuntu:24.04 AS builder\n"
+                "RUN <<EOF-PATCH\n"
+                "FROM ignored-inside-heredoc\n"
+                "EOF-PATCH\n"
+                "FROM ubuntu:24.04 AS runtime\n"
+                "RUN echo done\n"
+            ),
+            ["builder", "runtime"],
+            {"builder": 4, "runtime": 2},
+        ),
+        (
+            "from-trailing-comment",
+            (
+                "FROM nvidia/cuda:13.0.0-runtime-ubuntu24.04 AS cuda # CUDA runtime stage\n"
+                "RUN echo cuda\n"
+            ),
+            ["cuda"],
+            {"cuda": 2},
+        ),
+    ]
+    for label, df_txt, want_stages, want_counts in split_cases:
+        _, got_stages = split_dockerfile_stages(df_txt)
+        if list(got_stages.keys()) != want_stages:
+            raise AssertionError(
+                f"split_dockerfile_stages/{label}: expected stages {want_stages!r}, got {list(got_stages.keys())!r}"
+            )
+        for st_name, exp_len in want_counts.items():
+            if len(got_stages[st_name]) != exp_len:
+                raise AssertionError(
+                    f"split_dockerfile_stages/{label}[{st_name}]: expected {exp_len} lines, got {len(got_stages[st_name])}"
+                )
+
+    tag_order_cases = [
+        ("v0.2.0-cuda13.0", "v0.2.0-cuda12.9", True),
+        ("v0.2.0-cuda12.9", "v0.2.0-cuda13.0", False),
+        ("v0.2.0-cuda13.0", "v0.2.0-cuda13.0", False),
+        ("v0.2.0-cuda12.10", "v0.2.0-cuda12.9", True),
+        ("v0.2.0-cuda12.9", "v0.2.0-cuda12.10", False),
+    ]
+    for cand_t, cur_t, want_newer in tag_order_cases:
+        got_newer = is_tag_newer(cand_t, cur_t)
+        if got_newer is not want_newer:
+            raise AssertionError(f"is_tag_newer({cand_t!r}, {cur_t!r}): expected {want_newer!r}, got {got_newer!r}")
+    print(f"PASS  base_image_builds.py split_dockerfile_stages ({len(split_cases)} cases) and is_tag_newer ({len(tag_order_cases)} cases)")
 PY
 then
   pass "base_image_builds.py table-driven behavioral self-test"
@@ -2757,7 +2926,52 @@ with tempfile.TemporaryDirectory(prefix="autosync-slices-selftest-") as repo:
     if got_t3 != [{"repository": "model-transfer", "tag": "v0.2.1-cann9.3-a5", "target": "cann"}]:
         raise AssertionError(f"Tier 3 fallback should compute v0.2.1-cann9.3-a5, got {got_t3!r}")
 
-print("PASS  extract_base_image_slices.py Stage A, Stage B, Tier 1, Tier 2, Tier 3")
+    # 7. Stale toolchain proposal entries fall through to Tier 3 when repair PR bumps runtime images.
+    write_text(os.path.join(repo, "deploy/gpustack-operator/chart/values.yaml"), VALUES_YAML_BASE)
+    write_text(os.path.join(repo, "pack/model-transfer/Dockerfile"), mt_df)
+    mc_df_0315 = set_arg(mc_df, "MOONCAKE_VERSION", "0.3.15", quoted=True)
+    write_text(os.path.join(repo, "pack/mirrored-mooncake/Dockerfile"), mc_df_0315)
+    write_text(
+        os.path.join(repo, ".auto-sync/proposals/kv-transfer.json"),
+        json.dumps({
+            "schema_version": 1,
+            "stage": "recipe_sync",
+            "base_image_builds": [
+                {"repository": "gpustack/model-transfer", "target": "cuda", "recommended_tag": "v0.2.0-cuda12.9", "bump_level": "minor"},
+                {"repository": "gpustack/mirrored-mooncake", "target": "cann", "recommended_tag": "0.3.15-cann9.1-910b", "alias": "0.3.15-cann9.1-a2", "bump_level": "upstream"},
+            ],
+        }) + "\n",
+    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "stale toolchain proposal baseline")
+    sha_stale_base = git(repo, "rev-parse", "HEAD")
+
+    write_text(
+        os.path.join(repo, "pack/model-transfer/Dockerfile"),
+        set_arg(mt_df, "CUDA_RUNTIME_IMAGE", "nvidia/cuda:13.0.0-runtime-ubuntu24.04", quoted=True),
+    )
+    mc_df_bump = set_arg(mc_df_0315, "CANN_RUNTIME_IMAGE", "quay.io/ascend/cann:9.2.0-910b-ubuntu22.04-py3.12", quoted=True)
+    write_text(os.path.join(repo, "pack/mirrored-mooncake/Dockerfile"), mc_df_bump)
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "repair bumps runtime toolchain images")
+    sha_toolchain_repair = git(repo, "rev-parse", "HEAD")
+
+    got_stale = run_extractor(
+        repo,
+        ["pack/model-transfer/Dockerfile", "pack/mirrored-mooncake/Dockerfile"],
+        sha_toolchain_repair,
+        sha_stale_base,
+    )
+    want_stale = [
+        {"alias": "0.3.15-cann9.2-a2", "repository": "mirrored-mooncake", "tag": "0.3.15-cann9.2-910b", "target": "cann"},
+        {"repository": "model-transfer", "tag": "v0.2.0-cuda13.0", "target": "cuda"},
+    ]
+    if got_stale != want_stale:
+        raise AssertionError(
+            f"Stale toolchain entries should fall through to Tier 3:\nwant={want_stale!r}\ngot ={got_stale!r}"
+        )
+
+print("PASS  extract_base_image_slices.py Stage A, Stage B, Tier 1, Tier 2, Tier 3, toolchain freshness")
 PY
 then
   pass "extract_base_image_slices.py behavioral self-test"
@@ -2900,28 +3114,68 @@ with tempfile.TemporaryDirectory(prefix="autosync-val-repair-") as tmp_str:
             ),
         )
 
+    def mut_dup_mx_arg(c: Path) -> None:
+        mutate_file(
+            c / "pack/mirrored-modelexpress-server/Dockerfile",
+            lambda s: s + "\nARG MODELEXPRESS_VERSION=v0.9.1\n",
+        )
+
+    def make_patch_marker_mut(rel_dir: str, marker: str):
+        def _mut(c: Path) -> None:
+            changed = False
+            for pf in sorted((c / rel_dir).glob("*.patch")):
+                txt = pf.read_text(encoding="utf-8")
+                if marker in txt:
+                    pf.write_text(txt.replace(marker, "REMOVED_MARKER"), encoding="utf-8")
+                    changed = True
+            if not changed:
+                raise AssertionError(f"marker {marker!r} not found under {rel_dir}")
+        return _mut
+
+    def mut_drop_sgl_gw_copy(c: Path) -> None:
+        mutate_file(
+            c / "pack/llm-router/Dockerfile",
+            lambda s: re.sub(
+                r"^\s*COPY\s+--from=sglang-gateway-builder\s+/out/sgl-model-gateway\s+/usr/local/bin/sgl-model-gateway\s*$",
+                "# removed gateway copy",
+                s,
+                count=1,
+                flags=re.MULTILINE,
+            ),
+        )
+
+    def mut_broken_mooncake_patch(c: Path) -> None:
+        p = c / "pack/mirrored-mooncake/patches/001-broken.patch"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("not a unified diff\n", encoding="utf-8")
+
     neg_cases = [
-        ("git-conflict-marker", mut_conflict, "conflict markers"),
-        ("loopwright-trailer", mut_trailer, "Loopwright trailers"),
-        ("broken-unified-diff", mut_broken_patch, "unified diff"),
-        ("frozen-sglang-gateway-version", mut_frozen_gw_ver, "SGLANG_GATEWAY_VERSION is frozen"),
-        ("frozen-sglang-gateway-patch", mut_frozen_gw_patch, "sglang-gateway is frozen"),
-        ("drop-observer-struct", make_sgl_observer_mut("struct ObserverRouter"), "struct ObserverRouter"),
-        ("drop-observer-mod", make_sgl_observer_mut("pub mod observer;"), "pub mod observer;"),
-        ("drop-observer-endpoint", make_sgl_observer_mut("/observer/endpoints"), "/observer/endpoints"),
-        ("mooncake-vram-on", mut_vram_on, "USE_VRAM_SEGMENT=ON"),
-        ("mooncake-broken-case-arm", mut_mooncake_case, "MOONCAKE_VERSION"),
-        ("missing-hixl-marker", mut_hixl_marker, "HIXL_DATADIST_MISMATCH"),
-        ("nixl-rocm-mismatch", mut_nixl_rocm_mismatch, "must match CUDA NIXL_VERSION"),
-        ("modelexpress-prerelease", mut_mx_prerelease, "MODELEXPRESS_VERSION must be a stable non-prerelease"),
+        ("git-conflict-marker", mut_conflict, "conflict markers", True),
+        ("loopwright-trailer", mut_trailer, "Loopwright trailers", True),
+        ("broken-unified-diff", mut_broken_patch, "unified diff", True),
+        ("frozen-sglang-gateway-version", mut_frozen_gw_ver, "SGLANG_GATEWAY_VERSION is frozen", True),
+        ("frozen-sglang-gateway-patch", mut_frozen_gw_patch, "sglang-gateway is frozen", True),
+        ("drop-observer-struct", make_sgl_observer_mut("struct ObserverRouter"), "struct ObserverRouter", True),
+        ("drop-observer-mod", make_sgl_observer_mut("pub mod observer;"), "pub mod observer;", True),
+        ("drop-observer-endpoint", make_sgl_observer_mut("/observer/endpoints"), "/observer/endpoints", True),
+        ("drop-llmd-observer", make_patch_marker_mut("pack/llm-router/patches/llm-d", "pkg/epp/observer"), "pkg/epp/observer", True),
+        ("drop-vllm-observer", make_patch_marker_mut("pack/llm-router/patches/vllm-router", "pub mod observer;"), "pub mod observer;", True),
+        ("drop-sgl-gateway-copy-no-basedir", mut_drop_sgl_gw_copy, "COPY --from=sglang-gateway-builder", False),
+        ("mooncake-vram-on", mut_vram_on, "USE_VRAM_SEGMENT=ON", True),
+        ("mooncake-broken-case-arm", mut_mooncake_case, "MOONCAKE_VERSION", True),
+        ("broken-mooncake-patch", mut_broken_mooncake_patch, "unified diff", True),
+        ("missing-hixl-marker", mut_hixl_marker, "HIXL_DATADIST_MISMATCH", True),
+        ("nixl-rocm-mismatch", mut_nixl_rocm_mismatch, "must match CUDA NIXL_VERSION", True),
+        ("modelexpress-prerelease", mut_mx_prerelease, "MODELEXPRESS_VERSION must be a stable non-prerelease", True),
+        ("duplicate-modelexpress-arg", mut_dup_mx_arg, "duplicate ARG MODELEXPRESS_VERSION=", True),
     ]
 
-    for label, mut_fn, err_sub in neg_cases:
+    for label, mut_fn, err_sub, use_base_dir in neg_cases:
         cand = tmp / f"neg-{label}"
         copy_mapped_packs(root, cand)
         mut_fn(cand)
         try:
-            validate_repair.validate_candidate(cand, base_dir)
+            validate_repair.validate_candidate(cand, base_dir if use_base_dir else None)
         except ValueError as exc:
             if err_sub not in str(exc):
                 raise AssertionError(f"validate_repair/{label}: expected {err_sub!r} in {str(exc)!r}") from exc
@@ -2939,8 +3193,10 @@ fi
 
 echo "== promote_stage_b.py behavioral self-test =="
 if python3 -B - "${ROOT_DIR}" <<'PY'
+import json
 import os
 import sys
+import tempfile
 
 root = sys.argv[1]
 sys.path.insert(0, os.path.join(root, ".auto-gate", "scripts"))
@@ -2948,17 +3204,26 @@ import promote_stage_b as psb  # noqa: E402
 
 
 class FakeClient:
-    def __init__(self, base_runs, autosync_runs=None):
+    def __init__(self, base_runs, autosync_runs=None, jobs_by_run_id=None, forbid_autosync=False):
         self.base_runs = list(base_runs)
         self.autosync_runs = list(autosync_runs or [])
+        self.jobs_by_run_id = dict(jobs_by_run_id or {})
+        self.forbid_autosync = forbid_autosync
+        self.autosync_queries = 0
         self.dispatches = []
 
     def list_workflow_runs(self, repository, workflow_file, *, branch="main", event=None, per_page=100):
         if workflow_file == psb.BASE_IMAGE_WORKFLOW:
             return self.base_runs
         if workflow_file == psb.AUTO_SYNC_WORKFLOW:
+            self.autosync_queries += 1
+            if self.forbid_autosync:
+                raise AssertionError("check_chain_ready must not query auto-sync.yml")
             return self.autosync_runs
         raise AssertionError(f"unexpected workflow query: {workflow_file}")
+
+    def list_run_jobs(self, repository, run_id, *, per_page=100):
+        return list(self.jobs_by_run_id.get(run_id, []))
 
     def dispatch_workflow(self, repository, workflow_file, *, ref="main", inputs=None):
         self.dispatches.append((repository, workflow_file, ref, dict(inputs or {})))
@@ -3035,6 +3300,7 @@ scenarios = [
         101,
         [mk_run(101, t_router, "completed", "success", "2026-12-28T10:00:00Z")],
         [],
+        None,
         "dispatched",
         "router",
         1,
@@ -3048,6 +3314,7 @@ scenarios = [
             mk_run(202, t_cann, "completed", "success", "2026-12-28T10:01:00Z"),
         ],
         [],
+        None,
         "dispatched",
         "kv-transfer",
         1,
@@ -3061,6 +3328,7 @@ scenarios = [
             mk_run(202, t_cann, "queued", None, "2026-12-28T10:00:30Z"),
         ],
         [],
+        None,
         "deferred",
         "kv-transfer",
         0,
@@ -3074,6 +3342,7 @@ scenarios = [
             mk_run(202, t_cann, "in_progress", None, "2026-12-28T10:00:30Z"),
         ],
         [],
+        None,
         "deferred",
         "kv-transfer",
         0,
@@ -3088,6 +3357,7 @@ scenarios = [
             mk_run(203, t_cuda, "completed", "success", "2026-12-28T10:05:00Z"),
         ],
         [],
+        None,
         "deferred",
         "kv-transfer",
         0,
@@ -3103,32 +3373,35 @@ scenarios = [
             mk_run(204, t_cann, "completed", "success", "2026-12-28T10:06:00Z"),
         ],
         [],
+        None,
         "dispatched",
         "kv-transfer",
         1,
     ),
     (
-        "dedup-skip-active-autosync",
+        "dedup-skip-active-autosync-domain",
         t_cann,
         202,
         [
             mk_run(201, t_cuda, "completed", "success", "2026-12-28T10:00:00Z"),
             mk_run(202, t_cann, "completed", "success", "2026-12-28T10:01:00Z"),
         ],
-        [mk_run(301, "Auto Sync", "in_progress", None, "2026-12-28T10:01:30Z")],
+        [mk_run(301, "Auto Sync (kv-transfer)", "in_progress", None, "2026-12-28T10:01:30Z")],
+        None,
         "skipped",
         "kv-transfer",
         0,
     ),
     (
-        "dedup-skip-succeeded-after-latest-sibling",
+        "dedup-skip-succeeded-after-latest-sibling-all",
         t_cann,
         202,
         [
             mk_run(201, t_cuda, "completed", "success", "2026-12-28T10:00:00Z"),
             mk_run(202, t_cann, "completed", "success", "2026-12-28T10:01:00Z"),
         ],
-        [mk_run(302, "Auto Sync", "completed", "success", "2026-12-28T10:02:00Z")],
+        [mk_run(302, "Auto Sync (all)", "completed", "success", "2026-12-28T10:02:00Z")],
+        None,
         "skipped",
         "kv-transfer",
         0,
@@ -3141,10 +3414,53 @@ scenarios = [
             mk_run(201, t_cuda, "completed", "success", "2026-12-28T10:00:00Z"),
             mk_run(202, t_cann, "completed", "success", "2026-12-28T10:05:00Z"),
         ],
-        [mk_run(303, "Auto Sync", "completed", "success", "2026-12-28T09:50:00Z")],
+        [mk_run(303, "Auto Sync (kv-transfer)", "completed", "success", "2026-12-28T09:50:00Z")],
+        None,
         "dispatched",
         "kv-transfer",
         1,
+    ),
+    (
+        "generic-title-no-job-match-does-not-suppress-kv",
+        t_cann,
+        202,
+        [
+            mk_run(201, t_cuda, "completed", "success", "2026-12-28T10:00:00Z"),
+            mk_run(202, t_cann, "completed", "success", "2026-12-28T10:01:00Z"),
+        ],
+        [mk_run(304, "Auto Sync", "completed", "success", "2026-12-28T10:02:00Z")],
+        {304: [{"name": "auto-sync (router)"}]},
+        "dispatched",
+        "kv-transfer",
+        1,
+    ),
+    (
+        "other-domain-title-router-does-not-suppress-kv",
+        t_cann,
+        202,
+        [
+            mk_run(201, t_cuda, "completed", "success", "2026-12-28T10:00:00Z"),
+            mk_run(202, t_cann, "completed", "success", "2026-12-28T10:01:00Z"),
+        ],
+        [mk_run(305, "Auto Sync (router)", "in_progress", None, "2026-12-28T10:02:00Z")],
+        None,
+        "dispatched",
+        "kv-transfer",
+        1,
+    ),
+    (
+        "generic-title-with-matching-job-skips-kv",
+        t_cann,
+        202,
+        [
+            mk_run(201, t_cuda, "completed", "success", "2026-12-28T10:00:00Z"),
+            mk_run(202, t_cann, "completed", "success", "2026-12-28T10:01:00Z"),
+        ],
+        [mk_run(306, "Auto Sync", "completed", "success", "2026-12-28T10:02:00Z")],
+        {306: [{"name": "auto-sync (kv-transfer)"}]},
+        "skipped",
+        "kv-transfer",
+        0,
     ),
 ]
 
@@ -3159,14 +3475,15 @@ for bad_conc in ("cancelled", "startup_failure", "timed_out"):
                 mk_run(202, t_cann, "completed", bad_conc, "2026-12-28T10:01:00Z"),
             ],
             [],
+            None,
             "deferred",
             "kv-transfer",
             0,
         )
     )
 
-for name, title, run_id, base_runs, as_runs, want_action, want_domain, want_dispatches in scenarios:
-    cli = FakeClient(base_runs, as_runs)
+for name, title, run_id, base_runs, as_runs, jobs_map, want_action, want_domain, want_dispatches in scenarios:
+    cli = FakeClient(base_runs, as_runs, jobs_by_run_id=jobs_map)
     res = psb.promote_stage_b(
         repository=REPO,
         display_title=title,
@@ -3184,7 +3501,180 @@ for name, title, run_id, base_runs, as_runs, want_action, want_domain, want_disp
     if want_dispatches == 1 and cli.dispatches[0] != (REPO, "auto-sync.yml", "main", {"domain": want_domain}):
         raise AssertionError(f"promote_stage_b/{name}: unexpected dispatch payload {cli.dispatches[0]!r}")
 
-print(f"PASS  promote_stage_b.py title/domain + {len(scenarios)} promotion scenarios")
+# 4. Cross-chain slice recovery and fail-closed boundaries in evaluate_chain_runs.
+t_cuda_c0 = "Base Image model-transfer/cuda:v0.2.0-cuda13.0 (loopwright_chain:ch-c0)"
+t_cann_c0 = "Base Image model-transfer/cann:v0.2.0-cann9.3-a5 (loopwright_chain:ch-c0)"
+t_cuda_c1_same = "Base Image model-transfer/cuda:v0.2.0-cuda13.0 (loopwright_chain:ch-c1)"
+t_cuda_c1_diff_tag = "Base Image model-transfer/cuda:v0.2.1-cuda13.0 (loopwright_chain:ch-c1)"
+
+cross_chain_cases = [
+    (
+        "recover-exact-tag-newer-success",
+        "ch-c0",
+        [
+            mk_run(401, t_cuda_c0, "completed", "failure", "2026-12-28T10:00:00Z"),
+            mk_run(402, t_cann_c0, "completed", "success", "2026-12-28T10:01:00Z"),
+            mk_run(403, t_cuda_c1_same, "completed", "success", "2026-12-28T10:05:00Z"),
+        ],
+        True,
+        "2026-12-28T10:05:00Z",
+        403,
+        "ch-c1",
+    ),
+    (
+        "reject-mismatched-tag",
+        "ch-c0",
+        [
+            mk_run(401, t_cuda_c0, "completed", "failure", "2026-12-28T10:00:00Z"),
+            mk_run(402, t_cann_c0, "completed", "success", "2026-12-28T10:01:00Z"),
+            mk_run(403, t_cuda_c1_diff_tag, "completed", "success", "2026-12-28T10:05:00Z"),
+        ],
+        False,
+        None,
+        None,
+        None,
+    ),
+    (
+        "reject-cancelled-c1",
+        "ch-c0",
+        [
+            mk_run(401, t_cuda_c0, "completed", "failure", "2026-12-28T10:00:00Z"),
+            mk_run(402, t_cann_c0, "completed", "success", "2026-12-28T10:01:00Z"),
+            mk_run(403, t_cuda_c1_same, "completed", "cancelled", "2026-12-28T10:05:00Z"),
+        ],
+        False,
+        None,
+        None,
+        None,
+    ),
+    (
+        "reject-in-progress-c1",
+        "ch-c0",
+        [
+            mk_run(401, t_cuda_c0, "completed", "failure", "2026-12-28T10:00:00Z"),
+            mk_run(402, t_cann_c0, "completed", "success", "2026-12-28T10:01:00Z"),
+            mk_run(403, t_cuda_c1_same, "in_progress", None, "2026-12-28T10:05:00Z"),
+        ],
+        False,
+        None,
+        None,
+        None,
+    ),
+    (
+        "reject-older-c1",
+        "ch-c0",
+        [
+            mk_run(401, t_cuda_c0, "completed", "failure", "2026-12-28T10:00:00Z"),
+            mk_run(402, t_cann_c0, "completed", "success", "2026-12-28T10:01:00Z"),
+            mk_run(403, t_cuda_c1_same, "completed", "success", "2026-12-28T09:50:00Z"),
+        ],
+        False,
+        None,
+        None,
+        None,
+    ),
+    (
+        "reject-cancelled-c0-slice",
+        "ch-c0",
+        [
+            mk_run(401, t_cuda_c0, "completed", "cancelled", "2026-12-28T10:00:00Z"),
+            mk_run(402, t_cann_c0, "completed", "success", "2026-12-28T10:01:00Z"),
+            mk_run(403, t_cuda_c1_same, "completed", "success", "2026-12-28T10:05:00Z"),
+        ],
+        False,
+        None,
+        None,
+        None,
+    ),
+]
+
+for cname, cid, runs, want_ready, want_ts, want_rec_id, want_rec_chain in cross_chain_cases:
+    got_ready, eval_reason, got_ts, got_summary = psb.evaluate_chain_runs(
+        cid, "kv-transfer", runs, default_branch="main"
+    )
+    if got_ready is not want_ready:
+        raise AssertionError(f"evaluate_chain_runs/{cname}: expected ready={want_ready!r}, got {got_ready!r} ({eval_reason})")
+    if want_ready:
+        if got_ts != want_ts:
+            raise AssertionError(f"evaluate_chain_runs/{cname}: expected latest_updated_at={want_ts!r}, got {got_ts!r}")
+        rec_entry = got_summary.get("model-transfer/cuda") or {}
+        if rec_entry.get("recovered_by_run_id") != want_rec_id or rec_entry.get("recovered_chain_id") != want_rec_chain:
+            raise AssertionError(f"evaluate_chain_runs/{cname}: unexpected recovery metadata {rec_entry!r}")
+
+# 5. check_chain_ready and --check-ready-only CLI without touching auto-sync.yml.
+ready_cases = [
+    (
+        "ready-true",
+        t_cann,
+        202,
+        [
+            mk_run(201, t_cuda, "completed", "success", "2026-12-28T10:00:00Z"),
+            mk_run(202, t_cann, "completed", "success", "2026-12-28T10:01:00Z"),
+        ],
+        True,
+    ),
+    (
+        "ready-false-sibling-running",
+        t_cann,
+        202,
+        [
+            mk_run(201, t_cuda, "in_progress", None, "2026-12-28T10:00:00Z"),
+            mk_run(202, t_cann, "completed", "success", "2026-12-28T10:01:00Z"),
+        ],
+        False,
+    ),
+]
+orig_gh_client = psb.GitHubClient
+orig_gh_output = os.environ.get("GITHUB_OUTPUT")
+orig_gh_token = os.environ.get("GITHUB_TOKEN")
+try:
+    for rname, rtitle, rrun_id, rbase_runs, want_ready in ready_cases:
+        cli_ready = FakeClient(rbase_runs, forbid_autosync=True)
+        res_ready = psb.check_chain_ready(
+            repository=REPO,
+            display_title=rtitle,
+            client=cli_ready,
+            workflow_run_id=rrun_id,
+        )
+        if res_ready["ready"] is not want_ready or cli_ready.autosync_queries != 0 or cli_ready.dispatches:
+            raise AssertionError(f"check_chain_ready/{rname}: unexpected result {res_ready!r}")
+
+        with tempfile.NamedTemporaryFile("w+", encoding="utf-8", delete=True) as gh_out:
+            os.environ["GITHUB_OUTPUT"] = gh_out.name
+            os.environ["GITHUB_TOKEN"] = "selftest-token"
+
+            def _make_fake_client(*args, _runs=rbase_runs, **kwargs):
+                return FakeClient(_runs, forbid_autosync=True)
+
+            psb.GitHubClient = _make_fake_client
+            rc = psb.main([
+                "--repository", REPO,
+                "--display-title", rtitle,
+                "--workflow-run-id", str(rrun_id),
+                "--check-ready-only",
+            ])
+            if rc != 0:
+                raise AssertionError(f"--check-ready-only/{rname}: expected exit 0, got {rc}")
+            gh_out.seek(0)
+            out_txt = gh_out.read()
+            exp_line = f"ready={'true' if want_ready else 'false'}\n"
+            if exp_line not in out_txt:
+                raise AssertionError(f"--check-ready-only/{rname}: expected {exp_line!r} in GITHUB_OUTPUT, got {out_txt!r}")
+finally:
+    psb.GitHubClient = orig_gh_client
+    if orig_gh_output is None:
+        os.environ.pop("GITHUB_OUTPUT", None)
+    else:
+        os.environ["GITHUB_OUTPUT"] = orig_gh_output
+    if orig_gh_token is None:
+        os.environ.pop("GITHUB_TOKEN", None)
+    else:
+        os.environ["GITHUB_TOKEN"] = orig_gh_token
+
+print(
+    f"PASS  promote_stage_b.py title/domain + {len(scenarios)} promotion + "
+    f"{len(cross_chain_cases)} cross-chain + {len(ready_cases)} check-ready-only scenarios"
+)
 PY
 then
   pass "promote_stage_b.py behavioral self-test"

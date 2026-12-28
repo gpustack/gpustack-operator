@@ -256,6 +256,7 @@ def _entry_valid_for_pack(
     pack_name: str,
     target: str,
     tag: str,
+    alias: str,
     cur_default: str,
     cand_df: str,
     *,
@@ -263,8 +264,27 @@ def _entry_valid_for_pack(
 ) -> bool:
     if pack_name == "mirrored-mooncake":
         mc_ver = _read_arg_safe(cand_df, "MOONCAKE_VERSION").lstrip("v")
-        if mc_ver and not tag.startswith(f"{mc_ver}-"):
+        if mc_ver:
+            exp_tag, exp_alias = derive_mooncake_variant_tag_and_alias(
+                target, mc_ver, cand_df
+            )
+            if tag != exp_tag or alias != exp_alias:
+                return False
+        if require_newer and cur_default and not is_tag_newer(tag, cur_default):
             return False
+        return True
+    if pack_name == "model-transfer":
+        vendor_meta = MODEL_TRANSFER_VENDOR_META.get(target)
+        if vendor_meta:
+            _, img_arg, vendor_prefix = vendor_meta
+            runtime_img = _read_arg_safe(cand_df, img_arg) if img_arg else ""
+            exp_minor = extract_toolchain_minor_from_image(runtime_img, vendor_prefix)
+            if exp_minor and vendor_prefix:
+                token_re = re.compile(
+                    rf"(?<![a-z0-9]){re.escape(vendor_prefix)}{re.escape(exp_minor)}(?![0-9])"
+                )
+                if not token_re.search(tag):
+                    return False
         if require_newer and cur_default and not is_tag_newer(tag, cur_default):
             return False
         return True
@@ -336,6 +356,7 @@ def _resolve_tier2_from_history(
             pack_name,
             target,
             tag,
+            alias,
             cur_default,
             cand_df,
             require_newer=True,
@@ -519,6 +540,7 @@ def extract_slices(
                 pack_name,
                 target,
                 tier1[0],
+                tier1[1],
                 cur_default,
                 cand_df,
                 require_newer=(meta["versioning"] == "composite"),

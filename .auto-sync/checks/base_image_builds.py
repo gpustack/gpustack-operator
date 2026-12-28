@@ -140,12 +140,12 @@ MOONCAKE_STAGE_TARGETS: dict[str, tuple[str, ...]] = {
 }
 
 _FROM_RE = re.compile(
-    r"^[ \t]*FROM[ \t]+(?:--platform=\S+[ \t]+)?\S+(?:[ \t]+AS[ \t]+([A-Za-z0-9._-]+))?[ \t]*$",
+    r"^[ \t]*FROM[ \t]+(?:--platform=\S+[ \t]+)?\S+(?:[ \t]+AS[ \t]+([A-Za-z0-9._-]+))?(?:[ \t]+#.*)?[ \t]*$",
     re.IGNORECASE,
 )
 _HEREDOC_INSTR_RE = re.compile(r"^[ \t]*(?:RUN|COPY)\b", re.IGNORECASE)
 _HEREDOC_OPEN_RE = re.compile(
-    r"(?<!<)<<(-?)(?!<)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|\"([A-Za-z_][A-Za-z0-9_]*)\"|([A-Za-z_][A-Za-z0-9_]*))"
+    r"<<(-?)(?!<)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_.-]*)'|\"([A-Za-z_][A-Za-z0-9_.-]*)\"|([A-Za-z_][A-Za-z0-9_.-]*))"
 )
 _ARG_DEF_RE = re.compile(r"^[ \t]*ARG[ \t]+([A-Z0-9_]+)=(.*)$")
 _SEMVER_TAG_RE = re.compile(r"^(.*?)v(\d+)\.(\d+)\.(\d+)(.*)$")
@@ -405,6 +405,62 @@ def _parse_all_dockerfile_args(txt: str) -> dict[str, str]:
     return args
 
 
+def _find_heredoc_openers(
+    line: str,
+    in_single: bool = False,
+    in_double: bool = False,
+) -> tuple[list[tuple[str, bool]], bool, bool]:
+    """Scan a RUN/COPY line for unquoted heredoc openers, ignoring strings and comments."""
+    openers: list[tuple[str, bool]] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;|&("):
+            break
+        if ch == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                while i < n and line[i] == "<":
+                    i += 1
+                continue
+            hm = _HEREDOC_OPEN_RE.match(line, i)
+            if hm:
+                strip_tabs = hm.group(1) == "-"
+                delim = hm.group(2) or hm.group(3) or hm.group(4)
+                if delim:
+                    openers.append((delim, strip_tabs))
+                i = hm.end()
+                continue
+            i += 2
+            continue
+        i += 1
+    return openers, in_single, in_double
+
+
 def split_dockerfile_stages(txt: str) -> tuple[list[str], dict[str, list[str]]]:
     """Split a Dockerfile into preamble lines and lowercase stage_name -> lines."""
     preamble: list[str] = []
@@ -414,6 +470,8 @@ def split_dockerfile_stages(txt: str) -> tuple[list[str], dict[str, list[str]]]:
     pending_heredocs: list[tuple[str, bool]] = []
     in_continuation = False
     in_heredoc_instr = False
+    in_single = False
+    in_double = False
 
     def append_line(ln: str) -> None:
         if cur_stage is None:
@@ -442,24 +500,29 @@ def split_dockerfile_stages(txt: str) -> tuple[list[str], dict[str, list[str]]]:
                     unnamed_idx += 1
                 stages.setdefault(cur_stage, []).append(line)
                 in_heredoc_instr = False
+                in_single = False
+                in_double = False
                 in_continuation = stripped.rstrip(" \t").endswith("\\")
                 continue
             in_heredoc_instr = bool(_HEREDOC_INSTR_RE.match(stripped))
+            in_single = False
+            in_double = False
 
         append_line(line)
 
         if in_heredoc_instr and not stripped.lstrip().startswith("#"):
-            for hm in _HEREDOC_OPEN_RE.finditer(stripped):
-                strip_tabs = hm.group(1) == "-"
-                delim = hm.group(2) or hm.group(3) or hm.group(4)
-                if delim:
-                    pending_heredocs.append((delim, strip_tabs))
+            openers, in_single, in_double = _find_heredoc_openers(
+                stripped, in_single=in_single, in_double=in_double
+            )
+            pending_heredocs.extend(openers)
 
         if stripped.lstrip().startswith("#"):
             continue
         in_continuation = stripped.rstrip(" \t").endswith("\\")
         if not in_continuation:
             in_heredoc_instr = False
+            in_single = False
+            in_double = False
 
     return preamble, stages
 
@@ -586,7 +649,7 @@ def is_tag_newer(cand_tag: str, cur_tag: str) -> bool:
     if cand_sv and cur_sv and cand_sv[0] == cur_sv[0]:
         if cand_sv[1] != cur_sv[1]:
             return cand_sv[1] > cur_sv[1]
-        return cand_sv[2] != cur_sv[2]
+        return _version_sort_key(cand_sv[2]) > _version_sort_key(cur_sv[2])
     cand_head = cand.split("-", 1)[0]
     cur_head = cur.split("-", 1)[0]
     return _version_sort_key(cand_head) > _version_sort_key(cur_head)
@@ -1453,6 +1516,11 @@ def validate_proposal_builds(
                 f"FAIL: {proposal_path} base_image_builds[{idx}].recommended_tag must be a non-empty string"
             )
         tag = tag.strip()
+        if not SLICE_IDENTIFIER_RE.fullmatch(tag):
+            raise SystemExit(
+                f"FAIL: {proposal_path} base_image_builds[{idx}].recommended_tag ({tag!r}) "
+                f"must match {SLICE_IDENTIFIER_RE.pattern}"
+            )
         if target:
             slug = target_slug(target)
             if slug not in tag:
@@ -1470,12 +1538,17 @@ def validate_proposal_builds(
                 f"FAIL: {proposal_path} base_image_builds[{idx}].alias must be a string when present"
             )
         got_alias = (raw_alias or "").strip()
-        if got_alias and target:
-            slug = target_slug(target)
-            for alias_tok in got_alias.split():
-                if slug not in alias_tok:
+        if got_alias:
+            if not SLICE_IDENTIFIER_RE.fullmatch(got_alias):
+                raise SystemExit(
+                    f"FAIL: {proposal_path} base_image_builds[{idx}].alias ({got_alias!r}) "
+                    f"must match {SLICE_IDENTIFIER_RE.pattern}"
+                )
+            if target:
+                slug = target_slug(target)
+                if slug not in got_alias:
                     raise SystemExit(
-                        f"FAIL: {proposal_path} base_image_builds[{idx}].alias ({alias_tok!r}) "
+                        f"FAIL: {proposal_path} base_image_builds[{idx}].alias ({got_alias!r}) "
                         f"must contain target slug {slug!r} per .github/workflows/base-image.yml"
                     )
         if not isinstance(reason, str) or not reason.strip():
@@ -1540,12 +1613,23 @@ def validate_proposal_builds(
                             f"FAIL: {proposal_path} base_image_builds[{idx}].recommended_tag ({tag!r}) "
                             f"downgrades computed minimum tag {exp_tag!r}"
                         )
-                    if bump_level == "minor" and exp_bump == "patch":
-                        min_minor = (exp_sv[1][0], exp_sv[1][1] + 1, 0)
-                        if got_sv[1] < min_minor:
+                    if bump_level == "patch" and got_sv[1][:2] != exp_sv[1][:2]:
+                        raise SystemExit(
+                            f"FAIL: {proposal_path} base_image_builds[{idx}].recommended_tag ({tag!r}) "
+                            f"exceeds patch bump ceiling for v{exp_sv[1][0]}.{exp_sv[1][1]}.x"
+                        )
+                    if bump_level == "minor":
+                        if exp_bump == "patch":
+                            min_minor = (exp_sv[1][0], exp_sv[1][1] + 1, 0)
+                            if got_sv[1] < min_minor:
+                                raise SystemExit(
+                                    f"FAIL: {proposal_path} base_image_builds[{idx}].recommended_tag ({tag!r}) "
+                                    f"is below minor bump floor v{min_minor[0]}.{min_minor[1]}.0"
+                                )
+                        if got_sv[1][0] != exp_sv[1][0]:
                             raise SystemExit(
                                 f"FAIL: {proposal_path} base_image_builds[{idx}].recommended_tag ({tag!r}) "
-                                f"is below minor bump floor v{min_minor[0]}.{min_minor[1]}.0"
+                                f"exceeds minor bump ceiling for v{exp_sv[1][0]}.x.y"
                             )
                     if bump_level == "major":
                         min_major = (exp_sv[1][0] + 1, 0, 0)
@@ -1566,6 +1650,11 @@ def validate_proposal_builds(
                         f"FAIL: {proposal_path} base_image_builds[{idx}].alias ({got_alias!r}) "
                         f"!= expected {exp_alias!r}"
                     )
+            elif got_alias:
+                raise SystemExit(
+                    f"FAIL: {proposal_path} base_image_builds[{idx}].alias ({got_alias!r}) "
+                    f"is unexpected when expected alias is empty for {repo} target={target or 'default'}"
+                )
 
         cmd_err = _validate_command(cmd, wf_repo, tag, target, alias=got_alias)
         if cmd_err:

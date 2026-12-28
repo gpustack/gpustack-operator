@@ -9,7 +9,7 @@
 # - Automated repair and superseding (`repair-base-image`): `Base Image` runs
 #   on `main` tagged with `loopwright_chain:` completing with `failure`,
 #   `timed_out`, or `success`, plus authorized `workflow_dispatch` and
-#   `/auto-gate` PR comment commands.
+#   read-only `/auto-gate status` PR comment commands on `loopwright/repair/*`.
 # - Fail-closed Stage B promotion (`promote-stage-b`): dispatches `auto-sync.yml`
 #   for the owning domain once every `(repository, target)` slice in the chain
 #   completes with `success`.
@@ -126,12 +126,12 @@ jobs:
        github.event.issue.state == 'open' &&
        github.event.comment.user.type != 'Bot' &&
        !endsWith(github.event.comment.user.login, '[bot]') &&
-       startsWith(github.event.comment.body, '/auto-gate') &&
+       startsWith(github.event.comment.body, '/auto-gate status') &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
     runs-on: ${{ inputs.runner_profile && inputs.runner_profile != 'normal' && format('ubuntu-24.04-{0}', inputs.runner_profile) || vars.AUTOSYNC_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 100
     concurrency:
-      group: ${{ github.repository }}-auto-gate-${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && 'supersede' || 'repair' }}
+      group: ${{ github.repository }}-auto-gate-repair
       cancel-in-progress: false
     steps:
       - name: Checkout main
@@ -206,6 +206,10 @@ jobs:
           if head_repo.get("full_name") != repo:
               print(f"ERROR: refusing cross-repository PR #{pr_number} from {head_repo.get('full_name')!r}", file=sys.stderr)
               sys.exit(1)
+          head_ref = str(head.get("ref") or "")
+          if not head_ref.startswith("loopwright/repair/"):
+              print(f"ERROR: refusing PR #{pr_number} with non-repair head branch {head_ref!r}", file=sys.stderr)
+              sys.exit(1)
           head_sha = str(head.get("sha") or "")
           if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
               print(f"ERROR: invalid PR #{pr_number} head SHA {head_sha!r}", file=sys.stderr)
@@ -241,8 +245,20 @@ jobs:
             echo "ERROR: working tree became dirty after pull request object fetch." >&2
             exit 1
           fi
+      - name: Check chain readiness before supersede
+        id: chain_ready
+        if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+        env:
+          REPOSITORY: ${{ github.repository }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          python3 -B .auto-gate/scripts/promote_stage_b.py --check-ready-only
       - name: Setup bubblewrap and validator dependencies
-        if: ${{ !(inputs.dry-run == true || inputs.dry-run == 'true') }}
+        if: ${{ !(inputs.dry-run == true || inputs.dry-run == 'true') && !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && steps.chain_ready.outputs.ready != 'true') }}
         env:
           ALLOW_USERNS_SYSCTL: ${{ vars.AUTOSYNC_ALLOW_USERNS_SYSCTL }}
         run: |
@@ -265,7 +281,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/auto-sync-tools
-          key: auto-sync-tools-v1-${{ runner.os }}-${{ runner.arch }}-ghmcp-2.0.1-crane-0.21.9
+          key: auto-sync-tools-v1-${{ runner.os }}-${{ runner.arch }}-ghmcp-2.0.1
       - name: Setup research tools
         if: ${{ !(inputs.dry-run == true || inputs.dry-run == 'true') && !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') }}
         run: |
@@ -277,14 +293,10 @@ jobs:
             x86_64)
               ghmcp_url="https://github.com/github/github-mcp-server/releases/download/v2.0.1/github-mcp-server_Linux_x86_64.tar.gz"
               ghmcp_sha="f39c3cf56e9b2883b64e30215a48a120d911e4ed0cd6a83dddae1260279b02e6"
-              crane_url="https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz"
-              crane_sha="5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e"
               ;;
             aarch64|arm64)
               ghmcp_url="https://github.com/github/github-mcp-server/releases/download/v2.0.1/github-mcp-server_Linux_arm64.tar.gz"
               ghmcp_sha="f7efcb41853153e2bf45df92a0a18b585b0bc21fcbf9c00bf667f48ff9743c87"
-              crane_url="https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_arm64.tar.gz"
-              crane_sha="1f4c647b7bb260ab5435661df5b526cf59950ebf95201790db7183ac189cbcbd"
               ;;
             *)
               echo "Unsupported runner architecture: ${arch}" >&2
@@ -299,19 +311,11 @@ jobs:
             install -m 0755 "${tmp_ghmcp}/github-mcp-server" "${tool_dir}/github-mcp-server"
             rm -rf "${tmp_ghmcp}"
           fi
-          if [[ ! -x "${tool_dir}/crane" ]]; then
-            tmp_crane="$(mktemp -d)"
-            curl -fsSL --retry 3 "${crane_url}" -o "${tmp_crane}/crane.tar.gz"
-            echo "${crane_sha}  ${tmp_crane}/crane.tar.gz" | sha256sum -c -
-            tar -xzf "${tmp_crane}/crane.tar.gz" -C "${tmp_crane}" crane
-            install -m 0755 "${tmp_crane}/crane" "${tool_dir}/crane"
-            rm -rf "${tmp_crane}"
-          fi
-          sudo install -m 0755 "${tool_dir}/github-mcp-server" "${tool_dir}/crane" /usr/local/bin/
+          sudo install -m 0755 "${tool_dir}/github-mcp-server" /usr/local/bin/
           github-mcp-server --version
-          crane version
       - name: Run Loopwright Auto Gate
         id: loopwright
+        if: ${{ !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && steps.chain_ready.outputs.ready != 'true') }}
         uses: gpustack/loopwright@main
         with:
           taskpack-path: .auto-gate/taskpack.yaml
@@ -347,6 +351,7 @@ jobs:
             find "${DIAG_ROOT}" \( -name 'secrets.json' -o -name '*.sqlite*' \) -type f -delete
             python3 -B - "${DIAG_ROOT}" <<'PY'
           import glob
+          import inspect
           import os
           import re
           import sys
@@ -367,14 +372,24 @@ jobs:
               if len(val := os.environ.get(key, "").strip()) >= 8
           ]
           pem_re = re.compile(r"BEGIN [A-Z0-9 ]*PRIVATE KEY")
+          gh_token_re = re.compile(
+              r"(?<![A-Za-z0-9_])(?:ghs_[A-Za-z0-9]{36}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_])"
+          )
+          glob_kwargs = {"recursive": True}
+          if "include_hidden" in inspect.signature(glob.glob).parameters:
+              glob_kwargs["include_hidden"] = True
           leaked = []
           for pat in patterns:
-              for path in glob.glob(pat, recursive=True):
+              for path in glob.glob(pat, **glob_kwargs):
                   if not os.path.isfile(path):
                       continue
                   with open(path, "r", encoding="utf-8", errors="replace") as fh:
                       txt = fh.read()
-                  if pem_re.search(txt) or any(tok in txt for tok in secrets_to_block):
+                  if (
+                      pem_re.search(txt)
+                      or gh_token_re.search(txt)
+                      or any(tok in txt for tok in secrets_to_block)
+                  ):
                       os.unlink(path)
                       leaked.append(os.path.relpath(path, diag_root))
           if leaked:
@@ -428,12 +443,13 @@ jobs:
           persist-credentials: false
       - name: Mint Loopwright App token
         id: app_token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_ID || vars.CI_GPUSTACK_LOOPWRIGHT_APP_ID || secrets.LOOPWRIGHT_APP_ID }}
           private-key: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_PRIVATE_KEY || secrets.LOOPWRIGHT_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+          permission-actions: write
       - name: Evaluate chain and dispatch Stage B
         env:
           REPOSITORY: ${{ github.repository }}
