@@ -417,7 +417,7 @@ def _compute_tier3_tag_and_alias(
             return f"v0.1.0-{vendor_prefix}{toolchain_minor}", ""
         return f"v0.1.0-{target_slug(target)}", ""
 
-    return "dev", ""
+    raise ValueError(f"unsupported pack repository: {pack_name!r}")
 
 
 def _validate_slice_object(slice_obj: dict[str, str]) -> dict[str, str]:
@@ -475,7 +475,7 @@ def extract_slices(
     """Return sorted, deduplicated Base Image workflow slices for changed files."""
     by_pack: dict[str, list[str]] = {}
     for raw_path in changed_files:
-        rel = raw_path.strip().lstrip("./")
+        rel = raw_path.strip().removeprefix("./")
         if not rel:
             continue
         for pack_name in PACK_BASE_IMAGE_MAP:
@@ -617,25 +617,29 @@ def main(argv: list[str] | None = None) -> int:
     if not raw.strip():
         print("[]")
         return 0
-    payload = json.loads(raw)
-    if not isinstance(payload, dict):
-        raise TypeError("slice extractor stdin payload must be a JSON object")
-    raw_files = payload.get("changedFiles")
-    if not isinstance(raw_files, list) or not all(
-        isinstance(item, str) for item in raw_files
-    ):
-        raise TypeError(
-            "slice extractor stdin payload must include string list changedFiles"
-        )
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise TypeError("slice extractor stdin payload must be a JSON object")
+        raw_files = payload.get("changedFiles")
+        if not isinstance(raw_files, list) or not all(
+            isinstance(item, str) for item in raw_files
+        ):
+            raise TypeError(
+                "slice extractor stdin payload must include string list changedFiles"
+            )
 
-    merge_sha = payload.get("mergeCommitSha")
-    base_rev = payload.get("baseRevision")
-    slices = extract_slices(
-        repo_root,
-        raw_files,
-        merge_commit_sha=merge_sha if isinstance(merge_sha, str) else None,
-        base_revision=base_rev if isinstance(base_rev, str) else None,
-    )
+        merge_sha = payload.get("mergeCommitSha")
+        base_rev = payload.get("baseRevision")
+        slices = extract_slices(
+            repo_root,
+            raw_files,
+            merge_commit_sha=merge_sha if isinstance(merge_sha, str) else None,
+            base_revision=base_rev if isinstance(base_rev, str) else None,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        print(f"extract_base_image_slices failed: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(slices, separators=(",", ":")))
     return 0
 

@@ -99,7 +99,12 @@ def _load_dockerfile_arg_helpers(
         if (checks_dir / "dockerfile_arg.py").is_file():
             if str(checks_dir) not in sys.path:
                 sys.path.insert(0, str(checks_dir))
-            from dockerfile_arg import has_dockerfile_arg, read_dockerfile_arg
+            try:
+                from dockerfile_arg import has_dockerfile_arg, read_dockerfile_arg
+            except ImportError as exc:
+                raise ValueError(
+                    f"failed to import dockerfile_arg.py from {checks_dir}: {exc}"
+                ) from exc
 
             return has_dockerfile_arg, read_dockerfile_arg
 

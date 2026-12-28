@@ -281,7 +281,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/auto-sync-tools
-          key: auto-sync-tools-v1-${{ runner.os }}-${{ runner.arch }}-ghmcp-2.0.1
+          key: auto-sync-tools-v2-${{ runner.os }}-${{ runner.arch }}-ghmcp-2.0.1
       - name: Setup research tools
         if: ${{ !(inputs.dry-run == true || inputs.dry-run == 'true') && !(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') }}
         run: |
@@ -303,15 +303,16 @@ jobs:
               exit 1
               ;;
           esac
-          if [[ ! -x "${tool_dir}/github-mcp-server" ]]; then
-            tmp_ghmcp="$(mktemp -d)"
-            curl -fsSL --retry 3 "${ghmcp_url}" -o "${tmp_ghmcp}/ghmcp.tar.gz"
-            echo "${ghmcp_sha}  ${tmp_ghmcp}/ghmcp.tar.gz" | sha256sum -c -
-            tar -xzf "${tmp_ghmcp}/ghmcp.tar.gz" -C "${tmp_ghmcp}" github-mcp-server
-            install -m 0755 "${tmp_ghmcp}/github-mcp-server" "${tool_dir}/github-mcp-server"
-            rm -rf "${tmp_ghmcp}"
+          archive="${tool_dir}/github-mcp-server.tar.gz"
+          if [[ ! -f "${archive}" ]] || ! echo "${ghmcp_sha}  ${archive}" | sha256sum -c - >/dev/null 2>&1; then
+            rm -f "${archive}"
+            curl -fsSL --retry 3 "${ghmcp_url}" -o "${archive}"
           fi
-          sudo install -m 0755 "${tool_dir}/github-mcp-server" /usr/local/bin/
+          echo "${ghmcp_sha}  ${archive}" | sha256sum -c -
+          tmp_ghmcp="$(mktemp -d)"
+          tar -xzf "${archive}" -C "${tmp_ghmcp}" github-mcp-server
+          sudo install -m 0755 "${tmp_ghmcp}/github-mcp-server" /usr/local/bin/github-mcp-server
+          rm -rf "${tmp_ghmcp}"
           github-mcp-server --version
       - name: Run Loopwright Auto Gate
         id: loopwright

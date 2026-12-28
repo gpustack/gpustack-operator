@@ -5,7 +5,7 @@
     {
       "path": ".auto-sync/checks",
       "kind": "directory",
-      "sha256": "38bbecdeb15a73d872803f3f77871b61c699a2d93372664ca5ebd34a75f0fd1b"
+      "sha256": "2121f91a6df8b52d77a3f353e35d36be382ec482ad23ac636cdf0431d9c121f1"
     },
     {
       "path": ".auto-sync/instructions/kv-transfer.md",
@@ -15,7 +15,7 @@
     {
       "path": ".auto-sync/scripts/preflight-kv-transfer.sh",
       "kind": "file",
-      "sha256": "b958034cf1789a412d02586f74fe504815ddf3184bb832ca5971cb719900bc5a"
+      "sha256": "f95e243cf5de29765322b769f2619c9c9f5acf1d859d2bdc213359f56dc6bc2e"
     }
   ]
 }

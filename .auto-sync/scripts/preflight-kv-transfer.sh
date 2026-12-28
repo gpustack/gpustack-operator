@@ -1645,7 +1645,6 @@ base_image_builds = recommend_for_preflight(
     },
     planned_toolchain={
         "runner_cann_minor": runner_cann_minor,
-        "runner_cann_minor_drift": runner_cann_minor_drift,
     },
 )
 

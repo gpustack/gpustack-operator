@@ -211,6 +211,8 @@ def _bump_semver(tag: str, bump_level: str, fallback: str) -> str:
     if not parsed:
         return fallback
     prefix, (major, minor, patch), suffix = parsed
+    if bump_level == "major":
+        return f"{prefix}v{major + 1}.0.0{suffix}"
     if bump_level == "minor":
         return f"{prefix}v{major}.{minor + 1}.0{suffix}"
     return f"{prefix}v{major}.{minor}.{patch + 1}{suffix}"
@@ -1096,15 +1098,6 @@ def recommend_for_preflight(
             if rec_go and base_go and major_or_minor_increased(base_go, rec_go, is_image=False):
                 minor_triggers.append(f"GO_VERSION {base_go} -> {rec_go}")
 
-            for tc_key, tc_arg in (
-                ("rust_version", "RUST_VERSION"),
-                ("ubuntu_version", "UBUNTU_VERSION"),
-            ):
-                rec_tc = str(planned.get(tc_key) or "").strip()
-                base_tc = base_vers.get(tc_key) or _read_arg_from_text(df_txt, tc_arg, df_path)
-                if rec_tc and base_tc and major_or_minor_increased(base_tc, rec_tc, is_image=False):
-                    minor_triggers.append(f"{tc_arg} {base_tc} -> {rec_tc}")
-
             retire_0001 = bool(planned.get("retire_0001_epd_routing"))
             retire_0004 = bool(planned.get("retire_0004_discovery_readiness"))
             if drifts.get("vllm-router"):
@@ -1130,13 +1123,6 @@ def recommend_for_preflight(
                     minor_triggers.append(
                         "removed 0004-discovery-readiness-and-deselect-removal.patch"
                     )
-
-            for retired in planned.get("retired_patches") or ():
-                if isinstance(retired, str) and retired.strip():
-                    minor_triggers.append(f"removed {retired.strip()}")
-            for added in planned.get("added_patches") or ():
-                if isinstance(added, str) and added.strip():
-                    minor_triggers.append(f"added {added.strip()}")
 
             bump_level = "minor" if minor_triggers else "patch"
             detail = ", ".join(

@@ -2084,6 +2084,9 @@ with tempfile.TemporaryDirectory(prefix="autosync-bib-selftest-") as tmp:
             )
         if got[0]["bump_level"] == "major":
             raise AssertionError(f"llm-router/{name}: auto-bumped major unexpectedly")
+    from base_image_builds import _bump_semver
+    if _bump_semver("v0.6.5", "major", "v0.1.0") != "v1.0.0":
+        raise AssertionError("_bump_semver major bump failed")
     print(f"PASS  base_image_builds.py llm-router table ({len(router_cases)} cases)")
 
     # 2. model-transfer per-target, suffix derivation, UBUNTU_IMAGE, and heredoc isolation.
@@ -2970,6 +2973,22 @@ with tempfile.TemporaryDirectory(prefix="autosync-slices-selftest-") as repo:
         raise AssertionError(
             f"Stale toolchain entries should fall through to Tier 3:\nwant={want_stale!r}\ngot ={got_stale!r}"
         )
+
+    # Malformed stdin fails cleanly with exit 1 and one-line stderr (no raw traceback).
+    bad_proc = subprocess.run(
+        [sys.executable, "-B", extractor_script],
+        input="{not-valid-json",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if bad_proc.returncode != 1 or "extract_base_image_slices failed:" not in bad_proc.stderr or "Traceback" in bad_proc.stderr:
+        raise AssertionError(f"expected clean exit 1 on bad JSON, got rc={bad_proc.returncode} stderr={bad_proc.stderr!r}")
+
+    # Dot-prefixed non-pack paths are not stripped by removeprefix('./').
+    dot_slices = run_extractor(repo, [".pack/llm-router/Dockerfile", "..pack/llm-router/Dockerfile"], sha_toolchain_repair, sha_stale_base)
+    if dot_slices != []:
+        raise AssertionError(f"dot-prefixed non-pack paths must emit [], got {dot_slices!r}")
 
 print("PASS  extract_base_image_slices.py Stage A, Stage B, Tier 1, Tier 2, Tier 3, toolchain freshness")
 PY

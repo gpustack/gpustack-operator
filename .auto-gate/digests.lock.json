@@ -5,7 +5,7 @@
     {
       "path": ".auto-gate/checks",
       "kind": "directory",
-      "sha256": "e70434f491962f4ff8cda00db8eebbbae04c9a31c9d52397cdf0c4ab17ea99bd"
+      "sha256": "31f04d4cd92fdaff78bdf2dbdc3c79e4d16ac4ce3a728987dd3b987ed42cd8f7"
     },
     {
       "path": ".auto-gate/instructions.md",
@@ -15,7 +15,7 @@
     {
       "path": ".auto-gate/scripts/extract_base_image_slices.py",
       "kind": "file",
-      "sha256": "fbc302833ecc472258757dfb34af9d05ff1d4701d3f8f4c32eb50b922e591709"
+      "sha256": "5d4329edfa91a93b8e027e7a2593dfe31b75a658e17513523b1bb074ef1931e0"
     }
   ]
 }
