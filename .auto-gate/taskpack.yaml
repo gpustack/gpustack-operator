@@ -1,0 +1,152 @@
+apiVersion: loopwright.dev/v1alpha1
+kind: Taskpack
+metadata:
+  name: base-image-gate
+spec:
+  goal:
+    candidate: Diagnose a failed Base Image workflow run for GPUStack Operator, fix only the failing base image Dockerfile or patches within writable scope while preserving all domain safety invariants, and pass all offline static repair checks.
+    noChange: Confirm no Base Image repair action is required and settle cleanly as no_change.
+  execution:
+    mode: strict
+    digests:
+      pinDigests: true
+      lockfile: .auto-gate/digests.lock.json
+  sandbox:
+    preferredBackends:
+      - linux-bwrap
+      - macos-seatbelt
+    networkMode: none
+  scope:
+    writable:
+      - pack/llm-router/**
+      - pack/model-transfer/**
+      - pack/mirrored-mooncake/**
+      - pack/mirrored-modelexpress-server/**
+    protected:
+      - pack/llm-router/patches/sglang-gateway/**
+      - pack/gpustack-operator/**
+      - pack/ssh-server/**
+      - pack/thead-ppu-devel/**
+      - .auto-sync/**
+      - .auto-gate/**
+      - .github/**
+      - pkg/**
+      - deploy/**
+      - docs/**
+      - model-transfer/python/**
+      - .claude/**
+      - .codex/**
+      - AGENTS.md
+  instructions:
+    - .auto-gate/instructions.md
+  upstreams: []
+  verification:
+    localChecks:
+      - id: repair-scope-guard
+        implementation: scope.v1
+      - id: repair-static-checks
+        implementation: command.v1
+        parameters:
+          script: .auto-gate/checks/validate_repair.sh
+          timeoutSeconds: 180
+          allowReadOnlyGitHubToken: false
+          env:
+            - PYTHON_BIN
+    externalGates: []
+  mcp:
+    servers:
+      - id: github
+        transport: stdio
+        command: github-mcp-server
+        args:
+          - stdio
+          - --read-only
+          - --toolsets
+          - repos,pull_requests,issues
+        envFrom:
+          GITHUB_PERSONAL_ACCESS_TOKEN: GITHUB_TOKEN
+        readOnly: true
+        timeoutSeconds: 60
+      - id: deepwiki
+        transport: http
+        url: https://mcp.deepwiki.com/mcp
+        readOnly: true
+        timeoutSeconds: 60
+  limits:
+    wallTimeSeconds: 5400
+    totalTokens: 20000000
+    maxOutputTokens: 65536
+    maxModelCalls: 192
+    maxAttempts: 5
+    toolTimeoutSeconds: 300
+    commandTimeoutSeconds: 300
+  publication:
+    mode: pull_request
+    targetBranch: main
+    headBranchPrefix: loopwright/repair/
+    titleTemplate: "fix(pack): repair failing base image build"
+  baselineAlignment:
+    policy: extract-context
+  memory:
+    directory: .auto-gate/memory
+    apply: inline-with-candidate
+    onNoModelBudget: deterministic-observations-only
+  triggers:
+    schedule: false
+    workflowDispatch: true
+    releasePublished: false
+    commentCommands:
+      - retry
+      - revise
+      - status
+    commentPrefixes:
+      - /auto-gate
+    events:
+      - on: pull_request.merged
+        where:
+          baseBranches:
+            - main
+          headBranchPrefixes:
+            - auto-sync-router/
+            - auto-sync-kv-transfer/
+            - loopwright/repair/
+          paths:
+            - pack/llm-router/**
+            - pack/model-transfer/**
+            - pack/mirrored-mooncake/**
+            - pack/mirrored-modelexpress-server/**
+      - on: workflow_run.completed
+        where:
+          workflowPaths:
+            - .github/workflows/base-image.yml
+          events:
+            - workflow_dispatch
+          conclusions:
+            - failure
+            - timed_out
+          branches:
+            - main
+  outputs:
+    slices:
+      kind: script
+      script: .auto-gate/scripts/extract_base_image_slices.py
+      timeoutSeconds: 30
+  repairChain:
+    enabled: true
+    maxRepairIterations: 3
+    maxRepairPrsPer24h: 6
+    branchPrefix: loopwright/repair/
+    requireDisplayTitleChain: true
+    emitBreakoutArtifact: true
+  models:
+    - provider: zai-coding-cn
+      id: glm-5.3
+      thinking: low
+      samplingParams:
+        temperature: 0.3
+        top_p: 0.9
+      apiKeyEnv: LOOPWRIGHT_PROVIDER_TOKEN
+  output:
+    formats:
+      - json
+      - github-step-summary

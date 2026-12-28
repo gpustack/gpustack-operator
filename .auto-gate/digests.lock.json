@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "taskpack": "base-image-gate",
+  "entries": [
+    {
+      "path": ".auto-gate/checks",
+      "kind": "directory",
+      "sha256": "a83ccfa43408acc5cec12c74d666f64b0117cd12ef79b92f6254c74c673b8dd3"
+    },
+    {
+      "path": ".auto-gate/instructions.md",
+      "kind": "file",
+      "sha256": "bbb8e2e2560c731cd456725f9c324666bc00ed8fc4c6ac1a629227524d670b3b"
+    },
+    {
+      "path": ".auto-gate/scripts/extract_base_image_slices.py",
+      "kind": "file",
+      "sha256": "577ddff2328fc430a92c029746f8eb9de56e9de2c4d2af1699967c84f1432ac3"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+apiVersion: loopwright.dev/v1alpha1
+kind: TaskpackSuite
+metadata:
+  name: gpustack-operator-auto-gate
+spec:
+  domains:
+    - id: base-image-gate
+      taskpack: .auto-gate/taskpack.yaml
+  stages: []
+  handoffs:
+    - id: base-image-auto-dispatch
+      on: pull_request.merged
+      domain: base-image-gate
+      mode: workflow-dispatch
+      workflow: .github/workflows/base-image.yml
+      ref: main
+      chainInputName: loopwright_chain
+      staticInputs:
+        heavy: "auto"
