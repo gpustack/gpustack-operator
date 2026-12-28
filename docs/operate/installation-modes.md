@@ -86,7 +86,7 @@ Use these chart switches to scope what chart mode deploys:
 - **`deviceManager.allocator.accelerator.enabled=false`**: disables GPUStack's accelerator device
   plugins cluster-wide to reuse external vendor plugins (or set
   `global.manufacturers.<mfr>.allocator.enabled` per vendor; see
-  [External plugin reuse](../getting-started/vendor-prerequisites.md#external-plugin-reuse)).
+  [External Device Plugins](external-device-plugins.md)).
 - **`deviceManager.allocator.rdma.enabled=false`**: disables GPUStack's *RDMA* device plugins
   independently of accelerator allocation.
 - **`modelManager.enabled=false`**: omits the Model Manager `DaemonSet`, `CSIDriver`, and `Node`
@@ -198,4 +198,4 @@ from legacy runtime releases) · [High Availability Operations](high-availabilit
 control-plane configuration) · [Topology-Aware Scheduling Operations](../modules/topology/operations.md)
 (Topograph and generic topology sources)
 
-**Next** → [High Availability Operations](high-availability.md) — configure control-plane replicas and disruption budgets.
+**Next** → [External Device Plugins](external-device-plugins.md) — reuse a vendor device plugin with GPUStack discovery.

@@ -82,6 +82,7 @@ order:
     - operations
   /docs/operate/:
     - installation-modes
+    - external-device-plugins
     - high-availability
     - observability
     - migration
@@ -108,7 +109,7 @@ children:
 labels:
   /docs/walkthroughs/: Walkthroughs
   /docs/walkthroughs/devices/scheduling/: Heterogeneous Devices
-  /docs/walkthroughs/devices/external-gpu-operator/: External NVIDIA GPU Operator
+  /docs/walkthroughs/devices/external-gpu-operator/: External Device Plugin
   /docs/walkthroughs/rdma/network-endpoints/: RDMA Networking
   /docs/walkthroughs/topology/hierarchical-placement/: Topology
   /docs/walkthroughs/kv-cache/shared-cache/: KV Cache
@@ -158,6 +159,7 @@ labels:
   /docs/modules/instances/configuration/: Configuration
   /docs/modules/instances/operations/: Operations
   /docs/operate/installation-modes/: Installation Modes
+  /docs/operate/external-device-plugins/: External Device Plugins
   /docs/operate/high-availability/: High Availability
   /docs/operate/observability/: Observability
   /docs/operate/migration/: Upgrades
