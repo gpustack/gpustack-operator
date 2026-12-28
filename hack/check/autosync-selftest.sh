@@ -1139,10 +1139,10 @@ prom_steps = prom_job.get("steps") or []
 prom_app_tok = [s for s in prom_steps if isinstance(s, dict) and str(s.get("uses") or "").startswith("actions/create-github-app-token@")]
 if (
     len(prom_app_tok) != 1
-    or prom_app_tok[0].get("uses") != "actions/create-github-app-token@v2"
+    or prom_app_tok[0].get("uses") != "actions/create-github-app-token@v3"
     or (prom_app_tok[0].get("with") or {}).get("permission-actions") != "write"
 ):
-    raise AssertionError("auto-gate.yml: promote-stage-b must use actions/create-github-app-token@v2 with permission-actions: write")
+    raise AssertionError("auto-gate.yml: promote-stage-b must use actions/create-github-app-token@v3 with permission-actions: write")
 prom_runs = " ".join(str(s.get("run") or "") for s in prom_steps if isinstance(s, dict))
 if ".auto-gate/scripts/promote_stage_b.py" not in prom_runs:
     raise AssertionError("auto-gate.yml: promote-stage-b must invoke .auto-gate/scripts/promote_stage_b.py")

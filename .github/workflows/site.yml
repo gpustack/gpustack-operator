@@ -41,7 +41,7 @@ jobs:
       REQUESTED_REF: ${{ inputs.ref || github.ref_name }}
     steps:
       - name: Checkout publishing tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           path: tools
@@ -58,7 +58,7 @@ jobs:
           echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
           echo "kind=${kind}" >> "${GITHUB_OUTPUT}"
       - name: Checkout documentation sources
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.ref.outputs.ref }}
           path: source
@@ -74,7 +74,7 @@ jobs:
           }
           echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
       - name: Setup Go for Hugo
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: source/go.mod
       - name: Build and check versioned documentation
@@ -87,7 +87,7 @@ jobs:
           HUGO_PARAMS_RELEASEKIND: ${{ steps.ref.outputs.kind }}
         run: make site
       - name: Checkout Pages branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: github-pages
           path: pages
@@ -100,7 +100,7 @@ jobs:
           SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
       - name: Setup Helm for release charts
         if: steps.ref.outputs.kind != 'development'
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v5
         with:
           version: v3.21.4
       - name: Prepare release chart
@@ -162,9 +162,11 @@ jobs:
         uses: actions/configure-pages@v6
       - name: Upload complete Pages tree
         id: upload
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: pages
+          # v4+ drops hidden files by default; the composed tree carries publish.py's .nojekyll.
+          include-hidden-files: true
       - name: Deploy
         id: deployment
         uses: actions/github-script@v8
