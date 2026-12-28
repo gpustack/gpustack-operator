@@ -1138,6 +1138,8 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) (validatedDis
 func validateIngestTokenCoverage(
 	index int, ranges []dispatchTokenRange, maxTokens *int,
 ) error {
+	// Must stay in sync with modelforger.MaxDispatchCoveredTokenRanges and
+	// forge_verifier._MAX_COVERED_TOKEN_RANGES.
 	const maxCoveredRanges = 64
 	if ranges != nil && len(ranges) == 0 {
 		return fmt.Errorf("entry %d coveredTokenRanges must not be empty when specified", index)

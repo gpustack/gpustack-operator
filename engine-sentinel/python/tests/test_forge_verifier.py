@@ -5593,6 +5593,7 @@ def test_covered_token_ranges_parsing_filtering_and_call_count_weighting(
 
     lt_decode = _make_lt("num_tokens", [(1, 4), (5, 8)])
     _validate_covered_ranges_against_launch_table([(1, 8)], lt_decode)
+    _validate_covered_ranges_against_launch_table([(1, 4), (5, 8)], lt_decode)
     with pytest.raises(ValueError, match="disagrees with device_aot launch_table"):
         _validate_covered_ranges_against_launch_table([(1, 64)], lt_decode)
     with pytest.raises(ValueError, match="disagrees with device_aot launch_table"):

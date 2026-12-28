@@ -6361,18 +6361,12 @@ def _extract_entry_covered_token_ranges(
     return parsed_ranges
 
 
-def _coalesce_launch_table_token_ranges(
-    launch_table: LaunchTable,
+def _coalesce_token_ranges(
+    ranges: Sequence[tuple[int, int | None]],
 ) -> list[tuple[int, int | None]]:
-    """Coalesce sorted ``launch_table.buckets`` into canonical disjoint intervals."""
+    """Coalesce sorted or adjacent ``(min_inclusive, max_inclusive)`` intervals."""
     raw = sorted(
-        (
-            (
-                int(b.min_inclusive),
-                None if b.max_inclusive is None else int(b.max_inclusive),
-            )
-            for b in launch_table.buckets
-        ),
+        ((int(lo), None if hi is None else int(hi)) for lo, hi in ranges),
         key=lambda pair: pair[0],
     )
     merged: list[tuple[int, int | None]] = []
@@ -6391,6 +6385,21 @@ def _coalesce_launch_table_token_ranges(
     return merged
 
 
+def _coalesce_launch_table_token_ranges(
+    launch_table: LaunchTable,
+) -> list[tuple[int, int | None]]:
+    """Coalesce sorted ``launch_table.buckets`` into canonical disjoint intervals."""
+    return _coalesce_token_ranges(
+        [
+            (
+                int(b.min_inclusive),
+                None if b.max_inclusive is None else int(b.max_inclusive),
+            )
+            for b in launch_table.buckets
+        ]
+    )
+
+
 def _validate_covered_ranges_against_launch_table(
     covered_ranges: Sequence[tuple[int, int | None]],
     launch_table: LaunchTable,
@@ -6406,7 +6415,8 @@ def _validate_covered_ranges_against_launch_table(
             f"coveredTokenRanges is incompatible with non-token launch_table axis {launch_table.buckets[0].axis!r}"
         )
     expected = _coalesce_launch_table_token_ranges(launch_table)
-    if list(covered_ranges) != expected:
+    normalized = _coalesce_token_ranges(covered_ranges)
+    if normalized != expected:
         raise ValueError(
             f"coveredTokenRanges {list(covered_ranges)!r} disagrees with device_aot launch_table intervals {expected!r}"
         )
