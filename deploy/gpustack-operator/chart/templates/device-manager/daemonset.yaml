@@ -541,6 +541,11 @@ spec:
               mountPath: /usr/local/Ascend
               readOnly: true
             {{- end }}
+            {{- if eq $manu "biren" }}
+            - name: gpustack-biren-driver
+              mountPath: /usr/local/birensupa
+              readOnly: true
+            {{- end }}
             {{- if eq $manu "cambricon" }}
             - name: gpustack-cambricon-driver
               mountPath: /usr/local/neuware
@@ -651,6 +656,12 @@ spec:
         - name: gpustack-ascend-toolkit
           hostPath:
             path: /usr/local/Ascend
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if eq $manu "biren" }}
+        - name: gpustack-biren-driver
+          hostPath:
+            path: /usr/local/birensupa
             type: DirectoryOrCreate
         {{- end }}
         {{- if eq $manu "cambricon" }}

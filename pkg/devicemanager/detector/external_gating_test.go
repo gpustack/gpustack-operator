@@ -743,6 +743,7 @@ func TestReportDevices_ExternalSharedPatternAAndPatternB(t *testing.T) {
 	nvShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
 	metaxBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerMetaX, workercore.DeviceAllocationModeExclusive)
 	metaxShared := core.ResourceName("metax-tech.com/shared-gpu")
+	birenBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerBiren, workercore.DeviceAllocationModeExclusive)
 
 	mkNode := func(capList, allocList core.ResourceList) *core.Node {
 		return &core.Node{
@@ -914,6 +915,36 @@ func TestReportDevices_ExternalSharedPatternAAndPatternB(t *testing.T) {
 			),
 			wantExternalMode:  "",
 			wantLabelsPresent: false,
+		},
+		{
+			name:         "Biren external whole-card node sets ExternalResourceModeExclusive and publishes labels",
+			sharedCfg:    nil,
+			manufacturer: nodefeature.ManufacturerBiren,
+			groupID:      "br104",
+			groupName:    "BR104",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{birenBase: resource.MustParse("4")},
+				core.ResourceList{birenBase: resource.MustParse("4")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeExclusive,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Biren Pattern B external shared node sets ExternalResourceModeShared and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerBiren: {Enabled: true, ResourceName: ""},
+			},
+			manufacturer: nodefeature.ManufacturerBiren,
+			groupID:      "br104",
+			groupName:    "BR104",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{birenBase: resource.MustParse("40")},
+				core.ResourceList{birenBase: resource.MustParse("40")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeShared,
+			wantLabelsPresent: true,
 		},
 	}
 

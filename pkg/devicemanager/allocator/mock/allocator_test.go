@@ -117,6 +117,7 @@ func TestVisibleDevicesEnv(t *testing.T) {
 		{manufacturer: nodefeature.ManufacturerNVIDIA, want: "NVIDIA_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerAMD, want: "ROCR_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerAscend, want: "ASCEND_VISIBLE_DEVICES"},
+		{manufacturer: nodefeature.ManufacturerBiren, want: "BR_PHY_CARDS"},
 		{manufacturer: nodefeature.ManufacturerCambricon, want: "CAMBRICON_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerDenglin, want: "DENGLIN_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerHygon, want: "HIP_VISIBLE_DEVICES"},
@@ -204,6 +205,17 @@ func TestNewAllocator_ServerModes(t *testing.T) {
 		{
 			name:         "intel skips partitioned because intel has no partition kind",
 			manufacturer: nodefeature.ManufacturerIntel,
+			wantModes: []workercore.DeviceAllocationMode{
+				workercore.DeviceAllocationModeExclusive,
+				workercore.DeviceAllocationModeShared,
+				workercore.DeviceAllocationModeSliced,
+				workercore.DeviceAllocationModeVisibility,
+			},
+			wantPart: false,
+		},
+		{
+			name:         "biren skips partitioned because biren has no partition kind",
+			manufacturer: nodefeature.ManufacturerBiren,
 			wantModes: []workercore.DeviceAllocationMode{
 				workercore.DeviceAllocationModeExclusive,
 				workercore.DeviceAllocationModeShared,

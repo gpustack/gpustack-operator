@@ -1,0 +1,34 @@
+manufacturer: biren
+groups:
+  - name: BR104
+    memory: 32768
+    driverVersion: "1.2.3"
+    accelerators:
+      - id: GPU-biren-00000000-0000-0000-0000-000000000000
+        index: 0
+        physicalIndexes: [0]
+        topology:
+          pciBusId: "0000:3a:00.0"
+          pciRootId: "0000:30:00.0"
+          pciClass: "0302"
+          numaAffinity: "0"
+          cpuAffinity: "0-15"
+        metrics:
+          memoryUsage: 0
+          coresUtilization: 0
+          temperature: 45
+          powerUsage: 85
+      - id: GPU-biren-00000000-0000-0000-0000-000000000001
+        index: 1
+        physicalIndexes: [1]
+        topology:
+          pciBusId: "0000:5b:00.0"
+          pciRootId: "0000:50:00.0"
+          pciClass: "0302"
+          numaAffinity: "1"
+          cpuAffinity: "16-31"
+        metrics:
+          memoryUsage: 0
+          coresUtilization: 0
+          temperature: 46
+          powerUsage: 88

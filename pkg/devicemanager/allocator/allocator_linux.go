@@ -6,6 +6,7 @@ import (
 	"gpustack.ai/gpustack/pkg/device"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/amd"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/ascend"
+	"gpustack.ai/gpustack/pkg/devicemanager/allocator/biren"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/cambricon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/denglin"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/hygon"
@@ -23,6 +24,7 @@ var rdmaAllocatorCreator = rdma.New
 var supportedAllocatorCreators = map[string]func(device.AllocatorOptions) device.Allocator{
 	amd.Manufacturer:       amd.New,
 	ascend.Manufacturer:    ascend.New,
+	biren.Manufacturer:     biren.New,
 	cambricon.Manufacturer: cambricon.New,
 	denglin.Manufacturer:   denglin.New,
 	hygon.Manufacturer:     hygon.New,

@@ -65,6 +65,18 @@ func TestAcceleratableResourceNames(t *testing.T) {
 	assert.Empty(t, GetPartitionKind(ManufacturerDenglin))
 	assert.Empty(t, GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModePartitioned))
 	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerDenglin))
+
+	// Biren registers whole-card and shared resource keys with no runtimeName or partitionKind.
+	assert.Equal(t, core.ResourceName("birentech.com/gpu"),
+		GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModeExclusive))
+	assert.Equal(t, core.ResourceName("birentech.com/gpu.shared"),
+		GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModeShared))
+	assert.Equal(t, core.ResourceName("device.gpustack.ai/biren.visibility"),
+		GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModeVisibility))
+	assert.Empty(t, GetAcceleratableRuntimeName(ManufacturerBiren))
+	assert.Empty(t, GetPartitionKind(ManufacturerBiren))
+	assert.Empty(t, GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModePartitioned))
+	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerBiren))
 }
 
 func TestGetPciClassPrefixes(t *testing.T) {
@@ -76,6 +88,9 @@ func TestGetPciClassPrefixes(t *testing.T) {
 	assert.Equal(t, "1e27", GetPciVendorID(ManufacturerDenglin))
 	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerDenglin))
 	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1e27")
+	assert.Equal(t, "1ee0", GetPciVendorID(ManufacturerBiren))
+	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerBiren))
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1ee0")
 
 	cases := []struct {
 		name         string
@@ -679,6 +694,9 @@ func TestResourceFamilyOf(t *testing.T) {
 		{"exclusive denglin", "denglinai.com/gpu", ResourceFamilyExclusive},
 		{"shared denglin", "denglinai.com/gpu.shared", ResourceFamilyShared},
 		{"visibility denglin", "device.gpustack.ai/denglin.visibility", ResourceFamilyVisibility},
+		{"exclusive biren", "birentech.com/gpu", ResourceFamilyExclusive},
+		{"shared biren", "birentech.com/gpu.shared", ResourceFamilyShared},
+		{"visibility biren", "device.gpustack.ai/biren.visibility", ResourceFamilyVisibility},
 		{"shared", "nvidia.com/gpu.shared", ResourceFamilyShared},
 		{"sliced token", "nvidia.com/gpu.sliced", ResourceFamilySliced},
 		{"sliced units", "nvidia.com/gpu.sliced.units", ResourceFamilySliced},

@@ -207,6 +207,18 @@ global:
           shared:
             enabled: false
             resourceName: ""
+    biren:
+      pciVendorID: "1ee0"
+      resourceName: birentech.com/gpu
+      allocator:
+        # @schema
+        # type: [boolean, null]
+        # @schema
+        enabled: null
+        external:
+          shared:
+            enabled: false
+            resourceName: ""
     cambricon:
       pciVendorID: "cabc"
       resourceName: cambricon.com/mlu

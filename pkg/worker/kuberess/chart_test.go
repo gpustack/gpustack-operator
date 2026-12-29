@@ -179,8 +179,85 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 		"a runtime this chart does not install is never conjured, only used where it exists")
 	assert.NotContains(t, got, nodefeature.ManufacturerIntel,
 		"intel needs no container runtime class and must not render one")
+	assert.NotContains(t, got, nodefeature.ManufacturerBiren,
+		"biren needs no container runtime class and must not render one")
 	assert.Contains(t, got, nodefeature.GetAcceleratableRuntimeName(nodefeature.ManufacturerDenglin),
 		"denglin declares runtimeInjectsDriver and runtimeInjectsDevices, so RuntimeClass dlrt renders")
+}
+
+// TestChartBirenDeviceManager pins Biren's rendered chart contract: no RuntimeClass, standard
+// PCI vendor selector from pkg/nodefeature, read-only /usr/local/birensupa hostPath mount
+// (DirectoryOrCreate), and never bind-mounting host /usr/lib onto container /usr/lib.
+func TestChartBirenDeviceManager(t *testing.T) {
+	rendered := renderChart(t, nil)
+
+	_, hasRC := rendered["RuntimeClass//biren"]
+	assert.False(t, hasRC, "biren must not render a RuntimeClass")
+
+	dsObj, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-biren"]
+	require.True(t, ok, "the chart renders device-manager-biren")
+
+	var ds struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					RuntimeClassName string            `yaml:"runtimeClassName"`
+					NodeSelector     map[string]string `yaml:"nodeSelector"`
+					Containers       []struct {
+						Name         string `yaml:"name"`
+						VolumeMounts []struct {
+							Name      string `yaml:"name"`
+							MountPath string `yaml:"mountPath"`
+							ReadOnly  bool   `yaml:"readOnly"`
+						} `yaml:"volumeMounts"`
+					} `yaml:"containers"`
+					Volumes []struct {
+						Name     string `yaml:"name"`
+						HostPath *struct {
+							Path string `yaml:"path"`
+							Type string `yaml:"type"`
+						} `yaml:"hostPath"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+	assert.Empty(t, ds.Spec.Template.Spec.RuntimeClassName,
+		"device-manager-biren runs without a vendor RuntimeClass")
+	assert.Equal(t, map[string]string{
+		fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present", nodefeature.GetPciVendorID(nodefeature.ManufacturerBiren)): "true",
+	}, ds.Spec.Template.Spec.NodeSelector)
+
+	var sawBirensupaMount bool
+	for _, ctr := range ds.Spec.Template.Spec.Containers {
+		if ctr.Name != "main" {
+			continue
+		}
+		for _, m := range ctr.VolumeMounts {
+			assert.NotEqual(t, "/usr/lib", m.MountPath, "must never shadow container /usr/lib")
+			if m.Name == "gpustack-biren-driver" {
+				sawBirensupaMount = true
+				assert.Equal(t, "/usr/local/birensupa", m.MountPath)
+				assert.True(t, m.ReadOnly)
+			}
+		}
+	}
+	assert.True(t, sawBirensupaMount, "device-manager-biren mounts /usr/local/birensupa read-only")
+
+	var sawBirensupaVol bool
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		if v.HostPath != nil {
+			assert.NotEqual(t, "/usr/lib", v.HostPath.Path, "must never bind-mount host /usr/lib")
+		}
+		if v.Name == "gpustack-biren-driver" {
+			sawBirensupaVol = true
+			require.NotNil(t, v.HostPath)
+			assert.Equal(t, "/usr/local/birensupa", v.HostPath.Path)
+			assert.Equal(t, "DirectoryOrCreate", v.HostPath.Type)
+		}
+	}
+	assert.True(t, sawBirensupaVol, "device-manager-biren defines gpustack-biren-driver hostPath volume")
 }
 
 // TestChartDenglinDeviceManagerAndRuntimeClass pins Denglin's rendered chart contract: RuntimeClass

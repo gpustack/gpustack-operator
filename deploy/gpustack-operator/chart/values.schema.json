@@ -1056,6 +1056,63 @@
               "title": "ascend",
               "type": "object"
             },
+            "biren": {
+              "properties": {
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
+                  "required": [],
+                  "title": "allocator",
+                  "type": "object"
+                },
+                "pciVendorID": {
+                  "default": "1ee0",
+                  "title": "pciVendorID",
+                  "type": "string"
+                },
+                "resourceName": {
+                  "default": "birentech.com/gpu",
+                  "title": "resourceName",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "title": "biren",
+              "type": "object"
+            },
             "cambricon": {
               "properties": {
                 "allocator": {

@@ -194,3 +194,8 @@ families:
     # KS38 co-processors (32 GiB VRAM band). Prefix matches "KS38", "Denglin KS38",
     # "KS38 QUAD", and "KS38 QUAD-0/1".
     - {prefix: ks38, family: denglin-ks38, tier: medium}
+
+  biren:
+    # BR104 (32 GiB VRAM band) and BR100 (64 GiB VRAM band) data-center GPUs.
+    - {prefix: br104, family: biren-br104, tier: medium}
+    - {prefix: br100, family: biren-br100, tier: large}

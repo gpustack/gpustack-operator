@@ -37,6 +37,7 @@ var _UnitResourcesPresetTierNames = []string{"fallback", "small", "medium", "lar
 var _UnitResourcesPresetManufacturers = sets.New(
 	ManufacturerAMD,
 	ManufacturerAscend,
+	ManufacturerBiren,
 	ManufacturerCambricon,
 	ManufacturerDenglin,
 	ManufacturerHygon,

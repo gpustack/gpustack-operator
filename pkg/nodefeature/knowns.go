@@ -24,6 +24,7 @@ import (
 const (
 	ManufacturerAMD       = "amd"
 	ManufacturerAscend    = "ascend"
+	ManufacturerBiren     = "biren"
 	ManufacturerCambricon = "cambricon"
 	ManufacturerDenglin   = "denglin"
 	ManufacturerHygon     = "hygon"
@@ -172,6 +173,7 @@ func init() {
 	_ManufacturerPciVendorIDMap = map[string]string{
 		ManufacturerAMD:       "1002",
 		ManufacturerAscend:    "19e5",
+		ManufacturerBiren:     "1ee0",
 		ManufacturerCambricon: "cabc",
 		ManufacturerDenglin:   "1e27",
 		ManufacturerHygon:     "1d94",
@@ -200,6 +202,7 @@ func init() {
 	_ManufacturerAcceleratableResourceNameMap = map[string]core.ResourceName{
 		ManufacturerAMD:       "amd.com/gpu",
 		ManufacturerAscend:    "huawei.com/npu",
+		ManufacturerBiren:     "birentech.com/gpu",
 		ManufacturerCambricon: "cambricon.com/mlu",
 		ManufacturerDenglin:   "denglinai.com/gpu",
 		ManufacturerHygon:     "hygon.com/dcu",
