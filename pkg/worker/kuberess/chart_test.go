@@ -265,7 +265,7 @@ func TestChartPciClassWhitelistMatchesNodeFeature(t *testing.T) {
 	require.NoError(t, err, "read the chart values")
 	require.NoError(t, yaml.Unmarshal(raw, &values))
 
-	assert.Equal(t, nodefeature.GetAcceleratablePciClassPrefixes(),
+	assert.Equal(t, nodefeature.GetNfdPciClassWhitelist(),
 		values.NodeFeatureDiscovery.Worker.Config.Sources.PCI.DeviceClassWhitelist)
 }
 
@@ -676,23 +676,23 @@ func TestChartNodeSelectorRequirementsOutrankTheGlobalOne(t *testing.T) {
 		"gpustack-operator-device-manager-intel does not select on the unscoped vendor label")
 }
 
-// TestChartDeviceManagerPlacementSelectors pins that every class-scoped manufacturer
-// (such as Intel) selects on nodefeature.GetPciPresentLabelKey(manu) while every
-// default-prefix manufacturer keeps feature.node.kubernetes.io/pci-<pciVendorID>.present.
-// Driving the partition from nodefeature.GetPciClassPrefixes ensures a future class-scoped
-// manufacturer cannot silently drift from the DaemonSet template.
+// TestChartDeviceManagerPlacementSelectors pins that every scoped manufacturer
+// (class-scoped or multi-vendor) selects on nodefeature.GetPciPresentLabelKey(manu) while
+// every single-vendor default-prefix manufacturer keeps
+// feature.node.kubernetes.io/pci-<pciVendorID>.present.
+// Driving the partition from nodefeature.RequiresScopedPciPresenceLabel ensures a future
+// scoped manufacturer cannot silently drift from the DaemonSet template.
 func TestChartDeviceManagerPlacementSelectors(t *testing.T) {
 	selectors := workloadNodeSelectors(t, nil)
-	defaultPrefixes := nodefeature.GetAcceleratablePciClassPrefixes()
 
 	for _, manu := range nodefeature.GetKnownAcceleratableManufacturers() {
 		name := "gpustack-operator-device-manager-" + manu
 		workload, ok := selectors[name]
 		require.True(t, ok, "the render carries %s", name)
-		if !slices.Equal(nodefeature.GetPciClassPrefixes(manu), defaultPrefixes) {
+		if nodefeature.RequiresScopedPciPresenceLabel(manu) {
 			assert.Equal(t, map[string]string{
 				nodefeature.GetPciPresentLabelKey(manu): "true",
-			}, workload.nodeSelector, "%s uses its class-scoped presence label", name)
+			}, workload.nodeSelector, "%s uses its scoped presence label", name)
 		} else {
 			wantKey := fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
 				nodefeature.GetPciVendorID(manu))
@@ -700,6 +700,66 @@ func TestChartDeviceManagerPlacementSelectors(t *testing.T) {
 				wantKey: "true",
 			}, workload.nodeSelector, "%s keeps the vendor-only NFD label", name)
 		}
+	}
+}
+
+// TestChartDeviceManagerMultiVendorPlacementSelector verifies that overriding any
+// manufacturer's pciVendorID to comma-separated IDs selects its scoped NodeFeatureRule
+// presence label instead of emitting an invalid Kubernetes label key containing a comma.
+func TestChartDeviceManagerMultiVendorPlacementSelector(t *testing.T) {
+	cases := []struct {
+		name         string
+		manufacturer string
+		pciVendorID  string
+	}{
+		{
+			name:         "nvidia multi-vendor override uses scoped presence label",
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			pciVendorID:  "1d22,2057",
+		},
+		{
+			name:         "amd multi-vendor override uses scoped presence label",
+			manufacturer: nodefeature.ManufacturerAMD,
+			pciVendorID:  "1002,1003",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantScopedKey := nodefeature.GetPciPresentLabelKey(tc.manufacturer)
+			selectors := workloadNodeSelectors(t, map[string]any{
+				"global": map[string]any{
+					"nodeSelector": map[string]any{
+						wantScopedKey: "false",
+					},
+					"manufacturers": map[string]any{
+						tc.manufacturer: map[string]any{
+							"pciVendorID": tc.pciVendorID,
+						},
+					},
+				},
+			})
+
+			dsName := "gpustack-operator-device-manager-" + tc.manufacturer
+			workload, ok := selectors[dsName]
+			require.True(t, ok, "the render carries %s", dsName)
+			assert.Equal(t, map[string]string{
+				wantScopedKey: "true",
+			}, workload.nodeSelector, "%s uses its scoped presence label and outranks global.nodeSelector", dsName)
+			for key := range workload.nodeSelector {
+				assert.NotContains(t, key, ",", "%s selector key must never contain a comma", dsName)
+			}
+
+			// Unaffected manufacturers keep their standard selector contract.
+			ascendKey := fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
+				nodefeature.GetPciVendorID(nodefeature.ManufacturerAscend))
+			assert.Equal(t, "true",
+				selectors["gpustack-operator-device-manager-ascend"].nodeSelector[ascendKey],
+				"unaffected single-vendor manufacturer keeps its NFD vendor label")
+			assert.Equal(t, "true",
+				selectors["gpustack-operator-device-manager-intel"].nodeSelector[nodefeature.NodeIntelPCIPresentLabelKey],
+				"intel keeps its class-scoped presence label")
+		})
 	}
 }
 

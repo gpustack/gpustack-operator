@@ -292,12 +292,14 @@ spec:
         `global.nodeSelector` under that entry rather than after it: the PCI label is a
         requirement, so it takes precedence, and one map means a global key naming it
         cannot land as a duplicate whose later value silently inverts the constraint.
-        Intel is class-scoped through the gpustack-cpu-info NodeFeatureRule so Intel
-        NICs and NPUs under PCI vendor 8086 never schedule device-manager-intel.
+        Class-scoped manufacturers (such as Intel and Kunlunxin) and any manufacturer
+        configured with comma-separated PCI vendor IDs select on the dedicated
+        gpustack-cpu-info NodeFeatureRule presence label instead of NFD's single-vendor
+        label so non-accelerator devices stay excluded and label keys stay valid.
       */}}
       {{- $placement := dict }}
-      {{- if eq $manu "intel" }}
-      {{- $placement = dict "feature.gpustack.ai/pci-intel.present" "true" }}
+      {{- if or (eq $manu "intel") (eq $manu "kunlunxin") (contains "," ($identity.pciVendorID | toString)) }}
+      {{- $placement = dict (printf "feature.gpustack.ai/pci-%s.present" $manu) "true" }}
       {{- else }}
       {{- $placement = dict (printf "feature.node.kubernetes.io/pci-%s.present" $identity.pciVendorID) "true" }}
       {{- end }}

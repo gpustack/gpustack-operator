@@ -108,7 +108,9 @@ spec:
             vendor:
               op: In
               value:
-                - {{ .VendorID | quote }}
+              {{- range .VendorIDs }}
+                - {{ . | quote }}
+              {{- end }}
     {{- end }}
     - name: "identify the node without any acceleratable device"
       labels:
@@ -162,22 +164,22 @@ func applyCPUInfoNodeFeatureRule(ctx context.Context, content string, restCfg re
 
 type scopedPciRule struct {
 	Manufacturer    string
-	VendorID        string
+	VendorIDs       []string
 	ClassPrefixes   []string
 	PresentLabelKey string
 }
 
 // cpuInfoNodeFeatureRule renders the rule for the given manufacturers. A name no manufacturer
 // answers to contributes no vendor ID, so an unknown one narrows the match instead of
-// rendering an empty matcher. Manufacturers whose PCI class prefixes are narrower than the
-// default set in pkg/nodefeature receive dedicated class-scoped rules.
+// rendering an empty matcher. Manufacturers requiring scoped PCI presence labels (non-default
+// PCI class prefixes or multiple PCI vendor IDs) receive dedicated scoped rules.
 func cpuInfoNodeFeatureRule(manufacturers []string) (string, error) {
 	defaultPrefixes := nodefeature.GetAcceleratablePciClassPrefixes()
 	defaultVendorIDs := sets.New[string]()
 	scopedByManu := map[string]scopedPciRule{}
 	for _, manufacturer := range manufacturers {
-		id := nodefeature.GetPciVendorID(manufacturer)
-		if id == "" {
+		ids := nodefeature.GetPciVendorIDs(manufacturer)
+		if len(ids) == 0 {
 			continue
 		}
 		prefixes := nodefeature.GetPciClassPrefixes(manufacturer)
@@ -185,16 +187,16 @@ func cpuInfoNodeFeatureRule(manufacturers []string) (string, error) {
 		if len(prefixes) == 0 || labelKey == "" {
 			continue
 		}
-		if !slices.Equal(prefixes, defaultPrefixes) {
+		if nodefeature.RequiresScopedPciPresenceLabel(manufacturer) {
 			scopedByManu[manufacturer] = scopedPciRule{
 				Manufacturer:    manufacturer,
-				VendorID:        id,
+				VendorIDs:       ids,
 				ClassPrefixes:   prefixes,
 				PresentLabelKey: labelKey,
 			}
 			continue
 		}
-		defaultVendorIDs.Insert(id)
+		defaultVendorIDs.Insert(ids...)
 	}
 
 	scopedNames := make([]string, 0, len(scopedByManu))

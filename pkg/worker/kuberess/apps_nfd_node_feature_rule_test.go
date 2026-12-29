@@ -321,6 +321,163 @@ func TestCPUInfoNodeFeatureRule_IntelClassScoping(t *testing.T) {
 	}
 }
 
+func TestCPUInfoNodeFeatureRule_MultiVendorScopedRules(t *testing.T) {
+	wantDefaultClasses := make([]string, 0, len(nodefeature.GetAcceleratablePciClassPrefixes()))
+	for _, prefix := range nodefeature.GetAcceleratablePciClassPrefixes() {
+		wantDefaultClasses = append(wantDefaultClasses, "^"+prefix)
+	}
+	wantIntelClasses := make([]string, 0, len(nodefeature.GetPciClassPrefixes(nodefeature.ManufacturerIntel)))
+	for _, prefix := range nodefeature.GetPciClassPrefixes(nodefeature.ManufacturerIntel) {
+		wantIntelClasses = append(wantIntelClasses, "^"+prefix)
+	}
+
+	cases := []struct {
+		name                 string
+		overrides            map[string]string
+		manufacturers        []string
+		wantDefaultVendorIDs []string
+		wantScoped           map[string]struct {
+			vendors []string
+			classes []string
+		}
+		evalCases []struct {
+			name       string
+			devices    []fakePCIDevice
+			wantLabels map[string]string
+		}
+	}{
+		{
+			name:      "multi-vendor override moves manufacturer out of default rule into scoped rule",
+			overrides: map[string]string{nodefeature.ManufacturerNVIDIA: "fff1,fff2"},
+			manufacturers: []string{
+				nodefeature.ManufacturerAMD,
+				nodefeature.ManufacturerIntel,
+				nodefeature.ManufacturerNVIDIA,
+			},
+			wantDefaultVendorIDs: []string{nodefeature.GetPciVendorID(nodefeature.ManufacturerAMD)},
+			wantScoped: map[string]struct {
+				vendors []string
+				classes []string
+			}{
+				nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerIntel): {
+					vendors: []string{nodefeature.GetPciVendorID(nodefeature.ManufacturerIntel)},
+					classes: wantIntelClasses,
+				},
+				nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerNVIDIA): {
+					vendors: []string{"fff1", "fff2"},
+					classes: wantDefaultClasses,
+				},
+			},
+			evalCases: []struct {
+				name       string
+				devices    []fakePCIDevice
+				wantLabels map[string]string
+			}{
+				{
+					name:    "first vendor ID matches scoped presence label",
+					devices: []fakePCIDevice{{class: "0300", vendor: "fff1"}},
+					wantLabels: map[string]string{
+						nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerNVIDIA): "true",
+					},
+				},
+				{
+					name:    "second vendor ID matches scoped presence label",
+					devices: []fakePCIDevice{{class: "1200", vendor: "fff2"}},
+					wantLabels: map[string]string{
+						nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerNVIDIA): "true",
+					},
+				},
+				{
+					name:    "unrelated vendor marks node non-acceleratable",
+					devices: []fakePCIDevice{{class: "0300", vendor: "1a03"}},
+					wantLabels: map[string]string{
+						nodefeature.NodeAcceleratableLabelKey: "false",
+					},
+				},
+			},
+		},
+		{
+			name:                 "whitespace duplicates and empty tokens deduplicate preserving order",
+			overrides:            map[string]string{nodefeature.ManufacturerNVIDIA: " fff2 , , fff1 , fff2 "},
+			manufacturers:        []string{nodefeature.ManufacturerNVIDIA},
+			wantDefaultVendorIDs: nil,
+			wantScoped: map[string]struct {
+				vendors []string
+				classes []string
+			}{
+				nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerNVIDIA): {
+					vendors: []string{"fff2", "fff1"},
+					classes: wantDefaultClasses,
+				},
+			},
+		},
+		{
+			name:                 "duplicate single vendor override stays in default rule",
+			overrides:            map[string]string{nodefeature.ManufacturerNVIDIA: "fff1, fff1"},
+			manufacturers:        []string{nodefeature.ManufacturerNVIDIA},
+			wantDefaultVendorIDs: []string{"fff1"},
+			wantScoped:           map[string]struct{ vendors, classes []string }{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := nodefeature.ApplyPciVendorIDOverridesForTest(tc.overrides)
+			defer restore()
+
+			content, err := cpuInfoNodeFeatureRule(tc.manufacturers)
+			require.NoError(t, err)
+
+			var rule nfdv1alpha1.NodeFeatureRule
+			require.NoError(t, kyaml.UnmarshalStrict([]byte(content), &rule))
+
+			var gotDefaultVendors []string
+			gotScoped := map[string]struct {
+				vendors []string
+				classes []string
+			}{}
+
+			for _, r := range rule.Spec.Rules {
+				for _, term := range r.MatchFeatures {
+					if term.Feature != "pci.device" {
+						continue
+					}
+					require.NotNil(t, term.MatchExpressions)
+					vendor := (*term.MatchExpressions)["vendor"]
+					class := (*term.MatchExpressions)["class"]
+					assert.Equal(t, nfdv1alpha1.MatchIn, vendor.Op)
+					assert.Equal(t, nfdv1alpha1.MatchInRegexp, class.Op)
+					assert.Equal(t, "true", r.Vars["has-acceleratable-devices"])
+
+					if len(r.Labels) == 0 {
+						gotDefaultVendors = vendor.Value
+						continue
+					}
+					for k, v := range r.Labels {
+						assert.Equal(t, "true", v)
+						gotScoped[k] = struct {
+							vendors []string
+							classes []string
+						}{
+							vendors: vendor.Value,
+							classes: class.Value,
+						}
+					}
+				}
+			}
+
+			assert.Equal(t, tc.wantDefaultVendorIDs, gotDefaultVendors)
+			assert.Equal(t, tc.wantScoped, gotScoped)
+
+			for _, ec := range tc.evalCases {
+				t.Run(ec.name, func(t *testing.T) {
+					assert.Equal(t, ec.wantLabels, evalCPUInfoPCIRules(t, rule, ec.devices))
+				})
+			}
+		})
+	}
+}
+
 func TestApplyCPUInfoNodeFeatureRuleScope(t *testing.T) {
 	content, err := cpuInfoNodeFeatureRule([]string{nodefeature.ManufacturerNVIDIA})
 	require.NoError(t, err)

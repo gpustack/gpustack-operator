@@ -1,6 +1,6 @@
 # Spec: Kunlunxin, Biren, and Enflame Device Manager Integration
 
-Status: Planned
+Status: Building
 Blocked on: Implementation of T1 through T8 and verification via local lint, Linux amd64 CGO unit tests, and chart/mock e2e checks before promoting Status to Shipped.
 Type: Feature
 
@@ -348,7 +348,7 @@ func visibleDevices(accels []deviceplugin.AllocatedAccelerator) (string, error) 
 
 Wave 1 prefactors shared multi-vendor PCI scoping, the Helm scoped-selector template, and the C99 binding generator list. Wave 2 fans out all three CGO bindings concurrently (`T2`, `T3`, `T4` own disjoint trees). Waves 3–5 land one vertical tracer bullet per manufacturer (`T5` Biren → `T6` Enflame → `T7` Kunlunxin) so every intermediate commit keeps all cross-platform and Linux-only all-manufacturer guard tests green. Wave 6 updates operator documentation and runs full multi-subject verification.
 
-- [ ] **T1 · Prefactor multi-vendor PCI scoping, NFD rule, chart selector, and C99 generator**
+- [x] **T1 · Prefactor multi-vendor PCI scoping, NFD rule, chart selector, and C99 generator**
       Blocked by: None
       Owns: `hack/generate.sh`, `pkg/nodefeature/knowns.go`, `pkg/nodefeature/knowns_test.go`, `pkg/worker/kuberess/apps_nfd_node_feature_rule.go`, `pkg/worker/kuberess/apps_nfd_node_feature_rule_test.go`, `deploy/gpustack-operator/chart/templates/device-manager/daemonset.yaml`, `pkg/worker/kuberess/chart_test.go`
       Gate: review
