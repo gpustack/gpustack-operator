@@ -355,7 +355,7 @@ Wave 1 prefactors shared multi-vendor PCI scoping, the Helm scoped-selector temp
       Acceptance: `hack/generate.sh` routes `brml`, `efml`, and `xpuml` to `c-for-go-c99`. `pkg/nodefeature/knowns.go` exports `GetPciVendorIDs`, `GetNfdPciClassWhitelist`, and `RequiresScopedPciPresenceLabel`, while `GetAcceleratablePciVendorIDs` splits comma-separated vendor IDs. `scopedPciRule` accepts `VendorIDs []string`. `daemonset.yaml` uses the generic scoped-selector condition (`or (eq $manu "intel") (eq $manu "kunlunxin") (contains "," ($identity.pciVendorID | toString))`). `chart_test.go` validates NFD whitelist parity via `GetNfdPciClassWhitelist()` and placement selectors via `RequiresScopedPciPresenceLabel(manu)`. All eleven existing manufacturers remain unchanged and green.
       Verify: `CGO_ENABLED=1 go test -race -count=1 ./pkg/nodefeature/... ./pkg/worker/kuberess/... && make lint && make lint chart`
 
-- [ ] **T2 · Generate Kunlunxin XPUML CGO binding (`binding/xpuml`)**
+- [x] **T2 · Generate Kunlunxin XPUML CGO binding (`binding/xpuml`)**
       Blocked by: T1
       Owns: `gen/binding/xpuml/**`, `binding/xpuml/**`
       Gate: review
