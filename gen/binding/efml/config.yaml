@@ -1,0 +1,51 @@
+---
+GENERATOR:
+  PackageName: efml
+  PackageDescription: "Package EFML bindings"
+  PackageLicense: |-
+    SPDX-FileCopyrightText: 2026 GPUStack, Inc.
+    SPDX-License-Identifier: Apache-2.0
+  Includes:
+    - "efml.h"
+  FlagGroups:
+    - { name: "LDFLAGS", traits: [ "linux" ], flags: [ "-Wl,--export-dynamic", "-Wl,--unresolved-symbols=ignore-in-object-files" ] }
+    - { name: "LDFLAGS", traits: [ "darwin" ], flags: [ "-Wl,-undefined,dynamic_lookup" ] }
+    - { name: "CFLAGS", flags: [ "-w" ] }
+PARSER:
+  SourcesPaths:
+    - "efml.h"
+TRANSLATOR:
+  ConstRules:
+    defines: eval
+    enum: eval
+  PtrTips:
+    function:
+      - { target: "^Efml", default: "sref" }
+      - { target: "^efml", default: "sref" }
+  MemTips:
+    - { target: "^Efml", default: "raw" }
+    - { target: "^efml", default: "raw" }
+  Rules:
+    const:
+      - { action: ignore, from: "^__" }
+      - { action: accept, from: "^MAX_" }
+      - { action: accept, from: "^EFML_" }
+      - { action: accept, from: "^Efml" }
+      - { action: accept, from: "^efml" }
+      - { action: replace, from: "^EFML_" }
+      - { action: replace, from: "^efml" }
+      - { action: replace, from: "_t$" }
+      - { transform: export }
+    type:
+      - { action: accept, from: "^Efml" }
+      - { action: accept, from: "^efml" }
+      - { action: replace, from: "^Efml" }
+      - { action: replace, from: "^efml" }
+      - { action: replace, from: "_t$" }
+      - { transform: export }
+      - { action: replace, from: "^Device$", to: "efmlDevice" }
+      - { action: replace, from: "^Return_v1$", to: "ReturnV1" }
+    function:
+      - { action: accept, from: "^Efml" }
+      - { action: accept, from: "^efml" }
+      - { transform: unexport }
