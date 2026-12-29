@@ -98,8 +98,26 @@ func TestParseMajorMinorAndResolvePhysicalMinor(t *testing.T) {
 		require.NoError(t, os.WriteFile(devFile, []byte("235:7\n"), 0o600))
 
 		det := &enflame{readSysfsDevEntry: os.ReadFile}
-		assert.Equal(t, uint32(7), det.resolvePhysicalMinor(root, "0000:2b:00.0", 3))
-		assert.Equal(t, uint32(5), det.resolvePhysicalMinor(root, "0000:99:00.0", 5))
+
+		minor, err := det.resolvePhysicalMinor(root, "0000:2b:00.0", 3)
+		require.NoError(t, err)
+		assert.Equal(t, uint32(7), minor)
+
+		fallbackMinor, err := det.resolvePhysicalMinor(root, "0000:99:00.0", 5)
+		require.NoError(t, err)
+		assert.Equal(t, uint32(5), fallbackMinor)
+
+		badFile := filepath.Join(root, "0000:2c:00.0", "enflame", "gcu1", "dev")
+		require.NoError(t, os.MkdirAll(filepath.Dir(badFile), 0o755))
+		require.NoError(t, os.WriteFile(badFile, []byte("corrupted\n"), 0o600))
+		_, err = det.resolvePhysicalMinor(root, "0000:2c:00.0", 1)
+		require.Error(t, err)
+
+		detReadErr := &enflame{readSysfsDevEntry: func(string) ([]byte, error) {
+			return nil, os.ErrPermission
+		}}
+		_, err = detReadErr.resolvePhysicalMinor(root, "0000:2b:00.0", 3)
+		require.Error(t, err)
 	})
 }
 

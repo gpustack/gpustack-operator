@@ -205,7 +205,14 @@ func (in *enflame) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 		if id, idRet := in.efml.GetDevLogicId(devIdx); idRet.IsSuccess() {
 			logicID = id
 		}
-		minor := in.resolvePhysicalMinor(driverAP, pciBusID, logicID)
+		minor, minorErr := in.resolvePhysicalMinor(driverAP, pciBusID, logicID)
+		if minorErr != nil {
+			logger.Error(minorErr, "failed to resolve enflame physical minor",
+				"index", i, "uuid", uuid, "bdf", pciBusID, "logicID", logicID)
+			lastUnqueryableErr = minorErr
+			unqueryableFaults = append(unqueryableFaults, unqueryableFault{slot: i, id: uuid, err: minorErr})
+			continue
+		}
 
 		pciDev, matchedSysfs := pciDevs[pciBusID]
 		if !noPciCheck && !matchedSysfs {
@@ -676,9 +683,10 @@ func (in *enflame) queryDeviceName(devIdx uint32, info efml.DeviceInfo) (string,
 }
 
 // resolvePhysicalMinor reads <driverAP><bdf>/enflame/gcu<logic_id>/dev and parses major:minor
-// to recover the kernel character-device minor number. When the sysfs file is absent or
-// unparseable, it falls back to logicID.
-func (in *enflame) resolvePhysicalMinor(driverAP, bdf string, logicID uint32) uint32 {
+// to recover the kernel character-device minor number. When the sysfs file is absent (ENOENT),
+// it logs a warning and falls back to logicID. Non-ENOENT read errors or malformed content fail
+// closed with an error so corrupted sysfs state never publishes an unverified minor.
+func (in *enflame) resolvePhysicalMinor(driverAP, bdf string, logicID uint32) (uint32, error) {
 	if strings.TrimSpace(driverAP) == "" {
 		driverAP = defaultDriverAccessPoint
 	}
@@ -689,13 +697,18 @@ func (in *enflame) resolvePhysicalMinor(driverAP, bdf string, logicID uint32) ui
 	}
 	data, err := readFn(path)
 	if err != nil {
-		return logicID
+		if os.IsNotExist(err) {
+			in.logger.Info("enflame sysfs dev entry absent; falling back to logic ID as physical minor",
+				"bdf", bdf, "logicID", logicID, "path", path)
+			return logicID, nil
+		}
+		return 0, fmt.Errorf("read enflame sysfs dev entry %s: %w", path, err)
 	}
 	minor, ok := parseMajorMinor(string(data))
 	if !ok {
-		return logicID
+		return 0, fmt.Errorf("parse enflame sysfs dev entry %s (%q): invalid major:minor", path, strings.TrimSpace(string(data)))
 	}
-	return minor
+	return minor, nil
 }
 
 func parseMajorMinor(raw string) (uint32, bool) {

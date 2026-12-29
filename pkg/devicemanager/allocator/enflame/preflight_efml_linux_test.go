@@ -103,8 +103,10 @@ int efmlInit_v2(void) {
 }
 
 int efmlDeviceGetHandleByIndex_v2(unsigned int index, efmlDevice_t *device) {
-    if (index != 0) return 2;
-    *device = (efmlDevice_t)(uintptr_t)0x3001;
+    const char *cntEnv = fenv("PREFLIGHT_EFML_V2_COUNT");
+    unsigned int cnt = cntEnv[0] == '\0' ? 1U : (unsigned int)strtoul(cntEnv, NULL, 10);
+    if (index >= cnt) return 2;
+    *device = (efmlDevice_t)(uintptr_t)(0x3001 + index);
     return 0;
 }
 
@@ -212,6 +214,13 @@ func TestPreflightAccelerator_VirtDrsNeverCallsShutdown(t *testing.T) {
 		case "none-supported":
 			assert.Equal(t, device.PreflightStateNotDeclared, vd.State)
 			assert.NotEmpty(t, vd.Reason)
+		case "v2-only-single-card":
+			assert.Equal(t, device.PreflightStateOK, vd.State)
+			assert.Contains(t, vd.Detail, "mode=DRS")
+			assert.Contains(t, vd.Detail, "drs=enabled")
+		case "v2-only-multi-card-uncorrelatable":
+			assert.Equal(t, device.PreflightStateUnavailable, vd.State)
+			assert.Contains(t, vd.Reason, "cannot safely correlate 2 v2-only devices by UUID or BDF")
 		}
 		return
 	}
@@ -248,6 +257,18 @@ func TestPreflightAccelerator_VirtDrsNeverCallsShutdown(t *testing.T) {
 			name:     "no virt or DRS symbols reports not-declared cleanly",
 			soPath:   soMinimal,
 			caseName: "none-supported",
+		},
+		{
+			name:     "v2-only single card correlates unambiguously without calling EfmlShutdown",
+			soPath:   soFull,
+			caseName: "v2-only-single-card",
+			extraEnv: []string{"PREFLIGHT_EFML_INIT_ERR=6", "PREFLIGHT_EFML_V2_COUNT=1", "PREFLIGHT_EFML_DRS_CUR=1", "PREFLIGHT_EFML_DRS_PEND=1"},
+		},
+		{
+			name:     "v2-only multi card fails closed instead of misattributing by raw index",
+			soPath:   soFull,
+			caseName: "v2-only-multi-card-uncorrelatable",
+			extraEnv: []string{"PREFLIGHT_EFML_INIT_ERR=6", "PREFLIGHT_EFML_V2_COUNT=2", "PREFLIGHT_EFML_DRS_CUR=1", "PREFLIGHT_EFML_DRS_PEND=1"},
 		},
 	}
 

@@ -112,7 +112,13 @@ func (in *enflame) detectAcceleratorTopology(noPciCheck bool, sysfsRoot string) 
 		if id, idRet := in.efml.GetDevLogicId(devIdx); idRet.IsSuccess() {
 			logicID = id
 		}
-		minor := in.resolvePhysicalMinor(driverAP, pciBusID, logicID)
+		minor, minorErr := in.resolvePhysicalMinor(driverAP, pciBusID, logicID)
+		if minorErr != nil {
+			logger.Error(minorErr, "failed to resolve enflame physical minor",
+				"index", i, "uuid", uuid, "bdf", pciBusID, "logicID", logicID)
+			lastUnqueryableErr = minorErr
+			continue
+		}
 
 		pciDev, matchedSysfs := pciDevs[pciBusID]
 		if !noPciCheck && !matchedSysfs {

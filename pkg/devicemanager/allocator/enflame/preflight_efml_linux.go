@@ -57,7 +57,10 @@ func probeVirtDrsSnapshotEFML(newEFML func() *efml.EFML) virtDrsSnapshot {
 	}
 
 	if !nativeReady {
-		anySupported := false
+		var (
+			v2Probes     []virtDrsCardProbe
+			anySupported bool
+		)
 		for i := 0; i < efml.MAX_DEVICE_COUNT; i++ {
 			dev, hRet := v2Lib.DeviceGetHandleByIndexV2(i)
 			if !hRet.IsSuccess() {
@@ -67,10 +70,21 @@ func probeVirtDrsSnapshotEFML(newEFML func() *efml.EFML) virtDrsSnapshot {
 			if probe.drsOK || probe.migOK {
 				anySupported = true
 			}
-			snap.byIndex[uint32(i)] = probe
+			v2Probes = append(v2Probes, probe)
+		}
+		if len(v2Probes) > 1 {
+			snap.initErr = fmt.Errorf(
+				"native EFML init failed (%w); cannot safely correlate %d v2-only devices by UUID or BDF",
+				nativeRet, len(v2Probes),
+			)
+			return snap
 		}
 		if !anySupported {
 			snap.unsupported = true
+			return snap
+		}
+		if len(v2Probes) == 1 {
+			snap.byIndex[0] = v2Probes[0]
 		}
 		return snap
 	}
