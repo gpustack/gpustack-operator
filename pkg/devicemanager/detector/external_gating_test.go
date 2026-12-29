@@ -746,6 +746,7 @@ func TestReportDevices_ExternalSharedPatternAAndPatternB(t *testing.T) {
 	birenBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerBiren, workercore.DeviceAllocationModeExclusive)
 	enflameBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerEnflame, workercore.DeviceAllocationModeExclusive)
 	enflameShared := core.ResourceName("enflame.com/shared-gcu")
+	kunlunxinBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerKunlunxin, workercore.DeviceAllocationModeExclusive)
 
 	mkNode := func(capList, allocList core.ResourceList) *core.Node {
 		return &core.Node{
@@ -993,6 +994,36 @@ func TestReportDevices_ExternalSharedPatternAAndPatternB(t *testing.T) {
 			),
 			wantExternalMode:  "",
 			wantLabelsPresent: false,
+		},
+		{
+			name:         "Kunlunxin external whole-card node sets ExternalResourceModeExclusive and publishes labels",
+			sharedCfg:    nil,
+			manufacturer: nodefeature.ManufacturerKunlunxin,
+			groupID:      "p800",
+			groupName:    "P800",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{kunlunxinBase: resource.MustParse("4")},
+				core.ResourceList{kunlunxinBase: resource.MustParse("4")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeExclusive,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Kunlunxin Pattern B external shared node (same-name overcommit kunlunxin.com/xpu) sets ExternalResourceModeShared and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerKunlunxin: {Enabled: true},
+			},
+			manufacturer: nodefeature.ManufacturerKunlunxin,
+			groupID:      "p800",
+			groupName:    "P800",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{kunlunxinBase: resource.MustParse("40")},
+				core.ResourceList{kunlunxinBase: resource.MustParse("40")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeShared,
+			wantLabelsPresent: true,
 		},
 	}
 

@@ -36,6 +36,7 @@ func TestNormalizeManufacturerAndArch(t *testing.T) {
 		{name: "denglin family", manufacturer: "denglin", arch: "denglin-ks38", wantManu: "denglin", wantArch: "ks38"},
 		{name: "biren family", manufacturer: "biren", arch: "biren-br104", wantManu: "biren", wantArch: "br104"},
 		{name: "enflame family", manufacturer: "enflame", arch: "enflame-s60", wantManu: "enflame", wantArch: "s60"},
+		{name: "kunlunxin family", manufacturer: "kunlunxin", arch: "kunlunxin-p800", wantManu: "kunlunxin", wantArch: "p800"},
 		{name: "empty manufacturer", manufacturer: "", arch: "sm_90a", wantErr: true},
 		{name: "unknown manufacturer", manufacturer: "kunlun", arch: "p800", wantErr: true},
 		{name: "empty arch", manufacturer: "nvidia", arch: "", wantErr: true},

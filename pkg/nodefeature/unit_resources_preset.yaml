@@ -206,3 +206,10 @@ families:
     - {prefix: s60g, family: enflame-s60g, tier: medium}
     - {prefix: t20, family: enflame-t20, tier: medium}
     - {prefix: i20, family: enflame-i20, tier: medium}
+
+  kunlunxin:
+    # P800 (96 GiB VRAM band) and P900 training/inference accelerators, plus R200/R300 inference parts.
+    - {prefix: p800, family: kunlunxin-p800, tier: large}
+    - {prefix: p900, family: kunlunxin-p900, tier: large}
+    - {prefix: r200, family: kunlunxin-r200, tier: medium}
+    - {prefix: r300, family: kunlunxin-r300, tier: medium}

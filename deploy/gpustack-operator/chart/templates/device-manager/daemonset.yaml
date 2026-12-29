@@ -577,6 +577,11 @@ spec:
               mountPath: /usr/local/corex
               readOnly: true
             {{- end }}
+            {{- if eq $manu "kunlunxin" }}
+            - name: gpustack-kunlunxin-driver
+              mountPath: /usr/local/xpu
+              readOnly: true
+            {{- end }}
             {{- if eq $manu "metax" }}
             - name: gpustack-metax-driver
               mountPath: /opt/mxdriver
@@ -700,6 +705,12 @@ spec:
         - name: gpustack-iluvatar-toolkit
           hostPath:
             path: /usr/local/corex
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if eq $manu "kunlunxin" }}
+        - name: gpustack-kunlunxin-driver
+          hostPath:
+            path: /usr/local/xpu
             type: DirectoryOrCreate
         {{- end }}
         {{- if eq $manu "metax" }}

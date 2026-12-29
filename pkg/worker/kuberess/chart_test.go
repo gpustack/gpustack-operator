@@ -181,6 +181,8 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 		"intel needs no container runtime class and must not render one")
 	assert.NotContains(t, got, nodefeature.ManufacturerBiren,
 		"biren needs no container runtime class and must not render one")
+	assert.NotContains(t, got, nodefeature.ManufacturerKunlunxin,
+		"kunlunxin needs no container runtime class and must not render one")
 	assert.Contains(t, got, nodefeature.GetAcceleratableRuntimeName(nodefeature.ManufacturerDenglin),
 		"denglin declares runtimeInjectsDriver and runtimeInjectsDevices, so RuntimeClass dlrt renders")
 	assert.Contains(t, got, nodefeature.GetAcceleratableRuntimeName(nodefeature.ManufacturerEnflame),
@@ -414,6 +416,79 @@ func TestChartEnflameDeviceManagerAndRuntimeClass(t *testing.T) {
 	assert.Equal(t, "compute,utility", overrideEnv["ENFLAME_DRIVER_CAPABILITIES"])
 }
 
+// TestChartKunlunxinDeviceManager pins Kunlunxin's rendered chart contract: no RuntimeClass,
+// scoped presence selector feature.gpustack.ai/pci-kunlunxin.present=true (never an invalid
+// comma-containing vendor label), read-only /usr/local/xpu hostPath mount (DirectoryOrCreate),
+// and never bind-mounting host /usr/lib onto container /usr/lib.
+func TestChartKunlunxinDeviceManager(t *testing.T) {
+	rendered := renderChart(t, nil)
+
+	_, hasRC := rendered["RuntimeClass//kunlunxin"]
+	assert.False(t, hasRC, "kunlunxin must not render a RuntimeClass")
+
+	dsObj, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-kunlunxin"]
+	require.True(t, ok, "the chart renders device-manager-kunlunxin")
+
+	var ds struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					RuntimeClassName string            `yaml:"runtimeClassName"`
+					NodeSelector     map[string]string `yaml:"nodeSelector"`
+					Containers       []struct {
+						Name         string `yaml:"name"`
+						VolumeMounts []struct {
+							Name      string `yaml:"name"`
+							MountPath string `yaml:"mountPath"`
+							ReadOnly  bool   `yaml:"readOnly"`
+						} `yaml:"volumeMounts"`
+					} `yaml:"containers"`
+					Volumes []struct {
+						Name     string `yaml:"name"`
+						HostPath *struct {
+							Path string `yaml:"path"`
+							Type string `yaml:"type"`
+						} `yaml:"hostPath"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+	assert.Empty(t, ds.Spec.Template.Spec.RuntimeClassName,
+		"device-manager-kunlunxin runs without a vendor RuntimeClass")
+	assert.Equal(t, map[string]string{
+		nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerKunlunxin): "true",
+	}, ds.Spec.Template.Spec.NodeSelector)
+
+	var sawXpuMount bool
+	for _, ctr := range ds.Spec.Template.Spec.Containers {
+		if ctr.Name != "main" {
+			continue
+		}
+		for _, m := range ctr.VolumeMounts {
+			assert.NotEqual(t, "/usr/lib", m.MountPath, "must never shadow container /usr/lib")
+			if m.Name == "gpustack-kunlunxin-driver" {
+				sawXpuMount = true
+				assert.Equal(t, "/usr/local/xpu", m.MountPath)
+				assert.True(t, m.ReadOnly)
+			}
+		}
+	}
+	assert.True(t, sawXpuMount, "device-manager-kunlunxin mounts /usr/local/xpu read-only")
+
+	var sawXpuVol bool
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		if v.Name == "gpustack-kunlunxin-driver" {
+			sawXpuVol = true
+			require.NotNil(t, v.HostPath)
+			assert.Equal(t, "/usr/local/xpu", v.HostPath.Path)
+			assert.Equal(t, "DirectoryOrCreate", v.HostPath.Type)
+		}
+	}
+	assert.True(t, sawXpuVol, "device-manager-kunlunxin defines gpustack-kunlunxin-driver hostPath volume")
+}
+
 // TestChartPciClassWhitelistMatchesNodeFeature ties the PCI device classes the chart tells NFD
 // to label to the ones the gpustack-cpu-info NodeFeatureRule matches. The rule is rendered in
 // Go (see apps_nfd_node_feature_rule.go), so the two lists are no longer one value read twice:
@@ -439,6 +514,10 @@ func TestChartPciClassWhitelistMatchesNodeFeature(t *testing.T) {
 
 	assert.Equal(t, nodefeature.GetNfdPciClassWhitelist(),
 		values.NodeFeatureDiscovery.Worker.Config.Sources.PCI.DeviceClassWhitelist)
+	assert.Contains(t, values.NodeFeatureDiscovery.Worker.Config.Sources.PCI.DeviceClassWhitelist, "0780",
+		"NFD PCI deviceClassWhitelist must include 0780 for Kunlunxin XPUs")
+	assert.NotContains(t, nodefeature.GetAcceleratablePciClassPrefixes(), "0780",
+		"DefaultPciClassPrefixes must never include 0780")
 }
 
 // TestChartKueueTransformationsMatchNodeFeature holds the credits mapping Kueue is configured
@@ -817,12 +896,14 @@ func TestChartNodeSelectorRequirementsOutrankTheGlobalOne(t *testing.T) {
 	present := fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
 		nodefeature.GetPciVendorID("nvidia"))
 	intelPresent := nodefeature.NodeIntelPCIPresentLabelKey
+	kunlunxinPresent := nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerKunlunxin)
 
 	selectors := workloadNodeSelectors(t, map[string]any{
 		"global": map[string]any{"nodeSelector": map[string]any{
 			"kubernetes.io/os": "windows",
 			present:            "false",
 			intelPresent:       "false",
+			kunlunxinPresent:   "false",
 		}},
 		"modelTransfer": map[string]any{"enabled": true},
 	})
@@ -846,6 +927,9 @@ func TestChartNodeSelectorRequirementsOutrankTheGlobalOne(t *testing.T) {
 		fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
 			nodefeature.GetPciVendorID(nodefeature.ManufacturerIntel)),
 		"gpustack-operator-device-manager-intel does not select on the unscoped vendor label")
+	assert.Equal(t, "true",
+		selectors["gpustack-operator-device-manager-kunlunxin"].nodeSelector[kunlunxinPresent],
+		"gpustack-operator-device-manager-kunlunxin keeps the class-scoped PCI-presence requirement")
 }
 
 // TestChartDeviceManagerPlacementSelectors pins that every scoped manufacturer

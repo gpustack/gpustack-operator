@@ -44,6 +44,7 @@ var _UnitResourcesPresetManufacturers = sets.New(
 	ManufacturerHygon,
 	ManufacturerIluvatar,
 	ManufacturerIntel,
+	ManufacturerKunlunxin,
 	ManufacturerMetaX,
 	ManufacturerMThreads,
 	ManufacturerNVIDIA,

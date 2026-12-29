@@ -13,6 +13,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/hygon"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/iluvatar"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/intel"
+	"gpustack.ai/gpustack/pkg/devicemanager/detector/kunlunxin"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/metax"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/mthreads"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/nvidia"
@@ -33,6 +34,7 @@ var supportedDetectorCreators = []struct {
 	{hygon.Manufacturer, hygon.New},
 	{iluvatar.Manufacturer, iluvatar.New},
 	{intel.Manufacturer, intel.New},
+	{kunlunxin.Manufacturer, kunlunxin.New},
 	{metax.Manufacturer, metax.New},
 	{mthreads.Manufacturer, mthreads.New},
 	{nvidia.Manufacturer, nvidia.New},

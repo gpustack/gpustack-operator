@@ -89,6 +89,18 @@ func TestAcceleratableResourceNames(t *testing.T) {
 	assert.Empty(t, GetPartitionKind(ManufacturerEnflame))
 	assert.Empty(t, GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModePartitioned))
 	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerEnflame))
+
+	// Kunlunxin registers whole-card and shared resource keys with no runtimeName or partitionKind.
+	assert.Equal(t, core.ResourceName("kunlunxin.com/xpu"),
+		GetAcceleratableResourceName(ManufacturerKunlunxin, workercore.DeviceAllocationModeExclusive))
+	assert.Equal(t, core.ResourceName("kunlunxin.com/xpu.shared"),
+		GetAcceleratableResourceName(ManufacturerKunlunxin, workercore.DeviceAllocationModeShared))
+	assert.Equal(t, core.ResourceName("device.gpustack.ai/kunlunxin.visibility"),
+		GetAcceleratableResourceName(ManufacturerKunlunxin, workercore.DeviceAllocationModeVisibility))
+	assert.Empty(t, GetAcceleratableRuntimeName(ManufacturerKunlunxin))
+	assert.Empty(t, GetPartitionKind(ManufacturerKunlunxin))
+	assert.Empty(t, GetAcceleratableResourceName(ManufacturerKunlunxin, workercore.DeviceAllocationModePartitioned))
+	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerKunlunxin))
 }
 
 func TestGetPciClassPrefixes(t *testing.T) {
@@ -106,6 +118,14 @@ func TestGetPciClassPrefixes(t *testing.T) {
 	assert.Equal(t, "1e36", GetPciVendorID(ManufacturerEnflame))
 	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerEnflame))
 	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1e36")
+	assert.Equal(t, "1d22,2057", GetPciVendorID(ManufacturerKunlunxin))
+	assert.Equal(t, []string{"1d22", "2057"}, GetPciVendorIDs(ManufacturerKunlunxin))
+	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerKunlunxin))
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1d22")
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "2057")
+	assert.NotContains(t, GetAcceleratablePciClassPrefixes(), "0780")
+	assert.Contains(t, GetNfdPciClassWhitelist(), "0780")
+	assert.True(t, RequiresScopedPciPresenceLabel(ManufacturerKunlunxin))
 
 	cases := []struct {
 		name         string
@@ -116,6 +136,11 @@ func TestGetPciClassPrefixes(t *testing.T) {
 			name:         "intel restricts matching to display controllers",
 			manufacturer: ManufacturerIntel,
 			want:         []string{"03"},
+		},
+		{
+			name:         "kunlunxin scopes matching to 0780 communication and accelerator classes",
+			manufacturer: ManufacturerKunlunxin,
+			want:         []string{"0780", "03", "0b", "12"},
 		},
 		{
 			name:         "nvidia keeps the default acceleratable class prefixes",
@@ -151,16 +176,20 @@ func TestGetPciClassPrefixes(t *testing.T) {
 		})
 	}
 
-	// Every known manufacturer other than intel keeps all four default PCI class prefixes.
+	// Every known manufacturer without a scoped class override keeps all four default PCI class prefixes.
 	for _, m := range GetKnownAcceleratableManufacturers() {
-		if m == ManufacturerIntel {
+		switch m {
+		case ManufacturerIntel:
 			assert.Equal(t, []string{"03"}, GetPciClassPrefixes(m))
-		} else {
+		case ManufacturerKunlunxin:
+			assert.Equal(t, []string{"0780", "03", "0b", "12"}, GetPciClassPrefixes(m))
+		default:
 			assert.Equal(t, defaultPrefixes, GetPciClassPrefixes(m), "manufacturer %s", m)
 		}
 	}
 
 	assert.Equal(t, NodeIntelPCIPresentLabelKey, GetPciPresentLabelKey(ManufacturerIntel))
+	assert.Equal(t, "feature.gpustack.ai/pci-kunlunxin.present", GetPciPresentLabelKey(ManufacturerKunlunxin))
 	assert.Equal(t, "feature.gpustack.ai/pci-nvidia.present", GetPciPresentLabelKey(ManufacturerNVIDIA))
 	assert.Empty(t, GetPciPresentLabelKey("not-a-manufacturer"))
 }
@@ -715,6 +744,9 @@ func TestResourceFamilyOf(t *testing.T) {
 		{"exclusive enflame", "enflame.com/gcu", ResourceFamilyExclusive},
 		{"shared enflame", "enflame.com/gcu.shared", ResourceFamilyShared},
 		{"visibility enflame", "device.gpustack.ai/enflame.visibility", ResourceFamilyVisibility},
+		{"exclusive kunlunxin", "kunlunxin.com/xpu", ResourceFamilyExclusive},
+		{"shared kunlunxin", "kunlunxin.com/xpu.shared", ResourceFamilyShared},
+		{"visibility kunlunxin", "device.gpustack.ai/kunlunxin.visibility", ResourceFamilyVisibility},
 		{"shared", "nvidia.com/gpu.shared", ResourceFamilyShared},
 		{"sliced token", "nvidia.com/gpu.sliced", ResourceFamilySliced},
 		{"sliced units", "nvidia.com/gpu.sliced.units", ResourceFamilySliced},

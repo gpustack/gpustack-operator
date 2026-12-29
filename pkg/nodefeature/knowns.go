@@ -31,6 +31,7 @@ const (
 	ManufacturerHygon     = "hygon"
 	ManufacturerIluvatar  = "iluvatar"
 	ManufacturerIntel     = "intel"
+	ManufacturerKunlunxin = "kunlunxin"
 	ManufacturerMetaX     = "metax"
 	ManufacturerMThreads  = "mthreads"
 	ManufacturerNVIDIA    = "nvidia"
@@ -181,6 +182,7 @@ func init() {
 		ManufacturerHygon:     "1d94",
 		ManufacturerIluvatar:  "1e3e",
 		ManufacturerIntel:     "8086",
+		ManufacturerKunlunxin: "1d22,2057",
 		ManufacturerMetaX:     "9999",
 		ManufacturerMThreads:  "1ed5",
 		ManufacturerNVIDIA:    "10de",
@@ -194,9 +196,11 @@ func init() {
 	_PciVendorIDState.Store(&_ManufacturerPciVendorIDMap)
 
 	// Restrict per-manufacturer PCI class prefixes where a vendor shares its PCI vendor ID
-	// with non-accelerator devices (such as Intel NICs under class 02 and NPUs under class 12).
+	// with non-accelerator devices (such as Intel NICs under class 02 and NPUs under class 12,
+	// or Baidu 1d22 NICs under class 02 while Kunlunxin XPUs present under class 0780).
 	_ManufacturerPciClassPrefixesMap = map[string][]string{
-		ManufacturerIntel: {"03"},
+		ManufacturerIntel:     {"03"},
+		ManufacturerKunlunxin: {"0780", "03", "0b", "12"},
 	}
 
 	// Map manufacturer to resource name,
@@ -211,6 +215,7 @@ func init() {
 		ManufacturerHygon:     "hygon.com/dcu",
 		ManufacturerIluvatar:  "iluvatar.com/gpu",
 		ManufacturerIntel:     "intel.com/gpu",
+		ManufacturerKunlunxin: "kunlunxin.com/xpu",
 		ManufacturerMetaX:     "metax-tech.com/gpu",
 		ManufacturerMThreads:  "mthreads.com/gpu",
 		ManufacturerNVIDIA:    "nvidia.com/gpu",

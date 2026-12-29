@@ -301,6 +301,18 @@ global:
           shared:
             enabled: false
             resourceName: ""
+    kunlunxin:
+      pciVendorID: "1d22,2057"
+      resourceName: kunlunxin.com/xpu
+      allocator:
+        # @schema
+        # type: [boolean, null]
+        # @schema
+        enabled: null
+        external:
+          shared:
+            enabled: false
+            resourceName: ""
     metax:
       pciVendorID: "9999"
       resourceName: metax-tech.com/gpu
@@ -1272,6 +1284,7 @@ node-feature-discovery:
           deviceClassWhitelist:
             - "02"
             - "03"
+            - "0780"
             - "0b"
             - "12"
           # -- Device fields to label. `vendor` is what the NodeFeatureRule matches the managed

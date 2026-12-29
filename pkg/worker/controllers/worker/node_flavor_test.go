@@ -742,6 +742,10 @@ func TestNodeFlavorReconciler_PresetPipeline(t *testing.T) {
 		{"enflame s60g", nodefeature.ManufacturerEnflame, "S60G", 49152, "8", "64Gi"},
 		{"enflame t20", nodefeature.ManufacturerEnflame, "T20", 32768, "8", "64Gi"},
 		{"enflame i20", nodefeature.ManufacturerEnflame, "I20", 32768, "8", "64Gi"},
+		{"kunlunxin p800", nodefeature.ManufacturerKunlunxin, "P800", 98304, "12", "128Gi"},
+		{"kunlunxin p900", nodefeature.ManufacturerKunlunxin, "P900 OAM", 98304, "12", "128Gi"},
+		{"kunlunxin r200", nodefeature.ManufacturerKunlunxin, "R200", 32768, "8", "64Gi"},
+		{"kunlunxin r300", nodefeature.ManufacturerKunlunxin, "R300", 65536, "8", "64Gi"},
 		{"thead", nodefeature.ManufacturerTHead, "PPU-ZW810E", 98304, "8", "64Gi"},
 		{"an unrecognized product", nodefeature.ManufacturerNVIDIA, "NVIDIA Contoso 9000", 8192, "4", "16Gi"},
 	}
