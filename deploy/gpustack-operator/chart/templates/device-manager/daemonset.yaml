@@ -296,6 +296,10 @@ spec:
         configured with comma-separated PCI vendor IDs select on the dedicated
         gpustack-cpu-info NodeFeatureRule presence label instead of NFD's single-vendor
         label so non-accelerator devices stay excluded and label keys stay valid.
+        Keep the class-scoped manufacturer list below aligned with
+        _ManufacturerPciClassPrefixesMap / RequiresScopedPciPresenceLabel in
+        pkg/nodefeature/knowns.go (enforced by TestChartDeviceManagerPlacementSelectors
+        in pkg/worker/kuberess/chart_test.go).
       */}}
       {{- $vendorIDs := list }}
       {{- range (splitList "," ($identity.pciVendorID | toString)) }}
