@@ -362,7 +362,7 @@ Wave 1 prefactors shared multi-vendor PCI scoping, the Helm scoped-selector temp
       Acceptance: `gen/binding/xpuml/` holds the Kunlunxin XRE 5.0.21.47 `xpuml.h` subset and `config.yaml`, and `make generate xpuml` generates clean CGO code under `binding/xpuml/`. The wrapper implements `dlopen` search (`XPUML_LIB_PATH`, `/usr/local/xpu/so/libxpuml.so.1`, `/usr/local/xpu/lib64/libxpuml.so.1`, `libxpuml.so.1`, `libxpuml.so`, `/host/usr/lib/...`), `IsAPIUnavailable()`, 128-byte struct layout assertions, cXPU/vXPU probe helpers, and compiled Linux `fake_xpuml.c` unit tests.
       Verify: `docker run --rm --platform linux/amd64 -v "$PWD:/src" -w /src golang:1.27.3-bookworm bash -c "make generate xpuml && CGO_ENABLED=1 go test -race -count=1 ./binding/xpuml/..." && make lint`
 
-- [ ] **T3 · Generate Biren BRML CGO binding (`binding/brml`)**
+- [x] **T3 · Generate Biren BRML CGO binding (`binding/brml`)**
       Blocked by: T1
       Owns: `gen/binding/brml/**`, `binding/brml/**`
       Gate: review
