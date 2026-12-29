@@ -415,15 +415,10 @@ func TestPoller_RDMAElectionAndOptOutMatrix(t *testing.T) {
 				t.Setenv("KUBERNETES_NODE_NAME", nodeName)
 
 				var kubeletCalls atomic.Int64
-				kubeletCh := make(chan struct{}, 8)
 				mux := http.NewServeMux()
 				mux.HandleFunc("/api/v1/nodes/"+nodeName+"/proxy/stats/summary",
 					func(w http.ResponseWriter, _ *http.Request) {
 						kubeletCalls.Add(1)
-						select {
-						case kubeletCh <- struct{}{}:
-						default:
-						}
 						bs, _ := json.Marshal(&kubeletstats.Summary{})
 						_, _ = w.Write(bs)
 					})
@@ -441,24 +436,20 @@ func TestPoller_RDMAElectionAndOptOutMatrix(t *testing.T) {
 					Build()
 
 				var rdmaCalls atomic.Int64
-				rdmaCh := make(chan struct{}, 8)
 				p, err := New(&Config{
 					ClientReader:         cli,
-					MonitorPeriod:        10 * time.Millisecond,
+					MonitorPeriod:        time.Hour,
 					NoAcceleratorMetrics: tc.noAcceleratorMetrics,
 					NoInterfaceMetrics:   tc.noInterfaceMetrics,
 					RDMAReader: func() (device.RDMAPortHealthSnapshot, error) {
 						rdmaCalls.Add(1)
-						select {
-						case rdmaCh <- struct{}{}:
-						default:
-						}
 						return snap, nil
 					},
 				})
 				require.NoError(t, err)
 
 				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 				done := make(chan error, 1)
 				go func() { done <- p.Start(ctx) }()
 
@@ -469,36 +460,40 @@ func TestPoller_RDMAElectionAndOptOutMatrix(t *testing.T) {
 					case <-time.After(2 * time.Second):
 						t.Fatal("Start must return immediately when both metrics controls are disabled")
 					}
-					cancel()
 				} else {
-					if tc.wantKubeletCalled {
-						select {
-						case <-kubeletCh:
-						case <-time.After(2 * time.Second):
-							t.Fatal("expected kubelet summary poll")
+					require.Eventually(t, func() bool {
+						if tc.wantKubeletCalled {
+							r := p.LastRound()
+							if r == nil || r.Snapshot == nil || !r.Snapshot.UsageMeasured {
+								return false
+							}
 						}
-					}
-					if tc.wantRDMACalled {
-						select {
-						case <-rdmaCh:
-						case <-time.After(2 * time.Second):
-							t.Fatal("expected RDMA poll")
+						if tc.wantRDMACalled && p.RDMASnapshot() == nil {
+							return false
 						}
-					}
+						return true
+					}, 2*time.Second, 5*time.Millisecond, "expected initial poll tick to publish snapshots")
 					cancel()
-					<-done
+					select {
+					case err := <-done:
+						require.ErrorIs(t, err, context.Canceled)
+					case <-time.After(2 * time.Second):
+						t.Fatal("Start must exit promptly after context cancellation")
+					}
 				}
 
 				if tc.wantKubeletCalled {
-					assert.GreaterOrEqual(t, kubeletCalls.Load(), int64(1))
-					assert.NotNil(t, p.LastRound())
+					assert.Equal(t, int64(1), kubeletCalls.Load())
+					require.NotNil(t, p.LastRound())
+					require.NotNil(t, p.LastRound().Snapshot)
+					assert.True(t, p.LastRound().Snapshot.UsageMeasured)
 				} else {
 					assert.Zero(t, kubeletCalls.Load(), "kubelet must not be polled when NoAcceleratorMetrics is true")
 					assert.Nil(t, p.LastRound())
 				}
 
 				if tc.wantRDMACalled {
-					assert.GreaterOrEqual(t, rdmaCalls.Load(), int64(1))
+					assert.Equal(t, int64(1), rdmaCalls.Load())
 					require.NotNil(t, p.RDMASnapshot())
 					assert.Equal(t, 15, testutil.CollectAndCount(NewRDMACollector(p)))
 				} else {
