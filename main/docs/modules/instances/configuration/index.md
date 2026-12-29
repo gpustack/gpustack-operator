@@ -135,11 +135,11 @@ ephemeral host key into a `64Mi` `emptyDir` mounted read-only at `/var/run/gpust
 `main` container launches `gpustack-sshd serve --daemonize` on port `22` via `lifecycle.postStart`,
 guarded by TCP `:22` startup, readiness, and liveness probes.
 
-Because `gpustack-sshd` runs inside `main`'s own container and device cgroup, newly created
-`Instance`s require no `sshd` sidecar, no `shareProcessNamespace`, and no `.visibility` grant. SSH
-works uniformly across CPU-only, `Managed` (whole-card, sliced, partitioned), and `External`
-(whole-card and Pattern A coexisting) pools. Shared `.shared` / `<sharedRes>` claims are consumed by
-`Pod`, `Job`, and `Deployment` workloads rather than `Instance`s.
+Because `gpustack-sshd` runs inside `main`'s own container and device cgroup, SSH `Instance`s
+require no `sshd` sidecar or `shareProcessNamespace`. SSH works uniformly across CPU-only,
+`Managed` (whole-card, sliced, partitioned), and `External` (whole-card and Pattern A coexisting)
+pools. Shared `.shared` / `<sharedRes>` claims are consumed by `Pod`, `Job`, and `Deployment`
+workloads rather than `Instance`s.
 
 Sessions enter `main`'s root filesystem and run `bash` or `zsh` if present, else `/bin/sh` (while
 SFTP and port forwarding also work on shell-less images). Non-privileged sessions drop capabilities

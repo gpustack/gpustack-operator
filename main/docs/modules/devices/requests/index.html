@@ -1346,7 +1346,7 @@ See <a href="#pool-troubleshooting">Pool troubleshooting</a>
 views (<code>EX</code>, <code>SH</code>, <code>SL</code>, and <code>PT</code>).</p>
 <h3 id="resource-keys">Resource keys</h3>
 <p><code>&lt;base&gt;</code> is the vendor extended resource (<code>nvidia.com/gpu</code>, <code>huawei.com/npu</code>, <code>amd.com/gpu</code>,
-<code>intel.com/gpu</code>, and others in <a href="https://github.com/gpustack/gpustack-operator/blob/a841ab2b832b67d6ce961cb0caf0a3b40650863c/README.md#accelerator-support">Accelerator Support</a>
+<code>intel.com/gpu</code>, and others in <a href="https://github.com/gpustack/gpustack-operator/blob/b73499cd07d7173ab71f6b8b0db054f0322a93d9/README.md#accelerator-support">Accelerator Support</a>
 ):</p>
 <table>
 	<thead>
@@ -1429,33 +1429,22 @@ views (<code>EX</code>, <code>SH</code>, <code>SL</code>, and <code>PT</code>).<
 					<td>Always <code>1</code></td>
 					<td><code>allocated + remaining</code></td>
 			</tr>
-			<tr>
-					<td><code>device.gpustack.ai/&lt;manufacturer&gt;.visibility</code></td>
-					<td>Device plugin (<code>Visibility</code>, deprecated)</td>
-					<td>Any card</td>
-					<td>Legacy 2/2 <code>sshd</code> sidecar card count</td>
-					<td>Healthy tokens</td>
-			</tr>
 	</tbody>
 </table>
 <ul>
 <li><strong>Webhook-owned <code>.units</code> keys</strong>: The <code>Pod</code> webhook overwrites <code>.units</code> from slice memory or
 partition VRAM to charge Kueue <code>credits.gpustack.ai/&lt;manufacturer&gt;</code>.</li>
 <li><strong>Token binding</strong>: <code>&lt;base&gt;</code>, <code>.shared</code>, and <code>.sliced</code> tokens bind specific cards in kubelet, while
-<code>.partitioned</code> and <code>.visibility</code> tokens are fungible counts resolved by Device Manager at
-<code>Allocate</code>.</li>
+<code>.partitioned</code> tokens are fungible counts resolved by Device Manager at <code>Allocate</code>.</li>
 <li><strong>External shared keys</strong>: When <code>allocator.external.shared.enabled</code> is <code>true</code>, standalone <code>Pod</code>s
 requesting <code>&lt;base&gt;.shared</code> are rewritten to the configured external <code>resourceName</code> (Pattern A) or
 <code>&lt;base&gt;</code> (Pattern B, 10 shares/card). <code>Job</code>, <code>Deployment</code>, and other controller <code>Workload</code>
 templates must request that target key directly so Kueue evaluates quota before <code>Pod</code> creation;
 requesting <code>&lt;base&gt;.shared</code> in a controller template under Pattern B or a custom Pattern A key
 stays <code>Pending</code> in Kueue because nodes advertise <code>&lt;sharedRes&gt;</code> or <code>&lt;base&gt;</code> instead.</li>
-<li><strong>Deprecated visibility key</strong>: <code>device.gpustack.ai/&lt;manufacturer&gt;.visibility</code> is deprecated for two
-releases (tracked in <code>gpustack/gpustack-operator#1043</code>); new SSH <code>Instance</code>s run single-container
-<code>gpustack-sshd</code> inside <code>main</code> with no <code>.visibility</code> request.</li>
 <li><strong>Whole-card-only vendors</strong>: Biren (<code>birentech.com/gpu</code>), Denglin (<code>denglinai.com/gpu</code>),
 Enflame (<code>enflame.com/gcu</code>), Intel (<code>intel.com/gpu</code>), and Kunlunxin (<code>kunlunxin.com/xpu</code>)
-support <code>Exclusive</code>, <code>Shared</code>, <code>Visibility</code>, and <code>External</code> modes and do not advertise <code>.sliced*</code>
+support <code>Exclusive</code>, <code>Shared</code>, and <code>External</code> modes and do not advertise <code>.sliced*</code>
 or <code>.partitioned*</code> keys.</li>
 </ul>
 <h3 id="pod-request-examples">Pod request examples</h3>
@@ -1566,22 +1555,6 @@ shared mode, with no <code>.sliced*</code> or <code>.partitioned*</code> keys):<
 </span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">nvidia.com/gpu.partitioned</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span><span class="w">  </span><span class="c"># always &#34;1&#34;</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">nvidia.com/gpu.partitioned.mig-3g.40gb</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span><span class="w">  </span><span class="c"># always &#34;1&#34;</span></span></span></code></pre></div>
 </div>
-<p><strong>Legacy SSH visibility sidecar</strong> (deprecated for two releases in favor of single-container
-<code>gpustack-sshd</code>; kept for pre-upgrade 2/2 <code>Instance</code> <code>Pod</code>s):</p>
-<div class="code-block">
-  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
-  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Pod</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">ssh-sidecar</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">containers</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">sshd</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack/ssh-server:v1.4.0</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">limits</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">device.gpustack.ai/nvidia.visibility</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span></span></span></code></pre></div>
-</div>
 <h3 id="instance-api-requests">Instance API requests</h3>
 <p>An <code>Instance</code> declares whole cards, one logical slice, or one hardware partition in
 <em><code>spec.resources</code></em> (<a href="/gpustack-operator/main/docs/modules/instances/configuration/#resource-requests">GPU Instance Configuration</a>
@@ -1647,8 +1620,8 @@ node cards. For logical slices, if every card lacks the requested units, a fallb
 be returned and <code>Allocate</code> rejects overcommitment.</li>
 <li><strong>Selection order</strong>: Over-specified lists take the highest-priority available cards up to the
 request size, returned in ascending hardware order.</li>
-<li><strong>Unsupported modes</strong>: Hardware partitioning (<code>Partitioned</code> / MIG) and legacy SSH visibility
-sidecars ignore preferred-card annotations.</li>
+<li><strong>Unsupported modes</strong>: Hardware partitioning (<code>Partitioned</code> / MIG) ignores preferred-card
+annotations.</li>
 <li><strong>Pod scope</strong>: Both annotations apply at <code>Pod</code> scope across all containers requesting accelerators.</li>
 </ul>
 <h2 id="request-rules">Request rules</h2>
@@ -1767,8 +1740,7 @@ key:</p>
 <p><code>spec.containers[0].resources.limits[nvidia.com/gpu.partitioned.mig-3g.40gb]: Invalid value: &quot;2&quot;: a partition profile request must be exactly 1 instance</code></p>
 </blockquote>
 <h3 id="rule-6-slicing-container-count">Rule 6: Slicing container count</h3>
-<p>At most <strong>one</strong> container per <code>Pod</code> may request <code>.sliced*</code> or <code>.partitioned*</code> keys
-(<code>.visibility</code> sidecars are exempt):</p>
+<p>At most <strong>one</strong> container per <code>Pod</code> may request <code>.sliced*</code> or <code>.partitioned*</code> keys:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
@@ -2008,7 +1980,7 @@ the only free MIG slot sits on another socket.</li>
 </table>
 <p>Biren (<code>birentech.com/gpu</code>), Denglin (<code>denglinai.com/gpu</code>), Enflame (<code>enflame.com/gcu</code>), Intel
 (<code>intel.com/gpu</code>), and Kunlunxin (<code>kunlunxin.com/xpu</code>) support whole-card exclusive and shared modes
-only (plus <code>Visibility</code> and <code>External</code> modes), with no <code>.sliced*</code> or <code>.partitioned*</code> keys.</p>
+only (plus <code>External</code> mode), with no <code>.sliced*</code> or <code>.partitioned*</code> keys.</p>
 <h3 id="inspecting-pools-and-quota">Inspecting pools and quota</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>

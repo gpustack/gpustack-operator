@@ -500,7 +500,7 @@ The Worker (WK) copies every `GPUSTACK_`-prefixed variable from its own `Pod` sp
 | `GPUSTACK_DEVICE_PLUGIN_SLICED_ALLOCATE_GATE` | `true` | DM | Whether `Allocate` refuses a logical slice its accelerator cannot hold: one with no free slot, or without the units the slice needs. The `Pod` fails with `UnexpectedAdmissionError` and its controller recreates it. `false` allocates it anyway and clamps the ledger at zero, as before the refusal existed; see [Disabling an allocator safeguard](#disabling-an-allocator-safeguard). |
 | `GPUSTACK_DEVICE_PLUGIN_IDENTIFY_BY_KUBELET` | `true` | DM | Whether `Allocate` asks the kubelet's pod-resources API which container it serves. `false` identifies it by the pending-`Pod` heuristic alone, as before the lookup existed; a node whose kubelet cannot be reached falls back to that heuristic by itself. See [Disabling an allocator safeguard](#disabling-an-allocator-safeguard). |
 | `GPUSTACK_LEDGER_RELEASE_TERMINATED_PODS` | `true` | WK, DM | Whether the accelerator ledger stops charging a `Pod` in phase `Succeeded` or `Failed` for the exclusive cards, shared cards and logical slices kubelet has taken back from it, so a finished `Job` that nobody deletes no longer keeps its card from the fit labels, the `InstanceType` views and the node-devices check. A hardware partition, and a MetaX or Cambricon slice, stay charged until the `Pod` object is gone, because only then are they destroyed. `false` charges every finished `Pod` until its object is gone, as before, and makes the sliced `Allocate` gate charge it too, which it did not do before; set it through the chart value `ledgerReleaseTerminatedPods`, which renders it on the worker and every Device Manager so the two sides agree. |
-| `GPUSTACK_MOCK_DEVICES_FILE` | — | DM | Path to a YAML or JSON mock hardware specification file for CPU-only testing (`--mock-devices-file` overrides this variable). When empty or unset, mock mode is disabled. When set, the DM bypasses vendor hardware probes, host `sysfs` scans, and host device injection, logs a startup warning, stamps `device.gpustack.ai/mock: "true"` on the node's `Devices` object, and hot-reloads the specification on file changes. See [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/a841ab2b832b67d6ce961cb0caf0a3b40650863c/docs/contribute/local-cluster-setup.md#mock-device-manager) for the schema and built-in presets. |
+| `GPUSTACK_MOCK_DEVICES_FILE` | — | DM | Path to a YAML or JSON mock hardware specification file for CPU-only testing (`--mock-devices-file` overrides this variable). When empty or unset, mock mode is disabled. When set, the DM bypasses vendor hardware probes, host `sysfs` scans, and host device injection, logs a startup warning, stamps `device.gpustack.ai/mock: "true"` on the node's `Devices` object, and hot-reloads the specification on file changes. See [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/b73499cd07d7173ab71f6b8b0db054f0322a93d9/docs/contribute/local-cluster-setup.md#mock-device-manager) for the schema and built-in presets. |
 
 ### Disabling an allocator safeguard
 
@@ -538,11 +538,10 @@ Override patterns expand for every known manufacturer (`amd`, `ascend`, `biren`,
 `denglin`, `enflame`, `hygon`, `iluvatar`, `intel`, `kunlunxin`, `metax`, `mthreads`, `nvidia`,
 `thead`); both the WK and the DM read them, so the propagation above keeps the two sides consistent.
 
-**Installed by the chart, set the `global.manufacturers` row, not these variables.** The overrides
-here are fields of that row (`pciVendorID`, `resourceName`, `runtimeName`, `partitionKind`), which the
-chart fans out as the matching variable to the worker *and* the Device Managers, along with what a variable
-cannot reach: the `DaemonSet` node selectors, the RuntimeClasses it creates, Kueue's credits mapping. The
-variable alone leaves those stale; the next render overwrites it.
+**Installed by the chart, set the `global.manufacturers` row, not these variables.** The chart fans
+out each row's `pciVendorID`, `resourceName`, `runtimeName`, `partitionKind`, and
+`allocator.external.shared` fields to the worker and Device Managers alongside `DaemonSet`
+selectors, `RuntimeClass`es, and Kueue credits. Setting the env variable alone leaves those stale.
 
 - `GPUSTACK_${MANUFACTURER}_PCI_VENDOR_ID` — the PCI vendor ID (or comma-separated list of vendor IDs, such as `1d22,2057`) used for NFD node selection and device scanning. Accepts `${vendor}`, `${class}_${vendor}`, or comma-separated combinations.
 - `GPUSTACK_${MANUFACTURER}_ACCELERATABLE_RESOURCE_NAME` — the extended resource name the scheduling chain allocates against.
@@ -577,7 +576,18 @@ NVIDIA, T-Head and Hygon default to `mig`. For NVIDIA this gives
 `nvidia.com/gpu.partitioned.mig-${profile}`. Other manufacturers have no partitioned family, so
 there is no key segment to rename.
 
-A fifth override is per manufacturer, and today only NVIDIA reads it:
+Two overrides configure external vendor shared-pool mapping (10 shares per card) and are fanned out
+from `global.manufacturers.<mfr>.allocator.external.shared`:
+
+- `GPUSTACK_${MANUFACTURER}_EXTERNAL_SHARED_ENABLED` — set `true` to enable external shared-pool
+  mapping for a manufacturer running in `External` allocator mode (default `false`).
+- `GPUSTACK_${MANUFACTURER}_EXTERNAL_SHARED_RESOURCE_NAME` — external shared resource key: empty or
+  `<base>` selects Pattern B; a distinct key (such as `nvidia.com/gpu.shared`,
+  `metax-tech.com/shared-gpu`, or `enflame.com/shared-gcu`) selects Pattern A. When kept with
+  `EXTERNAL_SHARED_ENABLED` unset or `false`, it feeds only `device-manager` `DrainRequired` checks.
+
+An additional per-manufacturer override selects the device injection channel (currently read by
+NVIDIA only):
 
 - `GPUSTACK_${MANUFACTURER}_DEVICE_INJECTION_STRATEGY` — which channel that manufacturer's allocator
   uses to make a granted accelerator reach a container: `envvar` (**default**, today's
@@ -586,9 +596,9 @@ A fifth override is per manufacturer, and today only NVIDIA reads it:
   `envvar` with the reason logged whenever it cannot confirm CDI is safe on that node).
 
 A manufacturer whose allocator injects `/dev` nodes itself, or that ships no CDI generator, has nothing
-for the CDI channel to resolve, so the variable does nothing there. The partitioned (MIG) family and
-partition-backed visibility always use `envvar`, whatever the strategy names, since a MIG instance is
-materialized at `Allocate` time and no pre-generated specification names it.
+for the CDI channel to resolve, so the variable does nothing there. The partitioned (MIG) family
+always uses `envvar`, whatever the strategy names, since a MIG instance is materialized at `Allocate`
+time and no pre-generated specification names it.
 
 Prefer `auto` over naming the CDI channel yourself. The CDI channel needs a container engine that
 resolves CDI requests (containerd 2.x does; containerd 1.7 only with `enable_cdi = true`). Ask for it on
@@ -632,7 +642,7 @@ injection path. `auto` doing nothing on such a node is the correct answer, not a
 
 Which channel a node settled on, and why, is logged once per answer, but at the allocator's own
 verbosity, above what the `DaemonSet` ships with. [Runtime log
-verbosity](https://github.com/gpustack/gpustack-operator/blob/a841ab2b832b67d6ce961cb0caf0a3b40650863c/docs/contribute/development.md#runtime-log-verbosity) raises it on a running `Pod`.
+verbosity](https://github.com/gpustack/gpustack-operator/blob/b73499cd07d7173ab71f6b8b0db054f0322a93d9/docs/contribute/development.md#runtime-log-verbosity) raises it on a running `Pod`.
 
 One node-level variable feeds the same decision:
 

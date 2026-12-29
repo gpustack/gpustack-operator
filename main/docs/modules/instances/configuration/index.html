@@ -1431,11 +1431,11 @@ later removed, is admitted and leaves the <code>Pod</code> <code>Pending</code>.
 ephemeral host key into a <code>64Mi</code> <code>emptyDir</code> mounted read-only at <code>/var/run/gpustack/ssh</code>. The
 <code>main</code> container launches <code>gpustack-sshd serve --daemonize</code> on port <code>22</code> via <code>lifecycle.postStart</code>,
 guarded by TCP <code>:22</code> startup, readiness, and liveness probes.</p>
-<p>Because <code>gpustack-sshd</code> runs inside <code>main</code>&rsquo;s own container and device cgroup, newly created
-<code>Instance</code>s require no <code>sshd</code> sidecar, no <code>shareProcessNamespace</code>, and no <code>.visibility</code> grant. SSH
-works uniformly across CPU-only, <code>Managed</code> (whole-card, sliced, partitioned), and <code>External</code>
-(whole-card and Pattern A coexisting) pools. Shared <code>.shared</code> / <code>&lt;sharedRes&gt;</code> claims are consumed by
-<code>Pod</code>, <code>Job</code>, and <code>Deployment</code> workloads rather than <code>Instance</code>s.</p>
+<p>Because <code>gpustack-sshd</code> runs inside <code>main</code>&rsquo;s own container and device cgroup, SSH <code>Instance</code>s
+require no <code>sshd</code> sidecar or <code>shareProcessNamespace</code>. SSH works uniformly across CPU-only,
+<code>Managed</code> (whole-card, sliced, partitioned), and <code>External</code> (whole-card and Pattern A coexisting)
+pools. Shared <code>.shared</code> / <code>&lt;sharedRes&gt;</code> claims are consumed by <code>Pod</code>, <code>Job</code>, and <code>Deployment</code>
+workloads rather than <code>Instance</code>s.</p>
 <p>Sessions enter <code>main</code>&rsquo;s root filesystem and run <code>bash</code> or <code>zsh</code> if present, else <code>/bin/sh</code> (while
 SFTP and port forwarding also work on shell-less images). Non-privileged sessions drop capabilities
 (<code>CapEff=0</code>, <code>CapBnd=0</code>, <code>mknod</code> denied); <em>RDMA</em> <code>Instance</code>s retain <code>IPC_LOCK</code> and <code>SYS_RESOURCE</code>,

@@ -1398,9 +1398,9 @@ shares at <code>10 * physicalCards</code> with <code>ExternalCapacityWarning=Tru
 	<tbody>
 			<tr>
 					<td>Ascend</td>
-					<td><code>huawei.com/npu</code></td>
+					<td><code>huawei.com/npu</code> (override to <code>huawei.com/Ascend310P</code> or <code>huawei.com/Ascend310B</code>)</td>
 					<td>Pattern B</td>
-					<td><code>huawei.com/npu</code> (310B/310P <code>--shareDevCount=10</code>)</td>
+					<td>Same as overridden whole resource (<code>--shareDevCount=10</code>)</td>
 			</tr>
 			<tr>
 					<td>Biren</td>
@@ -1459,11 +1459,8 @@ on <code>External</code> pools.</li>
 External <code>Exclusive</code>-only pools (<code>SH == 0</code>). Whole-card <code>Exclusive</code> submissions (<code>Pod</code>, <code>Instance</code>,
 <code>ModelDeployment</code>, and <code>ModelDeploymentForger</code>) are rejected on External <code>Shared</code>-only pools
 (<code>EX == 0 &amp;&amp; SH &gt; 0</code>).</li>
-<li><strong>Unified SSH support</strong>: Newly created SSH-enabled <code>Instance</code>s run static <code>gpustack-sshd</code> inside
-<code>main</code>, so accelerated SSH <code>Instance</code>s work on <code>External</code>, <code>Mixed</code>, and <code>Managed</code> pools alike. The
-legacy <code>device.gpustack.ai/&lt;mfr&gt;.visibility</code> resource is deprecated for two releases (tracked in
-<a href="https://github.com/gpustack/gpustack-operator/issues/1043">gpustack/gpustack-operator#1043</a>
-).</li>
+<li><strong>Unified SSH support</strong>: SSH-enabled <code>Instance</code>s run static <code>gpustack-sshd</code> inside <code>main</code>, so
+accelerated SSH <code>Instance</code>s work on <code>External</code>, <code>Mixed</code>, and <code>Managed</code> pools alike.</li>
 <li><strong>Vendor MIG</strong>: Vendor-managed MIG resources (<code>nvidia.com/mig-*</code>) are not modeled as GPUStack
 partitioning pools.</li>
 </ul>
@@ -1484,18 +1481,16 @@ wait until <code>Node.status.allocatable</code> reflects the target plugin.</li>
 with no <code>updateStrategy</code> value, a <code>helm upgrade</code> rolls every node of that manufacturer together —
 drain all of them before upgrading. On clusters with pre-installed NVIDIA drivers, verify nodes
 omit <code>nvidia.com/gpu.deploy.operands=false</code> when reusing NVIDIA GPU Operator&rsquo;s device plugin.</p>
-<p>When switching a manufacturer that used a custom Pattern A <code>allocator.external.shared.resourceName</code>
-(such as <code>metax-tech.com/shared-gpu</code> or Enflame <code>enflame.com/shared-gcu</code>) back to <code>Managed</code> mode,
-drain all running external shared <code>Pod</code>s first. Keep <code>resourceName</code> set with <code>enabled: false</code>
-during the transition upgrade so <code>device-manager</code> catches un-drained <code>Pod</code>s with <code>DrainRequired</code>.</p>
-<p>On Enflame, keeping <code>resourceName: enflame.com/shared-gcu</code> set during the transition upgrade is
-essential because <code>gcushare</code> issues hyphenated shared device IDs that cannot match the physical-ID
-fallback if <code>resourceName</code> is cleared before all running external shared <code>Pod</code>s are drained.</p>
+<p>Before disabling Pattern A external sharing (switching back to <code>Managed</code> mode or to whole-card
+<code>External</code> mode), drain all running external shared <code>Pod</code>s.</p>
+<p>For a custom <code>allocator.external.shared.resourceName</code> (such as <code>metax-tech.com/shared-gpu</code> or
+<code>enflame.com/shared-gcu</code>), keep <code>allocator.external.shared.resourceName</code> set with
+<code>allocator.external.shared.enabled=false</code> during the transition upgrade so <code>device-manager</code> catches
+missed <code>Pod</code>s with <code>DrainRequired</code>, then clear <code>resourceName</code> to <code>&quot;&quot;</code> once every <code>Node</code> is clean.</p>
 <p>When switching a Pattern B manufacturer (<code>allocator.external.shared.resourceName</code> empty or equal to
-<code>&lt;base&gt;</code>) back to whole-card external mode, drain active GPU <code>Pod</code>s and revert the vendor device
-plugin to <code>replicas: 1</code> before or alongside setting <code>allocator.external.shared.enabled=false</code>.
-Leaving <code>replicas: 10</code> active under <code>&lt;base&gt;</code> while <code>external.shared.enabled=false</code> makes GPUStack
-treat <code>&lt;base&gt;</code> as whole cards and flag <code>ExternalCapacityWarning</code>.</p>
+<code>&lt;base&gt;</code>) back to whole-card external mode, drain active accelerator <code>Pod</code>s and revert the vendor
+plugin to non-shared 1-per-card mode (such as <code>replicas: 1</code> on NVIDIA) alongside setting
+<code>allocator.external.shared.enabled=false</code>, or GPUStack reports <code>ExternalCapacityWarning</code>.</p>
 <nav class="reading-footer" aria-label="Further reading">
     <section>
       <h2>See also</h2>

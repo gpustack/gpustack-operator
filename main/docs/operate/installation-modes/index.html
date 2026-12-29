@@ -1359,8 +1359,10 @@ to deploy them. Listing the same application in both flags fails validation unle
 <code>--disable-applications=*</code> is used.</p>
 <p>Image mode also accepts <code>--disable-accelerator-allocator</code> and <code>--disable-rdma-allocator</code> to render
 <code>deviceManager.allocator.accelerator.enabled: false</code> and <code>deviceManager.allocator.rdma.enabled: false</code>
-into the runtime overlay. Setting <code>GPUSTACK_&lt;MFR&gt;_EXTERNAL_SHARED_ENABLED=true</code> on the worker
-propagates <code>global.manufacturers.&lt;mfr&gt;.allocator.external.shared</code> into that overlay and requires
+into the runtime overlay.</p>
+<p>Setting <code>GPUSTACK_&lt;MFR&gt;_EXTERNAL_SHARED_ENABLED=true</code> (and optional
+<code>GPUSTACK_&lt;MFR&gt;_EXTERNAL_SHARED_RESOURCE_NAME</code>) on the worker propagates
+<code>global.manufacturers.&lt;mfr&gt;.allocator.external.shared</code> into that overlay and requires
 <code>--disable-accelerator-allocator</code>.</p>
 <p>Two components sit outside <code>--disable-applications</code>:</p>
 <ul>
@@ -1443,6 +1445,12 @@ overlay).</li>
 					<td><code>global.manufacturers.&lt;mfr&gt;.allocator.external.shared.enabled</code></td>
 					<td><code>false</code></td>
 					<td><code>GPUSTACK_&lt;MFR&gt;_EXTERNAL_SHARED_ENABLED</code></td>
+			</tr>
+			<tr>
+					<td>External shared resource</td>
+					<td><code>global.manufacturers.&lt;mfr&gt;.allocator.external.shared.resourceName</code></td>
+					<td><code>&quot;&quot;</code></td>
+					<td><code>GPUSTACK_&lt;MFR&gt;_EXTERNAL_SHARED_RESOURCE_NAME</code></td>
 			</tr>
 			<tr>
 					<td><em>RDMA</em> allocator</td>

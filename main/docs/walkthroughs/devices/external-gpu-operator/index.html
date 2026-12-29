@@ -1566,9 +1566,9 @@ reporting <code>0/0</code> for <code>SH</code>, <code>SL</code>, and <code>PT</c
 <code>device.gpustack.ai/rdma</code> and <code>device.gpustack.ai/rdma.shared</code> because
 <code>deviceManager.allocator.rdma.enabled</code> defaults to <code>true</code>.</p>
 <h3 id="step-5-launch-ssh-gpu-instance">Step 5: Launch SSH GPU Instance</h3>
-<p>Unified single-container <code>gpustack-sshd</code> stages into <code>main</code> via an init container without needing
-GPUStack&rsquo;s <code>.visibility</code> device plugin, so accelerated SSH <code>Instance</code>s run directly on <code>External</code>
-pools. Create an SSH key <code>Secret</code> and save <code>external-ssh-instance.yaml</code>:</p>
+<p>Unified single-container <code>gpustack-sshd</code> stages into <code>main</code> via an init container, so accelerated
+SSH <code>Instance</code>s run directly on <code>External</code> pools. Create an SSH key <code>Secret</code> and save
+<code>external-ssh-instance.yaml</code>:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">ssh-keygen -t ed25519 -N <span class="s1">&#39;&#39;</span> -f /tmp/ext-ssh-key

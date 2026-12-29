@@ -103,8 +103,7 @@ spec:
   slot, keeping sibling GPUs free for wider profiles. On `Pod` exit, the reclaimer destroys the
   Compute Instance then the GPU Instance (retrying `NVML_ERROR_IN_USE` with bounded backoff).
 - **SSH session isolation**: SSH-enabled `Instance`s run `gpustack-sshd` directly inside `main`,
-  inheriting only `main`'s carved MIG instance; legacy 2/2 `.visibility` sidecars also verify the
-  on-disk ownership marker and MIG UUID under the GPU lock for two releases during deprecation.
+  inheriting only `main`'s carved MIG instance.
 
 ## Operations
 

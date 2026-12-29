@@ -1402,8 +1402,7 @@ exclusive with slice percentages; host CPU/RAM scale by the profile&rsquo;s VRAM
 slot, keeping sibling GPUs free for wider profiles. On <code>Pod</code> exit, the reclaimer destroys the
 Compute Instance then the GPU Instance (retrying <code>NVML_ERROR_IN_USE</code> with bounded backoff).</li>
 <li><strong>SSH session isolation</strong>: SSH-enabled <code>Instance</code>s run <code>gpustack-sshd</code> directly inside <code>main</code>,
-inheriting only <code>main</code>&rsquo;s carved MIG instance; legacy 2/2 <code>.visibility</code> sidecars also verify the
-on-disk ownership marker and MIG UUID under the GPU lock for two releases during deprecation.</li>
+inheriting only <code>main</code>&rsquo;s carved MIG instance.</li>
 </ul>
 <h2 id="operations">Operations</h2>
 <h3 id="enabling-partitioning">Enabling partitioning</h3>

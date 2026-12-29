@@ -11,7 +11,7 @@ in `Devices`. These are stages 1 and 2 of the operator's discovery and schedulin
 - [Stage 2: Device Manager (DM)](#stage-2-device-manager-dm)
 - [Device-plugin allocator](#device-plugin-allocator)
 - [Logical slicing per manufacturer](#logical-slicing-per-manufacturer)
-- [SSH Instances and visibility](#ssh-instances-and-visibility)
+- [SSH Instances](#ssh-instances)
 - [Container identification](#container-identification)
 - [Placement preference](#placement-preference)
 - [Driver stack per node](#driver-stack-per-node)
@@ -213,11 +213,13 @@ Pattern A sees both `<base> > 0` and `<sharedRes> > 0`, detection keeps `Devices
 labels (`AmbiguousExternalResources` sets `ExternalResourceReady=False` across kubelet's 5-minute
 grace period).
 
-Pattern B nodes report `ExternalCapacityDegraded=True` (`PartialExternalSharedCapacity`) when
-`capacity < 10 * physicalCards` and `ExternalCapacityWarning=True`
-(`ExternalSharedCapacityOverAdvertised`) when `capacity > 10 * physicalCards`, capping usable
-shares at `10 * physicalCards`. Un-drained `Managed <-> External` switches (including lingering
-custom `sharedRes` `Pod`s) report `ExternalResourceReady=False` (`DrainRequired`).
+External `Shared` nodes (Pattern A and Pattern B) report `ExternalCapacityDegraded=True`
+(`PartialExternalSharedCapacity`) when `capacity < 10 * physicalCards` and
+`ExternalCapacityWarning=True` (`ExternalSharedCapacityOverAdvertised`) when
+`capacity > 10 * physicalCards`, capping usable shares at `10 * physicalCards`.
+
+Un-drained `Managed <-> External` and `External Shared -> External Exclusive` switches (including
+lingering custom `sharedRes` `Pod`s) report `ExternalResourceReady=False` (`DrainRequired`).
 
 > **A pass that failed is not a manufacturer with no accelerators** — a detector answers an absent
 > driver (with no matching PCI devices) or a clean empty bus with an empty list and no error. A
@@ -326,13 +328,13 @@ remains so quad-chip boards (`KS38 QUAD-0`..`KS38 QUAD-3`) group as `KS38`.
 Health stays fail-open (`status.unhealthy: false`) for queryable cards; previously cached cards
 hitting an unqueryable DLML fault stay retained as `unhealthy` instead of disappearing. Monitoring
 reads memory and utilization from DLML, logging optional temperature or power errors at `V(3)`.
-The Denglin allocator serves whole-card exclusive, shared, and visibility modes, emitting
+The Denglin allocator serves whole-card exclusive and shared modes, emitting
 `PhysicalIndexes[0]` in `DENGLIN_DEVICES` for `dlrt`.
 
 ### Biren, Enflame, and Kunlunxin
 
-Three whole-card detectors load vendor management libraries via CGO `dlopen` (`Exclusive`,
-`Shared`, and `Visibility` only; no `.sliced` or `.partitioned`):
+Three whole-card detectors load vendor management libraries via CGO `dlopen` (`Exclusive` and
+`Shared` only; no `.sliced` or `.partitioned`):
 
 | Manufacturer | Binding | PCI filter | Host source | Index and health |
 |---|---|---|---|---|
@@ -388,10 +390,10 @@ own node is required — a card the host exposes none for fails the allocation r
 container with no accelerator. `CAMBRICON_VISIBLE_DEVICES` is still set, for a deployment that does
 run the vendor runtime.
 
-Intel registers `Exclusive`, `Shared` (when enabled), and `Visibility` device-plugin servers only
-(no `.sliced` or `.partitioned` in Phase 1). On `Allocate`, it injects each granted card's
-`/dev/dri/card<N>` and `/dev/dri/renderD<M>` nodes directly, failing closed on missing card IDs,
-missing or invalid DRM minors, missing host nodes, or cross-card DRM path collisions.
+Intel registers `Exclusive` and `Shared` (when enabled) device-plugin servers only (no `.sliced` or
+`.partitioned` in Phase 1). On `Allocate`, it injects each granted card's `/dev/dri/card<N>` and
+`/dev/dri/renderD<M>` nodes directly, failing closed on missing card IDs, missing or invalid DRM
+minors, missing host nodes, or cross-card DRM path collisions.
 
 Intel also injects `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` unless the container already declares
 `ZE_ENABLE_PCI_ID_DEVICE_ORDER`. It never emits host-ordinal `ZE_AFFINITY_MASK` or CDI annotations.
@@ -540,11 +542,8 @@ It asks the following questions per manufacturer, in order, and each is answerab
    and a count of zero is the container's own view rather than the host's;
 2. **can they be sliced** — the driver read, then a container that is granted a slice and reports
    back the quota rather than the whole accelerator;
-3. **can they be managed while sliced** — two named cases: *sidecar visibility*, where the owner's
-   and the `sshd` sidecar's allocations are driven in the order the kubelet makes them and the second
-   must name nothing the first was not granted (see [SSH-enabled Instances and the visibility
-   resource](#ssh-instances-and-visibility)); and *co-tenancy*, two independent
-   slices on one accelerator each seeing its own quota.
+3. **can they be co-tenanted while sliced** — *co-tenancy*, two independent slices on one
+   accelerator each seeing its own quota.
 
 Every answer is one of the following exhaustive and mutually exclusive states, each with a different
 consequence for the allocation it guards:
@@ -576,11 +575,6 @@ The state also carries the depth it was reached at, so an assumption is never re
 Nothing carries a deeper label than it earned. A case that could not be taken to the measured depth
 is reported at the depth it reached, with the reason it went no deeper, never as a failure and never
 as a pass.
-
-Two of Q3's answers stop short by construction rather than by environment. Sidecar visibility is
-answered at `simulated`: a measured one needs the owner's container still running, and every
-container this starts is one-shot. A partition-backed accelerator is answered at `declared`:
-reaching its visibility response means driving the capability that also creates a partition.
 
 It reaches the host by entering a bind-mounted host root with `chroot`, which gives it the host's own
 container CLI and the host's own vendor CLI, which answers with no `/dev` mount in the container at
@@ -615,7 +609,7 @@ carry `runtimeClassName: iluvatar` — without it the preloaded `libvgpu.so` fin
 `libcuda.so.1` to hook. HAMi-core-on-corex is verified at symbol level against a real corex driver
 but **not on Iluvatar hardware**: the pairing is advertised and injected, and unvalidated in hardware.
 
-Ascend enables container-share mode for `sliced`, `shared` and `visibility` allocations, which
+Ascend enables container-share mode for `sliced` and `shared` allocations, which
 can place a second tenant on an accelerator. Exclusive allocation leaves that flag alone.
 If the flag cannot be set, allocation fails with the accelerator and flag in the diagnostic.
 
@@ -744,9 +738,9 @@ subdirectory**. The PPU SDK lives in the workload container, outside the operato
 That SDK is `x86_64`-only, so the **`arm64` operator image carries no PPU shim** — the detector does
 not check for one, on the ground that a PPU only exists in an `x86_64` host.
 
-## SSH Instances and visibility
+## SSH Instances
 
-Newly created **SSH-enabled `Instance`s** run in a **single-container `Pod`** (`main` plus the
+**SSH-enabled `Instance`s** run in a **single-container `Pod`** (`main` plus the
 `stage-ssh-server` `initContainer`) using the static `CGO_ENABLED=0` Go `gpustack-sshd` binary
 (`instance-ssh-server-image`, default `gpustack/ssh-server:v2.0.0`).
 
@@ -754,32 +748,15 @@ Newly created **SSH-enabled `Instance`s** run in a **single-container `Pod`** (`
 mounted read-only at `/var/run/gpustack/ssh`. `main` launches `gpustack-sshd serve --daemonize` on
 `:22` via `lifecycle.postStart` with TCP `:22` startup, readiness, and liveness probes.
 
-Because `gpustack-sshd` runs directly inside `main`'s own namespaces and device cgroup, new
-`Instance`s emit zero `sshd` sidecar, zero `ShareProcessNamespace`, zero `CAP_SYS_ADMIN` /
-`CAP_SYS_PTRACE`, and zero `device.gpustack.ai/<manufacturer>.visibility` requests — working
-uniformly across CPU-only, `Managed` (exclusive, sliced, partitioned), and `External` (exclusive
-and Pattern A coexisting) pools.
+Because `gpustack-sshd` runs directly inside `main`'s own namespaces and device cgroup, SSH
+`Instance`s emit zero `sshd` sidecar, zero `ShareProcessNamespace`, and zero `CAP_SYS_ADMIN` /
+`CAP_SYS_PTRACE` — working uniformly across CPU-only, `Managed` (exclusive, sliced, partitioned),
+and `External` (exclusive and Pattern A coexisting) pools.
 
 Standard sessions drop capabilities (`CapEff=0`, `CapBnd=0`, `mknod` `EPERM`; missing `CAP_SETPCAP`
 is tolerated only when non-kept `CapBnd` bits are already cleared, so runtimes that keep default
 bounding capabilities without `CAP_SETPCAP` must grant `CAP_SETPCAP`), *RDMA* `Instance`s pass
 `--keep-caps IPC_LOCK,SYS_RESOURCE`, and `spec.privileged: true` passes `--privileged`.
-
-**Deprecation of `.visibility`**: `device.gpustack.ai/<manufacturer>.visibility` is deprecated for
-**two releases** (tracked in
-[gpustack/gpustack-operator#1043](https://github.com/gpustack/gpustack-operator/issues/1043)).
-
-During this window, `device-manager` keeps serving `.visibility` in `Managed` mode and
-`allocateVisibility` logs a deprecation warning referencing `#1043` for legacy 2/2 `Instance` `Pod`s.
-
-For legacy 2/2 `Instance` `Pod`s, the `sshd` sidecar reuses the devices held by `main`, matched
-through an in-process reservation and the `Pod`'s `device.gpustack.ai/accelerator.allocated`
-annotation (`NON-SELF` lookup). For a **partition-backed** owner, the allocator verifies the
-on-disk ownership record and injects only the partition itself, never the parent accelerator.
-
-The visibility resource is advertised per accelerator as a pool of `SlicedResourceMaxSize` tokens
-outside the known-acceleratable families so it never gates scheduling. Every `Managed` accelerator
-backend registers it during the two-release deprecation window.
 
 The per-accelerator `AdmissionCheck` ([Admission](devices-admission.md)) re-checks feasibility only **before**
 admission: an admitted `Workload`'s allocation is already in the ledger, so re-evaluating would count a
@@ -839,13 +816,9 @@ kubelet's checkpointed allocations, but reports those tokens as Unhealthy. Healt
 ledger and reservations and is updated on reservation and release. The allocation check remains
 the final guard against conflicting modes.
 
-The visibility resource remains allocatable for the SSH sidecar on its workload's accelerator,
-whatever mode the workload holds.
-
 It also maps a batch of identical accelerator `Pod`s admitted together (e.g. by Kueue) one-to-one to
 distinct `Pod`s, keeping annotations and the ledger correct instead of double-attributing one and
-losing another. The `sshd` visibility path re-finds its `Pod`'s **non-self** accelerator allocation,
-rather than skipping reservations, so the sidecar still resolves after a Device Manager restart.
+losing another.
 
 ## Placement preference
 
@@ -867,7 +840,7 @@ NUMA-aligned set before consulting the plugin at all.
 ### Preferred card annotations
 
 `GetPreferredAllocation` reads two optional `Pod`-level annotations for `Exclusive`, `Shared`, and
-`Sliced` requests (`Partitioned` and `Visibility` return an empty response):
+`Sliced` requests (`Partitioned` returns an empty response):
 
 - `device.gpustack.ai/accelerator.preferred-id`: comma-separated `Devices.spec.groups[].accelerators[].id`
   values in priority order (trimmed and deduplicated). When this key is present on
