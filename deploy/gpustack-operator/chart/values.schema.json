@@ -1056,6 +1056,63 @@
               "title": "ascend",
               "type": "object"
             },
+            "biren": {
+              "properties": {
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
+                  "required": [],
+                  "title": "allocator",
+                  "type": "object"
+                },
+                "pciVendorID": {
+                  "default": "1ee0",
+                  "title": "pciVendorID",
+                  "type": "string"
+                },
+                "resourceName": {
+                  "default": "birentech.com/gpu",
+                  "title": "resourceName",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "title": "biren",
+              "type": "object"
+            },
             "cambricon": {
               "properties": {
                 "allocator": {
@@ -1188,6 +1245,78 @@
               },
               "required": [],
               "title": "denglin",
+              "type": "object"
+            },
+            "enflame": {
+              "properties": {
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
+                  "required": [],
+                  "title": "allocator",
+                  "type": "object"
+                },
+                "pciVendorID": {
+                  "default": "1e36",
+                  "title": "pciVendorID",
+                  "type": "string"
+                },
+                "resourceName": {
+                  "default": "enflame.com/gcu",
+                  "title": "resourceName",
+                  "type": "string"
+                },
+                "runtimeInjectsDevices": {
+                  "default": true,
+                  "title": "runtimeInjectsDevices",
+                  "type": "boolean"
+                },
+                "runtimeInjectsDriver": {
+                  "default": true,
+                  "title": "runtimeInjectsDriver",
+                  "type": "boolean"
+                },
+                "runtimeName": {
+                  "default": "enflame",
+                  "title": "runtimeName",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "title": "enflame",
               "type": "object"
             },
             "hygon": {
@@ -1374,6 +1503,63 @@
               },
               "required": [],
               "title": "intel",
+              "type": "object"
+            },
+            "kunlunxin": {
+              "properties": {
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
+                  "required": [],
+                  "title": "allocator",
+                  "type": "object"
+                },
+                "pciVendorID": {
+                  "default": "1d22,2057",
+                  "title": "pciVendorID",
+                  "type": "string"
+                },
+                "resourceName": {
+                  "default": "kunlunxin.com/xpu",
+                  "title": "resourceName",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "title": "kunlunxin",
               "type": "object"
             },
             "metax": {
@@ -2639,6 +2825,9 @@
                           "description": "PCI device classes to label, as class-code prefixes: display controllers,\nprocessing accelerators and the co-processors accelerators present as (see\nhttps://admin.pci-ids.ucw.cz/read/PD). The `gpustack-cpu-info` NodeFeatureRule\nmatches the same classes, so it sees exactly the devices NFD was told to label; the\noperator renders that rule from `pkg/nodefeature`, and a Go test holds the two lists\nequal. Narrowing this list without narrowing that one labels fewer devices than the\nrule expects.",
                           "items": {
                             "anyOf": [
+                              {
+                                "type": "string"
+                              },
                               {
                                 "type": "string"
                               },

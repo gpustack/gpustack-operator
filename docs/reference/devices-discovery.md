@@ -52,11 +52,11 @@ Labels every `Node` carrying a PCI display/accelerator-class device with:
 feature.node.kubernetes.io/pci-${PCI_VENDOR_ID}.present: "true"
 ```
 
-An NVIDIA device gives `feature.node.kubernetes.io/pci-10de.present: "true"`. The whitelisted classes
-are `02`, `03`, `0b` and `12`, set in the chart's
-`node-feature-discovery.worker.config.sources.pci.deviceClassWhitelist`; the Device Manager's own
-scan reads the same classes, overridable through `GPUSTACK_PCI_CLASS_PREFIXES` (see
-[Settings](settings.md)).
+An NVIDIA device gives `feature.node.kubernetes.io/pci-10de.present: "true"`. Default classes are
+`02`, `03`, `0b`, and `12`; the chart also adds `0780` to NFD's `deviceClassWhitelist` exclusively
+for Kunlunxin (`0780` stays out of `DefaultPciClassPrefixes`). Detectors passing explicit prefixes
+read `pkg/nodefeature`, while fallback scans obey `GPUSTACK_PCI_CLASS_PREFIXES`
+([Settings](settings.md)).
 
 ### CPU identity
 
@@ -134,13 +134,18 @@ Intel (`8086`) is scoped to display-class PCI devices (`class` matching `^03`) i
 `has-acceleratable-devices: "true"`. Intel NICs (`02xx`) and NPUs (`12xx`) do not match that rule
 and keep `feature.gpustack.ai/acceleratable: "false"` on CPU-only `Node`s.
 
+Kunlunxin (`1d22` and `2057`) is scoped to classes `0780`, `03`, `0b`, and `12` in
+`gpustack-cpu-info` and emits `feature.gpustack.ai/pci-kunlunxin.present: "true"` alongside
+`has-acceleratable-devices: "true"`. Non-Kunlunxin `0780` devices (such as Intel Management
+Engine) and Baidu `1d22` NICs (`02xx`) stay excluded.
+
 ## Stage 2: Device Manager (DM)
 
 For each known manufacturer a `DaemonSet` `gpustack-operator-device-manager-${manufacturer}` is created
 with a node selector on the NFD PCI label: a node labeled
 `feature.node.kubernetes.io/pci-10de.present: "true"` gets a `Pod` from
-`gpustack-operator-device-manager-nvidia`. Intel is the class-scoped exception:
-`gpustack-operator-device-manager-intel` selects `feature.gpustack.ai/pci-intel.present: "true"`.
+`gpustack-operator-device-manager-nvidia`. Intel and Kunlunxin (plus any manufacturer configured
+with comma-separated PCI vendor IDs) select `feature.gpustack.ai/pci-${manufacturer}.present: "true"`.
 
 The Helm chart normally renders them (`deviceManager.enabled=true`, the default). With
 `deviceManager.enabled=false` it renders none and does not hand the install back to the worker: a
@@ -170,9 +175,9 @@ label naming rules:
 
 `prefix` is `feature.gpustack.ai/`, so device labels live under the dedicated
 `acceleratable.feature.gpustack.ai/` key namespace. `manufacturer` is one of the supported names:
-NVIDIA, AMD, Ascend, Cambricon, Hygon, Iluvatar, Intel, MetaX, MThreads, T-Head — their PCI vendor IDs,
-resource names and runtime class names all overridable (see
-[Settings](settings.md#per-manufacturer-overrides)).
+AMD, Ascend, Biren, Cambricon, Denglin, Enflame, Hygon, Iluvatar, Intel, Kunlunxin, MetaX,
+MThreads, NVIDIA, and T-Head — their PCI vendor IDs, resource names, and runtime class names are
+all overridable (see [Settings](settings.md#per-manufacturer-overrides)).
 
 ### Devices ledger
 
@@ -324,6 +329,22 @@ reads memory and utilization from DLML, logging optional temperature or power er
 The Denglin allocator serves whole-card exclusive, shared, and visibility modes, emitting
 `PhysicalIndexes[0]` in `DENGLIN_DEVICES` for `dlrt`.
 
+### Biren, Enflame, and Kunlunxin
+
+Three whole-card detectors load vendor management libraries via CGO `dlopen` (`Exclusive`,
+`Shared`, and `Visibility` only; no `.sliced` or `.partitioned`):
+
+| Manufacturer | Binding | PCI filter | Host source | Index and health |
+|---|---|---|---|---|
+| Biren | `binding/brml` | `1ee0` (default) | `/usr/local/birensupa` (`libbiren-ml.so.1`, no `/usr/lib` mount) | `brmlDeviceGetNodeId` (`/dev/biren/card_<nodeId>`); `CRITICAL_WARNING`/`ERROR` sets unhealthy |
+| Enflame | `binding/efml` | `1e36` (default) | `RuntimeClass` `enflame` (`libefml.so`, `ENFLAME_VISIBLE_DEVICES=all`) | Sysfs minor via `EfmlGetDriverAccessPoint`+BDF; `EfmlGetDevHealth`/ECC double-bit sets unhealthy |
+| Kunlunxin | `binding/xpuml` | `1d22,2057` (`0780,03,0b,12`) | `/usr/local/xpu` (`libxpuml.so.1`) | Minor `< 255` matching sysfs `xpu<minor>/dev`; excludes `sriov_numvfs > 0` PFs; state error/exception, uncorrectable ECC, or idle P800 sensor fault sets unhealthy |
+
+All three detectors normalize product names (stripping vendor prefixes such as `Birentech`/`Biren`,
+`Enflame`, and `Kunlunxin`/`XPU`), join sysfs PCI/NUMA topology, sort deterministically by BDF,
+and implement `device.AcceleratorProcessDetector`. Kunlunxin implements
+`device.ConfirmedEmptyDetector` so `holdUntilFirstDetected` clears when all PFs are SR-IOV split.
+
 ## Device-plugin allocator
 
 Alongside detection the Device Manager runs the **device-plugin allocator**: it registers per-mode
@@ -347,8 +368,9 @@ the kubelet cannot hand a partition request an accelerator that cannot host it.
 ### Exclusive and shared
 
 For most manufacturers the injection is the device-visibility env (`NVIDIA_VISIBLE_DEVICES` /
-`ASCEND_VISIBLE_DEVICES` / …), which their container runtime turns into device nodes. AMD, Cambricon,
-Hygon, Intel and MetaX inject the nodes themselves, so a node of theirs needs the vendor driver alone.
+`ASCEND_VISIBLE_DEVICES` / `ENFLAME_VISIBLE_DEVICES` / …), which their container runtime turns
+into device nodes. AMD, Biren, Cambricon, Hygon, Intel, Kunlunxin, and MetaX inject the nodes
+themselves, so a node of theirs needs the vendor driver alone.
 
 A shared grant of N is N [distinct accelerators on one node](../modules/devices/requests.md#resource-keys):
 the allocation hint offers one token per accelerator, and the ledger charges one share per accelerator.
@@ -373,6 +395,15 @@ missing or invalid DRM minors, missing host nodes, or cross-card DRM path collis
 
 Intel also injects `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` unless the container already declares
 `ZE_ENABLE_PCI_ID_DEVICE_ORDER`. It never emits host-ordinal `ZE_AFFINITY_MASK` or CDI annotations.
+
+Biren injects `/dev/biren/card_<nodeId>` and emits `BR_PHY_CARDS=card_<nodeId>,...` in grant
+order (no CDI, no host `/usr/lib` mount). Enflame emits env-only `ENFLAME_VISIBLE_DEVICES` with
+physical minors for `RuntimeClass` `enflame` (no device specs, no CDI).
+
+Kunlunxin injects `/dev/xpu<minor>` plus `/dev/xpuctrl` and emits compact ordinals `0,1,...,N-1` in
+`XPU_VISIBLE_DEVICES` (no `CUDA_VISIBLE_DEVICES`, no CDI). All three fail closed on empty grants,
+missing `PhysicalIndexes`, or duplicate physical IDs, and Biren and Kunlunxin also fail closed on
+missing host `/dev` nodes.
 
 A manufacturer that publishes CDI specifications can carry the grant through CDI. The allocation
 response carries the values below; the injection channel determines which component applies them:

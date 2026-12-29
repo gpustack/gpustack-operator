@@ -207,6 +207,18 @@ global:
           shared:
             enabled: false
             resourceName: ""
+    biren:
+      pciVendorID: "1ee0"
+      resourceName: birentech.com/gpu
+      allocator:
+        # @schema
+        # type: [boolean, null]
+        # @schema
+        enabled: null
+        external:
+          shared:
+            enabled: false
+            resourceName: ""
     cambricon:
       pciVendorID: "cabc"
       resourceName: cambricon.com/mlu
@@ -224,6 +236,21 @@ global:
       pciVendorID: "1e27"
       resourceName: denglinai.com/gpu
       runtimeName: dlrt
+      runtimeInjectsDriver: true
+      runtimeInjectsDevices: true
+      allocator:
+        # @schema
+        # type: [boolean, null]
+        # @schema
+        enabled: null
+        external:
+          shared:
+            enabled: false
+            resourceName: ""
+    enflame:
+      pciVendorID: "1e36"
+      resourceName: enflame.com/gcu
+      runtimeName: enflame
       runtimeInjectsDriver: true
       runtimeInjectsDevices: true
       allocator:
@@ -265,6 +292,18 @@ global:
     intel:
       pciVendorID: "8086"
       resourceName: intel.com/gpu
+      allocator:
+        # @schema
+        # type: [boolean, null]
+        # @schema
+        enabled: null
+        external:
+          shared:
+            enabled: false
+            resourceName: ""
+    kunlunxin:
+      pciVendorID: "1d22,2057"
+      resourceName: kunlunxin.com/xpu
       allocator:
         # @schema
         # type: [boolean, null]
@@ -1245,6 +1284,7 @@ node-feature-discovery:
           deviceClassWhitelist:
             - "02"
             - "03"
+            - "0780"
             - "0b"
             - "12"
           # -- Device fields to label. `vendor` is what the NodeFeatureRule matches the managed

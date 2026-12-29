@@ -59,9 +59,10 @@ views (`EX`, `SH`, `SL`, and `PT`).
 - **Deprecated visibility key**: `device.gpustack.ai/<manufacturer>.visibility` is deprecated for two
   releases (tracked in `gpustack/gpustack-operator#1043`); new SSH `Instance`s run single-container
   `gpustack-sshd` inside `main` with no `.visibility` request.
-- **Whole-card-only vendors**: Intel (`intel.com/gpu`) and Denglin (`denglinai.com/gpu`) do not
-  support logical slicing or hardware partitioning (`.sliced*` and `.partitioned*` keys are not
-  advertised).
+- **Whole-card-only vendors**: Biren (`birentech.com/gpu`), Denglin (`denglinai.com/gpu`),
+  Enflame (`enflame.com/gcu`), Intel (`intel.com/gpu`), and Kunlunxin (`kunlunxin.com/xpu`)
+  support `Exclusive`, `Shared`, `Visibility`, and `External` modes and do not advertise `.sliced*`
+  or `.partitioned*` keys.
 
 ### Pod request examples
 
@@ -110,8 +111,9 @@ spec:
           nvidia.com/gpu.shared: "2"
 ```
 
-**Intel XPU** (whole-card exclusive via `intel.com/gpu`, or `intel.com/gpu.shared` for shared mode;
-no `.sliced*` or `.partitioned*` keys):
+**Whole-card vendors** (Biren `birentech.com/gpu`, Denglin `denglinai.com/gpu`, Enflame
+`enflame.com/gcu`, Intel `intel.com/gpu`, and Kunlunxin `kunlunxin.com/xpu`; append `.shared` for
+shared mode, with no `.sliced*` or `.partitioned*` keys):
 
 ```yaml
 apiVersion: v1
@@ -546,8 +548,9 @@ Logical slicing mechanism and slice limits per manufacturer:
 | MThreads | Host sGPU kmod | No | `16` |
 | Hygon | Host DTK `vdev.conf` | No | `4` |
 
-Intel (`intel.com/gpu` and `intel.com/gpu.shared`) supports whole-card exclusive and shared modes
-only, with no `.sliced*` or `.partitioned*` keys.
+Biren (`birentech.com/gpu`), Denglin (`denglinai.com/gpu`), Enflame (`enflame.com/gcu`), Intel
+(`intel.com/gpu`), and Kunlunxin (`kunlunxin.com/xpu`) support whole-card exclusive and shared modes
+only (plus `Visibility` and `External` modes), with no `.sliced*` or `.partitioned*` keys.
 
 ### Inspecting pools and quota
 

@@ -1,6 +1,7 @@
 package nodefeature
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -64,6 +65,42 @@ func TestAcceleratableResourceNames(t *testing.T) {
 	assert.Empty(t, GetPartitionKind(ManufacturerDenglin))
 	assert.Empty(t, GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModePartitioned))
 	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerDenglin))
+
+	// Biren registers whole-card and shared resource keys with no runtimeName or partitionKind.
+	assert.Equal(t, core.ResourceName("birentech.com/gpu"),
+		GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModeExclusive))
+	assert.Equal(t, core.ResourceName("birentech.com/gpu.shared"),
+		GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModeShared))
+	assert.Equal(t, core.ResourceName("device.gpustack.ai/biren.visibility"),
+		GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModeVisibility))
+	assert.Empty(t, GetAcceleratableRuntimeName(ManufacturerBiren))
+	assert.Empty(t, GetPartitionKind(ManufacturerBiren))
+	assert.Empty(t, GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModePartitioned))
+	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerBiren))
+
+	// Enflame registers whole-card and shared resource keys under runtimeName enflame with no partitionKind.
+	assert.Equal(t, core.ResourceName("enflame.com/gcu"),
+		GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModeExclusive))
+	assert.Equal(t, core.ResourceName("enflame.com/gcu.shared"),
+		GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModeShared))
+	assert.Equal(t, core.ResourceName("device.gpustack.ai/enflame.visibility"),
+		GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModeVisibility))
+	assert.Equal(t, "enflame", GetAcceleratableRuntimeName(ManufacturerEnflame))
+	assert.Empty(t, GetPartitionKind(ManufacturerEnflame))
+	assert.Empty(t, GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModePartitioned))
+	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerEnflame))
+
+	// Kunlunxin registers whole-card and shared resource keys with no runtimeName or partitionKind.
+	assert.Equal(t, core.ResourceName("kunlunxin.com/xpu"),
+		GetAcceleratableResourceName(ManufacturerKunlunxin, workercore.DeviceAllocationModeExclusive))
+	assert.Equal(t, core.ResourceName("kunlunxin.com/xpu.shared"),
+		GetAcceleratableResourceName(ManufacturerKunlunxin, workercore.DeviceAllocationModeShared))
+	assert.Equal(t, core.ResourceName("device.gpustack.ai/kunlunxin.visibility"),
+		GetAcceleratableResourceName(ManufacturerKunlunxin, workercore.DeviceAllocationModeVisibility))
+	assert.Empty(t, GetAcceleratableRuntimeName(ManufacturerKunlunxin))
+	assert.Empty(t, GetPartitionKind(ManufacturerKunlunxin))
+	assert.Empty(t, GetAcceleratableResourceName(ManufacturerKunlunxin, workercore.DeviceAllocationModePartitioned))
+	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerKunlunxin))
 }
 
 func TestGetPciClassPrefixes(t *testing.T) {
@@ -75,6 +112,20 @@ func TestGetPciClassPrefixes(t *testing.T) {
 	assert.Equal(t, "1e27", GetPciVendorID(ManufacturerDenglin))
 	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerDenglin))
 	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1e27")
+	assert.Equal(t, "1ee0", GetPciVendorID(ManufacturerBiren))
+	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerBiren))
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1ee0")
+	assert.Equal(t, "1e36", GetPciVendorID(ManufacturerEnflame))
+	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerEnflame))
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1e36")
+	assert.Equal(t, "1d22,2057", GetPciVendorID(ManufacturerKunlunxin))
+	assert.Equal(t, []string{"1d22", "2057"}, GetPciVendorIDs(ManufacturerKunlunxin))
+	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerKunlunxin))
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1d22")
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "2057")
+	assert.NotContains(t, GetAcceleratablePciClassPrefixes(), "0780")
+	assert.Contains(t, GetNfdPciClassWhitelist(), "0780")
+	assert.True(t, RequiresScopedPciPresenceLabel(ManufacturerKunlunxin))
 
 	cases := []struct {
 		name         string
@@ -85,6 +136,11 @@ func TestGetPciClassPrefixes(t *testing.T) {
 			name:         "intel restricts matching to display controllers",
 			manufacturer: ManufacturerIntel,
 			want:         []string{"03"},
+		},
+		{
+			name:         "kunlunxin scopes matching to 0780 communication and accelerator classes",
+			manufacturer: ManufacturerKunlunxin,
+			want:         []string{"0780", "03", "0b", "12"},
 		},
 		{
 			name:         "nvidia keeps the default acceleratable class prefixes",
@@ -120,18 +176,303 @@ func TestGetPciClassPrefixes(t *testing.T) {
 		})
 	}
 
-	// Every known manufacturer other than intel keeps all four default PCI class prefixes.
+	// Every known manufacturer without a scoped class override keeps all four default PCI class prefixes.
 	for _, m := range GetKnownAcceleratableManufacturers() {
-		if m == ManufacturerIntel {
+		switch m {
+		case ManufacturerIntel:
 			assert.Equal(t, []string{"03"}, GetPciClassPrefixes(m))
-		} else {
+		case ManufacturerKunlunxin:
+			assert.Equal(t, []string{"0780", "03", "0b", "12"}, GetPciClassPrefixes(m))
+		default:
 			assert.Equal(t, defaultPrefixes, GetPciClassPrefixes(m), "manufacturer %s", m)
 		}
 	}
 
 	assert.Equal(t, NodeIntelPCIPresentLabelKey, GetPciPresentLabelKey(ManufacturerIntel))
+	assert.Equal(t, "feature.gpustack.ai/pci-kunlunxin.present", GetPciPresentLabelKey(ManufacturerKunlunxin))
 	assert.Equal(t, "feature.gpustack.ai/pci-nvidia.present", GetPciPresentLabelKey(ManufacturerNVIDIA))
 	assert.Empty(t, GetPciPresentLabelKey("not-a-manufacturer"))
+}
+
+func TestApplyPciVendorIDOverrides(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want map[string]string
+	}{
+		{
+			name: "unset env preserves defaults",
+			env:  map[string]string{},
+			want: map[string]string{
+				ManufacturerNVIDIA: "10de",
+				ManufacturerAMD:    "1002",
+			},
+		},
+		{
+			name: "single and multi-vendor overrides replace defaults verbatim",
+			env: map[string]string{
+				"GPUSTACK_NVIDIA_PCI_VENDOR_ID": "1d22,2057",
+				"GPUSTACK_AMD_PCI_VENDOR_ID":    "1003",
+			},
+			want: map[string]string{
+				ManufacturerNVIDIA: "1d22,2057",
+				ManufacturerAMD:    "1003",
+			},
+		},
+		{
+			name: "empty and whitespace-only overrides preserve defaults",
+			env: map[string]string{
+				"GPUSTACK_NVIDIA_PCI_VENDOR_ID": "",
+				"GPUSTACK_AMD_PCI_VENDOR_ID":    "   ",
+			},
+			want: map[string]string{
+				ManufacturerNVIDIA: "10de",
+				ManufacturerAMD:    "1002",
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dst := map[string]string{
+				ManufacturerNVIDIA: "10de",
+				ManufacturerAMD:    "1002",
+			}
+			applyPciVendorIDOverrides(
+				dst,
+				[]string{ManufacturerNVIDIA, ManufacturerAMD},
+				func(k string) (string, bool) {
+					v, ok := c.env[k]
+					return v, ok
+				},
+			)
+			assert.Equal(t, c.want, dst)
+		})
+	}
+}
+
+func TestGetPciVendorIDs(t *testing.T) {
+	cases := []struct {
+		name         string
+		overrides    map[string]string
+		manufacturer string
+		wantRaw      string
+		wantIDs      []string
+	}{
+		{
+			name:         "single default vendor ID",
+			manufacturer: ManufacturerNVIDIA,
+			wantRaw:      "10de",
+			wantIDs:      []string{"10de"},
+		},
+		{
+			name:         "comma-separated multi-vendor IDs preserve raw string and split in order",
+			overrides:    map[string]string{ManufacturerNVIDIA: "1d22,2057"},
+			manufacturer: ManufacturerNVIDIA,
+			wantRaw:      "1d22,2057",
+			wantIDs:      []string{"1d22", "2057"},
+		},
+		{
+			name:         "whitespace empty tokens and duplicates collapse preserving first-seen order",
+			overrides:    map[string]string{ManufacturerAMD: " 2057 , , 1d22 , 2057 ,  "},
+			manufacturer: ManufacturerAMD,
+			wantRaw:      " 2057 , , 1d22 , 2057 ,  ",
+			wantIDs:      []string{"2057", "1d22"},
+		},
+		{
+			name:         "trailing comma with single token returns one ID",
+			overrides:    map[string]string{ManufacturerAMD: " 1002 , "},
+			manufacturer: ManufacturerAMD,
+			wantRaw:      " 1002 , ",
+			wantIDs:      []string{"1002"},
+		},
+		{
+			name:         "only commas and whitespace returns nil",
+			overrides:    map[string]string{ManufacturerAMD: " , , "},
+			manufacturer: ManufacturerAMD,
+			wantRaw:      " , , ",
+			wantIDs:      nil,
+		},
+		{
+			name:         "empty override returns nil",
+			overrides:    map[string]string{ManufacturerAMD: ""},
+			manufacturer: ManufacturerAMD,
+			wantRaw:      "",
+			wantIDs:      nil,
+		},
+		{
+			name:         "unknown manufacturer returns nil",
+			manufacturer: "not-a-manufacturer",
+			wantRaw:      "",
+			wantIDs:      nil,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.overrides != nil {
+				restore := ApplyPciVendorIDOverridesForTest(c.overrides)
+				defer restore()
+			}
+			assert.Equal(t, c.wantRaw, GetPciVendorID(c.manufacturer))
+			assert.Equal(t, c.wantIDs, GetPciVendorIDs(c.manufacturer))
+		})
+	}
+}
+
+func TestGetAcceleratablePciVendorIDs(t *testing.T) {
+	defaultIDs := GetAcceleratablePciVendorIDs()
+	assert.IsIncreasing(t, defaultIDs)
+	for _, m := range GetKnownAcceleratableManufacturers() {
+		for _, id := range GetPciVendorIDs(m) {
+			assert.Contains(t, defaultIDs, id, "manufacturer %s vendor ID %s", m, id)
+		}
+	}
+
+	nvidiaOrig := GetPciVendorID(ManufacturerNVIDIA)
+	amdOrig := GetPciVendorID(ManufacturerAMD)
+
+	cases := []struct {
+		name           string
+		overrides      map[string]string
+		wantContains   []string
+		wantNotContain []string
+	}{
+		{
+			name:           "multi-vendor override expands and deduplicates against existing IDs",
+			overrides:      map[string]string{ManufacturerNVIDIA: " fff1 , fff2 , " + amdOrig + " , fff1 "},
+			wantContains:   []string{"fff1", "fff2", amdOrig},
+			wantNotContain: []string{nvidiaOrig},
+		},
+		{
+			name:           "empty override omits blank tokens",
+			overrides:      map[string]string{ManufacturerNVIDIA: " , "},
+			wantNotContain: []string{"", nvidiaOrig},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			restore := ApplyPciVendorIDOverridesForTest(c.overrides)
+			defer restore()
+
+			got := GetAcceleratablePciVendorIDs()
+			assert.IsIncreasing(t, got)
+			for _, id := range c.wantContains {
+				assert.Contains(t, got, id)
+			}
+			for _, id := range c.wantNotContain {
+				assert.NotContains(t, got, id)
+			}
+		})
+	}
+}
+
+func TestGetNfdPciClassWhitelist(t *testing.T) {
+	t.Run("contains default and per-manufacturer class prefixes sorted without duplicates and returns a copy", func(t *testing.T) {
+		got := GetNfdPciClassWhitelist()
+		assert.IsIncreasing(t, got)
+		for _, prefix := range GetAcceleratablePciClassPrefixes() {
+			assert.Contains(t, got, prefix)
+		}
+		for _, m := range GetKnownAcceleratableManufacturers() {
+			for _, prefix := range GetPciClassPrefixes(m) {
+				assert.Contains(t, got, prefix, "manufacturer %s class prefix %s", m, prefix)
+			}
+		}
+
+		origFirst := got[0]
+		got[0] = "ff"
+		assert.Equal(t, origFirst, GetNfdPciClassWhitelist()[0])
+	})
+
+	t.Run("unions deduplicates and sorts 2-hex and 4-hex scoped prefixes verbatim", func(t *testing.T) {
+		orig := _ManufacturerPciClassPrefixesMap
+		_ManufacturerPciClassPrefixesMap = map[string][]string{
+			ManufacturerIntel: {"03"},
+			"scoped-example":  {"0780", "03", "0b", "12", ""},
+		}
+		defer func() { _ManufacturerPciClassPrefixesMap = orig }()
+
+		got := GetNfdPciClassWhitelist()
+		assert.IsIncreasing(t, got)
+		assert.Contains(t, got, "0780")
+		for _, prefix := range GetAcceleratablePciClassPrefixes() {
+			assert.Contains(t, got, prefix)
+		}
+		assert.NotContains(t, got, "")
+	})
+}
+
+func TestRequiresScopedPciPresenceLabel(t *testing.T) {
+	t.Run("matches class-scoping or multi-vendor contract across all known manufacturers", func(t *testing.T) {
+		defaultPrefixes := GetAcceleratablePciClassPrefixes()
+		for _, m := range GetKnownAcceleratableManufacturers() {
+			want := len(GetPciVendorIDs(m)) > 1 || !slices.Equal(GetPciClassPrefixes(m), defaultPrefixes)
+			assert.Equal(t, want, RequiresScopedPciPresenceLabel(m), "manufacturer %s", m)
+		}
+		assert.True(t, RequiresScopedPciPresenceLabel(ManufacturerIntel))
+		assert.False(t, RequiresScopedPciPresenceLabel("not-a-manufacturer"))
+	})
+
+	cases := []struct {
+		name         string
+		overrides    map[string]string
+		manufacturer string
+		want         bool
+	}{
+		{
+			name:         "single vendor override keeps non-intel unscoped",
+			overrides:    map[string]string{ManufacturerNVIDIA: "fff1"},
+			manufacturer: ManufacturerNVIDIA,
+			want:         false,
+		},
+		{
+			name:         "duplicate-only comma override collapses to single vendor and stays unscoped",
+			overrides:    map[string]string{ManufacturerNVIDIA: "fff1, fff1"},
+			manufacturer: ManufacturerNVIDIA,
+			want:         false,
+		},
+		{
+			name:         "trailing comma single vendor override stays unscoped",
+			overrides:    map[string]string{ManufacturerNVIDIA: "fff1,"},
+			manufacturer: ManufacturerNVIDIA,
+			want:         false,
+		},
+		{
+			name:         "multi-vendor override requires scoped presence label",
+			overrides:    map[string]string{ManufacturerNVIDIA: "fff1,fff2"},
+			manufacturer: ManufacturerNVIDIA,
+			want:         true,
+		},
+		{
+			name:         "multi-vendor override with whitespace requires scoped presence label",
+			overrides:    map[string]string{ManufacturerAMD: " fff1 , fff2 "},
+			manufacturer: ManufacturerAMD,
+			want:         true,
+		},
+		{
+			name:         "class-scoped manufacturer with multi-vendor override remains scoped",
+			overrides:    map[string]string{ManufacturerIntel: "8086,8087"},
+			manufacturer: ManufacturerIntel,
+			want:         true,
+		},
+		{
+			name:         "unknown manufacturer with override remains false",
+			overrides:    map[string]string{"not-a-manufacturer": "fff1,fff2"},
+			manufacturer: "not-a-manufacturer",
+			want:         false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			restore := ApplyPciVendorIDOverridesForTest(c.overrides)
+			defer restore()
+
+			assert.Equal(t, c.want, RequiresScopedPciPresenceLabel(c.manufacturer))
+		})
+	}
 }
 
 func TestAcceleratablePartitionedResourceNames(t *testing.T) {
@@ -397,6 +738,15 @@ func TestResourceFamilyOf(t *testing.T) {
 		{"exclusive denglin", "denglinai.com/gpu", ResourceFamilyExclusive},
 		{"shared denglin", "denglinai.com/gpu.shared", ResourceFamilyShared},
 		{"visibility denglin", "device.gpustack.ai/denglin.visibility", ResourceFamilyVisibility},
+		{"exclusive biren", "birentech.com/gpu", ResourceFamilyExclusive},
+		{"shared biren", "birentech.com/gpu.shared", ResourceFamilyShared},
+		{"visibility biren", "device.gpustack.ai/biren.visibility", ResourceFamilyVisibility},
+		{"exclusive enflame", "enflame.com/gcu", ResourceFamilyExclusive},
+		{"shared enflame", "enflame.com/gcu.shared", ResourceFamilyShared},
+		{"visibility enflame", "device.gpustack.ai/enflame.visibility", ResourceFamilyVisibility},
+		{"exclusive kunlunxin", "kunlunxin.com/xpu", ResourceFamilyExclusive},
+		{"shared kunlunxin", "kunlunxin.com/xpu.shared", ResourceFamilyShared},
+		{"visibility kunlunxin", "device.gpustack.ai/kunlunxin.visibility", ResourceFamilyVisibility},
 		{"shared", "nvidia.com/gpu.shared", ResourceFamilyShared},
 		{"sliced token", "nvidia.com/gpu.sliced", ResourceFamilySliced},
 		{"sliced units", "nvidia.com/gpu.sliced.units", ResourceFamilySliced},

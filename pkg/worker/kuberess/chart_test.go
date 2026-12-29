@@ -179,8 +179,89 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 		"a runtime this chart does not install is never conjured, only used where it exists")
 	assert.NotContains(t, got, nodefeature.ManufacturerIntel,
 		"intel needs no container runtime class and must not render one")
+	assert.NotContains(t, got, nodefeature.ManufacturerBiren,
+		"biren needs no container runtime class and must not render one")
+	assert.NotContains(t, got, nodefeature.ManufacturerKunlunxin,
+		"kunlunxin needs no container runtime class and must not render one")
 	assert.Contains(t, got, nodefeature.GetAcceleratableRuntimeName(nodefeature.ManufacturerDenglin),
 		"denglin declares runtimeInjectsDriver and runtimeInjectsDevices, so RuntimeClass dlrt renders")
+	assert.Contains(t, got, nodefeature.GetAcceleratableRuntimeName(nodefeature.ManufacturerEnflame),
+		"enflame declares runtimeInjectsDriver and runtimeInjectsDevices, so RuntimeClass enflame renders")
+}
+
+// TestChartBirenDeviceManager pins Biren's rendered chart contract: no RuntimeClass, standard
+// PCI vendor selector from pkg/nodefeature, read-only /usr/local/birensupa hostPath mount
+// (DirectoryOrCreate), and never bind-mounting host /usr/lib onto container /usr/lib.
+func TestChartBirenDeviceManager(t *testing.T) {
+	rendered := renderChart(t, nil)
+
+	_, hasRC := rendered["RuntimeClass//biren"]
+	assert.False(t, hasRC, "biren must not render a RuntimeClass")
+
+	dsObj, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-biren"]
+	require.True(t, ok, "the chart renders device-manager-biren")
+
+	var ds struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					RuntimeClassName string            `yaml:"runtimeClassName"`
+					NodeSelector     map[string]string `yaml:"nodeSelector"`
+					Containers       []struct {
+						Name         string `yaml:"name"`
+						VolumeMounts []struct {
+							Name      string `yaml:"name"`
+							MountPath string `yaml:"mountPath"`
+							ReadOnly  bool   `yaml:"readOnly"`
+						} `yaml:"volumeMounts"`
+					} `yaml:"containers"`
+					Volumes []struct {
+						Name     string `yaml:"name"`
+						HostPath *struct {
+							Path string `yaml:"path"`
+							Type string `yaml:"type"`
+						} `yaml:"hostPath"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+	assert.Empty(t, ds.Spec.Template.Spec.RuntimeClassName,
+		"device-manager-biren runs without a vendor RuntimeClass")
+	assert.Equal(t, map[string]string{
+		fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present", nodefeature.GetPciVendorID(nodefeature.ManufacturerBiren)): "true",
+	}, ds.Spec.Template.Spec.NodeSelector)
+
+	var sawBirensupaMount bool
+	for _, ctr := range ds.Spec.Template.Spec.Containers {
+		if ctr.Name != "main" {
+			continue
+		}
+		for _, m := range ctr.VolumeMounts {
+			assert.NotEqual(t, "/usr/lib", m.MountPath, "must never shadow container /usr/lib")
+			if m.Name == "gpustack-biren-driver" {
+				sawBirensupaMount = true
+				assert.Equal(t, "/usr/local/birensupa", m.MountPath)
+				assert.True(t, m.ReadOnly)
+			}
+		}
+	}
+	assert.True(t, sawBirensupaMount, "device-manager-biren mounts /usr/local/birensupa read-only")
+
+	var sawBirensupaVol bool
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		if v.HostPath != nil {
+			assert.NotEqual(t, "/usr/lib", v.HostPath.Path, "must never bind-mount host /usr/lib")
+		}
+		if v.Name == "gpustack-biren-driver" {
+			sawBirensupaVol = true
+			require.NotNil(t, v.HostPath)
+			assert.Equal(t, "/usr/local/birensupa", v.HostPath.Path)
+			assert.Equal(t, "DirectoryOrCreate", v.HostPath.Type)
+		}
+	}
+	assert.True(t, sawBirensupaVol, "device-manager-biren defines gpustack-biren-driver hostPath volume")
 }
 
 // TestChartDenglinDeviceManagerAndRuntimeClass pins Denglin's rendered chart contract: RuntimeClass
@@ -242,6 +323,255 @@ func TestChartDenglinDeviceManagerAndRuntimeClass(t *testing.T) {
 	}
 }
 
+// TestChartEnflameDeviceManagerAndRuntimeClass pins Enflame's rendered chart contract:
+// RuntimeClass enflame with handler enflame, device-manager-enflame running under enflame with
+// ENFLAME_VISIBLE_DEVICES=all and ENFLAME_DRIVER_CAPABILITIES=utility (overridable by
+// deviceManager.env), the standard PCI vendor NFD selector, and no hostPath driver volume.
+func TestChartEnflameDeviceManagerAndRuntimeClass(t *testing.T) {
+	rendered := renderChart(t, nil)
+
+	rcObj, ok := rendered["RuntimeClass//enflame"]
+	require.True(t, ok, "the chart renders RuntimeClass enflame")
+	var rc struct {
+		Handler string `yaml:"handler"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(rcObj.manifest), &rc))
+	assert.Equal(t, "enflame", rc.Handler)
+
+	dsKey := "DaemonSet/" + SystemNamespaceName + "/gpustack-operator-device-manager-enflame"
+	dsObj, ok := rendered[dsKey]
+	require.True(t, ok, "the chart renders device-manager-enflame")
+
+	type renderedDS struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					RuntimeClassName string            `yaml:"runtimeClassName"`
+					NodeSelector     map[string]string `yaml:"nodeSelector"`
+					Containers       []struct {
+						Name string `yaml:"name"`
+						Env  []struct {
+							Name  string `yaml:"name"`
+							Value string `yaml:"value"`
+						} `yaml:"env"`
+					} `yaml:"containers"`
+					Volumes []struct {
+						Name string `yaml:"name"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+
+	var ds renderedDS
+	require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+	assert.Equal(t, "enflame", ds.Spec.Template.Spec.RuntimeClassName)
+	assert.Equal(t, map[string]string{
+		fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present", nodefeature.GetPciVendorID(nodefeature.ManufacturerEnflame)): "true",
+	}, ds.Spec.Template.Spec.NodeSelector)
+
+	var managerEnv map[string]string
+	for _, container := range ds.Spec.Template.Spec.Containers {
+		if container.Name != "main" {
+			continue
+		}
+		managerEnv = make(map[string]string, len(container.Env))
+		for _, env := range container.Env {
+			managerEnv[env.Name] = env.Value
+		}
+	}
+	require.NotNil(t, managerEnv, "the Enflame Device Manager main container renders")
+	assert.Equal(t, "all", managerEnv["ENFLAME_VISIBLE_DEVICES"])
+	assert.Equal(t, "utility", managerEnv["ENFLAME_DRIVER_CAPABILITIES"])
+
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		assert.NotContains(t, v.Name, "enflame", "enflame receives libefml.so via RuntimeClass enflame, not a hostPath volume")
+	}
+
+	// Verify deviceManager.env overrides default Enflame runtime environment variables (last value wins).
+	overridden := renderChart(t, map[string]any{
+		"deviceManager": map[string]any{
+			"env": map[string]any{
+				"ENFLAME_VISIBLE_DEVICES":     "0,1",
+				"ENFLAME_DRIVER_CAPABILITIES": "compute,utility",
+			},
+		},
+	})
+	overrideObj, ok := overridden[dsKey]
+	require.True(t, ok)
+	var overrideDS renderedDS
+	require.NoError(t, yaml.Unmarshal([]byte(overrideObj.manifest), &overrideDS))
+	var overrideEnv map[string]string
+	for _, container := range overrideDS.Spec.Template.Spec.Containers {
+		if container.Name != "main" {
+			continue
+		}
+		overrideEnv = make(map[string]string, len(container.Env))
+		for _, env := range container.Env {
+			overrideEnv[env.Name] = env.Value
+		}
+	}
+	require.NotNil(t, overrideEnv)
+	assert.Equal(t, "0,1", overrideEnv["ENFLAME_VISIBLE_DEVICES"])
+	assert.Equal(t, "compute,utility", overrideEnv["ENFLAME_DRIVER_CAPABILITIES"])
+}
+
+// TestChartKunlunxinDeviceManager pins Kunlunxin's rendered chart contract: no RuntimeClass,
+// scoped presence selector feature.gpustack.ai/pci-kunlunxin.present=true (never an invalid
+// comma-containing vendor label), read-only /usr/local/xpu hostPath mount (DirectoryOrCreate),
+// and never bind-mounting host /usr/lib onto container /usr/lib.
+func TestChartKunlunxinDeviceManager(t *testing.T) {
+	rendered := renderChart(t, nil)
+
+	_, hasRC := rendered["RuntimeClass//kunlunxin"]
+	assert.False(t, hasRC, "kunlunxin must not render a RuntimeClass")
+
+	dsObj, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-kunlunxin"]
+	require.True(t, ok, "the chart renders device-manager-kunlunxin")
+
+	var ds struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					RuntimeClassName string            `yaml:"runtimeClassName"`
+					NodeSelector     map[string]string `yaml:"nodeSelector"`
+					Containers       []struct {
+						Name         string `yaml:"name"`
+						VolumeMounts []struct {
+							Name      string `yaml:"name"`
+							MountPath string `yaml:"mountPath"`
+							ReadOnly  bool   `yaml:"readOnly"`
+						} `yaml:"volumeMounts"`
+					} `yaml:"containers"`
+					Volumes []struct {
+						Name     string `yaml:"name"`
+						HostPath *struct {
+							Path string `yaml:"path"`
+							Type string `yaml:"type"`
+						} `yaml:"hostPath"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+	assert.Empty(t, ds.Spec.Template.Spec.RuntimeClassName,
+		"device-manager-kunlunxin runs without a vendor RuntimeClass")
+	assert.Equal(t, map[string]string{
+		nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerKunlunxin): "true",
+	}, ds.Spec.Template.Spec.NodeSelector)
+
+	var sawXpuMount bool
+	for _, ctr := range ds.Spec.Template.Spec.Containers {
+		if ctr.Name != "main" {
+			continue
+		}
+		for _, m := range ctr.VolumeMounts {
+			assert.NotEqual(t, "/usr/lib", m.MountPath, "must never shadow container /usr/lib")
+			if m.Name == "gpustack-kunlunxin-driver" {
+				sawXpuMount = true
+				assert.Equal(t, "/usr/local/xpu", m.MountPath)
+				assert.True(t, m.ReadOnly)
+			}
+		}
+	}
+	assert.True(t, sawXpuMount, "device-manager-kunlunxin mounts /usr/local/xpu read-only")
+
+	var sawXpuVol bool
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		if v.Name == "gpustack-kunlunxin-driver" {
+			sawXpuVol = true
+			require.NotNil(t, v.HostPath)
+			assert.Equal(t, "/usr/local/xpu", v.HostPath.Path)
+			assert.Equal(t, "DirectoryOrCreate", v.HostPath.Type)
+		}
+	}
+	assert.True(t, sawXpuVol, "device-manager-kunlunxin defines gpustack-kunlunxin-driver hostPath volume")
+}
+
+// TestChartManufacturerSubset_BirenEnflameKunlunxin verifies that restricting
+// global.manufacturers to a subset of Biren, Enflame, and Kunlunxin renders only the enabled
+// Device Manager DaemonSets and emits RuntimeClass enflame only when Enflame is enabled.
+func TestChartManufacturerSubset_BirenEnflameKunlunxin(t *testing.T) {
+	cases := []struct {
+		name           string
+		enabled        []string
+		wantEnflameRC  bool
+		wantDaemonSets []string
+		wantAbsentDS   []string
+	}{
+		{
+			name:           "biren only",
+			enabled:        []string{nodefeature.ManufacturerBiren},
+			wantEnflameRC:  false,
+			wantDaemonSets: []string{nodefeature.ManufacturerBiren},
+			wantAbsentDS:   []string{nodefeature.ManufacturerEnflame, nodefeature.ManufacturerKunlunxin, nodefeature.ManufacturerNVIDIA},
+		},
+		{
+			name:           "enflame only",
+			enabled:        []string{nodefeature.ManufacturerEnflame},
+			wantEnflameRC:  true,
+			wantDaemonSets: []string{nodefeature.ManufacturerEnflame},
+			wantAbsentDS:   []string{nodefeature.ManufacturerBiren, nodefeature.ManufacturerKunlunxin, nodefeature.ManufacturerNVIDIA},
+		},
+		{
+			name:           "kunlunxin only",
+			enabled:        []string{nodefeature.ManufacturerKunlunxin},
+			wantEnflameRC:  false,
+			wantDaemonSets: []string{nodefeature.ManufacturerKunlunxin},
+			wantAbsentDS:   []string{nodefeature.ManufacturerBiren, nodefeature.ManufacturerEnflame, nodefeature.ManufacturerNVIDIA},
+		},
+		{
+			name:          "biren enflame kunlunxin subset",
+			enabled:       []string{nodefeature.ManufacturerBiren, nodefeature.ManufacturerEnflame, nodefeature.ManufacturerKunlunxin},
+			wantEnflameRC: true,
+			wantDaemonSets: []string{
+				nodefeature.ManufacturerBiren,
+				nodefeature.ManufacturerEnflame,
+				nodefeature.ManufacturerKunlunxin,
+			},
+			wantAbsentDS: []string{nodefeature.ManufacturerNVIDIA, nodefeature.ManufacturerAMD},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enabledSet := map[string]bool{}
+			for _, m := range tc.enabled {
+				enabledSet[m] = true
+			}
+			mfrOverrides := map[string]any{}
+			for _, m := range nodefeature.GetKnownAcceleratableManufacturers() {
+				if !enabledSet[m] {
+					mfrOverrides[m] = nil
+				}
+			}
+
+			rendered := renderChart(t, map[string]any{
+				"global": map[string]any{
+					"manufacturers": mfrOverrides,
+				},
+			})
+
+			_, hasEnflameRC := rendered["RuntimeClass//enflame"]
+			assert.Equal(t, tc.wantEnflameRC, hasEnflameRC)
+			_, hasBirenRC := rendered["RuntimeClass//biren"]
+			assert.False(t, hasBirenRC)
+			_, hasKunlunxinRC := rendered["RuntimeClass//kunlunxin"]
+			assert.False(t, hasKunlunxinRC)
+
+			for _, m := range tc.wantDaemonSets {
+				_, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-"+m]
+				assert.True(t, ok, "subset render should include device-manager-%s", m)
+			}
+			for _, m := range tc.wantAbsentDS {
+				_, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-"+m]
+				assert.False(t, ok, "subset render must omit disabled device-manager-%s", m)
+			}
+		})
+	}
+}
+
 // TestChartPciClassWhitelistMatchesNodeFeature ties the PCI device classes the chart tells NFD
 // to label to the ones the gpustack-cpu-info NodeFeatureRule matches. The rule is rendered in
 // Go (see apps_nfd_node_feature_rule.go), so the two lists are no longer one value read twice:
@@ -265,8 +595,12 @@ func TestChartPciClassWhitelistMatchesNodeFeature(t *testing.T) {
 	require.NoError(t, err, "read the chart values")
 	require.NoError(t, yaml.Unmarshal(raw, &values))
 
-	assert.Equal(t, nodefeature.GetAcceleratablePciClassPrefixes(),
+	assert.Equal(t, nodefeature.GetNfdPciClassWhitelist(),
 		values.NodeFeatureDiscovery.Worker.Config.Sources.PCI.DeviceClassWhitelist)
+	assert.Contains(t, values.NodeFeatureDiscovery.Worker.Config.Sources.PCI.DeviceClassWhitelist, "0780",
+		"NFD PCI deviceClassWhitelist must include 0780 for Kunlunxin XPUs")
+	assert.NotContains(t, nodefeature.GetAcceleratablePciClassPrefixes(), "0780",
+		"DefaultPciClassPrefixes must never include 0780")
 }
 
 // TestChartKueueTransformationsMatchNodeFeature holds the credits mapping Kueue is configured
@@ -645,12 +979,14 @@ func TestChartNodeSelectorRequirementsOutrankTheGlobalOne(t *testing.T) {
 	present := fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
 		nodefeature.GetPciVendorID("nvidia"))
 	intelPresent := nodefeature.NodeIntelPCIPresentLabelKey
+	kunlunxinPresent := nodefeature.GetPciPresentLabelKey(nodefeature.ManufacturerKunlunxin)
 
 	selectors := workloadNodeSelectors(t, map[string]any{
 		"global": map[string]any{"nodeSelector": map[string]any{
 			"kubernetes.io/os": "windows",
 			present:            "false",
 			intelPresent:       "false",
+			kunlunxinPresent:   "false",
 		}},
 		"modelTransfer": map[string]any{"enabled": true},
 	})
@@ -674,25 +1010,28 @@ func TestChartNodeSelectorRequirementsOutrankTheGlobalOne(t *testing.T) {
 		fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
 			nodefeature.GetPciVendorID(nodefeature.ManufacturerIntel)),
 		"gpustack-operator-device-manager-intel does not select on the unscoped vendor label")
+	assert.Equal(t, "true",
+		selectors["gpustack-operator-device-manager-kunlunxin"].nodeSelector[kunlunxinPresent],
+		"gpustack-operator-device-manager-kunlunxin keeps the class-scoped PCI-presence requirement")
 }
 
-// TestChartDeviceManagerPlacementSelectors pins that every class-scoped manufacturer
-// (such as Intel) selects on nodefeature.GetPciPresentLabelKey(manu) while every
-// default-prefix manufacturer keeps feature.node.kubernetes.io/pci-<pciVendorID>.present.
-// Driving the partition from nodefeature.GetPciClassPrefixes ensures a future class-scoped
-// manufacturer cannot silently drift from the DaemonSet template.
+// TestChartDeviceManagerPlacementSelectors pins that every scoped manufacturer
+// (class-scoped or multi-vendor) selects on nodefeature.GetPciPresentLabelKey(manu) while
+// every single-vendor default-prefix manufacturer keeps
+// feature.node.kubernetes.io/pci-<pciVendorID>.present.
+// Driving the partition from nodefeature.RequiresScopedPciPresenceLabel ensures a future
+// scoped manufacturer cannot silently drift from the DaemonSet template.
 func TestChartDeviceManagerPlacementSelectors(t *testing.T) {
 	selectors := workloadNodeSelectors(t, nil)
-	defaultPrefixes := nodefeature.GetAcceleratablePciClassPrefixes()
 
 	for _, manu := range nodefeature.GetKnownAcceleratableManufacturers() {
 		name := "gpustack-operator-device-manager-" + manu
 		workload, ok := selectors[name]
 		require.True(t, ok, "the render carries %s", name)
-		if !slices.Equal(nodefeature.GetPciClassPrefixes(manu), defaultPrefixes) {
+		if nodefeature.RequiresScopedPciPresenceLabel(manu) {
 			assert.Equal(t, map[string]string{
 				nodefeature.GetPciPresentLabelKey(manu): "true",
-			}, workload.nodeSelector, "%s uses its class-scoped presence label", name)
+			}, workload.nodeSelector, "%s uses its scoped presence label", name)
 		} else {
 			wantKey := fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
 				nodefeature.GetPciVendorID(manu))
@@ -700,6 +1039,66 @@ func TestChartDeviceManagerPlacementSelectors(t *testing.T) {
 				wantKey: "true",
 			}, workload.nodeSelector, "%s keeps the vendor-only NFD label", name)
 		}
+	}
+}
+
+// TestChartDeviceManagerMultiVendorPlacementSelector verifies that overriding any
+// manufacturer's pciVendorID to comma-separated IDs selects its scoped NodeFeatureRule
+// presence label instead of emitting an invalid Kubernetes label key containing a comma.
+func TestChartDeviceManagerMultiVendorPlacementSelector(t *testing.T) {
+	cases := []struct {
+		name         string
+		manufacturer string
+		pciVendorID  string
+	}{
+		{
+			name:         "nvidia multi-vendor override uses scoped presence label",
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			pciVendorID:  "1d22,2057",
+		},
+		{
+			name:         "amd multi-vendor override uses scoped presence label",
+			manufacturer: nodefeature.ManufacturerAMD,
+			pciVendorID:  "1002,1003",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantScopedKey := nodefeature.GetPciPresentLabelKey(tc.manufacturer)
+			selectors := workloadNodeSelectors(t, map[string]any{
+				"global": map[string]any{
+					"nodeSelector": map[string]any{
+						wantScopedKey: "false",
+					},
+					"manufacturers": map[string]any{
+						tc.manufacturer: map[string]any{
+							"pciVendorID": tc.pciVendorID,
+						},
+					},
+				},
+			})
+
+			dsName := "gpustack-operator-device-manager-" + tc.manufacturer
+			workload, ok := selectors[dsName]
+			require.True(t, ok, "the render carries %s", dsName)
+			assert.Equal(t, map[string]string{
+				wantScopedKey: "true",
+			}, workload.nodeSelector, "%s uses its scoped presence label and outranks global.nodeSelector", dsName)
+			for key := range workload.nodeSelector {
+				assert.NotContains(t, key, ",", "%s selector key must never contain a comma", dsName)
+			}
+
+			// Unaffected manufacturers keep their standard selector contract.
+			ascendKey := fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
+				nodefeature.GetPciVendorID(nodefeature.ManufacturerAscend))
+			assert.Equal(t, "true",
+				selectors["gpustack-operator-device-manager-ascend"].nodeSelector[ascendKey],
+				"unaffected single-vendor manufacturer keeps its NFD vendor label")
+			assert.Equal(t, "true",
+				selectors["gpustack-operator-device-manager-intel"].nodeSelector[nodefeature.NodeIntelPCIPresentLabelKey],
+				"intel keeps its class-scoped presence label")
+		})
 	}
 }
 

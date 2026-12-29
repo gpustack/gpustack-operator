@@ -174,6 +174,30 @@ func TestBuiltInPresets(t *testing.T) {
 			wantCount:     2,
 			wantWholeOnly: true,
 		},
+		{
+			name:          "biren-br104",
+			manufacturer:  nodefeature.ManufacturerBiren,
+			wantProduct:   "BR104",
+			wantMemory:    32768,
+			wantCount:     2,
+			wantWholeOnly: true,
+		},
+		{
+			name:          "enflame-s60",
+			manufacturer:  nodefeature.ManufacturerEnflame,
+			wantProduct:   "S60",
+			wantMemory:    49152,
+			wantCount:     2,
+			wantWholeOnly: true,
+		},
+		{
+			name:          "kunlunxin-p800",
+			manufacturer:  nodefeature.ManufacturerKunlunxin,
+			wantProduct:   "P800",
+			wantMemory:    98304,
+			wantCount:     2,
+			wantWholeOnly: true,
+		},
 	}
 
 	names := PresetNames()

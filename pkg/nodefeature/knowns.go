@@ -24,11 +24,14 @@ import (
 const (
 	ManufacturerAMD       = "amd"
 	ManufacturerAscend    = "ascend"
+	ManufacturerBiren     = "biren"
 	ManufacturerCambricon = "cambricon"
 	ManufacturerDenglin   = "denglin"
+	ManufacturerEnflame   = "enflame"
 	ManufacturerHygon     = "hygon"
 	ManufacturerIluvatar  = "iluvatar"
 	ManufacturerIntel     = "intel"
+	ManufacturerKunlunxin = "kunlunxin"
 	ManufacturerMetaX     = "metax"
 	ManufacturerMThreads  = "mthreads"
 	ManufacturerNVIDIA    = "nvidia"
@@ -148,6 +151,7 @@ type externalSharedState struct {
 
 var (
 	_ManufacturerPciVendorIDMap               map[string]string
+	_PciVendorIDState                         atomic.Pointer[map[string]string]
 	_ManufacturerPciClassPrefixesMap          map[string][]string
 	_ManufacturerAcceleratableResourceNameMap map[string]core.ResourceName
 	_ManufacturerAcceleratableRuntimeNameMap  map[string]string
@@ -171,32 +175,32 @@ func init() {
 	_ManufacturerPciVendorIDMap = map[string]string{
 		ManufacturerAMD:       "1002",
 		ManufacturerAscend:    "19e5",
+		ManufacturerBiren:     "1ee0",
 		ManufacturerCambricon: "cabc",
 		ManufacturerDenglin:   "1e27",
+		ManufacturerEnflame:   "1e36",
 		ManufacturerHygon:     "1d94",
 		ManufacturerIluvatar:  "1e3e",
 		ManufacturerIntel:     "8086",
+		ManufacturerKunlunxin: "1d22,2057",
 		ManufacturerMetaX:     "9999",
 		ManufacturerMThreads:  "1ed5",
 		ManufacturerNVIDIA:    "10de",
 		ManufacturerTHead:     "1ded",
 	}
-	for _, manufacturer := range maps.Keys(_ManufacturerPciVendorIDMap) {
-		// Extract PCI vendor ID from environment variable if exists,
-		// and override the default value in the map.
-		//
-		// E.g. for AMD, the environment variable is "GPUSTACK_AMD_PCI_VENDOR_ID".
-		//
-		// Allow pattern like ${class}_${vendor} or ${vendor} only.
-		if v := osx.Getenv("GPUSTACK_" + strings.ToUpper(manufacturer) + "_PCI_VENDOR_ID"); v != "" {
-			_ManufacturerPciVendorIDMap[manufacturer] = v
-		}
-	}
+	applyPciVendorIDOverrides(
+		_ManufacturerPciVendorIDMap,
+		maps.Keys(_ManufacturerPciVendorIDMap),
+		os.LookupEnv,
+	)
+	_PciVendorIDState.Store(&_ManufacturerPciVendorIDMap)
 
 	// Restrict per-manufacturer PCI class prefixes where a vendor shares its PCI vendor ID
-	// with non-accelerator devices (such as Intel NICs under class 02 and NPUs under class 12).
+	// with non-accelerator devices (such as Intel NICs under class 02 and NPUs under class 12,
+	// or Baidu 1d22 NICs under class 02 while Kunlunxin XPUs present under class 0780).
 	_ManufacturerPciClassPrefixesMap = map[string][]string{
-		ManufacturerIntel: {"03"},
+		ManufacturerIntel:     {"03"},
+		ManufacturerKunlunxin: {"0780", "03", "0b", "12"},
 	}
 
 	// Map manufacturer to resource name,
@@ -204,11 +208,14 @@ func init() {
 	_ManufacturerAcceleratableResourceNameMap = map[string]core.ResourceName{
 		ManufacturerAMD:       "amd.com/gpu",
 		ManufacturerAscend:    "huawei.com/npu",
+		ManufacturerBiren:     "birentech.com/gpu",
 		ManufacturerCambricon: "cambricon.com/mlu",
 		ManufacturerDenglin:   "denglinai.com/gpu",
+		ManufacturerEnflame:   "enflame.com/gcu",
 		ManufacturerHygon:     "hygon.com/dcu",
 		ManufacturerIluvatar:  "iluvatar.com/gpu",
 		ManufacturerIntel:     "intel.com/gpu",
+		ManufacturerKunlunxin: "kunlunxin.com/xpu",
 		ManufacturerMetaX:     "metax-tech.com/gpu",
 		ManufacturerMThreads:  "mthreads.com/gpu",
 		ManufacturerNVIDIA:    "nvidia.com/gpu",
@@ -231,6 +238,7 @@ func init() {
 		ManufacturerAscend:    "ascend",
 		ManufacturerCambricon: "cambricon",
 		ManufacturerDenglin:   "dlrt",
+		ManufacturerEnflame:   "enflame",
 		ManufacturerHygon:     "hygon",
 		ManufacturerIluvatar:  "iluvatar",
 		ManufacturerMetaX:     "metax",
@@ -319,6 +327,38 @@ func init() {
 	_SlicedResourceUnitsPerSlice = make(map[int64]int64)
 	for _, size := range _SlicedResourceSizes {
 		_SlicedResourceUnitsPerSlice[size] = ResourceMaxUnits / size
+	}
+}
+
+// applyPciVendorIDOverrides overlays non-blank GPUSTACK_<MFR>_PCI_VENDOR_ID values onto
+// dst, preserving comma-separated multi-vendor strings verbatim.
+func applyPciVendorIDOverrides(
+	dst map[string]string,
+	manufacturers []string,
+	lookup func(string) (string, bool),
+) {
+	for _, manufacturer := range manufacturers {
+		if v, ok := lookup("GPUSTACK_" + strings.ToUpper(manufacturer) + "_PCI_VENDOR_ID"); ok && strings.TrimSpace(v) != "" {
+			dst[manufacturer] = v
+		}
+	}
+}
+
+// ApplyPciVendorIDOverridesForTest replaces the package-level PCI vendor ID mapping with
+// overrides layered over the current mapping and returns a restore function that reverts
+// to the previous state. It is intended for deterministic unit tests across packages.
+func ApplyPciVendorIDOverridesForTest(overrides map[string]string) func() {
+	cur := _PciVendorIDState.Load()
+	next := make(map[string]string, len(*cur)+len(overrides))
+	for manufacturer, vendorID := range *cur {
+		next[manufacturer] = vendorID
+	}
+	for manufacturer, vendorID := range overrides {
+		next[manufacturer] = vendorID
+	}
+	prev := _PciVendorIDState.Swap(&next)
+	return func() {
+		_PciVendorIDState.Store(prev)
 	}
 }
 
@@ -573,9 +613,37 @@ func GetPartitionKind(manufacturer string) string {
 	return _ManufacturerPartitionKindMap[manufacturer]
 }
 
-// GetPciVendorID returns the PCI vendor ID for the given manufacturer.
+// GetPciVendorID returns the raw configured PCI vendor ID string for the given manufacturer.
+// Manufacturers spanning multiple PCI vendor IDs return their comma-separated list verbatim;
+// use GetPciVendorIDs to obtain the parsed individual vendor IDs.
 func GetPciVendorID(manufacturer string) string {
-	return _ManufacturerPciVendorIDMap[manufacturer]
+	return (*_PciVendorIDState.Load())[manufacturer]
+}
+
+// GetPciVendorIDs returns the deduplicated list of individual PCI vendor IDs configured for
+// the given manufacturer by splitting comma-separated entries, trimming whitespace, skipping
+// empty tokens, and preserving deterministic first-seen order. Unknown manufacturers or
+// empty configurations return nil.
+func GetPciVendorIDs(manufacturer string) []string {
+	raw := GetPciVendorID(manufacturer)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := sets.New[string]()
+	ids := make([]string, 0, len(parts))
+	for _, part := range parts {
+		id := strings.TrimSpace(part)
+		if id == "" || seen.Has(id) {
+			continue
+		}
+		seen.Insert(id)
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
 }
 
 // GetKnownAcceleratableManufacturers returns the list of known accelerator manufacturers.
@@ -590,14 +658,14 @@ func IsKnownAcceleratableManufacturer(manufacturer string) bool {
 	return _ManufacturerAcceleratableResourceNameMap[manufacturer] != ""
 }
 
-// GetAcceleratablePciVendorIDs returns the list of PCI vendor IDs for all known accelerator manufacturers.
+// GetAcceleratablePciVendorIDs returns the deduplicated, sorted list of individual PCI vendor
+// IDs across all known accelerator manufacturers, expanding any comma-separated vendor ID lists.
 func GetAcceleratablePciVendorIDs() []string {
-	ids := make([]string, 0, len(_ManufacturerPciVendorIDMap))
+	ids := sets.New[string]()
 	for manu := range _ManufacturerAcceleratableResourceNameMap {
-		ids = append(ids, _ManufacturerPciVendorIDMap[manu])
+		ids.Insert(GetPciVendorIDs(manu)...)
 	}
-	sort.Strings(ids)
-	return ids
+	return sets.List(ids)
 }
 
 // GetAcceleratablePciClassPrefixes returns the PCI device-class prefixes an accelerator
@@ -605,6 +673,21 @@ func GetAcceleratablePciVendorIDs() []string {
 // (see https://admin.pci-ids.ucw.cz/read/PD).
 func GetAcceleratablePciClassPrefixes() []string {
 	return slices.Clone(_AcceleratablePciClassPrefixes)
+}
+
+// GetNfdPciClassWhitelist returns the deduplicated, sorted union of the default
+// acceleratable PCI class prefixes and all per-manufacturer scoped PCI class prefixes,
+// preserving 2-hex and 4-hex prefixes verbatim.
+func GetNfdPciClassWhitelist() []string {
+	prefixes := sets.New[string](_AcceleratablePciClassPrefixes...)
+	for _, scoped := range _ManufacturerPciClassPrefixesMap {
+		for _, prefix := range scoped {
+			if prefix != "" {
+				prefixes.Insert(prefix)
+			}
+		}
+	}
+	return sets.List(prefixes)
 }
 
 // GetPciClassPrefixes returns the PCI device-class prefixes for the given manufacturer.
@@ -619,6 +702,21 @@ func GetPciClassPrefixes(manufacturer string) []string {
 		return slices.Clone(prefixes)
 	}
 	return slices.Clone(_AcceleratablePciClassPrefixes)
+}
+
+// RequiresScopedPciPresenceLabel reports whether a known accelerator manufacturer requires a
+// dedicated NodeFeatureRule presence label (feature.gpustack.ai/pci-<manufacturer>.present)
+// rather than NFD's single-vendor label (feature.node.kubernetes.io/pci-<vendorID>.present).
+// It returns true when the manufacturer has non-default PCI class prefixes or spans multiple
+// PCI vendor IDs, and false otherwise (including for unknown manufacturers).
+func RequiresScopedPciPresenceLabel(manufacturer string) bool {
+	if !IsKnownAcceleratableManufacturer(manufacturer) {
+		return false
+	}
+	if len(GetPciVendorIDs(manufacturer)) > 1 {
+		return true
+	}
+	return !slices.Equal(GetPciClassPrefixes(manufacturer), _AcceleratablePciClassPrefixes)
 }
 
 // GetPciPresentLabelKey returns the class-scoped presence label key emitted by the

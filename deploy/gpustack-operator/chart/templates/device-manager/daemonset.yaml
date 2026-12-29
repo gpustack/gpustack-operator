@@ -292,14 +292,27 @@ spec:
         `global.nodeSelector` under that entry rather than after it: the PCI label is a
         requirement, so it takes precedence, and one map means a global key naming it
         cannot land as a duplicate whose later value silently inverts the constraint.
-        Intel is class-scoped through the gpustack-cpu-info NodeFeatureRule so Intel
-        NICs and NPUs under PCI vendor 8086 never schedule device-manager-intel.
+        Class-scoped manufacturers (such as Intel and Kunlunxin) and any manufacturer
+        configured with comma-separated PCI vendor IDs select on the dedicated
+        gpustack-cpu-info NodeFeatureRule presence label instead of NFD's single-vendor
+        label so non-accelerator devices stay excluded and label keys stay valid.
+        Keep the class-scoped manufacturer list below aligned with
+        _ManufacturerPciClassPrefixesMap / RequiresScopedPciPresenceLabel in
+        pkg/nodefeature/knowns.go (enforced by TestChartDeviceManagerPlacementSelectors
+        in pkg/worker/kuberess/chart_test.go).
       */}}
+      {{- $vendorIDs := list }}
+      {{- range (splitList "," ($identity.pciVendorID | toString)) }}
+      {{- $vid := trim . }}
+      {{- if and $vid (not (has $vid $vendorIDs)) }}
+      {{- $vendorIDs = append $vendorIDs $vid }}
+      {{- end }}
+      {{- end }}
       {{- $placement := dict }}
-      {{- if eq $manu "intel" }}
-      {{- $placement = dict "feature.gpustack.ai/pci-intel.present" "true" }}
+      {{- if or (eq $manu "intel") (eq $manu "kunlunxin") (gt (len $vendorIDs) 1) }}
+      {{- $placement = dict (printf "feature.gpustack.ai/pci-%s.present" $manu) "true" }}
       {{- else }}
-      {{- $placement = dict (printf "feature.node.kubernetes.io/pci-%s.present" $identity.pciVendorID) "true" }}
+      {{- $placement = dict (printf "feature.node.kubernetes.io/pci-%s.present" (first $vendorIDs | default ($identity.pciVendorID | toString))) "true" }}
       {{- end }}
       nodeSelector:
         {{- merge $placement (deepCopy ($root.Values.global.nodeSelector | default dict)) | toYaml | nindent 8 }}
@@ -387,6 +400,13 @@ spec:
             {{- if eq $manu "denglin" }}
             - name: DENGLIN_DEVICES
               value: "all"
+            {{- end }}
+            # Enflame Container Toolkit injects libefml.so and devices when explicitly requested.
+            {{- if eq $manu "enflame" }}
+            - name: ENFLAME_VISIBLE_DEVICES
+              value: "all"
+            - name: ENFLAME_DRIVER_CAPABILITIES
+              value: "utility"
             {{- end }}
             # User-supplied env next, so a misconfiguration can never shadow the
             # managed downward-API and PCI-vendor variables below (last value wins),
@@ -539,6 +559,11 @@ spec:
               mountPath: /usr/local/Ascend
               readOnly: true
             {{- end }}
+            {{- if eq $manu "biren" }}
+            - name: gpustack-biren-driver
+              mountPath: /usr/local/birensupa
+              readOnly: true
+            {{- end }}
             {{- if eq $manu "cambricon" }}
             - name: gpustack-cambricon-driver
               mountPath: /usr/local/neuware
@@ -561,6 +586,11 @@ spec:
             {{- if eq $manu "iluvatar" }}
             - name: gpustack-iluvatar-toolkit
               mountPath: /usr/local/corex
+              readOnly: true
+            {{- end }}
+            {{- if eq $manu "kunlunxin" }}
+            - name: gpustack-kunlunxin-driver
+              mountPath: /usr/local/xpu
               readOnly: true
             {{- end }}
             {{- if eq $manu "metax" }}
@@ -651,6 +681,12 @@ spec:
             path: /usr/local/Ascend
             type: DirectoryOrCreate
         {{- end }}
+        {{- if eq $manu "biren" }}
+        - name: gpustack-biren-driver
+          hostPath:
+            path: /usr/local/birensupa
+            type: DirectoryOrCreate
+        {{- end }}
         {{- if eq $manu "cambricon" }}
         - name: gpustack-cambricon-driver
           hostPath:
@@ -680,6 +716,12 @@ spec:
         - name: gpustack-iluvatar-toolkit
           hostPath:
             path: /usr/local/corex
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if eq $manu "kunlunxin" }}
+        - name: gpustack-kunlunxin-driver
+          hostPath:
+            path: /usr/local/xpu
             type: DirectoryOrCreate
         {{- end }}
         {{- if eq $manu "metax" }}

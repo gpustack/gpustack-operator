@@ -194,3 +194,22 @@ families:
     # KS38 co-processors (32 GiB VRAM band). Prefix matches "KS38", "Denglin KS38",
     # "KS38 QUAD", and "KS38 QUAD-0/1".
     - {prefix: ks38, family: denglin-ks38, tier: medium}
+
+  biren:
+    # BR104 (32 GiB VRAM band) and BR100 (64 GiB VRAM band) data-center GPUs.
+    - {prefix: br104, family: biren-br104, tier: medium}
+    - {prefix: br100, family: biren-br100, tier: large}
+
+  enflame:
+    # S60 / S60G (48 GiB VRAM band), T20, and i20 GCU data-center accelerators.
+    - {prefix: s60, family: enflame-s60, tier: medium}
+    - {prefix: s60g, family: enflame-s60g, tier: medium}
+    - {prefix: t20, family: enflame-t20, tier: medium}
+    - {prefix: i20, family: enflame-i20, tier: medium}
+
+  kunlunxin:
+    # P800 (96 GiB VRAM band) and P900 training/inference accelerators, plus R200/R300 inference parts.
+    - {prefix: p800, family: kunlunxin-p800, tier: large}
+    - {prefix: p900, family: kunlunxin-p900, tier: large}
+    - {prefix: r200, family: kunlunxin-r200, tier: medium}
+    - {prefix: r300, family: kunlunxin-r300, tier: medium}

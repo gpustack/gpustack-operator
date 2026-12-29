@@ -95,19 +95,22 @@ function _generate_binding() {
   done
 
   # Generate
-  if [[ "${runtime}" == "amdsmi" ]] || [[ "${runtime}" == "amdgpu" ]] || [[ "${runtime}" == "cndev" ]] || [[ "${runtime}" == "hsa" ]] || [[ "${runtime}" == "rsmi" ]] || [[ "${runtime}" == "zes" ]]; then
-    if ! gpustack::cgo::c_for_go_c99::validate; then
+  case "${runtime}" in
+    amdgpu | amdsmi | brml | cndev | efml | hsa | rsmi | xpuml | zes)
+      if ! gpustack::cgo::c_for_go_c99::validate; then
         gpustack::log::error "cannot execute c-for-go-c99 as it hasn't installed"
         return 1
       fi
-    $(gpustack::cgo::c_for_go_c99::bin) -nostamp -out "${DST_DIR}" "${dst}/config.yaml"
-  else
-    if ! gpustack::cgo::c_for_go::validate; then
-      gpustack::log::error "cannot execute c-for-go as it hasn't installed"
-      return 1
-    fi
-    $(gpustack::cgo::c_for_go::bin) -nostamp -out "${DST_DIR}" "${dst}/config.yaml"
-  fi
+      $(gpustack::cgo::c_for_go_c99::bin) -nostamp -out "${DST_DIR}" "${dst}/config.yaml"
+      ;;
+    *)
+      if ! gpustack::cgo::c_for_go::validate; then
+        gpustack::log::error "cannot execute c-for-go as it hasn't installed"
+        return 1
+      fi
+      $(gpustack::cgo::c_for_go::bin) -nostamp -out "${DST_DIR}" "${dst}/config.yaml"
+      ;;
+  esac
   pushd "${dst}" >/dev/null 2>&1 \
     && go tool cgo -godefs "types.go" > "zz_generated.types.go" \
     && go fmt "zz_generated.types.go" >/dev/null \

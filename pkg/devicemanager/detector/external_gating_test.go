@@ -743,6 +743,10 @@ func TestReportDevices_ExternalSharedPatternAAndPatternB(t *testing.T) {
 	nvShared := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
 	metaxBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerMetaX, workercore.DeviceAllocationModeExclusive)
 	metaxShared := core.ResourceName("metax-tech.com/shared-gpu")
+	birenBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerBiren, workercore.DeviceAllocationModeExclusive)
+	enflameBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerEnflame, workercore.DeviceAllocationModeExclusive)
+	enflameShared := core.ResourceName("enflame.com/shared-gcu")
+	kunlunxinBase := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerKunlunxin, workercore.DeviceAllocationModeExclusive)
 
 	mkNode := func(capList, allocList core.ResourceList) *core.Node {
 		return &core.Node{
@@ -914,6 +918,112 @@ func TestReportDevices_ExternalSharedPatternAAndPatternB(t *testing.T) {
 			),
 			wantExternalMode:  "",
 			wantLabelsPresent: false,
+		},
+		{
+			name:         "Biren external whole-card node sets ExternalResourceModeExclusive and publishes labels",
+			sharedCfg:    nil,
+			manufacturer: nodefeature.ManufacturerBiren,
+			groupID:      "br104",
+			groupName:    "BR104",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{birenBase: resource.MustParse("4")},
+				core.ResourceList{birenBase: resource.MustParse("4")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeExclusive,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Biren Pattern B external shared node sets ExternalResourceModeShared and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerBiren: {Enabled: true, ResourceName: ""},
+			},
+			manufacturer: nodefeature.ManufacturerBiren,
+			groupID:      "br104",
+			groupName:    "BR104",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{birenBase: resource.MustParse("40")},
+				core.ResourceList{birenBase: resource.MustParse("40")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeShared,
+			wantLabelsPresent: true,
+		},
+		{
+			name:         "Enflame external whole-card node sets ExternalResourceModeExclusive and publishes labels",
+			sharedCfg:    nil,
+			manufacturer: nodefeature.ManufacturerEnflame,
+			groupID:      "s60",
+			groupName:    "S60",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{enflameBase: resource.MustParse("4")},
+				core.ResourceList{enflameBase: resource.MustParse("4")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeExclusive,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Enflame Pattern A external shared node (enflame.com/shared-gcu) sets ExternalResourceModeShared and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerEnflame: {Enabled: true, ResourceName: enflameShared},
+			},
+			manufacturer: nodefeature.ManufacturerEnflame,
+			groupID:      "s60",
+			groupName:    "S60",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{enflameShared: resource.MustParse("40")},
+				core.ResourceList{enflameShared: resource.MustParse("40")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeShared,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Enflame Pattern A ambiguous node (both enflame.com/gcu and enflame.com/shared-gcu) fails closed",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerEnflame: {Enabled: true, ResourceName: enflameShared},
+			},
+			manufacturer: nodefeature.ManufacturerEnflame,
+			groupID:      "s60",
+			groupName:    "S60",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{enflameBase: resource.MustParse("4"), enflameShared: resource.MustParse("40")},
+				core.ResourceList{enflameBase: resource.MustParse("4"), enflameShared: resource.MustParse("40")},
+			),
+			wantExternalMode:  "",
+			wantLabelsPresent: false,
+		},
+		{
+			name:         "Kunlunxin external whole-card node sets ExternalResourceModeExclusive and publishes labels",
+			sharedCfg:    nil,
+			manufacturer: nodefeature.ManufacturerKunlunxin,
+			groupID:      "p800",
+			groupName:    "P800",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{kunlunxinBase: resource.MustParse("4")},
+				core.ResourceList{kunlunxinBase: resource.MustParse("4")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeExclusive,
+			wantLabelsPresent: true,
+		},
+		{
+			name: "Kunlunxin Pattern B external shared node (same-name overcommit kunlunxin.com/xpu) sets ExternalResourceModeShared and publishes labels",
+			sharedCfg: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerKunlunxin: {Enabled: true},
+			},
+			manufacturer: nodefeature.ManufacturerKunlunxin,
+			groupID:      "p800",
+			groupName:    "P800",
+			cardCount:    4,
+			node: mkNode(
+				core.ResourceList{kunlunxinBase: resource.MustParse("40")},
+				core.ResourceList{kunlunxinBase: resource.MustParse("40")},
+			),
+			wantExternalMode:  workercore.ExternalResourceModeShared,
+			wantLabelsPresent: true,
 		},
 	}
 

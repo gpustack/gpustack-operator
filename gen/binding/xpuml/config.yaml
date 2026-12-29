@@ -1,0 +1,43 @@
+---
+GENERATOR:
+  PackageName: xpuml
+  PackageDescription: "Package XPUML bindings"
+  PackageLicense: |-
+    SPDX-FileCopyrightText: 2026 GPUStack, Inc.
+    SPDX-License-Identifier: Apache-2.0
+  Includes:
+    - "xpuml.h"
+  FlagGroups:
+    - { name: "LDFLAGS", traits: [ "linux" ], flags: [ "-Wl,--export-dynamic", "-Wl,--unresolved-symbols=ignore-in-object-files" ] }
+    - { name: "LDFLAGS", traits: [ "darwin" ], flags: [ "-Wl,-undefined,dynamic_lookup" ] }
+    - { name: "CFLAGS", flags: [ "-w" ] }
+PARSER:
+  SourcesPaths:
+    - "xpuml.h"
+TRANSLATOR:
+  ConstRules:
+    defines: eval
+    enum: eval
+  PtrTips:
+    function:
+      - { target: "^xpuml", default: "sref" }
+  MemTips:
+    - { target: "^xpuml", default: "raw" }
+  Rules:
+    const:
+      - { action: ignore, from: "^__" }
+      - { action: accept, from: "^XPUML_" }
+      - { action: accept, from: "^xpuml" }
+      - { action: replace, from: "^XPUML_" }
+      - { action: replace, from: "^xpuml" }
+      - { action: replace, from: "_t$" }
+      - { transform: export }
+    type:
+      - { action: accept, from: "^xpuml" }
+      - { action: replace, from: "^xpuml" }
+      - { action: replace, from: "_t$" }
+      - { transform: export }
+      - { action: replace, from: "^Device$", to: "xpumlDevice" }
+    function:
+      - { action: accept, from: "^xpuml" }
+      - { transform: unexport }
