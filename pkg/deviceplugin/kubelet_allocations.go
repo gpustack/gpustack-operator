@@ -133,13 +133,23 @@ func (r *DevicesReconciler) verifyKubeletAllocations(
 				}
 				accelerator, ok := manufacturableAccelerators[name]
 				if !ok {
-					if mfr, isExtShared := externalCustomSharedManufacturer(name); isExtShared && managedMfrs.Has(mfr) {
-						if err := verifyManagedNoExternalSharedContainer(
-							pods, reportedPod, container.GetName(), name, deviceIDs, mfr,
-						); err != nil {
-							return nil, err
+					if mfr, isExtShared := externalCustomSharedManufacturer(name); isExtShared {
+						if managedMfrs.Has(mfr) {
+							if err := verifyManagedNoExternalSharedContainer(
+								pods, reportedPod, container.GetName(), name, deviceIDs, mfr,
+							); err != nil {
+								return nil, err
+							}
+							continue
 						}
-						continue
+						if externalMfrs.Has(mfr) && !nodefeature.IsExternalSharedEnabled(mfr) {
+							if err := verifyExternalNoDisabledSharedContainer(
+								pods, reportedPod, container.GetName(), name, deviceIDs, mfr,
+							); err != nil {
+								return nil, err
+							}
+							continue
+						}
 					}
 					// Fallback for External -> Managed switches where custom external shared
 					// resourceName was already reset to defaults: match kubelet device IDs
@@ -283,6 +293,16 @@ func managedPhysicalDeviceManufacturer(deviceIDs []string, managedDeviceToMfr ma
 	return "", false
 }
 
+func reportedPodTerminatedReleased(pods *core.PodList, reported *podresources.PodResources) bool {
+	if !terminatedPodsReleased() || pods == nil {
+		return false
+	}
+	idx := slices.IndexFunc(pods.Items, func(p core.Pod) bool {
+		return p.Name == reported.GetName() && p.Namespace == reported.GetNamespace()
+	})
+	return idx >= 0 && podTerminated(&pods.Items[idx])
+}
+
 // verifyManagedNoExternalSharedContainer fails closed during External -> Managed transitions
 // when kubelet still holds a lingering custom external shared resource for an active Pod.
 func verifyManagedNoExternalSharedContainer(
@@ -292,18 +312,35 @@ func verifyManagedNoExternalSharedContainer(
 	deviceIDs []string,
 	manufacturer string,
 ) error {
-	if terminatedPodsReleased() && pods != nil {
-		idx := slices.IndexFunc(pods.Items, func(p core.Pod) bool {
-			return p.Name == reported.GetName() && p.Namespace == reported.GetNamespace()
-		})
-		if idx >= 0 && podTerminated(&pods.Items[idx]) {
-			return nil
-		}
+	if reportedPodTerminatedReleased(pods, reported) {
+		return nil
 	}
 	return &externalDrainRequiredError{
 		msg: fmt.Sprintf(
 			"kubelet holds external shared resource %q (device IDs %v) for pod %s/%s container %q on managed-mode manufacturer %q; "+
 				"drain external GPU Pods before switching from External to Managed mode",
+			resourceName, deviceIDs, reported.GetNamespace(), reported.GetName(), container, manufacturer,
+		),
+	}
+}
+
+// verifyExternalNoDisabledSharedContainer fails closed during External Shared -> External
+// Exclusive transitions when kubelet still holds a lingering custom external shared resource
+// for an active Pod while external sharing is disabled.
+func verifyExternalNoDisabledSharedContainer(
+	pods *core.PodList,
+	reported *podresources.PodResources,
+	container, resourceName string,
+	deviceIDs []string,
+	manufacturer string,
+) error {
+	if reportedPodTerminatedReleased(pods, reported) {
+		return nil
+	}
+	return &externalDrainRequiredError{
+		msg: fmt.Sprintf(
+			"kubelet holds disabled external shared resource %q (device IDs %v) for pod %s/%s container %q on external-mode manufacturer %q; "+
+				"drain external shared Pods before disabling external shared pooling",
 			resourceName, deviceIDs, reported.GetNamespace(), reported.GetName(), container, manufacturer,
 		),
 	}
@@ -321,13 +358,8 @@ func verifyExternalKubeletContainer(
 	manufacturer string,
 	isBase bool,
 ) error {
-	if pods != nil {
-		idx := slices.IndexFunc(pods.Items, func(p core.Pod) bool {
-			return p.Name == reported.GetName() && p.Namespace == reported.GetNamespace()
-		})
-		if idx >= 0 && podTerminated(&pods.Items[idx]) && terminatedPodsReleased() {
-			return nil
-		}
+	if reportedPodTerminatedReleased(pods, reported) {
+		return nil
 	}
 	isConfiguredExternalShared := resourceName != "" &&
 		core.ResourceName(resourceName) == nodefeature.GetExternalSharedResourceName(manufacturer)

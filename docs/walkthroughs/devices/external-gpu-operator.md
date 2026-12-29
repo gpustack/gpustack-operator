@@ -220,9 +220,9 @@ Each GPU `Node` still gets a `Devices` ledger and, on *RDMA*-capable hosts, cont
 
 ### Step 5: Launch SSH GPU Instance
 
-Unified single-container `gpustack-sshd` stages into `main` via an init container without needing
-GPUStack's `.visibility` device plugin, so accelerated SSH `Instance`s run directly on `External`
-pools. Create an SSH key `Secret` and save `external-ssh-instance.yaml`:
+Unified single-container `gpustack-sshd` stages into `main` via an init container, so accelerated
+SSH `Instance`s run directly on `External` pools. Create an SSH key `Secret` and save
+`external-ssh-instance.yaml`:
 
 ```bash
 ssh-keygen -t ed25519 -N '' -f /tmp/ext-ssh-key

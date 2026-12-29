@@ -80,8 +80,7 @@ docker run --rm --privileged --network=host \
 ```
 
 Biren does not support logical slicing or hardware partitioning; `preflight` checks each card's
-`/dev/biren/card_<nodeId>` character device and simulates `exclusive`, `shared`, and `visibility`
-allocations.
+`/dev/biren/card_<nodeId>` character device and simulates `exclusive` and `shared` allocations.
 
 ### Cambricon
 
@@ -125,8 +124,8 @@ devices.
 
 Enflame does not support logical slicing or hardware partitioning; `preflight` checks host
 `/etc/topscloud/topscloud.json` (reporting `unavailable` without host root), runs a read-only
-`virt-drs-mode` check without disrupting the active driver session, and simulates `exclusive`,
-`shared`, and `visibility` allocations.
+`virt-drs-mode` check without disrupting the active driver session, and simulates `exclusive` and
+`shared` allocations.
 
 ### Hygon
 
@@ -163,8 +162,8 @@ docker run --rm --privileged --network=host \
 
 No host library mount or `--runtime` is needed because the operator image bundles Level Zero
 runtime libraries. Intel does not support logical slicing or hardware partitioning; `preflight`
-validates discrete XPUs (`8086`, display class `03xx`) in `exclusive`, `shared`, and `visibility`
-modes, skips SR-IOV PFs with active VFs, and runs without a host vendor CLI cross-check.
+validates discrete XPUs (`8086`, display class `03xx`) in `exclusive` and `shared` modes, skips
+SR-IOV PFs with active VFs, and runs without a host vendor CLI cross-check.
 
 ### Kunlunxin
 
@@ -178,8 +177,7 @@ docker run --rm --privileged --network=host \
 
 Kunlunxin does not support logical slicing or hardware partitioning; `preflight` verifies
 `/dev/xpuctrl` against `/sys/class/kunlun/xpuctrl/dev` (minor `255`), runs read-only
-`cxpu-capability` and `sriov-vxpu-mode` probes, and simulates `exclusive`, `shared`, and
-`visibility` allocations.
+`cxpu-capability` and `sriov-vxpu-mode` probes, and simulates `exclusive` and `shared` allocations.
 
 ### MetaX
 
@@ -303,8 +301,8 @@ partition checks and omits logical-slice rows).
 
 | Tier | Manufacturers | Driver check | Capability checks | Deepest answer |
 |---|---|---|---|---|
-| **Full** | NVIDIA, Ascend, AMD, T-Head | Yes | Real container (`sidecar-visibility` simulated) | `measured` |
-| **Container probe** | Hygon | No (`note` explains why) | Real container (`sidecar-visibility` simulated) | `measured` |
+| **Full** | NVIDIA, Ascend, AMD, T-Head | Yes | Real container | `measured` |
+| **Container probe** | Hygon | No (`note` explains why) | Real container | `measured` |
 | **Driver + injection** | Biren, Cambricon, Enflame, Intel, Kunlunxin, MetaX | Yes | Allocator injection only | `simulated` |
 | **Injection only** | Iluvatar, MThreads | No (`note` explains why) | Allocator injection only | `simulated` |
 | **Detection only** | Denglin | No (`note` explains why) | Detection only (whole-card) | `declared` |
@@ -316,9 +314,8 @@ user-space flag. `preflight` verifies allocator injection (`simulated`) and reco
 `note`.
 
 Intel does not support logical slicing or hardware partitioning. `preflight` simulates
-`device-injection` (`exclusive` and `shared`) and `sidecar-visibility` (`visibility`), verifying
-that each injected `/dev/dri/card*` and `/dev/dri/renderD*` node is a character device and that the
-sidecar receives only its owner's grant.
+`device-injection` (`exclusive` and `shared`), verifying that each injected `/dev/dri/card*` and
+`/dev/dri/renderD*` node is a character device.
 
 Denglin does not support logical slicing or hardware partitioning, and its allocator emits
 `DENGLIN_DEVICES` for `dlrt` without calling a driver at allocation time. `preflight` verifies
@@ -329,8 +326,7 @@ Biren, Enflame, and Kunlunxin run whole-card checks with an explanatory `note`. 
 `/host` and `virt-drs-mode` (`HOST`, `VGCU`, `MDEV`, `SRIOV_PF`, `SRIOV_VF`, or `DRS`).
 
 Kunlunxin checks `/dev/xpuctrl`, `cxpu-capability`, and `sriov-vxpu-mode`. All three also run
-simulated `device-injection` (`exclusive`, `shared`) and `sidecar-visibility` (`visibility`)
-checks.
+simulated `device-injection` (`exclusive` and `shared`) checks.
 
 ### Container probes
 
@@ -346,12 +342,12 @@ reads `kfd` vgpu sysfs because `hy-smi` always prints full physical VRAM.
 | Ascend | DCMI | `npu-smi info -l` | `container-share` | `sliced` | Yes |
 | AMD | RSMI, AMDSMI, HSA | `rocm-smi --showuniqueid` | `cu-mask-topology` | `sliced` | Yes |
 | T-Head | HGML | — | `mig-partitioning` | `partitioned` | Yes |
-| Biren | BRML | — | `device-node` | `exclusive` / `shared` / `visibility` | — |
+| Biren | BRML | — | `device-node` | `exclusive` / `shared` | — |
 | Cambricon | CNDev | — | `smlu-mode` | `sliced` | — |
-| Denglin | DLML | — | — | `exclusive` / `shared` / `visibility` | — |
-| Enflame | EFML | — | `container-runtime`, `virt-drs-mode` | `exclusive` / `shared` / `visibility` (`virt-drs-mode`: `partitioned`) | — |
-| Intel | Level Zero Sysman | — | `drm-kernel-driver`, `sriov-vfs`, `memory-capacity` | `exclusive` / `shared` / `visibility` | — |
-| Kunlunxin | XPUML | — | `control-device`, `cxpu-capability`, `sriov-vxpu-mode` | `exclusive` / `shared` / `visibility` (`cxpu-capability`: `sliced`) | — |
+| Denglin | DLML | — | — | `exclusive` / `shared` | — |
+| Enflame | EFML | — | `container-runtime`, `virt-drs-mode` | `exclusive` / `shared` (`virt-drs-mode`: `partitioned`) | — |
+| Intel | Level Zero Sysman | — | `drm-kernel-driver`, `sriov-vfs`, `memory-capacity` | `exclusive` / `shared` | — |
+| Kunlunxin | XPUML | — | `control-device`, `cxpu-capability`, `sriov-vxpu-mode` | `exclusive` / `shared` (`cxpu-capability`: `sliced`) | — |
 | MetaX | MXSML, sGPU sysfs | — | `sgpu-mode` | `sliced` | — |
 | Hygon | RSMI, AMDGPU, HSA | — | — | `sliced` / `partitioned` | Yes |
 | Iluvatar | IXML | — | — | `sliced` | — |
@@ -403,7 +399,7 @@ probe):
 | Hygon | Required via `--probe-image` | None | `BandwidthTest` + `kfd` vgpu sysfs | `vdev0.conf` (`mem`) |
 
 Capability rows report `sliced-runtime-loaded` (shim or vgpu active), `sliced-quota-in-force` (50%
-VRAM cap), `sidecar-visibility` (`simulated` SSH grant), and `co-tenancy` (two slices on one card).
+VRAM cap), and `co-tenancy` (two slices on one card).
 
 ## Result format
 

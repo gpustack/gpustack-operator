@@ -95,8 +95,7 @@ spec:
   minor number `ordinal + 1` which points to the next PPU), and `/dev/alixpu-caps/alixpu-cap<minor>`
   read live from `/proc/driver/alixpu/capabilities/ppu<N>/mig/gi<G>{,/ci<C>}/access`.
 - **Packing, SSH isolation, and reclaim**: Follow the same fungible-token, `main`-cgroup SSH
-  isolation (legacy `.visibility` sidecar deprecated for two releases), and reclaim rules as
-  [NVIDIA MIG Operations](nvidia-mig.md#partition-requests).
+  isolation, and reclaim rules as [NVIDIA MIG Operations](nvidia-mig.md#partition-requests).
 
 ## Operations
 

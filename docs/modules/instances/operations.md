@@ -150,7 +150,7 @@ sample:
   storageUsedMiB: 256
   accelerators:  # one entry per grant (device, logical slice, or partition)
     - id: <device-or-mig-uuid>
-      mode: Exclusive  # enum: Exclusive, Shared, Sliced, Partitioned, Visibility
+      mode: Exclusive  # enum: Exclusive, Shared, Sliced, Partitioned
       memoryTotalMiB: 24576
       memoryUsedMiB: 4096
       memoryUtilizationPercent: 17

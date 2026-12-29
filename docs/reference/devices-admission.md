@@ -292,9 +292,9 @@ A partition-only pool thus reads `0/0 0/0 0/0` for the first three, a logical-on
 `OnceMaxRequest` differs per view:
 
 - `EX` — the largest single *node*'s free accelerators; one request can span a node's accelerators;
-- `SH` — the largest single *node*'s accelerators that still have a free share, since a shared request
-  of N names N distinct accelerators on one node, and a node's spare shares on one accelerator do not
-  add;
+- `SH` — on `Managed` pools, the largest single *node*'s accelerators that still have a free share
+  (since a managed shared request of `N` names `N` distinct accelerators on one node); on `External`
+  `Shared` pools, the largest single *node*'s total free shares;
 - `SL` — the freest single *accelerator*'s; a slice targets one accelerator;
 - `PT` — `1` while any accelerator can host an instance, else `0`; a partition request is validated to
   be exactly one instance on one accelerator, so nothing larger is requestable.
