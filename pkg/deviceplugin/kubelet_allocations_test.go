@@ -481,4 +481,81 @@ func TestVerifyKubeletAllocations_ExternalSharedAndTransitionDrain(t *testing.T)
 		require.Contains(t, err.Error(), "team-b/leftover-cleared-res")
 		require.Contains(t, err.Error(), string(metaxShared))
 	})
+
+	t.Run("External-side drain check flags lingering custom sharedRes Pod when external sharing is disabled", func(t *testing.T) {
+		enflameShared := core.ResourceName("enflame.com/shared-gcu")
+		t.Cleanup(nodefeature.ApplyExternalSharedConfigForTest(map[string]nodefeature.ExternalSharedConfig{
+			nodefeature.ManufacturerEnflame: {Enabled: false, ResourceName: enflameShared},
+		}))
+
+		enflameDevs := &workercore.Devices{
+			ObjectMeta: twoCardDevices(node, workercore.DeviceAllocationModeNone).ObjectMeta,
+			Spec: workercore.DevicesSpec{
+				Groups: []workercore.DevicesGroup{{
+					ID:            "grp-ef",
+					Manufacturer:  nodefeature.ManufacturerEnflame,
+					AllocatorMode: workercore.DeviceAllocatorModeExternal,
+					Accelerators:  []workercore.Accelerator{{ID: "GCU-0", Index: 0}},
+				}},
+			},
+		}
+
+		activePod := baseAcceleratorPod(node, "team-e", "leftover-ef-shared", "uid-ef", enflameShared, 1)
+		terminatedPod := baseAcceleratorPod(node, "team-e", "done-ef-shared", "uid-ef-done", enflameShared, 1)
+		terminatedPod.Status.Phase = core.PodSucceeded
+
+		cases := []struct {
+			name      string
+			devs      *workercore.Devices
+			pod       *core.Pod
+			deviceIDs []string
+			wantDrain bool
+		}{
+			{
+				name:      "external enflame whole-card node rejects active hyphenated gcushare pod",
+				devs:      enflameDevs,
+				pod:       activePod,
+				deviceIDs: []string{"GCU-0-0"},
+				wantDrain: true,
+			},
+			{
+				name:      "external enflame whole-card node ignores terminated gcushare pod",
+				devs:      enflameDevs,
+				pod:       terminatedPod,
+				deviceIDs: []string{"GCU-0-0"},
+				wantDrain: false,
+			},
+			{
+				name:      "external nvidia node ignores enflame custom sharedRes pod",
+				devs:      externalNvidiaDevices(node, "GPU-0"),
+				pod:       activePod,
+				deviceIDs: []string{"GCU-0-0"},
+				wantDrain: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				listed := []*podresources.PodResources{
+					kubeletPodResource(tc.pod.Namespace, tc.pod.Name, "main", enflameShared, tc.deviceIDs...),
+				}
+				rec := &DevicesReconciler{
+					NodeName: node,
+					kubeletPods: func(context.Context) ([]*podresources.PodResources, error) {
+						return listed, nil
+					},
+				}
+				got, err := rec.verifyKubeletAllocations(context.Background(), tc.devs, &core.PodList{Items: []core.Pod{*tc.pod}})
+				if tc.wantDrain {
+					var drainErr *externalDrainRequiredError
+					require.ErrorAs(t, err, &drainErr)
+					require.Contains(t, err.Error(), tc.pod.Namespace+"/"+tc.pod.Name)
+					require.Contains(t, err.Error(), string(enflameShared))
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, listed, got)
+			})
+		}
+	})
 }
