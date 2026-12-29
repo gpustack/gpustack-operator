@@ -172,6 +172,34 @@ Valid non-symlink paths mount read-only; absent, invalid, or overlapping paths s
 
 `device-manager`, `model-transfer`, and `KVCacheBackend` detect `/etc/hixlep` automatically through `/host` with no mandatory `hostPath: /etc/hixlep` mount. If `/etc/hixlep` exists as a directory without the expected endpoint file, startup fails closed. See [Ascend A5 topologies](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md#ascend-a5-topologies).
 
+### Biren
+
+Checked against the Biren host driver and **BRML** (`libbiren-ml.so.1`,
+[go-brml](https://gitcode.com/BirenTechnology/go-brml) ·
+[k8s-device-plugin](https://gitcode.com/BirenTechnology/k8s-device-plugin)).
+
+**Install before GPUStack** — install the Biren driver and BRML (`libbiren-ml.so.1` under
+`/usr/local/birensupa/driver/biren-smi/lib`). Per
+[Container toolkit requirements](#container-toolkit-requirements), the Biren Device Manager mounts
+`/usr/local/birensupa` read-only without bind-mounting `/usr/lib`.
+
+GPUStack injects `/dev/biren/card_*` nodes and `BR_PHY_CARDS` directly into whole-card `runc`
+workload `Pod`s without a `RuntimeClass` or container toolkit; Biren SVI and Kata virtualization
+are not supported.
+
+**Self-check** — confirm PCI devices (`1ee0`) and host character device nodes exist:
+
+```bash
+lspci -d 1ee0:
+ls -l /dev/biren/card_*
+```
+
+**Competing device plugins** — stop any competing Biren `k8s-device-plugin` advertising
+`birentech.com/gpu` before installing GPUStack, and wait until `birentech.com/gpu` leaves `Node`
+allocatable capacity. To reuse the vendor plugin instead, set
+`global.manufacturers.biren.allocator.enabled=false` under
+[External Device Plugins](/gpustack-operator/main/docs/operate/external-device-plugins/index.md).
+
 ### Cambricon
 
 Checked against **Cambricon driver 5.10.22** (Neuware SDK 1.15.0,
@@ -209,6 +237,44 @@ docker run --rm --runtime dlrt -e DENGLIN_DEVICES=all ubuntu:24.04 sh -c 'ldconf
 
 Disable any competing Denglin Kubernetes device plugin advertising `denglinai.com/gpu` before
 deploying GPUStack.
+
+### Enflame
+
+Checked against Enflame **TopsRider**, `enflame-container-toolkit`,
+[gcu-exporter](https://gitcode.com/EnflameTechnology/gcu-exporter), and
+[gcushare](https://gitcode.com/EnflameTechnology/gcushare) v3.6.5.
+
+**Install before GPUStack** — install the Enflame TopsRider driver and `enflame-container-toolkit`,
+and register the containerd runtime handler `enflame` on every Enflame `Node`.
+
+> **WARNING** — Register the `enflame` runtime handler in containerd before deploying GPUStack.
+> The chart sets `runtimeInjectsDriver: true` and `runtimeInjectsDevices: true` under
+> `global.manufacturers.enflame` and renders `RuntimeClass` `enflame` (`handler: enflame`) for
+> both the Enflame Device Manager and Enflame workload `Pod`s. Without the `enflame` handler,
+> neither `libefml.so` nor `/dev/gcu*` devices enter containers.
+
+**Custom runtime handler** — if TopsRider registers a different containerd handler name, override
+`global.manufacturers.enflame.runtimeName` in `values.yaml`. Alternatively, set
+`deviceManager.runtimeClasses.enabled=false` and supply your own `RuntimeClass`.
+
+**Self-check** — verify PCI devices (`1e36`), `/etc/topscloud/topscloud.json`, and `libefml.so`
+injection inside an `enflame` runtime container (for Docker, register the `enflame` runtime in
+`daemon.json` first):
+
+```bash
+lspci -d 1e36:
+test -f /etc/topscloud/topscloud.json && cat /etc/topscloud/topscloud.json
+docker run --rm --runtime enflame \
+  -e ENFLAME_VISIBLE_DEVICES=all \
+  -e ENFLAME_DRIVER_CAPABILITIES=utility \
+  ubuntu:24.04 sh -c 'ldconfig -p | grep libefml.so'
+```
+
+**Competing device plugins** — stop any competing Enflame `gcushare` or whole-card device plugin
+advertising `enflame.com/gcu` or `enflame.com/shared-gcu` before installing GPUStack in managed
+mode, and wait until those keys leave `Node` allocatable capacity. To reuse the vendor plugin
+instead, set `global.manufacturers.enflame.allocator.enabled=false` under
+[External Device Plugins](/gpustack-operator/main/docs/operate/external-device-plugins/index.md).
 
 ### Hygon
 
@@ -345,6 +411,39 @@ and non-root containers need both groups to open `/dev/dri/card*` and `/dev/dri/
 compete with `gpustack-operator` for the same devices. If an existing plugin advertises
 `intel.com/gpu`, wait until `intel.com/gpu` leaves `Node` allocatable capacity before installing
 GPUStack.
+
+### Kunlunxin
+
+Checked against **Kunlunxin XRE 5.0.21.47** (`xpuml.h`) and `xpu-device-plugin`.
+
+**Install before GPUStack** — install the Kunlunxin XRE driver and user-space runtime under
+`/usr/local/xpu`, providing `/usr/local/xpu/so/libxpuml.so.1`. Per
+[Container toolkit requirements](#container-toolkit-requirements), the Kunlunxin Device Manager
+mounts host `/usr/local/xpu` read-only.
+
+GPUStack injects `/dev/xpu*`, `/dev/xpuctrl`, and `XPU_VISIBLE_DEVICES` directly into workload
+`Pod`s without a `RuntimeClass`, container toolkit, or `/usr/local/xpu` mount.
+
+**Device permissions** — ensure host udev rules grant read/write access to Kunlunxin nodes
+(`KERNEL=="xpu*", MODE="0666"`) so `/dev/xpu*` and `/dev/xpuctrl` are accessible.
+
+**Bring-your-own-NFD** — GPUStack's bundled NFD already whitelists PCI class `"0780"`, and
+`gpustack-cpu-info` scopes `"0780"` exclusively to Kunlunxin PCI vendor IDs `1d22` and `2057` so
+non-Kunlunxin `0780` devices such as Intel Management Engine stay excluded. If you run an existing
+NFD deployment, add exact `"0780"` to NFD's PCI `deviceClassWhitelist`.
+
+**Self-check** — confirm PCI devices (`1d22` or `2057`) and host device nodes exist:
+
+```bash
+lspci -d 1d22: ; lspci -d 2057:
+ls -l /dev/xpu* /dev/xpuctrl
+```
+
+**Competing device plugins** — stop any competing `xpu-device-plugin` advertising
+`kunlunxin.com/xpu` before installing GPUStack in managed mode, and wait until `kunlunxin.com/xpu`
+leaves `Node` allocatable capacity. To reuse it instead, set
+`global.manufacturers.kunlunxin.allocator.enabled=false` under
+[External Device Plugins](/gpustack-operator/main/docs/operate/external-device-plugins/index.md).
 
 ### MetaX
 
@@ -569,11 +668,14 @@ kubelet:
 |---|---|---|
 | AMD | `/dev` nodes (`/dev/kfd`, `/dev/dri/card*`, `/dev/dri/renderD*`) | No |
 | Ascend | `ASCEND_VISIBLE_DEVICES` | Yes |
+| Biren | `/dev` nodes (`/dev/biren/card_*`) plus `BR_PHY_CARDS` | No |
 | Cambricon | `/dev` nodes (`/dev/cambricon_dev*` and control nodes) plus `CAMBRICON_VISIBLE_DEVICES` | No |
 | Denglin | `DENGLIN_DEVICES` | Yes |
+| Enflame | `ENFLAME_VISIBLE_DEVICES` | Yes |
 | Hygon | `/dev` nodes (`/dev/kfd`, `/dev/mkfd`, `/dev/dri/card*`, `/dev/dri/renderD*`) | No |
 | Iluvatar | `IX_VISIBLE_DEVICES` | Yes |
 | Intel | `/dev` nodes (`/dev/dri/card*`, `/dev/dri/renderD*`) plus `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` | No |
+| Kunlunxin | `/dev` nodes (`/dev/xpu*`, `/dev/xpuctrl`) plus `XPU_VISIBLE_DEVICES` | No |
 | MetaX | `/dev` nodes (`/dev/mxcd`, `/dev/mxnd`, `/dev/mxgd`, `/dev/dri/card*`, `/dev/dri/renderD*`) | No |
 | Moore Threads | `MTHREADS_VISIBLE_DEVICES` | Yes |
 | NVIDIA | `NVIDIA_VISIBLE_DEVICES` by default, or CDI annotations ([NVIDIA](#nvidia)) | Yes |
@@ -607,7 +709,7 @@ GPUStack's bundled NFD evaluates cluster-scoped `NodeFeatureRule`s (such as AMD'
 applies `gpustack-cpu-info`, so the existing NFD installation must satisfy six rules:
 
 1. Enable `pci` worker discovery with `vendor` in `deviceLabelFields` and PCI classes `02`, `03`,
-   `0b`, and `12` whitelisted[^2].
+   `0b`, and `12` whitelisted, plus `0780` on clusters with Kunlunxin XPUs[^2].
 2. Enable `system` worker discovery (`system-os_release.*`) if NVIDIA GPU Operator runs on the
    cluster.
 3. Evaluate `NodeFeature` objects from **all** namespaces so `<node>-gpustack-*` objects reach `Node`s.

@@ -1507,6 +1507,32 @@ multi-card jobs with <code>Config_Error_Ranktable</code> (<code>EI0014</code>):<
 <p><strong>A5 Host RoCE endpoints</strong> — on CANN 9.3 nodes with Huawei 1825 NICs (firmware <code>&gt;= SP560 1.0.1.1.B031</code>) and HDK <code>&gt;= 26.2.RC1.B082</code>, <code>/etc/hixlep</code> is optional because HIXL auto-generates <code>roce:host</code> endpoints in memory. On third-party NICs such as CX7, older HDKs, or 650/standard cards, create per-NPU files at <code>/etc/hixlep/ub_endpoint_npu_&lt;physical_id&gt;.json</code>.</p>
 <p><code>device-manager</code>, <code>model-transfer</code>, and <code>KVCacheBackend</code> detect <code>/etc/hixlep</code> automatically through <code>/host</code> with no mandatory <code>hostPath: /etc/hixlep</code> mount. If <code>/etc/hixlep</code> exists as a directory without the expected endpoint file, startup fails closed. See <a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#ascend-a5-topologies">Ascend A5 topologies</a>
 .</p>
+<h3 id="biren">Biren</h3>
+<p>Checked against the Biren host driver and <strong>BRML</strong> (<code>libbiren-ml.so.1</code>,
+<a href="https://gitcode.com/BirenTechnology/go-brml">go-brml</a>
+ ·
+<a href="https://gitcode.com/BirenTechnology/k8s-device-plugin">k8s-device-plugin</a>
+).</p>
+<p><strong>Install before GPUStack</strong> — install the Biren driver and BRML (<code>libbiren-ml.so.1</code> under
+<code>/usr/local/birensupa/driver/biren-smi/lib</code>). Per
+<a href="#container-toolkit-requirements">Container toolkit requirements</a>
+, the Biren Device Manager mounts
+<code>/usr/local/birensupa</code> read-only without bind-mounting <code>/usr/lib</code>.</p>
+<p>GPUStack injects <code>/dev/biren/card_*</code> nodes and <code>BR_PHY_CARDS</code> directly into whole-card <code>runc</code>
+workload <code>Pod</code>s without a <code>RuntimeClass</code> or container toolkit; Biren SVI and Kata virtualization
+are not supported.</p>
+<p><strong>Self-check</strong> — confirm PCI devices (<code>1ee0</code>) and host character device nodes exist:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">lspci -d 1ee0:
+</span></span><span class="line"><span class="cl">ls -l /dev/biren/card_*</span></span></code></pre></div>
+</div>
+<p><strong>Competing device plugins</strong> — stop any competing Biren <code>k8s-device-plugin</code> advertising
+<code>birentech.com/gpu</code> before installing GPUStack, and wait until <code>birentech.com/gpu</code> leaves <code>Node</code>
+allocatable capacity. To reuse the vendor plugin instead, set
+<code>global.manufacturers.biren.allocator.enabled=false</code> under
+<a href="/gpustack-operator/main/docs/operate/external-device-plugins/">External Device Plugins</a>
+.</p>
 <h3 id="cambricon">Cambricon</h3>
 <p>Checked against <strong>Cambricon driver 5.10.22</strong> (Neuware SDK 1.15.0,
 <a href="https://www.cambricon.com/docs/sdk_1.15.0/driver_5.10.22/user_guide/index.html">Driver Install</a>
@@ -1539,6 +1565,42 @@ reachable inside a <code>dlrt</code> container:</p>
 </div>
 <p>Disable any competing Denglin Kubernetes device plugin advertising <code>denglinai.com/gpu</code> before
 deploying GPUStack.</p>
+<h3 id="enflame">Enflame</h3>
+<p>Checked against Enflame <strong>TopsRider</strong>, <code>enflame-container-toolkit</code>,
+<a href="https://gitcode.com/EnflameTechnology/gcu-exporter">gcu-exporter</a>
+, and
+<a href="https://gitcode.com/EnflameTechnology/gcushare">gcushare</a>
+ v3.6.5.</p>
+<p><strong>Install before GPUStack</strong> — install the Enflame TopsRider driver and <code>enflame-container-toolkit</code>,
+and register the containerd runtime handler <code>enflame</code> on every Enflame <code>Node</code>.</p>
+<blockquote>
+<p><strong>WARNING</strong> — Register the <code>enflame</code> runtime handler in containerd before deploying GPUStack.
+The chart sets <code>runtimeInjectsDriver: true</code> and <code>runtimeInjectsDevices: true</code> under
+<code>global.manufacturers.enflame</code> and renders <code>RuntimeClass</code> <code>enflame</code> (<code>handler: enflame</code>) for
+both the Enflame Device Manager and Enflame workload <code>Pod</code>s. Without the <code>enflame</code> handler,
+neither <code>libefml.so</code> nor <code>/dev/gcu*</code> devices enter containers.</p>
+</blockquote>
+<p><strong>Custom runtime handler</strong> — if TopsRider registers a different containerd handler name, override
+<code>global.manufacturers.enflame.runtimeName</code> in <code>values.yaml</code>. Alternatively, set
+<code>deviceManager.runtimeClasses.enabled=false</code> and supply your own <code>RuntimeClass</code>.</p>
+<p><strong>Self-check</strong> — verify PCI devices (<code>1e36</code>), <code>/etc/topscloud/topscloud.json</code>, and <code>libefml.so</code>
+injection inside an <code>enflame</code> runtime container (for Docker, register the <code>enflame</code> runtime in
+<code>daemon.json</code> first):</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">lspci -d 1e36:
+</span></span><span class="line"><span class="cl"><span class="nb">test</span> -f /etc/topscloud/topscloud.json <span class="o">&amp;&amp;</span> cat /etc/topscloud/topscloud.json
+</span></span><span class="line"><span class="cl">docker run --rm --runtime enflame <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -e <span class="nv">ENFLAME_VISIBLE_DEVICES</span><span class="o">=</span>all <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -e <span class="nv">ENFLAME_DRIVER_CAPABILITIES</span><span class="o">=</span>utility <span class="se">\
+</span></span></span><span class="line"><span class="cl">  ubuntu:24.04 sh -c <span class="s1">&#39;ldconfig -p | grep libefml.so&#39;</span></span></span></code></pre></div>
+</div>
+<p><strong>Competing device plugins</strong> — stop any competing Enflame <code>gcushare</code> or whole-card device plugin
+advertising <code>enflame.com/gcu</code> or <code>enflame.com/shared-gcu</code> before installing GPUStack in managed
+mode, and wait until those keys leave <code>Node</code> allocatable capacity. To reuse the vendor plugin
+instead, set <code>global.manufacturers.enflame.allocator.enabled=false</code> under
+<a href="/gpustack-operator/main/docs/operate/external-device-plugins/">External Device Plugins</a>
+.</p>
 <h3 id="hygon">Hygon</h3>
 <p>Checked against <strong>Hygon DCU Operator</strong> (<code>latest</code> unversioned vendor docs,
 <a href="https://developer.sourcefind.cn/document/7541efc4-54b1-11f1-8265-0242ac150003">Overview</a>
@@ -1666,6 +1728,33 @@ and non-root containers need both groups to open <code>/dev/dri/card*</code> and
 compete with <code>gpustack-operator</code> for the same devices. If an existing plugin advertises
 <code>intel.com/gpu</code>, wait until <code>intel.com/gpu</code> leaves <code>Node</code> allocatable capacity before installing
 GPUStack.</p>
+<h3 id="kunlunxin">Kunlunxin</h3>
+<p>Checked against <strong>Kunlunxin XRE 5.0.21.47</strong> (<code>xpuml.h</code>) and <code>xpu-device-plugin</code>.</p>
+<p><strong>Install before GPUStack</strong> — install the Kunlunxin XRE driver and user-space runtime under
+<code>/usr/local/xpu</code>, providing <code>/usr/local/xpu/so/libxpuml.so.1</code>. Per
+<a href="#container-toolkit-requirements">Container toolkit requirements</a>
+, the Kunlunxin Device Manager
+mounts host <code>/usr/local/xpu</code> read-only.</p>
+<p>GPUStack injects <code>/dev/xpu*</code>, <code>/dev/xpuctrl</code>, and <code>XPU_VISIBLE_DEVICES</code> directly into workload
+<code>Pod</code>s without a <code>RuntimeClass</code>, container toolkit, or <code>/usr/local/xpu</code> mount.</p>
+<p><strong>Device permissions</strong> — ensure host udev rules grant read/write access to Kunlunxin nodes
+(<code>KERNEL==&quot;xpu*&quot;, MODE=&quot;0666&quot;</code>) so <code>/dev/xpu*</code> and <code>/dev/xpuctrl</code> are accessible.</p>
+<p><strong>Bring-your-own-NFD</strong> — GPUStack&rsquo;s bundled NFD already whitelists PCI class <code>&quot;0780&quot;</code>, and
+<code>gpustack-cpu-info</code> scopes <code>&quot;0780&quot;</code> exclusively to Kunlunxin PCI vendor IDs <code>1d22</code> and <code>2057</code> so
+non-Kunlunxin <code>0780</code> devices such as Intel Management Engine stay excluded. If you run an existing
+NFD deployment, add exact <code>&quot;0780&quot;</code> to NFD&rsquo;s PCI <code>deviceClassWhitelist</code>.</p>
+<p><strong>Self-check</strong> — confirm PCI devices (<code>1d22</code> or <code>2057</code>) and host device nodes exist:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">lspci -d 1d22: <span class="p">;</span> lspci -d 2057:
+</span></span><span class="line"><span class="cl">ls -l /dev/xpu* /dev/xpuctrl</span></span></code></pre></div>
+</div>
+<p><strong>Competing device plugins</strong> — stop any competing <code>xpu-device-plugin</code> advertising
+<code>kunlunxin.com/xpu</code> before installing GPUStack in managed mode, and wait until <code>kunlunxin.com/xpu</code>
+leaves <code>Node</code> allocatable capacity. To reuse it instead, set
+<code>global.manufacturers.kunlunxin.allocator.enabled=false</code> under
+<a href="/gpustack-operator/main/docs/operate/external-device-plugins/">External Device Plugins</a>
+.</p>
 <h3 id="metax">MetaX</h3>
 <p>Checked against <strong>MetaX Kubernetes GPU Operator v0.15.3</strong>
 (<a href="https://developer.metax-tech.com/api/client/document/preview/1411/k8s/00_overview.html">Overview</a>
@@ -1935,6 +2024,11 @@ kubelet:</p>
 					<td>Yes</td>
 			</tr>
 			<tr>
+					<td>Biren</td>
+					<td><code>/dev</code> nodes (<code>/dev/biren/card_*</code>) plus <code>BR_PHY_CARDS</code></td>
+					<td>No</td>
+			</tr>
+			<tr>
 					<td>Cambricon</td>
 					<td><code>/dev</code> nodes (<code>/dev/cambricon_dev*</code> and control nodes) plus <code>CAMBRICON_VISIBLE_DEVICES</code></td>
 					<td>No</td>
@@ -1942,6 +2036,11 @@ kubelet:</p>
 			<tr>
 					<td>Denglin</td>
 					<td><code>DENGLIN_DEVICES</code></td>
+					<td>Yes</td>
+			</tr>
+			<tr>
+					<td>Enflame</td>
+					<td><code>ENFLAME_VISIBLE_DEVICES</code></td>
 					<td>Yes</td>
 			</tr>
 			<tr>
@@ -1957,6 +2056,11 @@ kubelet:</p>
 			<tr>
 					<td>Intel</td>
 					<td><code>/dev</code> nodes (<code>/dev/dri/card*</code>, <code>/dev/dri/renderD*</code>) plus <code>ZE_ENABLE_PCI_ID_DEVICE_ORDER=1</code></td>
+					<td>No</td>
+			</tr>
+			<tr>
+					<td>Kunlunxin</td>
+					<td><code>/dev</code> nodes (<code>/dev/xpu*</code>, <code>/dev/xpuctrl</code>) plus <code>XPU_VISIBLE_DEVICES</code></td>
 					<td>No</td>
 			</tr>
 			<tr>
@@ -2008,7 +2112,7 @@ Device Manager <code>DaemonSet</code>s.</p>
 applies <code>gpustack-cpu-info</code>, so the existing NFD installation must satisfy six rules:</p>
 <ol>
 <li>Enable <code>pci</code> worker discovery with <code>vendor</code> in <code>deviceLabelFields</code> and PCI classes <code>02</code>, <code>03</code>,
-<code>0b</code>, and <code>12</code> whitelisted<sup id="fnref:2"><a href="#fn:2" class="footnote-ref" role="doc-noteref">2</a></sup>.</li>
+<code>0b</code>, and <code>12</code> whitelisted, plus <code>0780</code> on clusters with Kunlunxin XPUs<sup id="fnref:2"><a href="#fn:2" class="footnote-ref" role="doc-noteref">2</a></sup>.</li>
 <li>Enable <code>system</code> worker discovery (<code>system-os_release.*</code>) if NVIDIA GPU Operator runs on the
 cluster.</li>
 <li>Evaluate <code>NodeFeature</code> objects from <strong>all</strong> namespaces so <code>&lt;node&gt;-gpustack-*</code> objects reach <code>Node</code>s.
@@ -2076,11 +2180,14 @@ lifecycle)</li></ul>
       <ul>
         <li><a href="#amd">AMD</a></li>
         <li><a href="#ascend">Ascend</a></li>
+        <li><a href="#biren">Biren</a></li>
         <li><a href="#cambricon">Cambricon</a></li>
         <li><a href="#denglin">Denglin</a></li>
+        <li><a href="#enflame">Enflame</a></li>
         <li><a href="#hygon">Hygon</a></li>
         <li><a href="#iluvatar">Iluvatar</a></li>
         <li><a href="#intel">Intel</a></li>
+        <li><a href="#kunlunxin">Kunlunxin</a></li>
         <li><a href="#metax">MetaX</a></li>
         <li><a href="#moore-threads">Moore Threads</a></li>
         <li><a href="#nvidia">NVIDIA</a></li>

@@ -1346,7 +1346,7 @@ See <a href="#pool-troubleshooting">Pool troubleshooting</a>
 views (<code>EX</code>, <code>SH</code>, <code>SL</code>, and <code>PT</code>).</p>
 <h3 id="resource-keys">Resource keys</h3>
 <p><code>&lt;base&gt;</code> is the vendor extended resource (<code>nvidia.com/gpu</code>, <code>huawei.com/npu</code>, <code>amd.com/gpu</code>,
-<code>intel.com/gpu</code>, and others in <a href="https://github.com/gpustack/gpustack-operator/blob/4ecafb2c7bc1d7cec250951700bd4cd9c720e2ec/README.md#accelerator-support">Accelerator Support</a>
+<code>intel.com/gpu</code>, and others in <a href="https://github.com/gpustack/gpustack-operator/blob/c4b9b567a28ac739ef5bff26c14797fce7d0b3a8/README.md#accelerator-support">Accelerator Support</a>
 ):</p>
 <table>
 	<thead>
@@ -1453,9 +1453,10 @@ stays <code>Pending</code> in Kueue because nodes advertise <code>&lt;sharedRes&
 <li><strong>Deprecated visibility key</strong>: <code>device.gpustack.ai/&lt;manufacturer&gt;.visibility</code> is deprecated for two
 releases (tracked in <code>gpustack/gpustack-operator#1043</code>); new SSH <code>Instance</code>s run single-container
 <code>gpustack-sshd</code> inside <code>main</code> with no <code>.visibility</code> request.</li>
-<li><strong>Whole-card-only vendors</strong>: Intel (<code>intel.com/gpu</code>) and Denglin (<code>denglinai.com/gpu</code>) do not
-support logical slicing or hardware partitioning (<code>.sliced*</code> and <code>.partitioned*</code> keys are not
-advertised).</li>
+<li><strong>Whole-card-only vendors</strong>: Biren (<code>birentech.com/gpu</code>), Denglin (<code>denglinai.com/gpu</code>),
+Enflame (<code>enflame.com/gcu</code>), Intel (<code>intel.com/gpu</code>), and Kunlunxin (<code>kunlunxin.com/xpu</code>)
+support <code>Exclusive</code>, <code>Shared</code>, <code>Visibility</code>, and <code>External</code> modes and do not advertise <code>.sliced*</code>
+or <code>.partitioned*</code> keys.</li>
 </ul>
 <h3 id="pod-request-examples">Pod request examples</h3>
 <p>Submit <code>Pod</code>s on a pool&rsquo;s namespace <code>LocalQueue</code> (<code>ENTRANCE</code> on <code>kubectl get instancetypes</code>).</p>
@@ -1500,8 +1501,9 @@ cards, the webhook injects <code>acceleratable.feature.gpustack.ai/&lt;group&gt;
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">limits</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">nvidia.com/gpu.shared</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;2&#34;</span></span></span></code></pre></div>
 </div>
-<p><strong>Intel XPU</strong> (whole-card exclusive via <code>intel.com/gpu</code>, or <code>intel.com/gpu.shared</code> for shared mode;
-no <code>.sliced*</code> or <code>.partitioned*</code> keys):</p>
+<p><strong>Whole-card vendors</strong> (Biren <code>birentech.com/gpu</code>, Denglin <code>denglinai.com/gpu</code>, Enflame
+<code>enflame.com/gcu</code>, Intel <code>intel.com/gpu</code>, and Kunlunxin <code>kunlunxin.com/xpu</code>; append <code>.shared</code> for
+shared mode, with no <code>.sliced*</code> or <code>.partitioned*</code> keys):</p>
 <div class="code-block">
   <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
@@ -2004,8 +2006,9 @@ the only free MIG slot sits on another socket.</li>
 			</tr>
 	</tbody>
 </table>
-<p>Intel (<code>intel.com/gpu</code> and <code>intel.com/gpu.shared</code>) supports whole-card exclusive and shared modes
-only, with no <code>.sliced*</code> or <code>.partitioned*</code> keys.</p>
+<p>Biren (<code>birentech.com/gpu</code>), Denglin (<code>denglinai.com/gpu</code>), Enflame (<code>enflame.com/gcu</code>), Intel
+(<code>intel.com/gpu</code>), and Kunlunxin (<code>kunlunxin.com/xpu</code>) support whole-card exclusive and shared modes
+only (plus <code>Visibility</code> and <code>External</code> modes), with no <code>.sliced*</code> or <code>.partitioned*</code> keys.</p>
 <h3 id="inspecting-pools-and-quota">Inspecting pools and quota</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>

@@ -1334,8 +1334,9 @@ production allocator injects (<code>--privileged</code> on the outer <code>prefl
 and <code>/dev</code> discovery).</p>
 <h2 id="preflight-commands">Preflight commands</h2>
 <p>Run the command for your hardware vendor. On <code>containerd</code>, replace <code>docker run</code> with <code>nerdctl run</code>
-(except on Denglin, Moore Threads, and NVIDIA, noted below). Verify each host driver path exists first, because
-<code>docker run -v</code> creates missing host directories empty and causes detection to report <code>0</code> cards.</p>
+(except on Denglin, Enflame, Moore Threads, and NVIDIA, noted below). Verify each host driver path
+exists first, because <code>docker run -v</code> creates missing host directories empty and causes detection
+to report <code>0</code> cards.</p>
 <h3 id="amd">AMD</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -1359,6 +1360,18 @@ installations (or mount <code>-v /opt/rocm/core-&lt;ver&gt;:/opt/rocm:ro</code> 
 <p>The outer container needs no <code>--runtime ascend</code> because <code>/dev</code> is already mounted; inner Ascend
 probe containers pass <code>--runtime ascend</code> automatically under <code>docker</code> (and emit commands under
 <code>nerdctl</code>).</p>
+<h3 id="biren">Biren</h3>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --privileged --network<span class="o">=</span>host <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -v /:/host -v /dev:/dev -v /sys:/sys <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -v /usr/local/birensupa:/usr/local/birensupa:ro <span class="se">\
+</span></span></span><span class="line"><span class="cl">  gpustack/gpustack-operator:&lt;tag&gt; <span class="se">\
+</span></span></span><span class="line"><span class="cl">  gpustack-operator device-manager preflight --manufacturer<span class="o">=</span>biren</span></span></code></pre></div>
+</div>
+<p>Biren does not support logical slicing or hardware partitioning; <code>preflight</code> checks each card&rsquo;s
+<code>/dev/biren/card_&lt;nodeId&gt;</code> character device and simulates <code>exclusive</code>, <code>shared</code>, and <code>visibility</code>
+allocations.</p>
 <h3 id="cambricon">Cambricon</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -1381,6 +1394,23 @@ probe containers pass <code>--runtime ascend</code> automatically under <code>do
 <code>libdlml.so</code> and all manageable devices. Denglin does not support logical slicing or hardware
 partitioning; <code>preflight</code> verifies DLML detection and records an explanatory <code>note</code> without
 per-card driver or slice probes.</p>
+<h3 id="enflame">Enflame</h3>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --privileged --network<span class="o">=</span>host --runtime enflame <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -e <span class="nv">ENFLAME_VISIBLE_DEVICES</span><span class="o">=</span>all <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -e <span class="nv">ENFLAME_DRIVER_CAPABILITIES</span><span class="o">=</span>utility <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -v /:/host -v /dev:/dev -v /sys:/sys <span class="se">\
+</span></span></span><span class="line"><span class="cl">  gpustack/gpustack-operator:&lt;tag&gt; <span class="se">\
+</span></span></span><span class="line"><span class="cl">  gpustack-operator device-manager preflight --manufacturer<span class="o">=</span>enflame</span></span></code></pre></div>
+</div>
+<p>Pass <code>--runtime enflame</code> with <code>ENFLAME_VISIBLE_DEVICES=all</code> and
+<code>ENFLAME_DRIVER_CAPABILITIES=utility</code> so <code>enflame-container-toolkit</code> injects <code>libefml.so</code> and GCU
+devices.</p>
+<p>Enflame does not support logical slicing or hardware partitioning; <code>preflight</code> checks host
+<code>/etc/topscloud/topscloud.json</code> (reporting <code>unavailable</code> without host root), runs a read-only
+<code>virt-drs-mode</code> check without disrupting the active driver session, and simulates <code>exclusive</code>,
+<code>shared</code>, and <code>visibility</code> allocations.</p>
 <h3 id="hygon">Hygon</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -1415,6 +1445,19 @@ required to measure slice checks (<a href="#container-probes">Container probes</
 runtime libraries. Intel does not support logical slicing or hardware partitioning; <code>preflight</code>
 validates discrete XPUs (<code>8086</code>, display class <code>03xx</code>) in <code>exclusive</code>, <code>shared</code>, and <code>visibility</code>
 modes, skips SR-IOV PFs with active VFs, and runs without a host vendor CLI cross-check.</p>
+<h3 id="kunlunxin">Kunlunxin</h3>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --privileged --network<span class="o">=</span>host <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -v /:/host -v /dev:/dev -v /sys:/sys <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -v /usr/local/xpu:/usr/local/xpu:ro <span class="se">\
+</span></span></span><span class="line"><span class="cl">  gpustack/gpustack-operator:&lt;tag&gt; <span class="se">\
+</span></span></span><span class="line"><span class="cl">  gpustack-operator device-manager preflight --manufacturer<span class="o">=</span>kunlunxin</span></span></code></pre></div>
+</div>
+<p>Kunlunxin does not support logical slicing or hardware partitioning; <code>preflight</code> verifies
+<code>/dev/xpuctrl</code> against <code>/sys/class/kunlun/xpuctrl/dev</code> (minor <code>255</code>), runs read-only
+<code>cxpu-capability</code> and <code>sriov-vxpu-mode</code> probes, and simulates <code>exclusive</code>, <code>shared</code>, and
+<code>visibility</code> allocations.</p>
 <h3 id="metax">MetaX</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -1609,7 +1652,7 @@ partition checks and omits logical-slice rows).</p>
 			</tr>
 			<tr>
 					<td><strong>Driver + injection</strong></td>
-					<td>Cambricon, Intel, MetaX</td>
+					<td>Biren, Cambricon, Enflame, Intel, Kunlunxin, MetaX</td>
 					<td>Yes</td>
 					<td>Allocator injection only</td>
 					<td><code>simulated</code></td>
@@ -1641,6 +1684,12 @@ sidecar receives only its owner&rsquo;s grant.</p>
 <p>Denglin does not support logical slicing or hardware partitioning, and its allocator emits
 <code>DENGLIN_DEVICES</code> for <code>dlrt</code> without calling a driver at allocation time. <code>preflight</code> verifies
 DLML detection (<code>declared</code>) and records an explanatory <code>note</code>.</p>
+<p>Biren, Enflame, and Kunlunxin run whole-card checks with an explanatory <code>note</code>. Biren checks
+<code>/dev/biren/card_&lt;nodeId&gt;</code> character nodes; Enflame checks <code>/etc/topscloud/topscloud.json</code> via
+<code>/host</code> and <code>virt-drs-mode</code> (<code>HOST</code>, <code>VGCU</code>, <code>MDEV</code>, <code>SRIOV_PF</code>, <code>SRIOV_VF</code>, or <code>DRS</code>).</p>
+<p>Kunlunxin checks <code>/dev/xpuctrl</code>, <code>cxpu-capability</code>, and <code>sriov-vxpu-mode</code>. All three also run
+simulated <code>device-injection</code> (<code>exclusive</code>, <code>shared</code>) and <code>sidecar-visibility</code> (<code>visibility</code>)
+checks.</p>
 <h3 id="container-probes">Container probes</h3>
 <p>Hygon runs real probe containers (<code>measured</code>) with <code>--probe-image</code> (any glibc image carrying <code>sh</code>,
 <code>cat</code>, <code>grep</code>, <code>awk</code>, <code>mkdir</code>, <code>sleep</code>, and <code>kill</code>). The probe runs <code>/opt/dtk</code> <code>BandwidthTest</code> and
@@ -1691,6 +1740,14 @@ reads <code>kfd</code> vgpu sysfs because <code>hy-smi</code> always prints full
 					<td>Yes</td>
 			</tr>
 			<tr>
+					<td>Biren</td>
+					<td>BRML</td>
+					<td>—</td>
+					<td><code>device-node</code></td>
+					<td><code>exclusive</code> / <code>shared</code> / <code>visibility</code></td>
+					<td>—</td>
+			</tr>
+			<tr>
 					<td>Cambricon</td>
 					<td>CNDev</td>
 					<td>—</td>
@@ -1707,11 +1764,27 @@ reads <code>kfd</code> vgpu sysfs because <code>hy-smi</code> always prints full
 					<td>—</td>
 			</tr>
 			<tr>
+					<td>Enflame</td>
+					<td>EFML</td>
+					<td>—</td>
+					<td><code>container-runtime</code>, <code>virt-drs-mode</code></td>
+					<td><code>exclusive</code> / <code>shared</code> / <code>visibility</code> (<code>virt-drs-mode</code>: <code>partitioned</code>)</td>
+					<td>—</td>
+			</tr>
+			<tr>
 					<td>Intel</td>
 					<td>Level Zero Sysman</td>
 					<td>—</td>
 					<td><code>drm-kernel-driver</code>, <code>sriov-vfs</code>, <code>memory-capacity</code></td>
 					<td><code>exclusive</code> / <code>shared</code> / <code>visibility</code></td>
+					<td>—</td>
+			</tr>
+			<tr>
+					<td>Kunlunxin</td>
+					<td>XPUML</td>
+					<td>—</td>
+					<td><code>control-device</code>, <code>cxpu-capability</code>, <code>sriov-vxpu-mode</code></td>
+					<td><code>exclusive</code> / <code>shared</code> / <code>visibility</code> (<code>cxpu-capability</code>: <code>sliced</code>)</td>
 					<td>—</td>
 			</tr>
 			<tr>
@@ -1807,6 +1880,42 @@ reads <code>kfd</code> vgpu sysfs because <code>hy-smi</code> always prints full
 					<td>Discrete VRAM <code>&gt; 0 MiB</code></td>
 					<td>—</td>
 					<td>Card reports <code>0 MiB</code> (Sysman memory unavailable)</td>
+			</tr>
+			<tr>
+					<td><code>device-node</code></td>
+					<td><code>/dev/biren/card_&lt;nodeId&gt;</code> is a character device</td>
+					<td>—</td>
+					<td>Missing node ID, missing path, or non-character device</td>
+			</tr>
+			<tr>
+					<td><code>container-runtime</code></td>
+					<td><code>/etc/topscloud/topscloud.json</code> valid and configured</td>
+					<td>—</td>
+					<td>Missing host root, or missing/invalid JSON config</td>
+			</tr>
+			<tr>
+					<td><code>virt-drs-mode</code></td>
+					<td>Virtualization or DRS/MIG mode queried</td>
+					<td>EFML omits virt and DRS/MIG queries</td>
+					<td>EFML init failed or card unmatched</td>
+			</tr>
+			<tr>
+					<td><code>control-device</code></td>
+					<td><code>/dev/xpuctrl</code> minor <code>255</code> matches sysfs <code>dev</code></td>
+					<td>—</td>
+					<td>Missing node, wrong minor, or sysfs mismatch</td>
+			</tr>
+			<tr>
+					<td><code>cxpu-capability</code></td>
+					<td>cXPU max instances, cores, and memory ready</td>
+					<td>XPUML omits cXPU queries</td>
+					<td>XPUML init failed or card unmatched</td>
+			</tr>
+			<tr>
+					<td><code>sriov-vxpu-mode</code></td>
+					<td><code>whole-pf</code> or <code>sriov-split</code> with sysfs VFs</td>
+					<td>—</td>
+					<td>Unreadable sysfs <code>sriov_*</code> or missing XPUML/BDF</td>
 			</tr>
 	</tbody>
 </table>
@@ -1978,11 +2087,14 @@ If the container runtime fails before <code>preflight</code> starts, there is no
       <ul>
         <li><a href="#amd">AMD</a></li>
         <li><a href="#ascend">Ascend</a></li>
+        <li><a href="#biren">Biren</a></li>
         <li><a href="#cambricon">Cambricon</a></li>
         <li><a href="#denglin">Denglin</a></li>
+        <li><a href="#enflame">Enflame</a></li>
         <li><a href="#hygon">Hygon</a></li>
         <li><a href="#iluvatar">Iluvatar</a></li>
         <li><a href="#intel">Intel</a></li>
+        <li><a href="#kunlunxin">Kunlunxin</a></li>
         <li><a href="#metax">MetaX</a></li>
         <li><a href="#moore-threads">Moore Threads</a></li>
         <li><a href="#nvidia">NVIDIA</a></li>

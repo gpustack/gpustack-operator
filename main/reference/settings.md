@@ -495,12 +495,12 @@ The Worker (WK) copies every `GPUSTACK_`-prefixed variable from its own `Pod` sp
 |----------|---------|-----------|--------|
 | `GPUSTACK_DATA_DIR` | `/var/lib/gpustack` | all | Root directory for data storage. |
 | `GPUSTACK_CONF_DIR` | `/etc/gpustack` | all | Root directory for configuration and metadata, e.g. bundled Helm charts. |
-| `GPUSTACK_PCI_CLASS_PREFIXES` | `02,03,0b,12` | DM | Comma-separated PCI class prefixes treated as display/accelerator devices (see the [PCI class registry](https://admin.pci-ids.ucw.cz/read/PD)). Applied to the DM's local sysfs PCI scan, and to nothing else. The same list appears twice more, and neither reads this variable: the chart value `node-feature-discovery.worker.config.sources.pci.deviceClassWhitelist` decides which classes NFD labels, and `pkg/nodefeature` is what the `gpustack-cpu-info` `NodeFeatureRule` matches (a Go test holds those two equal). Change one and change all three. |
+| `GPUSTACK_PCI_CLASS_PREFIXES` | `02,03,0b,12` | DM | Comma-separated PCI class prefixes treated as display/accelerator devices (see the [PCI class registry](https://admin.pci-ids.ucw.cz/read/PD)). Applied to fallback DM local sysfs PCI scans that pass no explicit class list. The chart value `node-feature-discovery.worker.config.sources.pci.deviceClassWhitelist` holds the union of default and scoped classes (`nodefeature.GetNfdPciClassWhitelist()`, including `0780` for Kunlunxin), while `pkg/nodefeature` drives `gpustack-cpu-info` `NodeFeatureRule` matching (a Go test enforces chart whitelist parity). Change one and keep the chart and `pkg/nodefeature` aligned. |
 | `GPUSTACK_DEVICES_GROUP_ID_WITH_MEMORY` | `false` | DM | When `true`, the devices group ID gains a memory-size suffix (e.g. `nvidia-tesla-t4-16g` instead of `nvidia-tesla-t4`), so same-model devices with different VRAM sizes form distinct groups. |
 | `GPUSTACK_DEVICE_PLUGIN_SLICED_ALLOCATE_GATE` | `true` | DM | Whether `Allocate` refuses a logical slice its accelerator cannot hold: one with no free slot, or without the units the slice needs. The `Pod` fails with `UnexpectedAdmissionError` and its controller recreates it. `false` allocates it anyway and clamps the ledger at zero, as before the refusal existed; see [Disabling an allocator safeguard](#disabling-an-allocator-safeguard). |
 | `GPUSTACK_DEVICE_PLUGIN_IDENTIFY_BY_KUBELET` | `true` | DM | Whether `Allocate` asks the kubelet's pod-resources API which container it serves. `false` identifies it by the pending-`Pod` heuristic alone, as before the lookup existed; a node whose kubelet cannot be reached falls back to that heuristic by itself. See [Disabling an allocator safeguard](#disabling-an-allocator-safeguard). |
 | `GPUSTACK_LEDGER_RELEASE_TERMINATED_PODS` | `true` | WK, DM | Whether the accelerator ledger stops charging a `Pod` in phase `Succeeded` or `Failed` for the exclusive cards, shared cards and logical slices kubelet has taken back from it, so a finished `Job` that nobody deletes no longer keeps its card from the fit labels, the `InstanceType` views and the node-devices check. A hardware partition, and a MetaX or Cambricon slice, stay charged until the `Pod` object is gone, because only then are they destroyed. `false` charges every finished `Pod` until its object is gone, as before, and makes the sliced `Allocate` gate charge it too, which it did not do before; set it through the chart value `ledgerReleaseTerminatedPods`, which renders it on the worker and every Device Manager so the two sides agree. |
-| `GPUSTACK_MOCK_DEVICES_FILE` | — | DM | Path to a YAML or JSON mock hardware specification file for CPU-only testing (`--mock-devices-file` overrides this variable). When empty or unset, mock mode is disabled. When set, the DM bypasses vendor hardware probes, host `sysfs` scans, and host device injection, logs a startup warning, stamps `device.gpustack.ai/mock: "true"` on the node's `Devices` object, and hot-reloads the specification on file changes. See [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/4ecafb2c7bc1d7cec250951700bd4cd9c720e2ec/docs/contribute/local-cluster-setup.md#mock-device-manager) for the schema and built-in presets. |
+| `GPUSTACK_MOCK_DEVICES_FILE` | — | DM | Path to a YAML or JSON mock hardware specification file for CPU-only testing (`--mock-devices-file` overrides this variable). When empty or unset, mock mode is disabled. When set, the DM bypasses vendor hardware probes, host `sysfs` scans, and host device injection, logs a startup warning, stamps `device.gpustack.ai/mock: "true"` on the node's `Devices` object, and hot-reloads the specification on file changes. See [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/c4b9b567a28ac739ef5bff26c14797fce7d0b3a8/docs/contribute/local-cluster-setup.md#mock-device-manager) for the schema and built-in presets. |
 
 ### Disabling an allocator safeguard
 
@@ -534,9 +534,9 @@ helm upgrade gpustack-operator <chart> --namespace gpustack-system --reset-then-
 
 ### Per-manufacturer overrides
 
-Override patterns expand for every known manufacturer (`amd`, `ascend`, `cambricon`, `hygon`,
-`iluvatar`, `metax`, `mthreads`, `nvidia`, `thead`); both the WK and the DM read them, so the propagation
-above keeps the two sides consistent.
+Override patterns expand for every known manufacturer (`amd`, `ascend`, `biren`, `cambricon`,
+`denglin`, `enflame`, `hygon`, `iluvatar`, `intel`, `kunlunxin`, `metax`, `mthreads`, `nvidia`,
+`thead`); both the WK and the DM read them, so the propagation above keeps the two sides consistent.
 
 **Installed by the chart, set the `global.manufacturers` row, not these variables.** The overrides
 here are fields of that row (`pciVendorID`, `resourceName`, `runtimeName`, `partitionKind`), which the
@@ -544,7 +544,7 @@ chart fans out as the matching variable to the worker *and* the Device Managers,
 cannot reach: the `DaemonSet` node selectors, the RuntimeClasses it creates, Kueue's credits mapping. The
 variable alone leaves those stale; the next render overwrites it.
 
-- `GPUSTACK_${MANUFACTURER}_PCI_VENDOR_ID` — the PCI vendor ID used for NFD node selection and device scanning. Accepts `${vendor}` or `${class}_${vendor}`.
+- `GPUSTACK_${MANUFACTURER}_PCI_VENDOR_ID` — the PCI vendor ID (or comma-separated list of vendor IDs, such as `1d22,2057`) used for NFD node selection and device scanning. Accepts `${vendor}`, `${class}_${vendor}`, or comma-separated combinations.
 - `GPUSTACK_${MANUFACTURER}_ACCELERATABLE_RESOURCE_NAME` — the extended resource name the scheduling chain allocates against.
 - `GPUSTACK_${MANUFACTURER}_ACCELERATABLE_RUNTIME_NAME` — the container runtime class name used for accelerated workloads. A `RuntimeClass` of that name is attached only when one exists in the cluster; the chart creates one only where the `global.manufacturers` row sets a `runtimeInjectsDriver` or `runtimeInjectsDevices` fact (see `global.manufacturers`) — never for a manufacturer setting neither, whose default below holds only if something else created the class.
 
@@ -554,15 +554,20 @@ Defaults:
 |--------------|---------------|---------------|--------------|
 | `amd` | `1002` | `amd.com/gpu` | `amd` |
 | `ascend` | `19e5` | `huawei.com/npu` | `ascend` |
+| `biren` | `1ee0` | `birentech.com/gpu` | — (none) |
 | `cambricon` | `cabc` | `cambricon.com/mlu` | `cambricon` |
+| `denglin` | `1e27` | `denglinai.com/gpu` | `dlrt` |
+| `enflame` | `1e36` | `enflame.com/gcu` | `enflame` |
 | `hygon` | `1d94` | `hygon.com/dcu` | `hygon` |
 | `iluvatar` | `1e3e` | `iluvatar.com/gpu` | `iluvatar` |
+| `intel` | `8086` | `intel.com/gpu` | — (none) |
+| `kunlunxin` | `1d22,2057` | `kunlunxin.com/xpu` | — (none) |
 | `metax` | `9999` | `metax-tech.com/gpu` | `metax` |
 | `mthreads` | `1ed5` | `mthreads.com/gpu` | `mthreads` |
 | `nvidia` | `10de` | `nvidia.com/gpu` | `nvidia` |
 | `thead` | `1ded` | `alibabacloud.com/ppu` | — (none) |
 
-> T-Head has no default runtime name, but `GPUSTACK_THEAD_ACCELERATABLE_RUNTIME_NAME` is still honored and can supply one.
+> Manufacturers with no default runtime name (`biren`, `intel`, `kunlunxin`, `thead`) still honor `GPUSTACK_${MANUFACTURER}_ACCELERATABLE_RUNTIME_NAME` when explicitly supplied.
 
 A fourth override applies only to a manufacturer that has hardware partitioning at all:
 
@@ -627,7 +632,7 @@ injection path. `auto` doing nothing on such a node is the correct answer, not a
 
 Which channel a node settled on, and why, is logged once per answer, but at the allocator's own
 verbosity, above what the `DaemonSet` ships with. [Runtime log
-verbosity](https://github.com/gpustack/gpustack-operator/blob/4ecafb2c7bc1d7cec250951700bd4cd9c720e2ec/docs/contribute/development.md#runtime-log-verbosity) raises it on a running `Pod`.
+verbosity](https://github.com/gpustack/gpustack-operator/blob/c4b9b567a28ac739ef5bff26c14797fce7d0b3a8/docs/contribute/development.md#runtime-log-verbosity) raises it on a running `Pod`.
 
 One node-level variable feeds the same decision:
 

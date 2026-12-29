@@ -23,8 +23,9 @@ is never touched.
 - [T-Head](#t-head)
 - [Intel](#intel)
 - [Denglin](#denglin)
-- [Kunlun](#kunlun)
 - [Biren](#biren)
+- [Enflame](#enflame)
+- [Kunlunxin](#kunlunxin)
 - [Hardware without a preset](#hardware-without-a-preset)
 
 ## Preset scope
@@ -230,22 +231,30 @@ and multi-tile Max rows stay presets only until their detectors land.
 
 Prefix `ks38` matches `KS38`, `Denglin KS38`, `KS38 QUAD`, and `KS38 QUAD-0`..`3`.
 
-## Kunlun
-
-| Family | Tier | Unit CPU | Unit RAM | Anchor |
-|---|---|---|---|---|
-| `kunlun-p800` | `medium` | `8` | `64Gi` | 8-accelerator machine 8c/64g; Inspur R3418/R3428 8c/256g |
-
-Not reachable yet: the operator has no manufacturer key for Kunlun.
-
 ## Biren
 
 | Family | Tier | Unit CPU | Unit RAM | Anchor |
 |---|---|---|---|---|
-| `biren-br100` | `medium` | `8` | `64Gi` | |
-| `biren-br104` | `medium` | `8` | `64Gi` | |
+| `biren-br104` | `medium` | `8` | `64Gi` | BR104 32 GiB VRAM band |
+| `biren-br100` | `large` | `12` | `128Gi` | BR100 64 GiB VRAM band |
 
-Not reachable yet: the operator has no manufacturer key for Biren.
+## Enflame
+
+| Family | Tier | Unit CPU | Unit RAM | Anchor |
+|---|---|---|---|---|
+| `enflame-s60` | `medium` | `8` | `64Gi` | S60 48 GiB VRAM band |
+| `enflame-s60g` | `medium` | `8` | `64Gi` | S60G 48 GiB VRAM band |
+| `enflame-t20` | `medium` | `8` | `64Gi` | T20 training accelerator |
+| `enflame-i20` | `medium` | `8` | `64Gi` | i20 inference accelerator |
+
+## Kunlunxin
+
+| Family | Tier | Unit CPU | Unit RAM | Anchor |
+|---|---|---|---|---|
+| `kunlunxin-p800` | `large` | `12` | `128Gi` | P800 96 GiB VRAM band (PCIe, OAM, Pro) |
+| `kunlunxin-p900` | `large` | `12` | `128Gi` | P900 training/inference accelerator |
+| `kunlunxin-r200` | `medium` | `8` | `64Gi` | R200 inference accelerator |
+| `kunlunxin-r300` | `medium` | `8` | `64Gi` | R300 inference accelerator |
 
 ## Hardware without a preset
 

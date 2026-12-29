@@ -1365,17 +1365,16 @@ configured for <strong>10 shares per physical card</strong> (<code>SharedResourc
 Helm template validation, even when <code>deviceManager.enabled=false</code>.</p>
 <ul>
 <li><strong>Pattern A (dedicated shared resource name)</strong>: Set <code>allocator.external.shared.resourceName</code> to
-the vendor shared key (NVIDIA <code>sharing.timeSlicing.renameByDefault: true</code> for
-<code>nvidia.com/gpu.shared</code>, or MetaX <code>metax-tech.com/shared-gpu</code> with <code>shareNum: 10</code>). Exclusive
-and shared nodes coexist; advertising both <code>&lt;base&gt; &gt; 0</code> and <code>&lt;sharedRes&gt; &gt; 0</code> on one <code>Node</code>
-fails closed (<code>AmbiguousExternalResources</code>). See
-<a href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/">External Device Plugin Walkthrough</a>
+the vendor shared key (NVIDIA <code>nvidia.com/gpu.shared</code>, MetaX <code>metax-tech.com/shared-gpu</code>, or
+Enflame <code>enflame.com/shared-gcu</code>). Exclusive and shared nodes coexist; advertising both
+<code>&lt;base&gt; &gt; 0</code> and <code>&lt;sharedRes&gt; &gt; 0</code> on one <code>Node</code> fails closed (<code>AmbiguousExternalResources</code>).
+See <a href="/gpustack-operator/main/docs/walkthroughs/devices/external-gpu-operator/">External Device Plugin Walkthrough</a>
 .</li>
 <li><strong>Pattern B (same-name overcommit)</strong>: Leave <code>allocator.external.shared.resourceName</code> empty (or
 equal to <code>&lt;base&gt;</code>) for plugins advertising 10 shares under <code>&lt;base&gt;</code> (NVIDIA un-renamed
-time-slicing, Ascend 310B/310P <code>--shareDevCount=10</code>, Cambricon <code>--mode=env-share</code>, Iluvatar
-<code>timeSlicing</code>). Kueue maps <code>&lt;base&gt;</code> to <code>0.1</code> card (<code>160,000</code> credits), making external nodes
-shared-only (<code>EX=0</code>, <code>SH=10 * physicalCards</code>).</li>
+time-slicing, Ascend 310B/310P, Biren, Cambricon, Iluvatar, or Kunlunxin). Kueue maps <code>&lt;base&gt;</code>
+to <code>0.1</code> card (<code>160,000</code> credits), making external nodes shared-only (<code>EX=0</code>,
+<code>SH=10 * physicalCards</code>).</li>
 <li><strong>Workload request contract</strong>: Standalone Kueue <code>Pod</code>s requesting <code>&lt;base&gt;.shared</code> are rewritten to
 <code>&lt;sharedRes&gt;</code> (or <code>&lt;base&gt;</code> in Pattern B) at <code>Pod</code> creation. Because Kueue TAS evaluates <code>Job</code>,
 <code>Deployment</code>, and other controller <code>Workload</code> templates before any <code>Pod</code> exists, those templates
@@ -1387,6 +1386,66 @@ on the same card). Advertising fewer than <code>10 * physicalCards</code> shares
 shares at <code>10 * physicalCards</code> with <code>ExternalCapacityWarning=True</code>
 (<code>ExternalSharedCapacityOverAdvertised</code>).</li>
 </ul>
+<table>
+	<thead>
+			<tr>
+					<th>Manufacturer</th>
+					<th>Whole resource</th>
+					<th>External shared pattern</th>
+					<th>External shared key</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Ascend</td>
+					<td><code>huawei.com/npu</code></td>
+					<td>Pattern B</td>
+					<td><code>huawei.com/npu</code> (310B/310P <code>--shareDevCount=10</code>)</td>
+			</tr>
+			<tr>
+					<td>Biren</td>
+					<td><code>birentech.com/gpu</code></td>
+					<td>Pattern B</td>
+					<td><code>birentech.com/gpu</code></td>
+			</tr>
+			<tr>
+					<td>Cambricon</td>
+					<td><code>cambricon.com/mlu</code></td>
+					<td>Pattern B</td>
+					<td><code>cambricon.com/mlu</code> (<code>--mode=env-share</code>)</td>
+			</tr>
+			<tr>
+					<td>Enflame</td>
+					<td><code>enflame.com/gcu</code></td>
+					<td>Pattern A</td>
+					<td><code>enflame.com/shared-gcu</code> (<code>gcushare</code>)</td>
+			</tr>
+			<tr>
+					<td>Iluvatar</td>
+					<td><code>iluvatar.com/gpu</code></td>
+					<td>Pattern B</td>
+					<td><code>iluvatar.com/gpu</code> (<code>timeSlicing</code>)</td>
+			</tr>
+			<tr>
+					<td>Kunlunxin</td>
+					<td><code>kunlunxin.com/xpu</code></td>
+					<td>Pattern B</td>
+					<td><code>kunlunxin.com/xpu</code> (<code>xpu-device-plugin --enable-xpushare=true</code>)</td>
+			</tr>
+			<tr>
+					<td>MetaX</td>
+					<td><code>metax-tech.com/gpu</code></td>
+					<td>Pattern A</td>
+					<td><code>metax-tech.com/shared-gpu</code> (<code>shareNum: 10</code>)</td>
+			</tr>
+			<tr>
+					<td>NVIDIA</td>
+					<td><code>nvidia.com/gpu</code></td>
+					<td>Pattern A or B</td>
+					<td><code>nvidia.com/gpu.shared</code> (<code>renameByDefault: true</code>) or <code>nvidia.com/gpu</code></td>
+			</tr>
+	</tbody>
+</table>
 <h2 id="external-mode-boundaries">External mode boundaries</h2>
 <p>External mode supports whole-card <code>Exclusive</code> and (when opted in) 10-shares-per-card <code>Shared</code>
 allocations:</p>
@@ -1426,9 +1485,12 @@ with no <code>updateStrategy</code> value, a <code>helm upgrade</code> rolls eve
 drain all of them before upgrading. On clusters with pre-installed NVIDIA drivers, verify nodes
 omit <code>nvidia.com/gpu.deploy.operands=false</code> when reusing NVIDIA GPU Operator&rsquo;s device plugin.</p>
 <p>When switching a manufacturer that used a custom Pattern A <code>allocator.external.shared.resourceName</code>
-(such as <code>metax-tech.com/shared-gpu</code>) back to <code>Managed</code> mode, keep <code>resourceName</code> set while setting
-<code>allocator.external.shared.enabled=false</code> during the transition upgrade so <code>device-manager</code> catches
-any un-drained external shared <code>Pod</code>s with <code>DrainRequired</code>.</p>
+(such as <code>metax-tech.com/shared-gpu</code> or Enflame <code>enflame.com/shared-gcu</code>) back to <code>Managed</code> mode,
+drain all running external shared <code>Pod</code>s first. Keep <code>resourceName</code> set with <code>enabled: false</code>
+during the transition upgrade so <code>device-manager</code> catches un-drained <code>Pod</code>s with <code>DrainRequired</code>.</p>
+<p>On Enflame, keeping <code>resourceName: enflame.com/shared-gcu</code> set during the transition upgrade is
+essential because <code>gcushare</code> issues hyphenated shared device IDs that cannot match the physical-ID
+fallback if <code>resourceName</code> is cleared before all running external shared <code>Pod</code>s are drained.</p>
 <p>When switching a Pattern B manufacturer (<code>allocator.external.shared.resourceName</code> empty or equal to
 <code>&lt;base&gt;</code>) back to whole-card external mode, drain active GPU <code>Pod</code>s and revert the vendor device
 plugin to <code>replicas: 1</code> before or alongside setting <code>allocator.external.shared.enabled=false</code>.
