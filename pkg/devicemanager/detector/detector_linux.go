@@ -3,6 +3,8 @@
 package detector
 
 import (
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	"gpustack.ai/gpustack/pkg/device"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/amd"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/ascend"
@@ -18,7 +20,6 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/mthreads"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/nvidia"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/thead"
-	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 var supportedDetectorCreators = []struct {

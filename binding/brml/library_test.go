@@ -4,7 +4,6 @@
 package brml
 
 import (
-	_ "embed"
 	"errors"
 	"os"
 	"os/exec"
@@ -18,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"gpustack.ai/gpustack/binding"
+
+	_ "embed"
 )
 
 //go:embed testdata/fake_brml.c
