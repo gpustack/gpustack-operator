@@ -1,6 +1,6 @@
 # Spec: Kunlunxin, Biren, and Enflame Device Manager Integration
 
-Status: Building
+Status: Built
 Blocked on: Implementation of T1 through T8 and verification via local lint, Linux amd64 CGO unit tests, and chart/mock e2e checks before promoting Status to Shipped.
 Type: Feature
 
@@ -397,7 +397,7 @@ Wave 1 prefactors shared multi-vendor PCI scoping, the Helm scoped-selector temp
       Acceptance: Kunlunxin is registered end to end as the 14th manufacturer with all 14-manufacturer guard tests green on macOS and Linux `amd64`. NFD whitelist includes `"0780"` while `DefaultPciClassPrefixes` excludes `"0780"`, and unit tests confirm `0780:8086` and `0200:1d22` stay `feature.gpustack.ai/acceleratable=false` while `0780:1d22` and `0780:2057` emit `feature.gpustack.ai/pci-kunlunxin.present=true`. Detector strips `"Kunlunxin "` / `"XPU "` / `"XPU-"`, implements `ConfirmedEmptyDetector`, excludes split SR-IOV PFs, handles P800 idle sensor faults, classifies `IsAPIUnavailable()`, monitors metrics, and implements `AcceleratorProcessDetector` with `root_ns_pid`. Allocator injects `/dev/xpu<minor>` + `/dev/xpuctrl` + compact `XPU_VISIBLE_DEVICES=0..N-1` fail-closed. Preflighter runs `control-device`, `cxpu-capability`, `sriov-vxpu-mode`, and simulated responder checks with `PreflightGroup.Note`. Chart mounts `/usr/local/xpu` read-only with no `RuntimeClass`. External Shared (Pattern B), `p800`/`p900`/`r200`/`r300` unit presets, and `kunlunxin-p800` mock preset pass tests.
       Verify: `make generate chart && make lint && make lint chart && CGO_ENABLED=1 go test -race -count=1 ./pkg/nodefeature/... ./pkg/worker/kuberess/... ./pkg/worker/controllers/worker/... ./pkg/devicemanager/... ./pkg/modelkernelkey/... && docker run --rm --platform linux/amd64 -v "$PWD:/src" -w /src golang:1.27.3-bookworm bash -c "CGO_ENABLED=1 go test -race -count=1 ./pkg/devicemanager/detector/... ./pkg/devicemanager/allocator/... ./pkg/devicemanager/preflight/..."`
 
-- [ ] **T8 · Update operator documentation and run full multi-subject verification**
+- [x] **T8 · Update operator documentation and run full multi-subject verification**
       Blocked by: T7
       Owns: `docs/getting-started/vendor-prerequisites.md`, `docs/operate/external-device-plugins.md`, `docs/modules/devices/requests.md`, `docs/modules/devices/preflight.md`, `docs/reference/devices-discovery.md`, `docs/reference/instance-type-unit-resources.md`, `docs/README.md`, `README.md`
       Acceptance: All eight documentation files reflect the 14-manufacturer matrix, Enflame `enflame-container-toolkit` + `RuntimeClass` `enflame` setup warning, Kunlunxin BYO-NFD `"0780"` whitelist and udev rules, Biren BRML path and whole-card `runc` scope, External mode Pattern A/B examples (including `enflame.com/shared-gcu` External → Managed drain guidance), preflight check definitions, and updated `docs/README.md` routing. All lint subjects and unit suites pass cleanly.

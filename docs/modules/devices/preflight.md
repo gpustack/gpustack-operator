@@ -38,8 +38,9 @@ and `/dev` discovery).
 ## Preflight commands
 
 Run the command for your hardware vendor. On `containerd`, replace `docker run` with `nerdctl run`
-(except on Denglin, Moore Threads, and NVIDIA, noted below). Verify each host driver path exists first, because
-`docker run -v` creates missing host directories empty and causes detection to report `0` cards.
+(except on Denglin, Enflame, Moore Threads, and NVIDIA, noted below). Verify each host driver path
+exists first, because `docker run -v` creates missing host directories empty and causes detection
+to report `0` cards.
 
 ### AMD
 
@@ -68,6 +69,20 @@ The outer container needs no `--runtime ascend` because `/dev` is already mounte
 probe containers pass `--runtime ascend` automatically under `docker` (and emit commands under
 `nerdctl`).
 
+### Biren
+
+```bash
+docker run --rm --privileged --network=host \
+  -v /:/host -v /dev:/dev -v /sys:/sys \
+  -v /usr/local/birensupa:/usr/local/birensupa:ro \
+  gpustack/gpustack-operator:<tag> \
+  gpustack-operator device-manager preflight --manufacturer=biren
+```
+
+Biren does not support logical slicing or hardware partitioning; `preflight` checks each card's
+`/dev/biren/card_<nodeId>` character device and simulates `exclusive`, `shared`, and `visibility`
+allocations.
+
 ### Cambricon
 
 ```bash
@@ -92,6 +107,26 @@ Pass `--runtime dlrt` with `DENGLIN_DEVICES=all` so the Denglin container runtim
 `libdlml.so` and all manageable devices. Denglin does not support logical slicing or hardware
 partitioning; `preflight` verifies DLML detection and records an explanatory `note` without
 per-card driver or slice probes.
+
+### Enflame
+
+```bash
+docker run --rm --privileged --network=host --runtime enflame \
+  -e ENFLAME_VISIBLE_DEVICES=all \
+  -e ENFLAME_DRIVER_CAPABILITIES=utility \
+  -v /:/host -v /dev:/dev -v /sys:/sys \
+  gpustack/gpustack-operator:<tag> \
+  gpustack-operator device-manager preflight --manufacturer=enflame
+```
+
+Pass `--runtime enflame` with `ENFLAME_VISIBLE_DEVICES=all` and
+`ENFLAME_DRIVER_CAPABILITIES=utility` so `enflame-container-toolkit` injects `libefml.so` and GCU
+devices.
+
+Enflame does not support logical slicing or hardware partitioning; `preflight` checks host
+`/etc/topscloud/topscloud.json` (reporting `unavailable` without host root), runs a read-only
+`virt-drs-mode` check without disrupting the active driver session, and simulates `exclusive`,
+`shared`, and `visibility` allocations.
 
 ### Hygon
 
@@ -130,6 +165,21 @@ No host library mount or `--runtime` is needed because the operator image bundle
 runtime libraries. Intel does not support logical slicing or hardware partitioning; `preflight`
 validates discrete XPUs (`8086`, display class `03xx`) in `exclusive`, `shared`, and `visibility`
 modes, skips SR-IOV PFs with active VFs, and runs without a host vendor CLI cross-check.
+
+### Kunlunxin
+
+```bash
+docker run --rm --privileged --network=host \
+  -v /:/host -v /dev:/dev -v /sys:/sys \
+  -v /usr/local/xpu:/usr/local/xpu:ro \
+  gpustack/gpustack-operator:<tag> \
+  gpustack-operator device-manager preflight --manufacturer=kunlunxin
+```
+
+Kunlunxin does not support logical slicing or hardware partitioning; `preflight` verifies
+`/dev/xpuctrl` against `/sys/class/kunlun/xpuctrl/dev` (minor `255`), runs read-only
+`cxpu-capability` and `sriov-vxpu-mode` probes, and simulates `exclusive`, `shared`, and
+`visibility` allocations.
 
 ### MetaX
 
@@ -255,7 +305,7 @@ partition checks and omits logical-slice rows).
 |---|---|---|---|---|
 | **Full** | NVIDIA, Ascend, AMD, T-Head | Yes | Real container (`sidecar-visibility` simulated) | `measured` |
 | **Container probe** | Hygon | No (`note` explains why) | Real container (`sidecar-visibility` simulated) | `measured` |
-| **Driver + injection** | Cambricon, Intel, MetaX | Yes | Allocator injection only | `simulated` |
+| **Driver + injection** | Biren, Cambricon, Enflame, Intel, Kunlunxin, MetaX | Yes | Allocator injection only | `simulated` |
 | **Injection only** | Iluvatar, MThreads | No (`note` explains why) | Allocator injection only | `simulated` |
 | **Detection only** | Denglin | No (`note` explains why) | Detection only (whole-card) | `declared` |
 
@@ -274,6 +324,14 @@ Denglin does not support logical slicing or hardware partitioning, and its alloc
 `DENGLIN_DEVICES` for `dlrt` without calling a driver at allocation time. `preflight` verifies
 DLML detection (`declared`) and records an explanatory `note`.
 
+Biren, Enflame, and Kunlunxin run whole-card checks with an explanatory `note`. Biren checks
+`/dev/biren/card_<nodeId>` character nodes; Enflame checks `/etc/topscloud/topscloud.json` via
+`/host` and `virt-drs-mode` (`HOST`, `VGCU`, `MDEV`, `SRIOV_PF`, `SRIOV_VF`, or `DRS`).
+
+Kunlunxin checks `/dev/xpuctrl`, `cxpu-capability`, and `sriov-vxpu-mode`. All three also run
+simulated `device-injection` (`exclusive`, `shared`) and `sidecar-visibility` (`visibility`)
+checks.
+
 ### Container probes
 
 Hygon runs real probe containers (`measured`) with `--probe-image` (any glibc image carrying `sh`,
@@ -288,9 +346,12 @@ reads `kfd` vgpu sysfs because `hy-smi` always prints full physical VRAM.
 | Ascend | DCMI | `npu-smi info -l` | `container-share` | `sliced` | Yes |
 | AMD | RSMI, AMDSMI, HSA | `rocm-smi --showuniqueid` | `cu-mask-topology` | `sliced` | Yes |
 | T-Head | HGML | — | `mig-partitioning` | `partitioned` | Yes |
+| Biren | BRML | — | `device-node` | `exclusive` / `shared` / `visibility` | — |
 | Cambricon | CNDev | — | `smlu-mode` | `sliced` | — |
 | Denglin | DLML | — | — | `exclusive` / `shared` / `visibility` | — |
+| Enflame | EFML | — | `container-runtime`, `virt-drs-mode` | `exclusive` / `shared` / `visibility` (`virt-drs-mode`: `partitioned`) | — |
 | Intel | Level Zero Sysman | — | `drm-kernel-driver`, `sriov-vfs`, `memory-capacity` | `exclusive` / `shared` / `visibility` | — |
+| Kunlunxin | XPUML | — | `control-device`, `cxpu-capability`, `sriov-vxpu-mode` | `exclusive` / `shared` / `visibility` (`cxpu-capability`: `sliced`) | — |
 | MetaX | MXSML, sGPU sysfs | — | `sgpu-mode` | `sliced` | — |
 | Hygon | RSMI, AMDGPU, HSA | — | — | `sliced` / `partitioned` | Yes |
 | Iluvatar | IXML | — | — | `sliced` | — |
@@ -310,6 +371,12 @@ Compare vendors by the report's `mode` field rather than vendor-specific capabil
 | `drm-kernel-driver` | Bound to `xe` or `i915` | — | Missing PCI ID, unbound, or unsupported driver |
 | `sriov-vfs` | `sriov_numvfs` absent or `0` | — | Missing PCI ID, active VFs (`> 0`), or unreadable sysfs |
 | `memory-capacity` | Discrete VRAM `> 0 MiB` | — | Card reports `0 MiB` (Sysman memory unavailable) |
+| `device-node` | `/dev/biren/card_<nodeId>` is a character device | — | Missing node ID, missing path, or non-character device |
+| `container-runtime` | `/etc/topscloud/topscloud.json` valid and configured | — | Missing host root, or missing/invalid JSON config |
+| `virt-drs-mode` | Virtualization or DRS/MIG mode queried | EFML omits virt and DRS/MIG queries | EFML init failed or card unmatched |
+| `control-device` | `/dev/xpuctrl` minor `255` matches sysfs `dev` | — | Missing node, wrong minor, or sysfs mismatch |
+| `cxpu-capability` | cXPU max instances, cores, and memory ready | XPUML omits cXPU queries | XPUML init failed or card unmatched |
+| `sriov-vxpu-mode` | `whole-pf` or `sriov-split` with sysfs VFs | — | Unreadable sysfs `sriov_*` or missing XPUML/BDF |
 
 ### Ascend A5 host checks
 

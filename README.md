@@ -398,12 +398,15 @@ enabled by an administrator; its availability depends on the device and its curr
 | Manufacturer | Class | Kubernetes resource | Logical slicing | Physical partitioning |
 |---|---|---|---|---|
 | AMD | GPU | `amd.com/gpu` | Yes | — |
+| Biren | GPU | `birentech.com/gpu` | — | — |
 | Cambricon | MLU | `cambricon.com/mlu` | Yes | — |
 | Denglin | GPU | `denglinai.com/gpu` | — | — |
+| Enflame | GCU | `enflame.com/gcu` | — | — |
 | Huawei Ascend | NPU | `huawei.com/npu` | Yes | — |
 | Hygon | DCU | `hygon.com/dcu` | Yes | Yes (MIG) |
 | Iluvatar | GPU | `iluvatar.com/gpu` | Yes | — |
 | Intel | XPU | `intel.com/gpu` | — | — |
+| Kunlunxin | XPU | `kunlunxin.com/xpu` | — | — |
 | MetaX | GPU | `metax-tech.com/gpu` | Yes | — |
 | Moore Threads | GPU | `mthreads.com/gpu` | Yes | — |
 | NVIDIA | GPU | `nvidia.com/gpu` | Yes | Yes (MIG) |
