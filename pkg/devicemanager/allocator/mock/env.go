@@ -30,6 +30,7 @@ var manufacturerVisibleDevicesEnv = map[string]string{
 	nodefeature.ManufacturerBiren:     "BR_PHY_CARDS",
 	nodefeature.ManufacturerCambricon: "CAMBRICON_VISIBLE_DEVICES",
 	nodefeature.ManufacturerDenglin:   "DENGLIN_DEVICES",
+	nodefeature.ManufacturerEnflame:   "ENFLAME_VISIBLE_DEVICES",
 	nodefeature.ManufacturerHygon:     "HIP_VISIBLE_DEVICES",
 	nodefeature.ManufacturerIluvatar:  "IX_VISIBLE_DEVICES",
 	nodefeature.ManufacturerIntel:     "INTEL_VISIBLE_DEVICES",

@@ -9,6 +9,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/biren"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/cambricon"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/denglin"
+	"gpustack.ai/gpustack/pkg/devicemanager/detector/enflame"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/hygon"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/iluvatar"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/intel"
@@ -28,6 +29,7 @@ var supportedDetectorCreators = []struct {
 	{biren.Manufacturer, biren.New},
 	{cambricon.Manufacturer, cambricon.New},
 	{denglin.Manufacturer, denglin.New},
+	{enflame.Manufacturer, enflame.New},
 	{hygon.Manufacturer, hygon.New},
 	{iluvatar.Manufacturer, iluvatar.New},
 	{intel.Manufacturer, intel.New},

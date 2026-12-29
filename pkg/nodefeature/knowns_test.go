@@ -77,6 +77,18 @@ func TestAcceleratableResourceNames(t *testing.T) {
 	assert.Empty(t, GetPartitionKind(ManufacturerBiren))
 	assert.Empty(t, GetAcceleratableResourceName(ManufacturerBiren, workercore.DeviceAllocationModePartitioned))
 	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerBiren))
+
+	// Enflame registers whole-card and shared resource keys under runtimeName enflame with no partitionKind.
+	assert.Equal(t, core.ResourceName("enflame.com/gcu"),
+		GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModeExclusive))
+	assert.Equal(t, core.ResourceName("enflame.com/gcu.shared"),
+		GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModeShared))
+	assert.Equal(t, core.ResourceName("device.gpustack.ai/enflame.visibility"),
+		GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModeVisibility))
+	assert.Equal(t, "enflame", GetAcceleratableRuntimeName(ManufacturerEnflame))
+	assert.Empty(t, GetPartitionKind(ManufacturerEnflame))
+	assert.Empty(t, GetAcceleratableResourceName(ManufacturerEnflame, workercore.DeviceAllocationModePartitioned))
+	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerEnflame))
 }
 
 func TestGetPciClassPrefixes(t *testing.T) {
@@ -91,6 +103,9 @@ func TestGetPciClassPrefixes(t *testing.T) {
 	assert.Equal(t, "1ee0", GetPciVendorID(ManufacturerBiren))
 	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerBiren))
 	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1ee0")
+	assert.Equal(t, "1e36", GetPciVendorID(ManufacturerEnflame))
+	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerEnflame))
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1e36")
 
 	cases := []struct {
 		name         string
@@ -697,6 +712,9 @@ func TestResourceFamilyOf(t *testing.T) {
 		{"exclusive biren", "birentech.com/gpu", ResourceFamilyExclusive},
 		{"shared biren", "birentech.com/gpu.shared", ResourceFamilyShared},
 		{"visibility biren", "device.gpustack.ai/biren.visibility", ResourceFamilyVisibility},
+		{"exclusive enflame", "enflame.com/gcu", ResourceFamilyExclusive},
+		{"shared enflame", "enflame.com/gcu.shared", ResourceFamilyShared},
+		{"visibility enflame", "device.gpustack.ai/enflame.visibility", ResourceFamilyVisibility},
 		{"shared", "nvidia.com/gpu.shared", ResourceFamilyShared},
 		{"sliced token", "nvidia.com/gpu.sliced", ResourceFamilySliced},
 		{"sliced units", "nvidia.com/gpu.sliced.units", ResourceFamilySliced},

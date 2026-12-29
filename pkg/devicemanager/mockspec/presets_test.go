@@ -182,6 +182,14 @@ func TestBuiltInPresets(t *testing.T) {
 			wantCount:     2,
 			wantWholeOnly: true,
 		},
+		{
+			name:          "enflame-s60",
+			manufacturer:  nodefeature.ManufacturerEnflame,
+			wantProduct:   "S60",
+			wantMemory:    49152,
+			wantCount:     2,
+			wantWholeOnly: true,
+		},
 	}
 
 	names := PresetNames()

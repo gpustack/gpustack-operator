@@ -247,6 +247,21 @@ global:
           shared:
             enabled: false
             resourceName: ""
+    enflame:
+      pciVendorID: "1e36"
+      resourceName: enflame.com/gcu
+      runtimeName: enflame
+      runtimeInjectsDriver: true
+      runtimeInjectsDevices: true
+      allocator:
+        # @schema
+        # type: [boolean, null]
+        # @schema
+        enabled: null
+        external:
+          shared:
+            enabled: false
+            resourceName: ""
     hygon:
       pciVendorID: "1d94"
       resourceName: hygon.com/dcu

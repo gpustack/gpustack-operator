@@ -1247,6 +1247,78 @@
               "title": "denglin",
               "type": "object"
             },
+            "enflame": {
+              "properties": {
+                "allocator": {
+                  "properties": {
+                    "enabled": {
+                      "default": "null",
+                      "required": [],
+                      "title": "enabled",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "external": {
+                      "properties": {
+                        "shared": {
+                          "properties": {
+                            "enabled": {
+                              "default": false,
+                              "title": "enabled",
+                              "type": "boolean"
+                            },
+                            "resourceName": {
+                              "default": "",
+                              "title": "resourceName",
+                              "type": "string"
+                            }
+                          },
+                          "required": [],
+                          "title": "shared",
+                          "type": "object"
+                        }
+                      },
+                      "required": [],
+                      "title": "external",
+                      "type": "object"
+                    }
+                  },
+                  "required": [],
+                  "title": "allocator",
+                  "type": "object"
+                },
+                "pciVendorID": {
+                  "default": "1e36",
+                  "title": "pciVendorID",
+                  "type": "string"
+                },
+                "resourceName": {
+                  "default": "enflame.com/gcu",
+                  "title": "resourceName",
+                  "type": "string"
+                },
+                "runtimeInjectsDevices": {
+                  "default": true,
+                  "title": "runtimeInjectsDevices",
+                  "type": "boolean"
+                },
+                "runtimeInjectsDriver": {
+                  "default": true,
+                  "title": "runtimeInjectsDriver",
+                  "type": "boolean"
+                },
+                "runtimeName": {
+                  "default": "enflame",
+                  "title": "runtimeName",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "title": "enflame",
+              "type": "object"
+            },
             "hygon": {
               "properties": {
                 "allocator": {

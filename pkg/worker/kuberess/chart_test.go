@@ -183,6 +183,8 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 		"biren needs no container runtime class and must not render one")
 	assert.Contains(t, got, nodefeature.GetAcceleratableRuntimeName(nodefeature.ManufacturerDenglin),
 		"denglin declares runtimeInjectsDriver and runtimeInjectsDevices, so RuntimeClass dlrt renders")
+	assert.Contains(t, got, nodefeature.GetAcceleratableRuntimeName(nodefeature.ManufacturerEnflame),
+		"enflame declares runtimeInjectsDriver and runtimeInjectsDevices, so RuntimeClass enflame renders")
 }
 
 // TestChartBirenDeviceManager pins Biren's rendered chart contract: no RuntimeClass, standard
@@ -317,6 +319,99 @@ func TestChartDenglinDeviceManagerAndRuntimeClass(t *testing.T) {
 	for _, v := range ds.Spec.Template.Spec.Volumes {
 		assert.NotContains(t, v.Name, "denglin", "denglin receives libdlml.so via dlrt, not a hostPath volume")
 	}
+}
+
+// TestChartEnflameDeviceManagerAndRuntimeClass pins Enflame's rendered chart contract:
+// RuntimeClass enflame with handler enflame, device-manager-enflame running under enflame with
+// ENFLAME_VISIBLE_DEVICES=all and ENFLAME_DRIVER_CAPABILITIES=utility (overridable by
+// deviceManager.env), the standard PCI vendor NFD selector, and no hostPath driver volume.
+func TestChartEnflameDeviceManagerAndRuntimeClass(t *testing.T) {
+	rendered := renderChart(t, nil)
+
+	rcObj, ok := rendered["RuntimeClass//enflame"]
+	require.True(t, ok, "the chart renders RuntimeClass enflame")
+	var rc struct {
+		Handler string `yaml:"handler"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(rcObj.manifest), &rc))
+	assert.Equal(t, "enflame", rc.Handler)
+
+	dsKey := "DaemonSet/" + SystemNamespaceName + "/gpustack-operator-device-manager-enflame"
+	dsObj, ok := rendered[dsKey]
+	require.True(t, ok, "the chart renders device-manager-enflame")
+
+	type renderedDS struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					RuntimeClassName string            `yaml:"runtimeClassName"`
+					NodeSelector     map[string]string `yaml:"nodeSelector"`
+					Containers       []struct {
+						Name string `yaml:"name"`
+						Env  []struct {
+							Name  string `yaml:"name"`
+							Value string `yaml:"value"`
+						} `yaml:"env"`
+					} `yaml:"containers"`
+					Volumes []struct {
+						Name string `yaml:"name"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+
+	var ds renderedDS
+	require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+	assert.Equal(t, "enflame", ds.Spec.Template.Spec.RuntimeClassName)
+	assert.Equal(t, map[string]string{
+		fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present", nodefeature.GetPciVendorID(nodefeature.ManufacturerEnflame)): "true",
+	}, ds.Spec.Template.Spec.NodeSelector)
+
+	var managerEnv map[string]string
+	for _, container := range ds.Spec.Template.Spec.Containers {
+		if container.Name != "main" {
+			continue
+		}
+		managerEnv = make(map[string]string, len(container.Env))
+		for _, env := range container.Env {
+			managerEnv[env.Name] = env.Value
+		}
+	}
+	require.NotNil(t, managerEnv, "the Enflame Device Manager main container renders")
+	assert.Equal(t, "all", managerEnv["ENFLAME_VISIBLE_DEVICES"])
+	assert.Equal(t, "utility", managerEnv["ENFLAME_DRIVER_CAPABILITIES"])
+
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		assert.NotContains(t, v.Name, "enflame", "enflame receives libefml.so via RuntimeClass enflame, not a hostPath volume")
+	}
+
+	// Verify deviceManager.env overrides default Enflame runtime environment variables (last value wins).
+	overridden := renderChart(t, map[string]any{
+		"deviceManager": map[string]any{
+			"env": map[string]any{
+				"ENFLAME_VISIBLE_DEVICES":     "0,1",
+				"ENFLAME_DRIVER_CAPABILITIES": "compute,utility",
+			},
+		},
+	})
+	overrideObj, ok := overridden[dsKey]
+	require.True(t, ok)
+	var overrideDS renderedDS
+	require.NoError(t, yaml.Unmarshal([]byte(overrideObj.manifest), &overrideDS))
+	var overrideEnv map[string]string
+	for _, container := range overrideDS.Spec.Template.Spec.Containers {
+		if container.Name != "main" {
+			continue
+		}
+		overrideEnv = make(map[string]string, len(container.Env))
+		for _, env := range container.Env {
+			overrideEnv[env.Name] = env.Value
+		}
+	}
+	require.NotNil(t, overrideEnv)
+	assert.Equal(t, "0,1", overrideEnv["ENFLAME_VISIBLE_DEVICES"])
+	assert.Equal(t, "compute,utility", overrideEnv["ENFLAME_DRIVER_CAPABILITIES"])
 }
 
 // TestChartPciClassWhitelistMatchesNodeFeature ties the PCI device classes the chart tells NFD

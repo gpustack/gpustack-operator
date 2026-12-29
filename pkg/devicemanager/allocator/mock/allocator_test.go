@@ -120,6 +120,7 @@ func TestVisibleDevicesEnv(t *testing.T) {
 		{manufacturer: nodefeature.ManufacturerBiren, want: "BR_PHY_CARDS"},
 		{manufacturer: nodefeature.ManufacturerCambricon, want: "CAMBRICON_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerDenglin, want: "DENGLIN_DEVICES"},
+		{manufacturer: nodefeature.ManufacturerEnflame, want: "ENFLAME_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerHygon, want: "HIP_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerIluvatar, want: "IX_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerIntel, want: "INTEL_VISIBLE_DEVICES"},
@@ -216,6 +217,17 @@ func TestNewAllocator_ServerModes(t *testing.T) {
 		{
 			name:         "biren skips partitioned because biren has no partition kind",
 			manufacturer: nodefeature.ManufacturerBiren,
+			wantModes: []workercore.DeviceAllocationMode{
+				workercore.DeviceAllocationModeExclusive,
+				workercore.DeviceAllocationModeShared,
+				workercore.DeviceAllocationModeSliced,
+				workercore.DeviceAllocationModeVisibility,
+			},
+			wantPart: false,
+		},
+		{
+			name:         "enflame skips partitioned because enflame has no partition kind",
+			manufacturer: nodefeature.ManufacturerEnflame,
 			wantModes: []workercore.DeviceAllocationMode{
 				workercore.DeviceAllocationModeExclusive,
 				workercore.DeviceAllocationModeShared,

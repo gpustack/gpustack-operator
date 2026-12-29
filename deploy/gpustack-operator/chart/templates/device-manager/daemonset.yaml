@@ -390,6 +390,13 @@ spec:
             - name: DENGLIN_DEVICES
               value: "all"
             {{- end }}
+            # Enflame Container Toolkit injects libefml.so and devices when explicitly requested.
+            {{- if eq $manu "enflame" }}
+            - name: ENFLAME_VISIBLE_DEVICES
+              value: "all"
+            - name: ENFLAME_DRIVER_CAPABILITIES
+              value: "utility"
+            {{- end }}
             # User-supplied env next, so a misconfiguration can never shadow the
             # managed downward-API and PCI-vendor variables below (last value wins),
             # while the vendor-runtime declarations above stay overridable.

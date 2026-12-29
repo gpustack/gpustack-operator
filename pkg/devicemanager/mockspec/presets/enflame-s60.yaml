@@ -1,0 +1,34 @@
+manufacturer: enflame
+groups:
+  - name: S60
+    memory: 49152
+    driverVersion: "2.9.0"
+    accelerators:
+      - id: GCU-enflame-00000000-0000-0000-0000-000000000000
+        index: 0
+        physicalIndexes: [0]
+        topology:
+          pciBusId: "0000:2b:00.0"
+          pciRootId: "0000:20:00.0"
+          pciClass: "1200"
+          numaAffinity: "0"
+          cpuAffinity: "0-15"
+        metrics:
+          memoryUsage: 0
+          coresUtilization: 0
+          temperature: 48
+          powerUsage: 95
+      - id: GCU-enflame-00000000-0000-0000-0000-000000000001
+        index: 1
+        physicalIndexes: [1]
+        topology:
+          pciBusId: "0000:5b:00.0"
+          pciRootId: "0000:50:00.0"
+          pciClass: "1200"
+          numaAffinity: "1"
+          cpuAffinity: "16-31"
+        metrics:
+          memoryUsage: 0
+          coresUtilization: 0
+          temperature: 49
+          powerUsage: 98

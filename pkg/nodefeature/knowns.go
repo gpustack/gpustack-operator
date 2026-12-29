@@ -27,6 +27,7 @@ const (
 	ManufacturerBiren     = "biren"
 	ManufacturerCambricon = "cambricon"
 	ManufacturerDenglin   = "denglin"
+	ManufacturerEnflame   = "enflame"
 	ManufacturerHygon     = "hygon"
 	ManufacturerIluvatar  = "iluvatar"
 	ManufacturerIntel     = "intel"
@@ -176,6 +177,7 @@ func init() {
 		ManufacturerBiren:     "1ee0",
 		ManufacturerCambricon: "cabc",
 		ManufacturerDenglin:   "1e27",
+		ManufacturerEnflame:   "1e36",
 		ManufacturerHygon:     "1d94",
 		ManufacturerIluvatar:  "1e3e",
 		ManufacturerIntel:     "8086",
@@ -205,6 +207,7 @@ func init() {
 		ManufacturerBiren:     "birentech.com/gpu",
 		ManufacturerCambricon: "cambricon.com/mlu",
 		ManufacturerDenglin:   "denglinai.com/gpu",
+		ManufacturerEnflame:   "enflame.com/gcu",
 		ManufacturerHygon:     "hygon.com/dcu",
 		ManufacturerIluvatar:  "iluvatar.com/gpu",
 		ManufacturerIntel:     "intel.com/gpu",
@@ -230,6 +233,7 @@ func init() {
 		ManufacturerAscend:    "ascend",
 		ManufacturerCambricon: "cambricon",
 		ManufacturerDenglin:   "dlrt",
+		ManufacturerEnflame:   "enflame",
 		ManufacturerHygon:     "hygon",
 		ManufacturerIluvatar:  "iluvatar",
 		ManufacturerMetaX:     "metax",

@@ -40,6 +40,7 @@ var _UnitResourcesPresetManufacturers = sets.New(
 	ManufacturerBiren,
 	ManufacturerCambricon,
 	ManufacturerDenglin,
+	ManufacturerEnflame,
 	ManufacturerHygon,
 	ManufacturerIluvatar,
 	ManufacturerIntel,

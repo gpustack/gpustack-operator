@@ -9,6 +9,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/biren"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/cambricon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/denglin"
+	"gpustack.ai/gpustack/pkg/devicemanager/allocator/enflame"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/hygon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/iluvatar"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/intel"
@@ -37,6 +38,7 @@ var supportedPreflighterCreators = map[string]func(device.PreflighterOptions) de
 	biren.Manufacturer:     biren.NewPreflighter,
 	cambricon.Manufacturer: cambricon.NewPreflighter,
 	denglin.Manufacturer:   denglin.NewPreflighter,
+	enflame.Manufacturer:   enflame.NewPreflighter,
 	hygon.Manufacturer:     hygon.NewPreflighter,
 	iluvatar.Manufacturer:  iluvatar.NewPreflighter,
 	intel.Manufacturer:     intel.NewPreflighter,

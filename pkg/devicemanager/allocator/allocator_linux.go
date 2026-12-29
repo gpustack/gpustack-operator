@@ -9,6 +9,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/biren"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/cambricon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/denglin"
+	"gpustack.ai/gpustack/pkg/devicemanager/allocator/enflame"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/hygon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/iluvatar"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/intel"
@@ -27,6 +28,7 @@ var supportedAllocatorCreators = map[string]func(device.AllocatorOptions) device
 	biren.Manufacturer:     biren.New,
 	cambricon.Manufacturer: cambricon.New,
 	denglin.Manufacturer:   denglin.New,
+	enflame.Manufacturer:   enflame.New,
 	hygon.Manufacturer:     hygon.New,
 	iluvatar.Manufacturer:  iluvatar.New,
 	intel.Manufacturer:     intel.New,
