@@ -80,8 +80,8 @@ docker run --rm --privileged --network=host \
 ```
 
 Biren does not support logical slicing or hardware partitioning; `preflight` checks each card's
-`/dev/biren/card_<nodeId>` character device and simulates `exclusive`, `shared`, and `visibility`
-allocations.
+`/dev/biren/card_<nodeId>` character device and simulates `exclusive`, `shared`, and legacy
+`visibility` allocations.
 
 ### Cambricon
 
@@ -126,7 +126,7 @@ devices.
 Enflame does not support logical slicing or hardware partitioning; `preflight` checks host
 `/etc/topscloud/topscloud.json` (reporting `unavailable` without host root), runs a read-only
 `virt-drs-mode` check without disrupting the active driver session, and simulates `exclusive`,
-`shared`, and `visibility` allocations.
+`shared`, and legacy `visibility` allocations.
 
 ### Hygon
 
@@ -163,8 +163,8 @@ docker run --rm --privileged --network=host \
 
 No host library mount or `--runtime` is needed because the operator image bundles Level Zero
 runtime libraries. Intel does not support logical slicing or hardware partitioning; `preflight`
-validates discrete XPUs (`8086`, display class `03xx`) in `exclusive`, `shared`, and `visibility`
-modes, skips SR-IOV PFs with active VFs, and runs without a host vendor CLI cross-check.
+validates discrete XPUs (`8086`, display class `03xx`) in `exclusive`, `shared`, and legacy
+`visibility` modes, skips SR-IOV PFs with active VFs, and runs without a host vendor CLI cross-check.
 
 ### Kunlunxin
 
@@ -178,7 +178,7 @@ docker run --rm --privileged --network=host \
 
 Kunlunxin does not support logical slicing or hardware partitioning; `preflight` verifies
 `/dev/xpuctrl` against `/sys/class/kunlun/xpuctrl/dev` (minor `255`), runs read-only
-`cxpu-capability` and `sriov-vxpu-mode` probes, and simulates `exclusive`, `shared`, and
+`cxpu-capability` and `sriov-vxpu-mode` probes, and simulates `exclusive`, `shared`, and legacy
 `visibility` allocations.
 
 ### MetaX
@@ -309,6 +309,11 @@ partition checks and omits logical-slice rows).
 | **Injection only** | Iluvatar, MThreads | No (`note` explains why) | Allocator injection only | `simulated` |
 | **Detection only** | Denglin | No (`note` explains why) | Detection only (whole-card) | `declared` |
 
+> **Deprecation** — `visibility` (`device.gpustack.ai/<manufacturer>.visibility`) and
+> `sidecar-visibility` checks stay active only for legacy 2/2 SSH `Instance` `Pod`s during the
+> two-release deprecation window; new SSH `Instance`s run single-container `gpustack-sshd` inside
+> `main`.
+
 ### Injection checks
 
 Iluvatar and Moore Threads enforce slicing in the kernel module and container runtime rather than a
@@ -403,7 +408,8 @@ probe):
 | Hygon | Required via `--probe-image` | None | `BandwidthTest` + `kfd` vgpu sysfs | `vdev0.conf` (`mem`) |
 
 Capability rows report `sliced-runtime-loaded` (shim or vgpu active), `sliced-quota-in-force` (50%
-VRAM cap), `sidecar-visibility` (`simulated` SSH grant), and `co-tenancy` (two slices on one card).
+VRAM cap), `sidecar-visibility` (`simulated` legacy SSH grant), and `co-tenancy` (two slices on one
+card).
 
 ## Result format
 

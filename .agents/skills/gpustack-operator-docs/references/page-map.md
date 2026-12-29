@@ -562,7 +562,8 @@ transition, so do not "modernize" its version numbers.
 **Owns** — the user-facing `Instance` workspace lifecycle split along the standard module skeleton:
 `_index.md` owns overview, flow diagram, `InstanceType` / `InstanceTypeFlavor` pool selection,
 `spec.unitResources` sizing/overcommit/upgrade immutability, and quickstart; `configuration.md` owns
-resource requests, node pinning (`spec.nodeName`), `InstanceSSHPublicKey` + SSH visibility sidecar,
+resource requests, node pinning (`spec.nodeName`), `InstanceSSHPublicKey` + unified single-container
+`gpustack-sshd`,
 `InstanceImagePullSecret`, `ephemeral` / `InstancePersistentVolume` (StorageClass, NFS, S3) /
 `additionalVolumes` / `ModelArtifact` (`PVC`, `Node`, `Image`) volumes, and custom `InstanceType`
 authoring; `operations.md` owns `spec.stop` + persistent NodePort `Service` lifecycle,

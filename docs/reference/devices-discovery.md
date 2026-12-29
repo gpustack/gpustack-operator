@@ -213,11 +213,13 @@ Pattern A sees both `<base> > 0` and `<sharedRes> > 0`, detection keeps `Devices
 labels (`AmbiguousExternalResources` sets `ExternalResourceReady=False` across kubelet's 5-minute
 grace period).
 
-Pattern B nodes report `ExternalCapacityDegraded=True` (`PartialExternalSharedCapacity`) when
-`capacity < 10 * physicalCards` and `ExternalCapacityWarning=True`
-(`ExternalSharedCapacityOverAdvertised`) when `capacity > 10 * physicalCards`, capping usable
-shares at `10 * physicalCards`. Un-drained `Managed <-> External` switches (including lingering
-custom `sharedRes` `Pod`s) report `ExternalResourceReady=False` (`DrainRequired`).
+External `Shared` nodes (Pattern A and Pattern B) report `ExternalCapacityDegraded=True`
+(`PartialExternalSharedCapacity`) when `capacity < 10 * physicalCards` and
+`ExternalCapacityWarning=True` (`ExternalSharedCapacityOverAdvertised`) when
+`capacity > 10 * physicalCards`, capping usable shares at `10 * physicalCards`.
+
+Un-drained `Managed <-> External` and `External Shared -> External Exclusive` switches (including
+lingering custom `sharedRes` `Pod`s) report `ExternalResourceReady=False` (`DrainRequired`).
 
 > **A pass that failed is not a manufacturer with no accelerators** — a detector answers an absent
 > driver (with no matching PCI devices) or a clean empty bus with an empty list and no error. A
@@ -326,13 +328,13 @@ remains so quad-chip boards (`KS38 QUAD-0`..`KS38 QUAD-3`) group as `KS38`.
 Health stays fail-open (`status.unhealthy: false`) for queryable cards; previously cached cards
 hitting an unqueryable DLML fault stay retained as `unhealthy` instead of disappearing. Monitoring
 reads memory and utilization from DLML, logging optional temperature or power errors at `V(3)`.
-The Denglin allocator serves whole-card exclusive, shared, and visibility modes, emitting
+The Denglin allocator serves whole-card exclusive, shared, and deprecated visibility modes, emitting
 `PhysicalIndexes[0]` in `DENGLIN_DEVICES` for `dlrt`.
 
 ### Biren, Enflame, and Kunlunxin
 
 Three whole-card detectors load vendor management libraries via CGO `dlopen` (`Exclusive`,
-`Shared`, and `Visibility` only; no `.sliced` or `.partitioned`):
+`Shared`, and deprecated `Visibility` only; no `.sliced` or `.partitioned`):
 
 | Manufacturer | Binding | PCI filter | Host source | Index and health |
 |---|---|---|---|---|
@@ -388,10 +390,10 @@ own node is required — a card the host exposes none for fails the allocation r
 container with no accelerator. `CAMBRICON_VISIBLE_DEVICES` is still set, for a deployment that does
 run the vendor runtime.
 
-Intel registers `Exclusive`, `Shared` (when enabled), and `Visibility` device-plugin servers only
-(no `.sliced` or `.partitioned` in Phase 1). On `Allocate`, it injects each granted card's
-`/dev/dri/card<N>` and `/dev/dri/renderD<M>` nodes directly, failing closed on missing card IDs,
-missing or invalid DRM minors, missing host nodes, or cross-card DRM path collisions.
+Intel registers `Exclusive`, `Shared` (when enabled), and deprecated `Visibility` device-plugin
+servers only (no `.sliced` or `.partitioned` in Phase 1). On `Allocate`, it injects each granted
+card's `/dev/dri/card<N>` and `/dev/dri/renderD<M>` nodes directly, failing closed on missing card
+IDs, missing or invalid DRM minors, missing host nodes, or cross-card DRM path collisions.
 
 Intel also injects `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` unless the container already declares
 `ZE_ENABLE_PCI_ID_DEVICE_ORDER`. It never emits host-ordinal `ZE_AFFINITY_MASK` or CDI annotations.

@@ -93,7 +93,7 @@ Helm template validation, even when `deviceManager.enabled=false`.
 
 | Manufacturer | Whole resource | External shared pattern | External shared key |
 |---|---|---|---|
-| Ascend | `huawei.com/npu` | Pattern B | `huawei.com/npu` (310B/310P `--shareDevCount=10`) |
+| Ascend | `huawei.com/npu` (override to `huawei.com/Ascend310P` or `huawei.com/Ascend310B`) | Pattern B | Same as overridden whole resource (`--shareDevCount=10`) |
 | Biren | `birentech.com/gpu` | Pattern B | `birentech.com/gpu` |
 | Cambricon | `cambricon.com/mlu` | Pattern B | `cambricon.com/mlu` (`--mode=env-share`) |
 | Enflame | `enflame.com/gcu` | Pattern A | `enflame.com/shared-gcu` (`gcushare`) |
@@ -142,20 +142,18 @@ with no `updateStrategy` value, a `helm upgrade` rolls every node of that manufa
 drain all of them before upgrading. On clusters with pre-installed NVIDIA drivers, verify nodes
 omit `nvidia.com/gpu.deploy.operands=false` when reusing NVIDIA GPU Operator's device plugin.
 
-When switching a manufacturer that used a custom Pattern A `allocator.external.shared.resourceName`
-(such as `metax-tech.com/shared-gpu` or Enflame `enflame.com/shared-gcu`) back to `Managed` mode,
-drain all running external shared `Pod`s first. Keep `resourceName` set with `enabled: false`
-during the transition upgrade so `device-manager` catches un-drained `Pod`s with `DrainRequired`.
+Before disabling Pattern A external sharing (switching back to `Managed` mode or to whole-card
+`External` mode), drain all running external shared `Pod`s.
 
-On Enflame, keeping `resourceName: enflame.com/shared-gcu` set during the transition upgrade is
-essential because `gcushare` issues hyphenated shared device IDs that cannot match the physical-ID
-fallback if `resourceName` is cleared before all running external shared `Pod`s are drained.
+For a custom `allocator.external.shared.resourceName` (such as `metax-tech.com/shared-gpu` or
+Enflame `enflame.com/shared-gcu`), keep `allocator.external.shared.resourceName` set with
+`allocator.external.shared.enabled=false` during the transition upgrade so `device-manager` catches
+missed `Pod`s with `DrainRequired`, then clear `resourceName` to `""` once every `Node` is clean.
 
 When switching a Pattern B manufacturer (`allocator.external.shared.resourceName` empty or equal to
-`<base>`) back to whole-card external mode, drain active GPU `Pod`s and revert the vendor device
-plugin to `replicas: 1` before or alongside setting `allocator.external.shared.enabled=false`.
-Leaving `replicas: 10` active under `<base>` while `external.shared.enabled=false` makes GPUStack
-treat `<base>` as whole cards and flag `ExternalCapacityWarning`.
+`<base>`) back to whole-card external mode, drain active accelerator `Pod`s and revert the vendor
+plugin to non-shared 1-per-card mode (such as `replicas: 1` on NVIDIA) alongside setting
+`allocator.external.shared.enabled=false`, or GPUStack reports `ExternalCapacityWarning`.
 
 ---
 

@@ -538,11 +538,10 @@ Override patterns expand for every known manufacturer (`amd`, `ascend`, `biren`,
 `denglin`, `enflame`, `hygon`, `iluvatar`, `intel`, `kunlunxin`, `metax`, `mthreads`, `nvidia`,
 `thead`); both the WK and the DM read them, so the propagation above keeps the two sides consistent.
 
-**Installed by the chart, set the `global.manufacturers` row, not these variables.** The overrides
-here are fields of that row (`pciVendorID`, `resourceName`, `runtimeName`, `partitionKind`), which the
-chart fans out as the matching variable to the worker *and* the Device Managers, along with what a variable
-cannot reach: the `DaemonSet` node selectors, the RuntimeClasses it creates, Kueue's credits mapping. The
-variable alone leaves those stale; the next render overwrites it.
+**Installed by the chart, set the `global.manufacturers` row, not these variables.** The chart fans
+out each row's `pciVendorID`, `resourceName`, `runtimeName`, `partitionKind`, and
+`allocator.external.shared` fields to the worker and Device Managers alongside `DaemonSet`
+selectors, `RuntimeClass`es, and Kueue credits. Setting the env variable alone leaves those stale.
 
 - `GPUSTACK_${MANUFACTURER}_PCI_VENDOR_ID` — the PCI vendor ID (or comma-separated list of vendor IDs, such as `1d22,2057`) used for NFD node selection and device scanning. Accepts `${vendor}`, `${class}_${vendor}`, or comma-separated combinations.
 - `GPUSTACK_${MANUFACTURER}_ACCELERATABLE_RESOURCE_NAME` — the extended resource name the scheduling chain allocates against.
@@ -577,7 +576,18 @@ NVIDIA, T-Head and Hygon default to `mig`. For NVIDIA this gives
 `nvidia.com/gpu.partitioned.mig-${profile}`. Other manufacturers have no partitioned family, so
 there is no key segment to rename.
 
-A fifth override is per manufacturer, and today only NVIDIA reads it:
+Two overrides configure external vendor shared-pool mapping (10 shares per card) and are fanned out
+from `global.manufacturers.<mfr>.allocator.external.shared`:
+
+- `GPUSTACK_${MANUFACTURER}_EXTERNAL_SHARED_ENABLED` — set `true` to enable external shared-pool
+  mapping for a manufacturer running in `External` allocator mode (default `false`).
+- `GPUSTACK_${MANUFACTURER}_EXTERNAL_SHARED_RESOURCE_NAME` — external shared resource key: empty or
+  `<base>` selects Pattern B; a distinct key (such as `nvidia.com/gpu.shared`,
+  `metax-tech.com/shared-gpu`, or `enflame.com/shared-gcu`) selects Pattern A. When kept with
+  `EXTERNAL_SHARED_ENABLED` unset or `false`, it feeds only `device-manager` `DrainRequired` checks.
+
+An additional per-manufacturer override selects the device injection channel (currently read by
+NVIDIA only):
 
 - `GPUSTACK_${MANUFACTURER}_DEVICE_INJECTION_STRATEGY` — which channel that manufacturer's allocator
   uses to make a granted accelerator reach a container: `envvar` (**default**, today's

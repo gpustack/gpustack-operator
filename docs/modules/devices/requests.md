@@ -61,7 +61,7 @@ views (`EX`, `SH`, `SL`, and `PT`).
   `gpustack-sshd` inside `main` with no `.visibility` request.
 - **Whole-card-only vendors**: Biren (`birentech.com/gpu`), Denglin (`denglinai.com/gpu`),
   Enflame (`enflame.com/gcu`), Intel (`intel.com/gpu`), and Kunlunxin (`kunlunxin.com/xpu`)
-  support `Exclusive`, `Shared`, `Visibility`, and `External` modes and do not advertise `.sliced*`
+  support `Exclusive`, `Shared`, deprecated `Visibility`, and `External` modes and do not advertise `.sliced*`
   or `.partitioned*` keys.
 
 ### Pod request examples
@@ -550,7 +550,7 @@ Logical slicing mechanism and slice limits per manufacturer:
 
 Biren (`birentech.com/gpu`), Denglin (`denglinai.com/gpu`), Enflame (`enflame.com/gcu`), Intel
 (`intel.com/gpu`), and Kunlunxin (`kunlunxin.com/xpu`) support whole-card exclusive and shared modes
-only (plus `Visibility` and `External` modes), with no `.sliced*` or `.partitioned*` keys.
+only (plus deprecated `Visibility` and `External` modes), with no `.sliced*` or `.partitioned*` keys.
 
 ### Inspecting pools and quota
 

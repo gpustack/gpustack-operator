@@ -55,8 +55,11 @@ to deploy them. Listing the same application in both flags fails validation unle
 
 Image mode also accepts `--disable-accelerator-allocator` and `--disable-rdma-allocator` to render
 `deviceManager.allocator.accelerator.enabled: false` and `deviceManager.allocator.rdma.enabled: false`
-into the runtime overlay. Setting `GPUSTACK_<MFR>_EXTERNAL_SHARED_ENABLED=true` on the worker
-propagates `global.manufacturers.<mfr>.allocator.external.shared` into that overlay and requires
+into the runtime overlay.
+
+Setting `GPUSTACK_<MFR>_EXTERNAL_SHARED_ENABLED=true` (and optional
+`GPUSTACK_<MFR>_EXTERNAL_SHARED_RESOURCE_NAME`) on the worker propagates
+`global.manufacturers.<mfr>.allocator.external.shared` into that overlay and requires
 `--disable-accelerator-allocator`.
 
 Two components sit outside `--disable-applications`:
@@ -110,6 +113,7 @@ Every optional or toggleable operator component and subchart switch with its def
 | Accelerator allocator | `deviceManager.allocator.accelerator.enabled` | `true` | `--disable-accelerator-allocator` |
 | Per-vendor allocator override | `global.manufacturers.<mfr>.allocator.enabled` | `null` | Inherits cluster-wide flag |
 | External shared pooling | `global.manufacturers.<mfr>.allocator.external.shared.enabled` | `false` | `GPUSTACK_<MFR>_EXTERNAL_SHARED_ENABLED` |
+| External shared resource | `global.manufacturers.<mfr>.allocator.external.shared.resourceName` | `""` | `GPUSTACK_<MFR>_EXTERNAL_SHARED_RESOURCE_NAME` |
 | *RDMA* allocator | `deviceManager.allocator.rdma.enabled` | `true` | `--disable-rdma-allocator` |
 | Vendor `RuntimeClass`es | `deviceManager.runtimeClasses.enabled` | `true` | Chart overlay default |
 | Host root read-only mount | `deviceManager.hostRootMount.enabled` | `true` | Chart overlay default |
