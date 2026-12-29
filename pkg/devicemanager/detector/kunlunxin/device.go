@@ -790,7 +790,7 @@ func (in *kunlunxin) verifySysfsMinor(bdf string, minor uint32) error {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return nil
+		return fmt.Errorf("read %s: %w", path, err)
 	}
 	sysfsMinor, ok := parseMajorMinor(string(raw))
 	if !ok {

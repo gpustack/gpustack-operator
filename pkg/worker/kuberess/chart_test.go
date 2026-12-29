@@ -489,6 +489,89 @@ func TestChartKunlunxinDeviceManager(t *testing.T) {
 	assert.True(t, sawXpuVol, "device-manager-kunlunxin defines gpustack-kunlunxin-driver hostPath volume")
 }
 
+// TestChartManufacturerSubset_BirenEnflameKunlunxin verifies that restricting
+// global.manufacturers to a subset of Biren, Enflame, and Kunlunxin renders only the enabled
+// Device Manager DaemonSets and emits RuntimeClass enflame only when Enflame is enabled.
+func TestChartManufacturerSubset_BirenEnflameKunlunxin(t *testing.T) {
+	cases := []struct {
+		name           string
+		enabled        []string
+		wantEnflameRC  bool
+		wantDaemonSets []string
+		wantAbsentDS   []string
+	}{
+		{
+			name:           "biren only",
+			enabled:        []string{nodefeature.ManufacturerBiren},
+			wantEnflameRC:  false,
+			wantDaemonSets: []string{nodefeature.ManufacturerBiren},
+			wantAbsentDS:   []string{nodefeature.ManufacturerEnflame, nodefeature.ManufacturerKunlunxin, nodefeature.ManufacturerNVIDIA},
+		},
+		{
+			name:           "enflame only",
+			enabled:        []string{nodefeature.ManufacturerEnflame},
+			wantEnflameRC:  true,
+			wantDaemonSets: []string{nodefeature.ManufacturerEnflame},
+			wantAbsentDS:   []string{nodefeature.ManufacturerBiren, nodefeature.ManufacturerKunlunxin, nodefeature.ManufacturerNVIDIA},
+		},
+		{
+			name:           "kunlunxin only",
+			enabled:        []string{nodefeature.ManufacturerKunlunxin},
+			wantEnflameRC:  false,
+			wantDaemonSets: []string{nodefeature.ManufacturerKunlunxin},
+			wantAbsentDS:   []string{nodefeature.ManufacturerBiren, nodefeature.ManufacturerEnflame, nodefeature.ManufacturerNVIDIA},
+		},
+		{
+			name:          "biren enflame kunlunxin subset",
+			enabled:       []string{nodefeature.ManufacturerBiren, nodefeature.ManufacturerEnflame, nodefeature.ManufacturerKunlunxin},
+			wantEnflameRC: true,
+			wantDaemonSets: []string{
+				nodefeature.ManufacturerBiren,
+				nodefeature.ManufacturerEnflame,
+				nodefeature.ManufacturerKunlunxin,
+			},
+			wantAbsentDS: []string{nodefeature.ManufacturerNVIDIA, nodefeature.ManufacturerAMD},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enabledSet := map[string]bool{}
+			for _, m := range tc.enabled {
+				enabledSet[m] = true
+			}
+			mfrOverrides := map[string]any{}
+			for _, m := range nodefeature.GetKnownAcceleratableManufacturers() {
+				if !enabledSet[m] {
+					mfrOverrides[m] = nil
+				}
+			}
+
+			rendered := renderChart(t, map[string]any{
+				"global": map[string]any{
+					"manufacturers": mfrOverrides,
+				},
+			})
+
+			_, hasEnflameRC := rendered["RuntimeClass//enflame"]
+			assert.Equal(t, tc.wantEnflameRC, hasEnflameRC)
+			_, hasBirenRC := rendered["RuntimeClass//biren"]
+			assert.False(t, hasBirenRC)
+			_, hasKunlunxinRC := rendered["RuntimeClass//kunlunxin"]
+			assert.False(t, hasKunlunxinRC)
+
+			for _, m := range tc.wantDaemonSets {
+				_, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-"+m]
+				assert.True(t, ok, "subset render should include device-manager-%s", m)
+			}
+			for _, m := range tc.wantAbsentDS {
+				_, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-"+m]
+				assert.False(t, ok, "subset render must omit disabled device-manager-%s", m)
+			}
+		})
+	}
+}
+
 // TestChartPciClassWhitelistMatchesNodeFeature ties the PCI device classes the chart tells NFD
 // to label to the ones the gpustack-cpu-info NodeFeatureRule matches. The rule is rendered in
 // Go (see apps_nfd_node_feature_rule.go), so the two lists are no longer one value read twice:

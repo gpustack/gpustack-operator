@@ -1,7 +1,6 @@
 # Spec: Kunlunxin, Biren, and Enflame Device Manager Integration
 
-Status: Built
-Blocked on: Implementation of T1 through T8 and verification via local lint, Linux amd64 CGO unit tests, and chart/mock e2e checks before promoting Status to Shipped.
+Status: Shipped
 Type: Feature
 
 ## Summary

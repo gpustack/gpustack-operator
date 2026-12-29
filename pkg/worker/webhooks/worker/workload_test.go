@@ -700,6 +700,39 @@ func TestWorkloadWebhook_ExternalSharedFitPin(t *testing.T) {
 			name: "Managed <base>.shared == 1 without external sharing needs no fit pin",
 			reqs: map[core.ResourceName]string{"nvidia.com/gpu.shared": "1"},
 		},
+		{
+			name: "Enflame Pattern A enflame.com/shared-gcu receives shared-free-cards fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerEnflame: {
+					Enabled:      true,
+					ResourceName: "enflame.com/shared-gcu",
+				},
+			},
+			reqs: map[core.ResourceName]string{"enflame.com/shared-gcu": "2"},
+			want: []core.NodeSelectorTerm{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "1")}}},
+		},
+		{
+			name: "Biren Pattern B birentech.com/gpu receives shared-free-cards fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerBiren: {
+					Enabled:      true,
+					ResourceName: "",
+				},
+			},
+			reqs: map[core.ResourceName]string{"birentech.com/gpu": "2"},
+			want: []core.NodeSelectorTerm{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "1")}}},
+		},
+		{
+			name: "Kunlunxin Pattern B kunlunxin.com/xpu receives shared-free-cards fit pin",
+			overrides: map[string]nodefeature.ExternalSharedConfig{
+				nodefeature.ManufacturerKunlunxin: {
+					Enabled:      true,
+					ResourceName: "",
+				},
+			},
+			reqs: map[core.ResourceName]string{"kunlunxin.com/xpu": "1"},
+			want: []core.NodeSelectorTerm{{MatchExpressions: []core.NodeSelectorRequirement{gt(_fitSharedKey, "0")}}},
+		},
 	}
 
 	for _, c := range cases {

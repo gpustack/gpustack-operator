@@ -297,11 +297,18 @@ spec:
         gpustack-cpu-info NodeFeatureRule presence label instead of NFD's single-vendor
         label so non-accelerator devices stay excluded and label keys stay valid.
       */}}
+      {{- $vendorIDs := list }}
+      {{- range (splitList "," ($identity.pciVendorID | toString)) }}
+      {{- $vid := trim . }}
+      {{- if and $vid (not (has $vid $vendorIDs)) }}
+      {{- $vendorIDs = append $vendorIDs $vid }}
+      {{- end }}
+      {{- end }}
       {{- $placement := dict }}
-      {{- if or (eq $manu "intel") (eq $manu "kunlunxin") (contains "," ($identity.pciVendorID | toString)) }}
+      {{- if or (eq $manu "intel") (eq $manu "kunlunxin") (gt (len $vendorIDs) 1) }}
       {{- $placement = dict (printf "feature.gpustack.ai/pci-%s.present" $manu) "true" }}
       {{- else }}
-      {{- $placement = dict (printf "feature.node.kubernetes.io/pci-%s.present" $identity.pciVendorID) "true" }}
+      {{- $placement = dict (printf "feature.node.kubernetes.io/pci-%s.present" (first $vendorIDs | default ($identity.pciVendorID | toString))) "true" }}
       {{- end }}
       nodeSelector:
         {{- merge $placement (deepCopy ($root.Values.global.nodeSelector | default dict)) | toYaml | nindent 8 }}

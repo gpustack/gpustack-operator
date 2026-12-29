@@ -6,6 +6,7 @@ package biren
 import (
 	"cmp"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ var (
 	leadingVendorPrefix = regexp.MustCompile(`(?i)^(?:birentech|biren)[\s_-]+`)
 
 	_ device.Detector = (*biren)(nil)
+	_ io.Closer       = (*biren)(nil)
 )
 
 type cachedAccelerator struct {
@@ -634,6 +636,25 @@ func (in *biren) ensureInit() brml.Return {
 
 	in.logger.Error(ret, "failed to initialize BRML library")
 	return ret
+}
+
+// Close releases the BRML session owned by this detector when Detector.Close runs.
+func (in *biren) Close() error {
+	if ret := in.shutdown(); !ret.IsSuccess() {
+		return ret
+	}
+	return nil
+}
+
+func (in *biren) shutdown() brml.Return {
+	in.initMu.Lock()
+	defer in.initMu.Unlock()
+
+	if !in.initialized {
+		return brml.SUCCESS
+	}
+	in.initialized = false
+	return in.brml.Shutdown()
 }
 
 // normalizeDeviceName trims whitespace and strips any leading "Birentech " or "Biren " brand

@@ -176,6 +176,17 @@ func (l *EFML) GetDevEccStatus(devIdx uint32) (EccStatus, Return) {
 	return ecc, ret
 }
 
+// GetEccStatus retrieves the scalar ECC status flag reported by EfmlGetEccStatus.
+func (l *EFML) GetEccStatus(devIdx uint32) (uint32, Return) {
+	if l.so.Lookup("EfmlGetEccStatus") != nil {
+		return 0, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var status uint32
+	ret := efmlGetEccStatus(devIdx, &status)
+	return status, ret
+}
+
 // GetProcessInfo retrieves active processes running on the indexed GCU (capped at MAX_PROCESS_COUNT).
 func (l *EFML) GetProcessInfo(devIdx uint32) ([]ProcessInfo, Return) {
 	if l.so.Lookup("EfmlGetProcessInfo") != nil {

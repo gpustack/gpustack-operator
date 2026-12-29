@@ -156,6 +156,20 @@ func (l *EFML) InitV2() Return {
 	return ret
 }
 
+// ErrorString returns a human-readable description for r, consulting EfmlErrorString when exported
+// and falling back to Return.Error otherwise.
+func (l *EFML) ErrorString(r Return) string {
+	if l.so.Lookup("EfmlErrorString") == nil {
+		buf := make([]byte, MAX_CHAR_BUFF_LEN)
+		if ret := efmlErrorString(r, &buf[0]); ret.IsSuccess() {
+			if msg := strings.TrimSpace(string(buf[:clen(buf)])); msg != "" {
+				return msg
+			}
+		}
+	}
+	return r.Error()
+}
+
 // GetDriverVer retrieves the Enflame kernel driver version string.
 func (l *EFML) GetDriverVer() (string, Return) {
 	if l.so.Lookup("EfmlGetDriverVer") != nil {

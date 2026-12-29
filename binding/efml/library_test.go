@@ -470,7 +470,10 @@ func TestEFML_MissingSymbolsReturnFunctionNotFound(t *testing.T) {
 	assert.Equal(t, fake.loadCount, fake.unloadCount, "failed Init/InitV2 must release library reference")
 
 	assert.Equal(t, ERROR_FUNCTION_NOT_FOUND, lib.Shutdown())
+	assert.Equal(t, ERROR_TIMEOUT.Error(), lib.ErrorString(ERROR_TIMEOUT))
 	_, ret := lib.GetDriverVer()
+	assert.Equal(t, ERROR_FUNCTION_NOT_FOUND, ret)
+	_, ret = lib.GetEccStatus(0)
 	assert.Equal(t, ERROR_FUNCTION_NOT_FOUND, ret)
 	_, ret = lib.GetDriverAccessPoint()
 	assert.Equal(t, ERROR_FUNCTION_NOT_FOUND, ret)

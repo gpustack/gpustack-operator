@@ -409,14 +409,21 @@ func (p *preflighter) checkSriovVxpuMode(accel *workercore.Accelerator, snap xpu
 	}
 
 	vxpuLabel := "unsupported"
-	if snap.initErr == nil {
+	switch {
+	case snap.initErr == nil:
 		if probe, ok := snap.lookup(accel); ok && probe.vxpuOK {
 			vxpuLabel = probe.vxpuMode
 		}
-	} else if !hasSysfs && bdf == "" {
+	case bdf == "":
 		c.State = device.PreflightStateUnavailable
 		c.Reason = snap.initErr.Error()
 		return c
+	case !hasSysfs:
+		if _, statErr := os.Stat(filepath.Join(sysfsRoot, bdf)); statErr != nil {
+			c.State = device.PreflightStateUnavailable
+			c.Reason = fmt.Sprintf("%v; sysfs PCI device %s is not accessible: %v", snap.initErr, bdf, statErr)
+			return c
+		}
 	}
 
 	state := "whole-pf"

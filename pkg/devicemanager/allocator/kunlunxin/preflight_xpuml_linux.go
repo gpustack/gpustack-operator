@@ -7,8 +7,6 @@ package kunlunxin
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	klog "k8s.io/klog/v2"
@@ -18,46 +16,18 @@ import (
 	"gpustack.ai/gpustack/pkg/device"
 )
 
-const xpumlLibPathEnv = "XPUML_LIB_PATH"
-
-var defaultXPUMLPaths = []string{
-	"/usr/local/xpu/so/libxpuml.so.1",
-	"/usr/local/xpu/lib64/libxpuml.so.1",
-	"libxpuml.so.1",
-	"libxpuml.so",
-	"/host/usr/local/xpu/so/libxpuml.so.1",
-	"/host/usr/lib/libxpuml.so.1",
-	"/host/usr/lib64/libxpuml.so.1",
-}
-
-func resolveXPUMLPaths(libPathEnv string) []string {
-	var paths []string
-	if override := strings.TrimSpace(libPathEnv); override != "" {
-		if info, err := os.Stat(override); err == nil && info.IsDir() {
-			paths = append(paths,
-				filepath.Join(override, "libxpuml.so.1"),
-				filepath.Join(override, "libxpuml.so"),
-			)
-		} else {
-			paths = append(paths, override)
-		}
-	}
-	return append(paths, defaultXPUMLPaths...)
-}
-
 func defaultXPUMLProbe(logger klog.Logger) func() xpumlSnapshot {
 	return func() xpumlSnapshot {
-		return probeXPUMLSnapshot(func() (binding.Library, *xpuml.XPUML) {
-			so := binding.NewLibrary(resolveXPUMLPaths(os.Getenv(xpumlLibPathEnv)), binding.WithLogger(logger))
-			return so, xpuml.NewWithLibrary(so)
+		return probeXPUMLSnapshot(func() *xpuml.XPUML {
+			return xpuml.New(binding.WithLogger(logger))
 		})
 	}
 }
 
 // probeXPUMLSnapshot collects read-only cXPU capability and host SR-IOV/vXPU mode via XPUML
 // without ever calling xpumlShutdown(), because detector and preflighter share one OS process.
-// The dlopen handle is unloaded directly via so.Unload() so handle refcounts stay balanced.
-func probeXPUMLSnapshot(newLib func() (binding.Library, *xpuml.XPUML)) xpumlSnapshot {
+// The dlopen handle is unloaded directly via lib.Unload() so handle refcounts stay balanced.
+func probeXPUMLSnapshot(newLib func() *xpuml.XPUML) xpumlSnapshot {
 	snap := xpumlSnapshot{
 		byUUID:  make(map[string]xpumlCardProbe),
 		byBDF:   make(map[string]xpumlCardProbe),
@@ -65,19 +35,19 @@ func probeXPUMLSnapshot(newLib func() (binding.Library, *xpuml.XPUML)) xpumlSnap
 		byIndex: make(map[uint32]xpumlCardProbe),
 	}
 
-	so, lib := newLib()
+	lib := newLib()
 	ret := lib.Init()
 	switch {
 	case ret.IsSuccess():
-		defer func() { _ = so.Unload() }()
+		defer func() { _ = lib.Unload() }()
 	case ret == xpuml.ERROR_ALREADY_INITIALIZED:
 		// lib.Init() unloads on non-SUCCESS return; reload the shared handle without re-calling
 		// xpumlInit or xpumlShutdown so device queries still work cleanly.
-		if loadErr := so.Load(); loadErr != nil {
-			snap.initErr = fmt.Errorf("XPUML probe reload failed: %w", loadErr)
+		if loadRet := lib.Load(); !loadRet.IsSuccess() {
+			snap.initErr = fmt.Errorf("XPUML probe reload failed: %w", loadRet)
 			return snap
 		}
-		defer func() { _ = so.Unload() }()
+		defer func() { _ = lib.Unload() }()
 	default:
 		snap.initErr = fmt.Errorf("XPUML probe initialization failed: %w", ret)
 		return snap

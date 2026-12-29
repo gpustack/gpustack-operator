@@ -240,15 +240,13 @@ func TestPreflightAccelerator_Checks(t *testing.T) {
 			require.NoError(t, os.WriteFile(ctrlSysfs, []byte(tc.sysfsCtrlDev), 0o600))
 
 			bdf := "0000:3a:00.0"
-			if tc.sysfsNumVFs != "" || tc.sysfsTotalVFs != "" {
-				bdfDir := filepath.Join(sysfsDir, bdf)
-				require.NoError(t, os.MkdirAll(bdfDir, 0o755))
-				if tc.sysfsNumVFs != "" {
-					require.NoError(t, os.WriteFile(filepath.Join(bdfDir, "sriov_numvfs"), []byte(tc.sysfsNumVFs), 0o600))
-				}
-				if tc.sysfsTotalVFs != "" {
-					require.NoError(t, os.WriteFile(filepath.Join(bdfDir, "sriov_totalvfs"), []byte(tc.sysfsTotalVFs), 0o600))
-				}
+			bdfDir := filepath.Join(sysfsDir, bdf)
+			require.NoError(t, os.MkdirAll(bdfDir, 0o755))
+			if tc.sysfsNumVFs != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(bdfDir, "sriov_numvfs"), []byte(tc.sysfsNumVFs), 0o600))
+			}
+			if tc.sysfsTotalVFs != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(bdfDir, "sriov_totalvfs"), []byte(tc.sysfsTotalVFs), 0o600))
 			}
 
 			pf := NewPreflighter(device.PreflighterOptions{Logger: klog.Background()}).(*preflighter)

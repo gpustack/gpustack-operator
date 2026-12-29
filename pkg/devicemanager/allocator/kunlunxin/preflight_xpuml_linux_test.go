@@ -191,9 +191,8 @@ func TestPreflightAccelerator_XPUMLProbeNeverCallsShutdown(t *testing.T) {
 		pf.controlSysfsDevPath = ctrlSysfs
 		pf.sysfsPCIDevicesPath = sysfsDir
 		pf.probeXPUML = func() xpumlSnapshot {
-			return probeXPUMLSnapshot(func() (binding.Library, *xpuml.XPUML) {
-				so := binding.NewLibrary([]string{soPath}, binding.WithLogger(logger))
-				return so, xpuml.NewWithLibrary(so)
+			return probeXPUMLSnapshot(func() *xpuml.XPUML {
+				return xpuml.NewWithLibrary(binding.NewLibrary([]string{soPath}, binding.WithLogger(logger)))
 			})
 		}
 

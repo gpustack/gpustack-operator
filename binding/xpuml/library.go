@@ -77,6 +77,24 @@ func (l *XPUML) Init() Return {
 	return ret
 }
 
+// Load loads libxpuml.so.1 without invoking xpumlInit. Callers that load directly (for example
+// after ERROR_ALREADY_INITIALIZED in a shared process) must pair Load with Unload.
+func (l *XPUML) Load() Return {
+	if err := l.so.Load(); err != nil {
+		return ERROR_LIBRARY_NOT_FOUND
+	}
+	return SUCCESS
+}
+
+// Unload decrements the shared-library reference count without calling xpumlShutdown.
+// Use Unload in read-only probes that share a process with an active detector session.
+func (l *XPUML) Unload() Return {
+	if err := l.so.Unload(); err != nil {
+		return ERROR_UNKNOWN
+	}
+	return SUCCESS
+}
+
 // Shutdown shuts down the XPUML runtime and unloads libxpuml.so.1.
 func (l *XPUML) Shutdown() Return {
 	if l.so.Lookup("xpumlShutdown") != nil {
