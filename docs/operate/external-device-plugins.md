@@ -116,10 +116,8 @@ allocations:
   External `Exclusive`-only pools (`SH == 0`). Whole-card `Exclusive` submissions (`Pod`, `Instance`,
   `ModelDeployment`, and `ModelDeploymentForger`) are rejected on External `Shared`-only pools
   (`EX == 0 && SH > 0`).
-- **Unified SSH support**: Newly created SSH-enabled `Instance`s run static `gpustack-sshd` inside
-  `main`, so accelerated SSH `Instance`s work on `External`, `Mixed`, and `Managed` pools alike. The
-  legacy `device.gpustack.ai/<mfr>.visibility` resource is deprecated for two releases (tracked in
-  [gpustack/gpustack-operator#1043](https://github.com/gpustack/gpustack-operator/issues/1043)).
+- **Unified SSH support**: SSH-enabled `Instance`s run static `gpustack-sshd` inside `main`, so
+  accelerated SSH `Instance`s work on `External`, `Mixed`, and `Managed` pools alike.
 - **Vendor MIG**: Vendor-managed MIG resources (`nvidia.com/mig-*`) are not modeled as GPUStack
   partitioning pools.
 
@@ -146,7 +144,7 @@ Before disabling Pattern A external sharing (switching back to `Managed` mode or
 `External` mode), drain all running external shared `Pod`s.
 
 For a custom `allocator.external.shared.resourceName` (such as `metax-tech.com/shared-gpu` or
-Enflame `enflame.com/shared-gcu`), keep `allocator.external.shared.resourceName` set with
+`enflame.com/shared-gcu`), keep `allocator.external.shared.resourceName` set with
 `allocator.external.shared.enabled=false` during the transition upgrade so `device-manager` catches
 missed `Pod`s with `DrainRequired`, then clear `resourceName` to `""` once every `Node` is clean.
 

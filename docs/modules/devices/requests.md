@@ -43,25 +43,20 @@ views (`EX`, `SH`, `SL`, and `PT`).
 | `<base>.partitioned` | Device plugin (`Partitioned`) | Partitioned | Always `1` | Healthy tokens |
 | `<base>.partitioned.units` | Node capacity | Partitioned | **Webhook-derived** (never set manually) | Cards × `1,600,000` |
 | `<base>.partitioned.<kind>-<profile>` | Node capacity | Partitioned | Always `1` | `allocated + remaining` |
-| `device.gpustack.ai/<manufacturer>.visibility` | Device plugin (`Visibility`, deprecated) | Any card | Legacy 2/2 `sshd` sidecar card count | Healthy tokens |
 
 - **Webhook-owned `.units` keys**: The `Pod` webhook overwrites `.units` from slice memory or
   partition VRAM to charge Kueue `credits.gpustack.ai/<manufacturer>`.
 - **Token binding**: `<base>`, `.shared`, and `.sliced` tokens bind specific cards in kubelet, while
-  `.partitioned` and `.visibility` tokens are fungible counts resolved by Device Manager at
-  `Allocate`.
+  `.partitioned` tokens are fungible counts resolved by Device Manager at `Allocate`.
 - **External shared keys**: When `allocator.external.shared.enabled` is `true`, standalone `Pod`s
   requesting `<base>.shared` are rewritten to the configured external `resourceName` (Pattern A) or
   `<base>` (Pattern B, 10 shares/card). `Job`, `Deployment`, and other controller `Workload`
   templates must request that target key directly so Kueue evaluates quota before `Pod` creation;
   requesting `<base>.shared` in a controller template under Pattern B or a custom Pattern A key
   stays `Pending` in Kueue because nodes advertise `<sharedRes>` or `<base>` instead.
-- **Deprecated visibility key**: `device.gpustack.ai/<manufacturer>.visibility` is deprecated for two
-  releases (tracked in `gpustack/gpustack-operator#1043`); new SSH `Instance`s run single-container
-  `gpustack-sshd` inside `main` with no `.visibility` request.
 - **Whole-card-only vendors**: Biren (`birentech.com/gpu`), Denglin (`denglinai.com/gpu`),
   Enflame (`enflame.com/gcu`), Intel (`intel.com/gpu`), and Kunlunxin (`kunlunxin.com/xpu`)
-  support `Exclusive`, `Shared`, deprecated `Visibility`, and `External` modes and do not advertise `.sliced*`
+  support `Exclusive`, `Shared`, and `External` modes and do not advertise `.sliced*`
   or `.partitioned*` keys.
 
 ### Pod request examples
@@ -179,23 +174,6 @@ spec:
           nvidia.com/gpu.partitioned.mig-3g.40gb: "1"  # always "1"
 ```
 
-**Legacy SSH visibility sidecar** (deprecated for two releases in favor of single-container
-`gpustack-sshd`; kept for pre-upgrade 2/2 `Instance` `Pod`s):
-
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: ssh-sidecar
-spec:
-  containers:
-    - name: sshd
-      image: gpustack/ssh-server:v1.4.0
-      resources:
-        limits:
-          device.gpustack.ai/nvidia.visibility: "1"
-```
-
 ### Instance API requests
 
 An `Instance` declares whole cards, one logical slice, or one hardware partition in
@@ -264,8 +242,8 @@ spec:
   be returned and `Allocate` rejects overcommitment.
 - **Selection order**: Over-specified lists take the highest-priority available cards up to the
   request size, returned in ascending hardware order.
-- **Unsupported modes**: Hardware partitioning (`Partitioned` / MIG) and legacy SSH visibility
-  sidecars ignore preferred-card annotations.
+- **Unsupported modes**: Hardware partitioning (`Partitioned` / MIG) ignores preferred-card
+  annotations.
 - **Pod scope**: Both annotations apply at `Pod` scope across all containers requesting accelerators.
 
 ## Request rules
@@ -392,8 +370,7 @@ spec:
 
 ### Rule 6: Slicing container count
 
-At most **one** container per `Pod` may request `.sliced*` or `.partitioned*` keys
-(`.visibility` sidecars are exempt):
+At most **one** container per `Pod` may request `.sliced*` or `.partitioned*` keys:
 
 ```yaml
 apiVersion: v1
@@ -550,7 +527,7 @@ Logical slicing mechanism and slice limits per manufacturer:
 
 Biren (`birentech.com/gpu`), Denglin (`denglinai.com/gpu`), Enflame (`enflame.com/gcu`), Intel
 (`intel.com/gpu`), and Kunlunxin (`kunlunxin.com/xpu`) support whole-card exclusive and shared modes
-only (plus deprecated `Visibility` and `External` modes), with no `.sliced*` or `.partitioned*` keys.
+only (plus `External` mode), with no `.sliced*` or `.partitioned*` keys.
 
 ### Inspecting pools and quota
 

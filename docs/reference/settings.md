@@ -596,9 +596,9 @@ NVIDIA only):
   `envvar` with the reason logged whenever it cannot confirm CDI is safe on that node).
 
 A manufacturer whose allocator injects `/dev` nodes itself, or that ships no CDI generator, has nothing
-for the CDI channel to resolve, so the variable does nothing there. The partitioned (MIG) family and
-partition-backed visibility always use `envvar`, whatever the strategy names, since a MIG instance is
-materialized at `Allocate` time and no pre-generated specification names it.
+for the CDI channel to resolve, so the variable does nothing there. The partitioned (MIG) family
+always uses `envvar`, whatever the strategy names, since a MIG instance is materialized at `Allocate`
+time and no pre-generated specification names it.
 
 Prefer `auto` over naming the CDI channel yourself. The CDI channel needs a container engine that
 resolves CDI requests (containerd 2.x does; containerd 1.7 only with `enable_cdi = true`). Ask for it on

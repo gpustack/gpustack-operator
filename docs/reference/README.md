@@ -87,7 +87,7 @@ tables, raw captures and deterministic simulations; public guides own operator p
 | `Tokenize role exclusion` | Scaling | [Scaling Internals](model-deployment-scaling-internals.md#tokenize-role-exclusion) |
 | `Proportional`, `TokenThroughput`, `Predictive` | Simulation | [Model Deployment Scaling Simulation](model-deployment-scaling-simulation.md#fixture-and-provenance) |
 | `instances/<name>/metrics`, `gpustack_instance_*` | Subresource | [Instance Metrics Reference](instances-metrics.md#subresource) |
-| `gpustack-sshd`, `stage-ssh-server` | SSH Runtime | [Device Discovery](devices-discovery.md#ssh-instances-and-visibility) |
+| `gpustack-sshd`, `stage-ssh-server` | SSH Runtime | [Device Discovery](devices-discovery.md#ssh-instances) |
 
 ## Evidence labels
 

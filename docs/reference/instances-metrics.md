@@ -100,7 +100,7 @@ metadata:
 sample:
   accelerators:
     - id: <device-id>  # Partitioned grants use the partition's own ID, such as a MIG UUID.
-      mode: Exclusive  # Exclusive, Shared, Sliced, Partitioned or legacy Visibility; also the exporter label.
+      mode: Exclusive  # Exclusive, Shared, Sliced, or Partitioned; also the exporter label.
       memoryTotalMiB: 8192  # Granted memory, MiB: device, slice quota or partition capacity.
       memoryUsedMiB: 1024  # Measured memory held from the grant, MiB.
       memoryUtilizationPercent: 12  # Used over total, percent.
@@ -570,8 +570,7 @@ it is accepted and never enforced, so the port stays open.
   share of the card rather than of anything that `Instance` was promised.
 - **An accelerator two containers of one `Pod` were separately granted reports no figures of its own.**
   One `accelerators[]` entry cannot hold two grants, and picking one or summing them would report a
-  quota nobody was granted; the card's temperature, power and health still publish. A `Visibility`
-  sidecar is not a second grant (it sees what its sibling holds) and does not trigger this.
+  quota nobody was granted; the card's temperature, power and health still publish.
 - **An `Instance` on a node with no accelerators has no accelerator series on the exporter** — the
   exporter lives where the accelerators are. The subresource still answers for it, and for a
   stopped `Instance`: the exporter publishes nothing at all for one, rather than a row of zeros.
