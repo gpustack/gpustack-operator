@@ -1572,7 +1572,7 @@ router paths:</p>
 </table>
 <h2 id="direct-kv-transports">Direct KV transports</h2>
 <p><em><code>spec.kvTransfer.backend</code></em> selects <code>Mooncake</code>, <code>NIXL</code> or <code>HIXL</code>. If omitted, it defaults to
-<code>Mooncake</code> on non-Ascend pools and <code>HIXL</code> on Ascend pools.</p>
+<code>HIXL</code> on Ascend pools, <code>NIXL</code> on Intel XPU pools, and <code>Mooncake</code> on other pools.</p>
 <div class="code-block">
   <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
@@ -1586,8 +1586,9 @@ router paths:</p>
 </span></span></span></code></pre></div>
 </div>
 <ul>
-<li><strong>Backend refusals</strong>: Admission rejects <code>HIXL</code> off Ascend (or CPU-only), <code>NIXL</code> on Ascend, and
-mixed Ascend/non-Ascend <em>PD</em> pairs (see <a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/#admission-refusals">Admission refusals</a>
+<li><strong>Backend refusals</strong>: Admission rejects <code>HIXL</code> off Ascend (or CPU-only), <code>NIXL</code> on Ascend,
+mixed Ascend/non-Ascend <em>PD</em> pairs, and mixed-vendor <em>PD</em> pairs with conflicting default backends
+when <em><code>spec.kvTransfer.backend</code></em> is omitted (see <a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/#admission-refusals">Admission refusals</a>
 ).</li>
 <li><strong>Fabric derivation</strong>: Mooncake selects <code>ascend</code> on Ascend, <code>efa</code> when both roles set
 <em><code>resources.interface &gt; 0</code></em> under EFA, <code>hip</code> on AMD ROCm, <code>rdma</code> when both roles set
@@ -1710,7 +1711,9 @@ the deployment atomically (see <a href="/gpustack-operator/main/docs/modules/mod
 <a href="/gpustack-operator/main/docs/operate/installation-modes/#worker-managed-resources">Worker-managed resources</a>
 ).</p>
 <p>Different manufacturers use separate pool queues (<code>credits.gpustack.ai/&lt;manufacturer&gt;</code>). Mixed
-Ascend/non-Ascend <em>PD</em> pairs fail admission; mixed non-Ascend pairs are admitted but unmeasured.</p>
+Ascend/non-Ascend <em>PD</em> pairs always fail admission; other mixed-vendor pairs fail admission when
+<em><code>spec.kvTransfer.backend</code></em> is omitted and their roles resolve conflicting default backends, and
+are admitted (unmeasured) when an explicit compatible backend is set.</p>
 <h3 id="role-endpoints">Role endpoints</h3>
 <p>Each role publishes a <code>ClusterIP</code> <code>Service</code> named <code>&lt;deployment&gt;-&lt;role&gt;</code> beside the deployment-wide
 <code>Service</code>, used by the router and direct role debugging.</p>

@@ -25,6 +25,8 @@ disaggregated-tokenization (*Tokenize*) configurations.
 | vLLM-Ascend | alone | `0.23.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0rc1`+ | `0.3.11.post1` (`0.23.0`–`0.30.0`); `0.3.14` (`0.32.0`); `0.3.14.post1` (`>= 0.34.0`) | — |
 | vLLM-Ascend | *prefill/decode*, direct transfer | `0.23.0`, behind `llm-d-router`; `--enable-scale-out` is also required on `0.30.0rc1`+ | `0.3.11.post1` (`0.23.0`–`0.30.0`); `0.3.14` (`0.32.0`); `0.3.14.post1` (`>= 0.34.0`) | — |
 | vLLM-Ascend | with a Mooncake store, alone or as a pair | `0.23.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0rc1`+ | `0.3.11.post1` (`0.23.0`–`0.30.0`); `0.3.14` (`0.32.0`); `0.3.14.post1` (`>= 0.34.0`) | matching `-cann` store image (`0.3.11.post1-cann*` or `0.3.14-cann*`) |
+| vLLM (Intel XPU) | alone | `0.27.1` (`vllm/vllm-openai-xpu:v0.27.1`; set `spec.engine.version` explicitly) | — (not bundled in upstream image) | — |
+| vLLM (Intel XPU) | *prefill/decode*, direct transfer over `NIXL` | `0.27.1`, behind `vllm-router` or `llm-d-router` | — (defaults to `NIXL`; explicit `Mooncake` or shared store requires a custom TENT + XPU build) | — |
 | SGLang | alone | `0.5.18`, run as the halves of a pair | `0.3.12.post1`–`0.3.13.post1` (`0.5.18`–`0.5.23`); `0.3.14` (`>= 1.0.0`) | — |
 | SGLang | *prefill/decode*, direct transfer over `tcp` | `0.5.18` | `0.3.12.post1`–`0.3.13.post1` (`0.5.18`–`0.5.23`); `0.3.14` (`>= 1.0.0`) | — |
 | SGLang | with a Mooncake store | `0.5.18`, run as a pair | `0.3.12.post1`–`0.3.13.post1` (`0.5.18`–`0.5.23`); `0.3.14` (`>= 1.0.0`) | `0.3.14` for `>= 1.0.0` ([default store image](/gpustack-operator/main/docs/modules/kv-cache/backend/index.md#backend-images)); `0.3.13.post1` for `0.5.22`–`0.5.23`; `0.3.12.post1` for `0.5.18`–`0.5.20` |
@@ -51,8 +53,11 @@ disaggregated-tokenization (*Tokenize*) configurations.
   (`gpustack/mirrored-mooncake:0.3.14-cpu`) pairs with `vLLM >= 0.34.0` and `SGLang >= 1.0.0`, while
   older `0.3.13.post1` engines (`vLLM 0.29.0`–`0.33.0`, `SGLang 0.5.22`–`0.5.23`) pin
   `0.3.13.post1-cpu` ([Version compatibility](/gpustack-operator/main/docs/modules/kv-cache/backend/index.md#version-compatibility)).
-- **Direct transport defaults**: Listed runs moved KV over `tcp`, or `ascend` on vLLM-Ascend (which
-  does not support direct `tcp`; see [Role links and connectors](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md#role-links-and-connectors)).
+- **Intel XPU images**: Upstream `vllm/vllm-openai-xpu` images omit Mooncake, so Intel XPU *PD*
+  defaults to `NIXL`; explicit `Mooncake` *PD* or *`spec.kvCache`* requires a custom TENT + XPU
+  Mooncake build.
+- **Direct transport defaults**: Listed runs moved KV over `tcp`, `NIXL` on Intel XPU, or `ascend`
+  on vLLM-Ascend (which does not support direct `tcp`; see [Role links and connectors](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md#role-links-and-connectors)).
 - **Encoder floor**: Pick an image meeting the [supported serving configurations](/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/index.md#supported-serving-configurations)
   floor (`0.30.0` for NVIDIA/AMD `ECCPUConnector`, `0.30.0rc1` for Ascend `ECExampleConnector`,
   `0.5.10` for SGLang); admission does not enforce it.

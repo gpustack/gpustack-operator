@@ -39,7 +39,7 @@ text{font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;fill:var(
 <rect x="402" y="168" width="340" height="64" rx="10" class="card"/>
 <rect x="402" y="176" width="4" height="48" rx="2" fill="var(--purple)"/>
 <text x="418" y="194" class="head">When backend is omitted</text>
-<text x="418" y="216" class="tiny">Ascend -&gt; HIXL  |  NVIDIA / AMD -&gt; Mooncake</text>
+<text x="418" y="216" class="tiny">Ascend: HIXL | Intel: NIXL | Other: Mooncake</text>
 
 <path d="M742 200 H798" class="wire-purple"/>
 
@@ -52,7 +52,7 @@ text{font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;fill:var(
 <path d="M274 232 V276" class="wire-blue"/>
 <text x="52" y="266" class="tinymuted">Mooncake / omitted (NVIDIA, AMD)</text>
 <path d="M320 232 V252 H692 V276" class="wire-purple"/>
-<text x="548" y="268" class="tinymuted">NIXL (NVIDIA, AMD)</text>
+<text x="528" y="268" class="tinymuted">NIXL / omitted (Intel XPU)</text>
 <path d="M572 232 V244 H1018 V276" class="wire-amber"/>
 <text x="846" y="264" class="tinymuted">HIXL / omitted (Ascend)</text>
 
@@ -107,7 +107,7 @@ text{font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;fill:var(
 <!-- COLUMN 2: NIXL -->
 <rect x="530" y="276" width="324" height="716" rx="14" class="panel"/>
 <rect x="530" y="276" width="324" height="36" rx="14" fill="var(--purple)" opacity=".14"/>
-<text x="550" y="299" class="head" style="fill:var(--purple)">Backend: NIXL  (NVIDIA / AMD)</text>
+<text x="550" y="299" class="head" style="fill:var(--purple)">Backend: NIXL (NVIDIA/AMD/Intel)</text>
 <text x="550" y="330" class="detail">Checks aws-efa-enabled or EFA KV pool:</text>
 
 <!-- NIXL Case 1: EFA Active -->

@@ -242,7 +242,7 @@ engine version backfill; validating for the rules below) plus CRD schema checks 
 | Whole-card count exceeding pool capacity | Pool total capacity (not free capacity) |
 | Invalid or unsupported *`resources.interface`* | Role interface field and blocking protocol (asymmetric A5 *PD*, `SGLang` Ascend, A2/A3, unconverged `family`, mixed backend/fabric) |
 | Accelerator request without `acceleratorType` | Omit accelerator resources for CPU-only role or select an `AcceleratorType` |
-| Incompatible *`kvTransfer.backend`* or mixed Ascend pair | Field path and incompatible manufacturer (`HIXL` on non-Ascend/CPU, `NIXL` on Ascend, mixed Ascend/non-Ascend *PD*) |
+| Incompatible *`kvTransfer.backend`* or mixed *PD* pair | Field path and incompatible manufacturer (`HIXL` on non-Ascend/CPU, `NIXL` on Ascend, mixed Ascend/non-Ascend *PD*, or conflicting default backends when *`kvTransfer.backend`* is omitted) |
 | *Prefill* + *Decode* both logically slicing same accelerator group | Both roles and slice field (whole cards and hardware partitions accepted) |
 | `<deployment>-<role>` not a DNS-1035 label | Combined `Service` name (`> 63` chars or dot); existing stored roles exempt |
 | Colliding derived `Service` names (e.g., role `x-r0` vs multi-member `x`) | Shared name and both claimants (checked on every edit) |

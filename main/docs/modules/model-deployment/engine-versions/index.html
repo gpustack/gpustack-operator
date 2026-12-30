@@ -1369,6 +1369,20 @@ disaggregated-tokenization (<em>Tokenize</em>) configurations.</p>
 					<td>matching <code>-cann</code> store image (<code>0.3.11.post1-cann*</code> or <code>0.3.14-cann*</code>)</td>
 			</tr>
 			<tr>
+					<td>vLLM (Intel XPU)</td>
+					<td>alone</td>
+					<td><code>0.27.1</code> (<code>vllm/vllm-openai-xpu:v0.27.1</code>; set <code>spec.engine.version</code> explicitly)</td>
+					<td>— (not bundled in upstream image)</td>
+					<td>—</td>
+			</tr>
+			<tr>
+					<td>vLLM (Intel XPU)</td>
+					<td><em>prefill/decode</em>, direct transfer over <code>NIXL</code></td>
+					<td><code>0.27.1</code>, behind <code>vllm-router</code> or <code>llm-d-router</code></td>
+					<td>— (defaults to <code>NIXL</code>; explicit <code>Mooncake</code> or shared store requires a custom TENT + XPU build)</td>
+					<td>—</td>
+			</tr>
+			<tr>
 					<td>SGLang</td>
 					<td>alone</td>
 					<td><code>0.5.18</code>, run as the halves of a pair</td>
@@ -1454,8 +1468,11 @@ their own). Match <code>KVCacheBackend</code> members to the client&rsquo;s mino
 older <code>0.3.13.post1</code> engines (<code>vLLM 0.29.0</code>–<code>0.33.0</code>, <code>SGLang 0.5.22</code>–<code>0.5.23</code>) pin
 <code>0.3.13.post1-cpu</code> (<a href="/gpustack-operator/main/docs/modules/kv-cache/backend/#version-compatibility">Version compatibility</a>
 ).</li>
-<li><strong>Direct transport defaults</strong>: Listed runs moved KV over <code>tcp</code>, or <code>ascend</code> on vLLM-Ascend (which
-does not support direct <code>tcp</code>; see <a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#role-links-and-connectors">Role links and connectors</a>
+<li><strong>Intel XPU images</strong>: Upstream <code>vllm/vllm-openai-xpu</code> images omit Mooncake, so Intel XPU <em>PD</em>
+defaults to <code>NIXL</code>; explicit <code>Mooncake</code> <em>PD</em> or <em><code>spec.kvCache</code></em> requires a custom TENT + XPU
+Mooncake build.</li>
+<li><strong>Direct transport defaults</strong>: Listed runs moved KV over <code>tcp</code>, <code>NIXL</code> on Intel XPU, or <code>ascend</code>
+on vLLM-Ascend (which does not support direct <code>tcp</code>; see <a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#role-links-and-connectors">Role links and connectors</a>
 ).</li>
 <li><strong>Encoder floor</strong>: Pick an image meeting the <a href="/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/#supported-serving-configurations">supported serving configurations</a>
 
