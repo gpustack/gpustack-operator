@@ -1060,6 +1060,11 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				},
 			)
 		}
+		resolvedManu, manuErr := resolveSandboxManufacturer(spec)
+		isAMD := manuErr == nil && strings.EqualFold(resolvedManu, "amd")
+		if isAMD {
+			verifierEnv = append(verifierEnv, rocmBenchmarkNoInterceptEnvVars...)
+		}
 		stageSentinelCommand := []string{"cp", "-R", OperatorSentinelSourceDir + "/.", SentinelMountPath + "/"}
 		stageSentinelMounts := []core.VolumeMount{
 			{Name: SentinelVolumeName, MountPath: SentinelMountPath},
@@ -1102,6 +1107,23 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		switch {
 		case enableEnginePlugin:
 			baselineTimeoutSec := min(int64(60), max(int64(15), deadlineSeconds/20))
+			baselineEnv := []core.EnvVar{
+				{Name: envPythonPath, Value: SentinelMountPath},
+				{Name: envEngineSentinelEnable, Value: "0"},
+				{Name: EnvForgeEnginePluginDir, Value: EnginePluginMountPath},
+				{Name: EnvForgeInputDir, Value: InputMountPath},
+				{Name: EnvForgeBaselineFile, Value: baselineFilePath},
+				{Name: EnvForgeBaselineTimeoutSeconds, Value: strconv.FormatInt(baselineTimeoutSec, 10)},
+				{Name: EnvForgeRequireEngineNativeBaseline, Value: "1"},
+				{Name: "HOME", Value: "/tmp"},
+				{Name: "TMPDIR", Value: "/tmp"},
+				{Name: "TRITON_CACHE_DIR", Value: "/tmp/forge-baseline-triton"},
+				{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/forge-baseline-inductor"},
+				{Name: "XDG_CACHE_HOME", Value: "/tmp/forge-baseline-cache"},
+			}
+			if isAMD {
+				baselineEnv = append(baselineEnv, rocmBenchmarkNoInterceptEnvVars...)
+			}
 			baselineContainer := core.Container{
 				Name:                     BaselineContainerName,
 				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
@@ -1112,20 +1134,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 					"--output-path", baselineFilePath,
 					"--timeout-seconds", strconv.FormatInt(baselineTimeoutSec, 10),
 				},
-				Env: []core.EnvVar{
-					{Name: envPythonPath, Value: SentinelMountPath},
-					{Name: envEngineSentinelEnable, Value: "0"},
-					{Name: EnvForgeEnginePluginDir, Value: EnginePluginMountPath},
-					{Name: EnvForgeInputDir, Value: InputMountPath},
-					{Name: EnvForgeBaselineFile, Value: baselineFilePath},
-					{Name: EnvForgeBaselineTimeoutSeconds, Value: strconv.FormatInt(baselineTimeoutSec, 10)},
-					{Name: EnvForgeRequireEngineNativeBaseline, Value: "1"},
-					{Name: "HOME", Value: "/tmp"},
-					{Name: "TMPDIR", Value: "/tmp"},
-					{Name: "TRITON_CACHE_DIR", Value: "/tmp/forge-baseline-triton"},
-					{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/forge-baseline-inductor"},
-					{Name: "XDG_CACHE_HOME", Value: "/tmp/forge-baseline-cache"},
-				},
+				Env:             baselineEnv,
 				Resources:       *gpuResources.DeepCopy(),
 				SecurityContext: sandboxContainerSecurityContext(),
 				VolumeMounts: []core.VolumeMount{
@@ -1286,6 +1295,12 @@ var sandboxDefaultScratchEnvVars = []core.EnvVar{
 	{Name: "TRITON_CACHE_DIR", Value: "/tmp/triton"},
 	{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/inductor"},
 	{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
+}
+
+var rocmBenchmarkNoInterceptEnvVars = []core.EnvVar{
+	{Name: "HSA_TOOLS_DISABLE_REGISTER", Value: "1"},
+	{Name: "ROCPROFILER_REGISTER_ENABLED", Value: "0"},
+	{Name: "ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY", Value: "0"},
 }
 
 func mockRunnerEnvVars(

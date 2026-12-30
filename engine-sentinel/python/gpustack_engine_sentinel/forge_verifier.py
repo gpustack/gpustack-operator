@@ -176,6 +176,7 @@ MUTABLE_OP_FAMILIES: frozenset[str] = frozenset(
 )
 DEFAULT_L2_FLUSH_MIN_BYTES = 64 * 1024 * 1024
 DEFAULT_L2_FLUSH_MAX_BYTES = 256 * 1024 * 1024
+ROCM_PER_ITER_SYNC_ALLOWANCE_MS = 0.5
 DEFAULT_GUARD_CANARY_ROWS = 64
 MAX_GUARD_CANARY_BYTES = 16 * 1024 * 1024
 GUARD_INT_POISON_SENTINEL = -13
@@ -402,12 +403,31 @@ CHILD_ENV_ALLOWLIST_EXACT: frozenset[str] = frozenset(
         "HIP_VISIBLE_DEVICES",
         "ROCR_VISIBLE_DEVICES",
         "HSA_OVERRIDE_GFX_VERSION",
+        "ROCM_PATH",
+        "ROCM_HOME",
+        "HIP_PATH",
+        "HIP_CLANG_PATH",
+        "HIP_DEVICE_LIB_PATH",
+        "HSA_TOOLS_DISABLE_REGISTER",
+        "ROCPROFILER_REGISTER_ENABLED",
+        "ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY",
         "LANG",
         "LC_ALL",
         "PYTHONNOUSERSITE",
         "PYTHONUNBUFFERED",
         "XDG_CACHE_HOME",
     }
+)
+
+_ROCM_NO_INTERCEPT_DEFAULTS: tuple[tuple[str, str], ...] = (
+    ("HSA_TOOLS_DISABLE_REGISTER", "1"),
+    ("ROCPROFILER_REGISTER_ENABLED", "0"),
+    ("ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY", "0"),
+)
+_ROCM_INTERCEPT_TOOL_ENV_KEYS: tuple[str, ...] = (
+    "HSA_TOOLS_LIB",
+    "ROCP_TOOL_LIBRARIES",
+    "ROCPROFILER_REGISTER_LIBRARY",
 )
 
 CHILD_ENV_ALLOWLIST_PREFIXES: tuple[str, ...] = (
@@ -2981,6 +3001,47 @@ def _compare_outputs(
     )
 
 
+def _is_rocm_torch(torch_mod: Any | None) -> bool:
+    """Return True strictly on AMD ROCm/HIP PyTorch builds (False on NVIDIA CUDA, CPU, and fake torch)."""
+    if torch_mod is None:
+        return False
+    ver_mod = getattr(torch_mod, "version", None)
+    hip_ver = getattr(ver_mod, "hip", None) if ver_mod is not None else None
+    return isinstance(hip_ver, str) and bool(hip_ver.strip())
+
+
+def _is_rocm_host_env(env: Mapping[str, str] | None = None) -> bool:
+    """Return True strictly on AMD ROCm host environments (never on NVIDIA CUDA hosts)."""
+    eff_env = os.environ if env is None else env
+    if Path("/proc/driver/nvidia/version").exists():
+        return False
+    has_cuda_vis = bool((eff_env.get("CUDA_VISIBLE_DEVICES") or "").strip())
+    has_rocm_vis = bool(
+        (eff_env.get("HIP_VISIBLE_DEVICES") or "").strip()
+        or (eff_env.get("ROCR_VISIBLE_DEVICES") or "").strip()
+    )
+    if has_cuda_vis and not has_rocm_vis:
+        return False
+    return bool(
+        (eff_env.get("ROCM_PATH") or "").strip()
+        or (eff_env.get("ROCM_HOME") or "").strip()
+        or (eff_env.get("ROCM_VERSION") or "").strip()
+        or (eff_env.get("HIP_PATH") or "").strip()
+        or Path("/dev/kfd").exists()
+    )
+
+
+def _configure_rocm_no_intercept_env() -> bool:
+    """Suppress ROCm profiler queue-interception before libhsa loads; strict no-op on CUDA/CPU."""
+    if not _is_rocm_host_env(os.environ):
+        return False
+    for key, val in _ROCM_NO_INTERCEPT_DEFAULTS:
+        os.environ.setdefault(key, val)
+    for key in _ROCM_INTERCEPT_TOOL_ENV_KEYS:
+        os.environ.pop(key, None)
+    return True
+
+
 def _is_writable_dir(path_str: str | None) -> bool:
     if not path_str:
         return False
@@ -4151,6 +4212,12 @@ def _allocate_l2_flush_buffer(torch_mod: Any, device: str) -> Any | None:
                 raw_l2 = getattr(props, "L2_cache_size", 0)
                 if isinstance(raw_l2, int) and raw_l2 > 0:
                     l2_bytes = raw_l2
+                if _is_rocm_torch(torch_mod):
+                    gcn_arch = (
+                        str(getattr(props, "gcnArchName", "") or "").strip().lower()
+                    )
+                    if gcn_arch.startswith(("gfx94", "gfx95")):
+                        l2_bytes = max(l2_bytes, 128 * 1024 * 1024)
     target_bytes = min(
         max(2 * l2_bytes, DEFAULT_L2_FLUSH_MIN_BYTES),
         DEFAULT_L2_FLUSH_MAX_BYTES,
@@ -5277,6 +5344,7 @@ def _validate_child_bench_response(
     overhead_ms: float,
     ping_ms: float,
     attempt: int,
+    is_rocm: bool = False,
 ) -> tuple[list[float], list[float], bool]:
     """Validate child benchmark samples against parent-dictated mode, graph_reps, and wall-clock.
 
@@ -5335,7 +5403,12 @@ def _validate_child_bench_response(
         raise RuntimeError(
             "RUNTIME_ERROR: candidate reported timing exceeds parent wall-clock"
         )
-    ipc_allowance_ms = max(5.0, ping_ms * 4.0)
+    base_ipc_allowance_ms = max(5.0, ping_ms * 4.0)
+    ipc_allowance_ms = (
+        base_ipc_allowance_ms + float(bench_iters) * ROCM_PER_ITER_SYNC_ALLOWANCE_MS
+        if is_rocm
+        else base_ipc_allowance_ms
+    )
     min_plausible_ms = max(
         0.0, parent_wall_ms - max(0.0, overhead_ms) - ipc_allowance_ms
     )
@@ -5387,6 +5460,7 @@ def _run_isolated_candidate_subprocess(
     launch_table_path: Path | None = None,
     max_workspace_bytes: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
     graph_gate_spec: dict[str, Any] | None = None,
+    is_rocm: bool = False,
 ) -> tuple[list[list[float]], list[list[float]]]:
     """Run candidate callable in an isolated, seccomp-confined child with tree SIGKILL cleanup."""
     child_env = _build_isolated_child_env(cache_root=child_cache_dir)
@@ -5587,6 +5661,11 @@ def _run_isolated_candidate_subprocess(
                         cuda_sync()
                     overhead_ms = max(0.0, (perf_counter() - t_cal0) * 1000.0)
 
+                if is_rocm and callable(pre_ref_wakeup):
+                    pre_ref_wakeup(deadline)
+                    if callable(cuda_sync):
+                        cuda_sync()
+
                 if callable(cuda_sync):
                     cuda_sync()
                 t_bench0 = perf_counter()
@@ -5615,6 +5694,7 @@ def _run_isolated_candidate_subprocess(
                         overhead_ms=overhead_ms,
                         ping_ms=ping_ms,
                         attempt=attempt,
+                        is_rocm=is_rocm,
                     )
                 )
                 if should_retry:
@@ -7424,6 +7504,7 @@ def _evaluate_entry_with_isolated_candidate(
                 launch_table_path=launch_table_path,
                 max_workspace_bytes=max_workspace_bytes,
                 graph_gate_spec=graph_gate_spec,
+                is_rocm=_is_rocm_torch(torch),
             )
 
             # Fallback verification loop for tests that monkeypatch _run_isolated_candidate_subprocess.
@@ -9387,21 +9468,56 @@ def _execute_child_calibrate_overhead(
     mutable: bool,
     l2_flush_buf: Any | None,
     cuda_sync: Callable[[], Any] | None,
+    is_rocm: bool = False,
 ) -> None:
     """Measure pure L2-flush + input-snapshot-restore overhead without calling candidate."""
     if not batches:
         return
     scratch = _clone_tensors(torch_mod, batches[0])
+    scratch_out: Any | None = None
+    if is_rocm:
+        ref_tensor: Any | None = None
+        for item in _collect_tensor_leaves(batches[0]):
+            dtype_name = str(getattr(item, "dtype", "")).lower()
+            if "float" in dtype_name or "bfloat" in dtype_name or "half" in dtype_name:
+                ref_tensor = item
+                break
+        if ref_tensor is not None:
+            empty_like_fn = getattr(torch_mod, "empty_like", None)
+            clone_fn = getattr(ref_tensor, "clone", None)
+            if callable(empty_like_fn):
+                with contextlib.suppress(Exception):
+                    scratch_out = empty_like_fn(ref_tensor)
+            if scratch_out is None and callable(clone_fn):
+                with contextlib.suppress(Exception):
+                    scratch_out = clone_fn()
     for b_idx in range(min(iters, len(batches))):
         if mutable or mode in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH):
             for dst, src in zip(scratch, batches[b_idx], strict=True):
                 copy_fn = getattr(dst, "copy_", None)
                 if callable(copy_fn) and src is not dst:
                     copy_fn(src)
+        poisoned_cal: list[Any] = []
+        if is_rocm and scratch_out is not None:
+            poisoned_cal = _poison_non_aliased_outputs(
+                [scratch_out], scratch, torch_mod
+            )
         if mode == TIMING_MODE_COLD_L2_GRAPH:
             _flush_l2_cache(l2_flush_buf, torch_mod)
         if callable(cuda_sync):
             cuda_sync()
+        if is_rocm and poisoned_cal:
+            refilled: list[Any] = []
+            for p_out in poisoned_cal:
+                fill_fn = getattr(p_out, "fill_", None)
+                if callable(fill_fn):
+                    try:
+                        fill_fn(1.0)
+                        refilled.append(p_out)
+                    except Exception:
+                        continue
+            if refilled:
+                _verify_outputs_not_poisoned(refilled, torch_mod)
 
 
 def _execute_child_rotating_ptrs(
@@ -9495,6 +9611,7 @@ def _prepare_child_rpc_session(
         import torch
 
         device = resolve_verifier_device(torch)
+        is_rocm_child = _is_rocm_torch(torch)
         cuda_sync = (
             getattr(torch.cuda, "synchronize", None) if device == "cuda" else None
         )
@@ -9675,6 +9792,15 @@ def _prepare_child_rpc_session(
                             for p in raw_paths
                         ]
                     precloned_by_wl[wl_idx] = batches
+                    if (
+                        is_rocm_child
+                        and batches
+                        and default_mode
+                        in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH)
+                    ):
+                        _ = _get_timer(
+                            default_mode, default_graph_reps, default_mutable
+                        )(cand_fn, _clone_tensors(torch, batches[0]))
                     if callable(cuda_sync):
                         cuda_sync()
                     _write_json_line(
@@ -9696,6 +9822,7 @@ def _prepare_child_rpc_session(
                         mutable=cal_mutable,
                         l2_flush_buf=cal_flush_buf,
                         cuda_sync=cuda_sync,
+                        is_rocm=is_rocm_child,
                     )
                     _write_json_line(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
@@ -9951,6 +10078,7 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_rocm_no_intercept_env()
     parser = argparse.ArgumentParser(
         description="Verify ForgeSandbox candidate kernels against reference definitions and held-out workloads."
     )

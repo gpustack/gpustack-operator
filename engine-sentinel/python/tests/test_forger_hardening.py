@@ -1291,3 +1291,671 @@ def test_guard_row_byte_cap_nanless_fp6_fallback_and_structured_slot_key(
     )
     assert gate_ok is False
     assert "STALE_REPLAY_DETECTED" in report["reason"]
+
+
+def test_is_rocm_torch_strict_detection() -> None:
+    from gpustack_engine_sentinel.forge_verifier import _is_rocm_torch
+
+    assert (
+        _is_rocm_torch(
+            SimpleNamespace(version=SimpleNamespace(hip="10.1.0", cuda=None))
+        )
+        is True
+    )
+    assert (
+        _is_rocm_torch(SimpleNamespace(version=SimpleNamespace(hip="", cuda=None)))
+        is False
+    )
+    assert (
+        _is_rocm_torch(SimpleNamespace(version=SimpleNamespace(hip="   ", cuda=None)))
+        is False
+    )
+    assert (
+        _is_rocm_torch(SimpleNamespace(version=SimpleNamespace(hip=None, cuda="12.9")))
+        is False
+    )
+    assert _is_rocm_torch(SimpleNamespace()) is False
+    assert _is_rocm_torch(None) is False
+
+
+def test_rocm_no_intercept_env_guard_and_child_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from gpustack_engine_sentinel import forge_baseline as fb
+    from gpustack_engine_sentinel.forge_verifier import (
+        _build_isolated_child_env,
+        _configure_rocm_no_intercept_env,
+        _is_rocm_host_env,
+    )
+
+    real_exists = Path.exists
+
+    # 1. ROCm host environment: sets suppression vars, strips tool-injection vars, and preserves in child env.
+    def _rocm_exists(self: Path) -> bool:
+        s = str(self)
+        if s == "/proc/driver/nvidia/version":
+            return False
+        if s == "/dev/kfd":
+            return True
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _rocm_exists)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("HSA_TOOLS_DISABLE_REGISTER", raising=False)
+    monkeypatch.delenv("ROCPROFILER_REGISTER_ENABLED", raising=False)
+    monkeypatch.delenv("ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY", raising=False)
+    monkeypatch.setenv("ROCM_PATH", "/opt/rocm")
+    monkeypatch.setenv("ROCM_HOME", "/opt/rocm")
+    monkeypatch.setenv("HIP_PATH", "/opt/rocm/hip")
+    monkeypatch.setenv("HIP_CLANG_PATH", "/opt/rocm/lib/llvm/bin")
+    monkeypatch.setenv("HIP_DEVICE_LIB_PATH", "/opt/rocm/amdgcn/bitcode")
+    monkeypatch.setenv("HSA_TOOLS_LIB", "librocprofiler.so")
+    monkeypatch.setenv("ROCP_TOOL_LIBRARIES", "/lib/rocp.so")
+    monkeypatch.setenv("ROCPROFILER_REGISTER_LIBRARY", "/lib/x.so")
+
+    assert _is_rocm_host_env() is True
+    assert _configure_rocm_no_intercept_env() is True
+    assert os.environ["HSA_TOOLS_DISABLE_REGISTER"] == "1"
+    assert os.environ["ROCPROFILER_REGISTER_ENABLED"] == "0"
+    assert os.environ["ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY"] == "0"
+    assert "HSA_TOOLS_LIB" not in os.environ
+    assert "ROCP_TOOL_LIBRARIES" not in os.environ
+    assert "ROCPROFILER_REGISTER_LIBRARY" not in os.environ
+
+    child_env = _build_isolated_child_env()
+    assert child_env["ROCM_PATH"] == "/opt/rocm"
+    assert child_env["ROCM_HOME"] == "/opt/rocm"
+    assert child_env["HIP_PATH"] == "/opt/rocm/hip"
+    assert child_env["HIP_CLANG_PATH"] == "/opt/rocm/lib/llvm/bin"
+    assert child_env["HIP_DEVICE_LIB_PATH"] == "/opt/rocm/amdgcn/bitcode"
+    assert child_env["HSA_TOOLS_DISABLE_REGISTER"] == "1"
+    assert child_env["ROCPROFILER_REGISTER_ENABLED"] == "0"
+    assert child_env["ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY"] == "0"
+
+    # 2. Negative / CUDA regression: NVIDIA CUDA host env is detected as False and os.environ is untouched.
+    def _cuda_exists(self: Path) -> bool:
+        s = str(self)
+        if s == "/proc/driver/nvidia/version":
+            return True
+        if s == "/dev/kfd":
+            return False
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _cuda_exists)
+    for k in (
+        "ROCM_PATH",
+        "ROCM_HOME",
+        "ROCM_VERSION",
+        "HIP_PATH",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "HSA_TOOLS_DISABLE_REGISTER",
+        "ROCPROFILER_REGISTER_ENABLED",
+        "ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    before_env = dict(os.environ)
+
+    assert _is_rocm_host_env() is False
+    assert _configure_rocm_no_intercept_env() is False
+    assert dict(os.environ) == before_env
+
+    # 3. forge_baseline invokes _configure_rocm_no_intercept_env before torch import.
+    baseline_guard_calls = [0]
+    monkeypatch.setattr(
+        fb.fv,
+        "_configure_rocm_no_intercept_env",
+        lambda: (
+            baseline_guard_calls.__setitem__(0, baseline_guard_calls[0] + 1),
+            False,
+        )[1],
+    )
+    fb.run_forge_baseline(input_dir=Path("/nonexistent-forge-baseline-input"))
+    assert baseline_guard_calls[0] == 1
+
+
+def test_rocm_wall_clock_reconciliation_prevents_false_reject_on_15us_kernel() -> None:
+    # MI300X Gen 2 rmsnorm scenario: bench_iters=10, 15us samples -> child_executed_ms=0.15ms.
+    samples, host_ms, retry = _validate_child_bench_response(
+        {
+            "samples": [0.015] * 10,
+            "mode": "cold_l2_graph",
+            "graph_reps": 1,
+        },
+        bench_iters=10,
+        expected_mode="cold_l2_graph",
+        expected_graph_reps=1,
+        parent_wall_ms=14.0,
+        overhead_ms=5.0,
+        ping_ms=0.4,
+        attempt=1,
+        is_rocm=True,
+    )
+    assert retry is False
+    assert len(samples) == 10
+    assert host_ms == []
+
+    # Genuine host stall/cheat fails closed on ROCm even when child spoofs host_enqueue_ms.
+    with pytest.raises(
+        RuntimeError,
+        match="RUNTIME_ERROR: candidate reported timing inconsistent with parent wall-clock",
+    ):
+        _validate_child_bench_response(
+            {
+                "samples": [0.015] * 10,
+                "host_enqueue_ms": [3.5] * 10,
+                "mode": "cold_l2_graph",
+                "graph_reps": 1,
+            },
+            bench_iters=10,
+            expected_mode="cold_l2_graph",
+            expected_graph_reps=1,
+            parent_wall_ms=40.0,
+            overhead_ms=5.0,
+            ping_ms=0.4,
+            attempt=1,
+            is_rocm=True,
+        )
+
+
+def test_cuda_wall_clock_anti_cheat_100_percent_unchanged() -> None:
+    # Exact same parameters as ROCm test above with default is_rocm=False:
+    # min_plausible_ms = 14.0 - 5.0 - 5.0 = 4.0; 0.15 < 2.0 -> retries on attempt=0, raises on attempt=1.
+    _, _, retry0 = _validate_child_bench_response(
+        {
+            "samples": [0.015] * 10,
+            "mode": "cold_l2_graph",
+            "graph_reps": 1,
+        },
+        bench_iters=10,
+        expected_mode="cold_l2_graph",
+        expected_graph_reps=1,
+        parent_wall_ms=14.0,
+        overhead_ms=5.0,
+        ping_ms=0.4,
+        attempt=0,
+    )
+    assert retry0 is True
+
+    with pytest.raises(
+        RuntimeError,
+        match="RUNTIME_ERROR: candidate reported timing inconsistent with parent wall-clock",
+    ):
+        _validate_child_bench_response(
+            {
+                "samples": [0.015] * 10,
+                "mode": "cold_l2_graph",
+                "graph_reps": 1,
+            },
+            bench_iters=10,
+            expected_mode="cold_l2_graph",
+            expected_graph_reps=1,
+            parent_wall_ms=14.0,
+            overhead_ms=5.0,
+            ping_ms=0.4,
+            attempt=1,
+        )
+
+
+def test_rocm_calibrate_overhead_includes_poison_and_verify_d2h_sync() -> None:
+    import math
+
+    from gpustack_engine_sentinel.forge_verifier import (
+        _execute_child_calibrate_overhead,
+    )
+
+    fill_calls: list[float] = []
+    isnan_item_calls = [0]
+    next_ptr = [0x100000]
+
+    class _SpyTensor:
+        def __init__(self, val: float = 0.0) -> None:
+            self._ptr = next_ptr[0]
+            next_ptr[0] += 0x10000
+            self._val = val
+            self.shape = (8,)
+            self.dtype = "float32"
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numel(self) -> int:
+            return 8
+
+        def element_size(self) -> int:
+            return 4
+
+        def clone(self) -> _SpyTensor:
+            return _SpyTensor(self._val)
+
+        def copy_(self, src: _SpyTensor) -> None:
+            self._val = src._val
+
+        def fill_(self, val: float) -> None:
+            fill_calls.append(float(val))
+            self._val = float(val)
+
+    class _SpyBool:
+        def __init__(self, is_nan: bool) -> None:
+            self._is_nan = is_nan
+
+        def all(self) -> _SpyBool:
+            return self
+
+        def item(self) -> bool:
+            isnan_item_calls[0] += 1
+            return self._is_nan
+
+    spy_torch = SimpleNamespace(
+        isnan=lambda t: _SpyBool(math.isnan(t._val)),
+        empty_like=lambda t: _SpyTensor(t._val),
+    )
+    batches = [[_SpyTensor(1.0)] for _ in range(4)]
+
+    # 1. ROCm calibration runs iters rounds of NaN poison + refill + isnan().all().item() D2H sync.
+    _execute_child_calibrate_overhead(
+        spy_torch,
+        batches,
+        iters=4,
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        mutable=False,
+        l2_flush_buf=None,
+        cuda_sync=lambda: None,
+        is_rocm=True,
+    )
+    assert isnan_item_calls[0] == 4
+    assert len(fill_calls) == 8
+    assert sum(1 for v in fill_calls if math.isnan(v)) == 4
+    assert sum(1 for v in fill_calls if v == 1.0) == 4
+
+    # 2. Negative / CUDA regression: is_rocm=False executes zero isnan and zero fill_ calls.
+    fill_calls.clear()
+    isnan_item_calls[0] = 0
+    _execute_child_calibrate_overhead(
+        spy_torch,
+        batches,
+        iters=4,
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        mutable=False,
+        l2_flush_buf=None,
+        cuda_sync=lambda: None,
+        is_rocm=False,
+    )
+    assert isnan_item_calls[0] == 0
+    assert fill_calls == []
+
+
+def test_rocm_mall_l2_flush_sizing_vs_cuda_unchanged() -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        DEFAULT_L2_FLUSH_MAX_BYTES,
+        DEFAULT_L2_FLUSH_MIN_BYTES,
+        _allocate_l2_flush_buffer,
+    )
+
+    alloc_counts: list[int] = []
+
+    def _make_torch(
+        *,
+        hip_ver: str | None,
+        cuda_ver: str | None,
+        l2_bytes: int,
+        gcn_arch: str = "",
+    ) -> Any:
+        props = SimpleNamespace(L2_cache_size=l2_bytes)
+        if gcn_arch:
+            props.gcnArchName = gcn_arch
+        return SimpleNamespace(
+            version=SimpleNamespace(hip=hip_ver, cuda=cuda_ver),
+            int32="int32",
+            randint=lambda _lo, _hi, shape, dtype=None, device=None: (
+                alloc_counts.append(shape[0]),
+                SimpleNamespace(shape=shape, dtype=dtype, device=device),
+            )[1],
+            cuda=SimpleNamespace(
+                current_device=lambda: 0,
+                get_device_properties=lambda _idx: props,
+            ),
+        )
+
+    # ROCm CDNA3 (MI300X gfx942) reports 4 MiB single-XCD L2 -> floored to 256 MiB MALL flush (67,108,864 int32s).
+    rocm_mi300x = _make_torch(
+        hip_ver="10.1.0",
+        cuda_ver=None,
+        l2_bytes=4 * 1024 * 1024,
+        gcn_arch="gfx942:sramecc+:xnack-",
+    )
+    buf_rocm = _allocate_l2_flush_buffer(rocm_mi300x, "cuda")
+    assert buf_rocm is not None
+    assert alloc_counts[-1] == DEFAULT_L2_FLUSH_MAX_BYTES // 4 == 67_108_864
+
+    # ROCm CDNA4 (MI350 gfx950) also gets 256 MiB MALL flush.
+    rocm_mi350 = _make_torch(
+        hip_ver="10.1.0",
+        cuda_ver=None,
+        l2_bytes=4 * 1024 * 1024,
+        gcn_arch="gfx950",
+    )
+    assert _allocate_l2_flush_buffer(rocm_mi350, "cuda") is not None
+    assert alloc_counts[-1] == DEFAULT_L2_FLUSH_MAX_BYTES // 4
+
+    # Negative / CUDA regression: NVIDIA CUDA with 4 MiB L2 stays at 64 MiB (DEFAULT_L2_FLUSH_MIN_BYTES).
+    cuda_torch = _make_torch(
+        hip_ver=None,
+        cuda_ver="12.9",
+        l2_bytes=4 * 1024 * 1024,
+    )
+    buf_cuda = _allocate_l2_flush_buffer(cuda_torch, "cuda")
+    assert buf_cuda is not None
+    assert alloc_counts[-1] == DEFAULT_L2_FLUSH_MIN_BYTES // 4
+
+
+def test_rocm_pre_bench_clock_wakeup_called_twice_vs_cuda_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import os
+    import threading
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    def _run_with_is_rocm(is_rocm_flag: bool) -> list[str]:
+        events: list[str] = []
+
+        class _FakeProc:
+            def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+                idx = cmd.index("--_eval-candidate-fd")
+                in_fd = int(cmd[idx + 1])
+                out_fd = int(cmd[idx + 2])
+                self._in_fd = os.dup(in_fd)
+                self._out_fd = os.dup(out_fd)
+                self.pid = 999999
+                self.returncode = 0
+                self.stderr = SimpleNamespace(read=lambda: b"", close=lambda: None)
+                self._thread = threading.Thread(target=self._serve, daemon=True)
+                self._thread.start()
+
+            def _serve(self) -> None:
+                reader = fv._PipeLineReader(self._in_fd)
+                try:
+                    init_raw = reader.read_line()
+                    init_msg = json.loads(init_raw)
+                    fv._write_json_line(
+                        self._out_fd,
+                        {"ok": True, "req_id": init_msg["req_id"], "event": "loaded"},
+                    )
+                    while True:
+                        line = reader.read_line()
+                        if not line:
+                            break
+                        msg = json.loads(line)
+                        op = msg.get("op")
+                        events.append(f"rpc:{op}")
+                        if op == "quit":
+                            break
+                        if op == "bench":
+                            iters = int(msg["iters"])
+                            fv._write_json_line(
+                                self._out_fd,
+                                {
+                                    "ok": True,
+                                    "req_id": msg["req_id"],
+                                    "samples": [0.02] * iters,
+                                    "host_enqueue_ms": [0.01] * iters,
+                                    "mode": msg["mode"],
+                                    "graph_reps": msg["graph_reps"],
+                                },
+                            )
+                        else:
+                            fv._write_json_line(
+                                self._out_fd, {"ok": True, "req_id": msg["req_id"]}
+                            )
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(self._in_fd)
+                    with contextlib.suppress(OSError):
+                        os.close(self._out_fd)
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                self._thread.join(timeout=5.0)
+                return 0
+
+            def poll(self) -> int | None:
+                return None if self._thread.is_alive() else 0
+
+        monkeypatch.setattr(fv.subprocess, "Popen", _FakeProc)
+
+        sample_in = tmp_path / "in.bin"
+        sample_out = tmp_path / "out.bin"
+        sample_in.write_bytes(b"{}")
+
+        fv._run_isolated_candidate_subprocess(
+            lib_path=tmp_path / "cand.py",
+            entrypoint="run",
+            num_workloads=1,
+            child_cwd=tmp_path,
+            warmup_iters=0,
+            bench_iters=2,
+            prepare_warmup_step=lambda _w, _i: (sample_in, lambda: None),
+            prepare_bench_attempt=lambda _w, _a, _c: (
+                [sample_in, sample_in],
+                sample_out,
+                lambda _b: (events.append("ref_bench"), 0.02)[1],
+            ),
+            prepare_post_bench_verify=lambda _w: (sample_in, sample_out),
+            timing_mode=TIMING_MODE_COLD_L2_GRAPH,
+            graph_reps=1,
+            is_mutable=False,
+            cuda_sync=lambda: None,
+            pre_ref_wakeup=lambda _dl: events.append("wakeup"),
+            is_rocm=is_rocm_flag,
+        )
+        return events
+
+    rocm_events = _run_with_is_rocm(True)
+    wakeup_indices = [i for i, e in enumerate(rocm_events) if e == "wakeup"]
+    assert len(wakeup_indices) == 2
+    assert wakeup_indices[0] < rocm_events.index("ref_bench")
+    assert rocm_events.index("rpc:calibrate_overhead") < wakeup_indices[1]
+    assert wakeup_indices[1] < rocm_events.index("rpc:bench")
+
+    # Negative / CUDA regression: pre_ref_wakeup is called strictly once (before wl_ref).
+    cuda_events = _run_with_is_rocm(False)
+    cuda_wakeup_indices = [i for i, e in enumerate(cuda_events) if e == "wakeup"]
+    assert len(cuda_wakeup_indices) == 1
+    assert cuda_wakeup_indices[0] < cuda_events.index("ref_bench")
+
+
+def test_rocm_prepare_bench_prewarms_graph_timer_vs_cuda_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import os
+    import sys
+    import threading
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    def _run_child_session(
+        *, hip_ver: str | None, cuda_ver: str | None
+    ) -> tuple[int, int]:
+        captures_during_prepare = [0]
+        captures_during_bench = [0]
+        phase = ["init"]
+
+        captured_out: list[Any] = []
+
+        class _ChildGraph:
+            def replay(self) -> None:
+                if captured_out:
+                    captured_out[-1].fill_(4.0)
+
+        @contextlib.contextmanager
+        def _graph_ctx(_g: Any) -> Any:
+            if phase[0] == "prepare_bench":
+                captures_during_prepare[0] += 1
+            elif phase[0] == "bench":
+                captures_during_bench[0] += 1
+            yield
+
+        class _ChildTensor:
+            _NEXT_PTR = 0x900000
+
+            def __init__(self, val: float = 1.0) -> None:
+                self._ptr = _ChildTensor._NEXT_PTR
+                _ChildTensor._NEXT_PTR += 0x10000
+                self._val = val
+                self.shape = (4,)
+                self.dtype = "float32"
+
+            def stride(self) -> tuple[int, ...]:
+                return (1,)
+
+            def data_ptr(self) -> int:
+                return self._ptr
+
+            def numel(self) -> int:
+                return 4
+
+            def element_size(self) -> int:
+                return 4
+
+            def clone(self) -> _ChildTensor:
+                return _ChildTensor(self._val)
+
+            def copy_(self, src: _ChildTensor) -> None:
+                self._val = src._val
+
+            def fill_(self, val: float) -> None:
+                self._val = float(val)
+
+            def detach(self) -> _ChildTensor:
+                return self
+
+            def cpu(self) -> _ChildTensor:
+                return self
+
+        class _BoolRes:
+            def __init__(self, v: bool) -> None:
+                self._v = v
+
+            def all(self) -> _BoolRes:
+                return self
+
+            def item(self) -> bool:
+                return self._v
+
+        fake_torch = SimpleNamespace(
+            version=SimpleNamespace(hip=hip_ver, cuda=cuda_ver),
+            float32="float32",
+            int32="int32",
+            int64="int64",
+            empty_like=lambda t: _ChildTensor(t._val),
+            isnan=lambda t: _BoolRes(t._val != t._val),
+            randint=lambda _lo, _hi, shape, dtype=None, device=None: SimpleNamespace(
+                shape=shape, dtype=dtype, device=device
+            ),
+            sum=lambda buf, dtype=None: (buf, dtype),
+            cuda=SimpleNamespace(
+                is_available=lambda: True,
+                current_device=lambda: 0,
+                get_device_properties=lambda _idx: SimpleNamespace(
+                    L2_cache_size=4 * 1024 * 1024, gcnArchName="gfx942"
+                ),
+                synchronize=lambda: None,
+                Event=lambda enable_timing=False: _FakeEvent(
+                    enable_timing=enable_timing,
+                    elapsed_seq=[0.05, 0.04, 0.04, 0.04, 0.04],
+                ),
+                CUDAGraph=_ChildGraph,
+                graph=_graph_ctx,
+            ),
+        )
+
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        monkeypatch.setattr(
+            fv,
+            "_load_tensor_payload",
+            lambda _t, _p, **_kw: [_ChildTensor(2.0)],
+        )
+
+        cmd_r, cmd_w = os.pipe()
+        ack_r, ack_w = os.pipe()
+        exc_box: list[BaseException] = []
+
+        def _cand_fn(x: _ChildTensor) -> _ChildTensor:
+            out = _ChildTensor(x._val * 2.0)
+            captured_out.append(out)
+            return out
+
+        def _worker() -> None:
+            close_pipes = None
+            try:
+                _spec, _tmod, run_loop, close_pipes = fv._prepare_child_rpc_session(
+                    (cmd_r, ack_w)
+                )
+                run_loop(_cand_fn)
+            except BaseException as exc:
+                exc_box.append(exc)
+            finally:
+                if close_pipes is not None:
+                    close_pipes()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        reader = fv._PipeLineReader(ack_r)
+
+        def _rpc(msg: dict[str, Any]) -> dict[str, Any]:
+            req_id = f"req-{msg.get('op', 'init')}"
+            wire = dict(msg, req_id=req_id)
+            fv._write_json_line(cmd_w, wire)
+            resp = json.loads(reader.read_line())
+            assert resp["ok"] is True and resp["req_id"] == req_id
+            return resp
+
+        try:
+            _rpc(
+                {
+                    "artifact_format": "python_source",
+                    "library_path": str(tmp_path / "c.py"),
+                    "entrypoint": "run",
+                    "op_family": "rmsnorm",
+                    "timing_mode": TIMING_MODE_COLD_L2_GRAPH,
+                    "graph_reps": 1,
+                    "mutable": False,
+                }
+            )
+            in_p = str(tmp_path / "b0.bin")
+            phase[0] = "prepare_bench"
+            _rpc({"op": "prepare_bench", "workload": 0, "input_paths": [in_p, in_p]})
+            phase[0] = "bench"
+            _rpc(
+                {
+                    "op": "bench",
+                    "workload": 0,
+                    "iters": 2,
+                    "capture_iter": 0,
+                    "mode": TIMING_MODE_COLD_L2_GRAPH,
+                    "graph_reps": 1,
+                    "mutable": False,
+                }
+            )
+            fv._write_json_line(cmd_w, {"op": "quit", "req_id": "q"})
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(cmd_w)
+            with contextlib.suppress(OSError):
+                os.close(ack_r)
+            t.join(timeout=5.0)
+        assert not exc_box, f"child session failed: {exc_box[0]!r}"
+        return captures_during_prepare[0], captures_during_bench[0]
+
+    # ROCm pre-warms HIP graph capture during prepare_bench -> 0 cold captures during bench!
+    assert _run_child_session(hip_ver="10.1.0", cuda_ver=None) == (1, 0)
+    # Negative / CUDA regression: CUDA does not capture during prepare_bench; captures in bench as before.
+    assert _run_child_session(hip_ver=None, cuda_ver="12.9") == (0, 1)
