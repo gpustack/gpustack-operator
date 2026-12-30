@@ -132,6 +132,15 @@ on Atlas A5 (`950` series).
 nodes, so the runtime hook must mount the devices. Register the runtime under handler `ascend` (matching
 the chart's `RuntimeClass`), or set `deviceManager.runtimeClasses.enabled=false` and supply your own.
 
+The chart sets `runtimeInjectsDriver: true` and `runtimeInjectsDevices: true` under
+`global.manufacturers.ascend`, runs `gpustack-operator-device-manager-ascend` under `RuntimeClass`
+`ascend` with `ASCEND_VISIBLE_DEVICES=0`, and retains read-only `/usr/local/Ascend` and
+`/usr/local/dcmi` mounts.
+
+On Atlas A5 (`950`), `libdcmi.so` links host UnifiedBus libraries (`liburma.so.0`,
+`liburma_common.so.0`) under `/usr/lib64`. `ascend-docker-runtime` mounts those files into the
+container, and the operator image appends `/usr/lib64` last in `LD_LIBRARY_PATH`.
+
 On Atlas A5 (`950`), install `ascend-docker-runtime` newer than `26.0.x`[^1]. Releases `7.3.x` and
 earlier support 910B and older generations only. On A5, an older runtime does not recognize
 `Ascend950`, falls back to legacy manager devices, and fails container creation on missing
