@@ -294,6 +294,14 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 	mode := effectiveForgerMode(mdf)
 
 	if mdf.Spec.Suspend || mode != workercore.ModelDeploymentForgerModeActive {
+		if !mdf.Spec.Suspend && mode == workercore.ModelDeploymentForgerModeObserveOnly {
+			if _, hasWarmup := mdf.Annotations[forgerActiveWarmupSinceAnnotationKey]; hasWarmup {
+				delete(mdf.Annotations, forgerActiveWarmupSinceAnnotationKey)
+				if err := r.Client.Update(ctx, mdf); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+		}
 		before := mdf.DeepCopy()
 		if err := r.rollbackUncommittedPromotions(ctx, mdf, md, now); err != nil {
 			return ctrl.Result{}, err
@@ -340,6 +348,7 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 
 		if mode == workercore.ModelDeploymentForgerModeObserveOnly {
 			r.cleanupAllForgerSandboxes(ctx, mdf)
+			resetForgerRoleDeficitWindows(mdf)
 			for i := range mdf.Status.Roles {
 				rs := &mdf.Status.Roles[i]
 				rs.ActiveSandbox = nil
@@ -412,6 +421,38 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		term = max(modelDeploymentForgerInitialTerm, mdf.Status.Binding.Term+1)
 	}
 
+	// Refuse to acquire (and release if held without any owned promoted artifacts) forger-binding
+	// when every targeted role requires stock auto-calibration but still carries non-stock kernel
+	// artifacts on ModelDeployment. Keeping the target unbound avoids deadlocking the user behind
+	// the ModelDeploymentWebhook 403 fence when clearing spec.roles[].kernelArtifactRef.
+	if blockedRole, blockedDetail, allBlocked := forgerAllTargetRolesBlockedOnNonStockSpec(mdf, md, term); allBlocked &&
+		!targetMountsOwnedPromotedKernelArtifact(mdf, md) && !forgerHasPromotingRole(mdf) {
+		if hasBinding && binding.ForgerUID == string(mdf.UID) {
+			if relErr := r.releaseOwnedBinding(ctx, mdf, md); relErr != nil {
+				return ctrl.Result{}, relErr
+			}
+		}
+		before := mdf.DeepCopy()
+		ensureForgerRoleStatuses(mdf)
+		msg := formatStockBaselineRequiredMessage(blockedRole, blockedDetail, false)
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeBound, meta.ConditionFalse,
+			forgerReasonStockBaselineRequired, "waiting for target roles to return to pure stock before acquiring the forger lease", now)
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeActive, meta.ConditionFalse,
+			forgerReasonStockBaselineRequired, msg, now)
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeBlocked, meta.ConditionTrue,
+			forgerReasonStockBaselineRequired, msg, now)
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeReady, meta.ConditionTrue,
+			workercore.ModelDeploymentForgerReasonIdle, "all targeted roles are idle awaiting pure stock baseline", now)
+		mdf.Status.ObservedGeneration = mdf.Generation
+		if err := r.updateStatus(ctx, before, mdf); err != nil {
+			return ctrl.Result{}, err
+		}
+		if r.Recorder != nil && prevBlockedReason != forgerReasonStockBaselineRequired {
+			r.Recorder.Event(mdf, core.EventTypeWarning, forgerReasonStockBaselineRequired, msg)
+		}
+		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
+
 	wantPluginImg, wantPluginPullPolicy := desiredForgerEnginePluginBinding(mdf)
 	if !hasBinding || binding.ForgerUID != string(mdf.UID) || binding.Term != term ||
 		binding.EnginePluginImage != wantPluginImg ||
@@ -445,7 +486,45 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		}
 	}
 
+	prevActiveCond := modelDeploymentForgerCondition(
+		mdf, workercore.ModelDeploymentForgerConditionTypeActive,
+	)
+	transitionedFromObserveOnly := prevActiveCond != nil &&
+		prevActiveCond.Status == meta.ConditionFalse &&
+		prevActiveCond.Reason == workercore.ModelDeploymentForgerReasonObserveOnlyMode
+	if transitionedFromObserveOnly {
+		alreadyStamped := false
+		if raw := strings.TrimSpace(mdf.Annotations[forgerActiveWarmupSinceAnnotationKey]); raw != "" {
+			if existing, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil {
+				if prevActiveCond.LastTransitionTime.IsZero() ||
+					!existing.Before(prevActiveCond.LastTransitionTime.Time) {
+					alreadyStamped = true
+				}
+			}
+		}
+		if !alreadyStamped {
+			if mdf.Annotations == nil {
+				mdf.Annotations = make(map[string]string)
+			}
+			mdf.Annotations[forgerActiveWarmupSinceAnnotationKey] = now.UTC().Format(time.RFC3339Nano)
+			if err := r.Client.Update(ctx, mdf); err != nil {
+				return ctrl.Result{}, err
+			}
+			if r.Recorder != nil {
+				r.Recorder.Event(
+					mdf,
+					core.EventTypeNormal,
+					"ActiveModeWarmupStarted",
+					"transitioned from ObserveOnly to Active; reset SLO deficit counters and started fresh observation warmup window",
+				)
+			}
+		}
+	}
+
 	before := mdf.DeepCopy()
+	if transitionedFromObserveOnly {
+		resetForgerRoleSLOOnActiveTransition(mdf)
+	}
 	mdf.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
 		TargetUID:  string(md.UID),
 		TargetName: md.Name,
