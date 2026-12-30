@@ -56,20 +56,9 @@ func (c *Config) Apply(ctx context.Context) (*Worker, error) {
 		return nil, fmt.Errorf("apply server config: %w", err)
 	}
 
-	// Apply the authentication configuration.
-	if c.Authn != nil {
-		err = c.Authn.ApplyTo(&apiSrvCfg.Authentication, apiSrvCfg.SecureServing, nil)
-		if err != nil {
-			return nil, fmt.Errorf("apply authentication config: %w", err)
-		}
-	}
-
-	// Apply the authorization configuration.
-	if c.Authz != nil {
-		err = c.Authz.ApplyTo(&apiSrvCfg.Authorization)
-		if err != nil {
-			return nil, fmt.Errorf("apply authorization config: %w", err)
-		}
+	// Apply the authentication and authorization configurations.
+	if err = applyAPIServerAuth(apiSrvCfg, c.Authn, c.Authz); err != nil {
+		return nil, err
 	}
 
 	// Apply the audit configuration.

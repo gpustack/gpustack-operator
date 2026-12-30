@@ -174,13 +174,48 @@ func TestOptionsAddFlags(t *testing.T) {
 	opts.AddFlags(fs)
 
 	err := fs.Parse([]string{
+		"--disable-auths",
 		"--enable-applications=model-transfer",
 		"--disable-accelerator-allocator",
 		"--disable-rdma-allocator",
 	})
 	require.NoError(t, err)
 
+	assert.True(t, opts.DisableAuths)
 	assert.Equal(t, []string{"model-transfer"}, opts.EnableApplications)
 	assert.True(t, opts.DisableAcceleratorAllocator)
 	assert.True(t, opts.DisableRDMAAllocator)
+}
+
+func TestOptionsBuildAuthOptions(t *testing.T) {
+	t.Run("auth enabled narrows always allow paths", func(t *testing.T) {
+		opts := NewOptions()
+		authn, authz := opts.buildAuthOptions("/tmp/fake-kubeconfig")
+		require.NotNil(t, authn)
+		require.NotNil(t, authz)
+
+		assert.Equal(t, "/tmp/fake-kubeconfig", authn.RemoteKubeConfigFile)
+		assert.Equal(t, "/tmp/fake-kubeconfig", authz.RemoteKubeConfigFile)
+		assert.ElementsMatch(t, []string{
+			"/mutate-*",
+			"/validate-*",
+			"/livez",
+			"/readyz",
+			"/debug/*",
+			"/openapi",
+			"/swagger",
+			"/swagger/*",
+		}, authz.AlwaysAllowPaths)
+		assert.NotContains(t, authz.AlwaysAllowPaths, "/metrics")
+		assert.NotContains(t, authz.AlwaysAllowPaths, "/openapi/*")
+	})
+
+	t.Run("disable auths returns nil options", func(t *testing.T) {
+		opts := NewOptions()
+		opts.DisableAuths = true
+
+		authn, authz := opts.buildAuthOptions("/tmp/fake-kubeconfig")
+		assert.Nil(t, authn)
+		assert.Nil(t, authz)
+	})
 }

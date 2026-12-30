@@ -16,7 +16,6 @@ import (
 	"k8s.io/apiserver/pkg/admission/plugin/namespace/lifecycle"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/mutating"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/validating"
-	"k8s.io/apiserver/pkg/apis/apiserver"
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	genericoptions "k8s.io/apiserver/pkg/server/options"
 	"k8s.io/client-go/informers"
@@ -127,7 +126,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 			"if provided, must place tls.crt and tls.key under --cert-dir.")
 
 	// Manager.
-	o.ManagerOptions.AddFlags(fs)
+	o.ManagerOptions.AddFlags(fs, manager.WithoutDisableAuthsOption())
 
 	// Control.
 	fs.BoolVar(&o.DisableAuths, "disable-auths", o.DisableAuths,
@@ -303,6 +302,7 @@ func (o *Options) Complete(ctx context.Context) (*Config, error) {
 	settings.ApplyImageModeDefaults(system.DisableApplications.Get(), system.EnableApplications.Get())
 	system.ModelManagerServiceAccount.Configure(o.ModelManagerServiceAccount)
 
+	o.ManagerOptions.DisableAuths = o.DisableAuths
 	mgrConfig, err := o.ManagerOptions.Complete(ctx)
 	if err != nil {
 		return nil, err
@@ -352,35 +352,7 @@ func (o *Options) Complete(ctx context.Context) (*Config, error) {
 		klog.InfoS("cert dir provided, going to serve", "path", o.CertDir)
 	}
 
-	var (
-		authn *genericoptions.DelegatingAuthenticationOptions
-		authz *genericoptions.DelegatingAuthorizationOptions
-	)
-	if !o.DisableAuths {
-		authn = &genericoptions.DelegatingAuthenticationOptions{
-			CacheTTL:             o.AuthnTokenWebhookCacheTTL,
-			TokenRequestTimeout:  o.AuthnTokenRequestTimeout,
-			WebhookRetryBackoff:  genericoptions.DefaultAuthWebhookRetryBackoff(),
-			RemoteKubeConfigFile: mgrConfig.LoopbackKubeConfigPath,
-			Anonymous: &apiserver.AnonymousAuthConfig{
-				Enabled: false,
-			},
-		}
-		authz = &genericoptions.DelegatingAuthorizationOptions{
-			AllowCacheTTL:        o.AuthzAllowCacheTTL,
-			DenyCacheTTL:         o.AuthzDenyCacheTTL,
-			WebhookRetryBackoff:  genericoptions.DefaultAuthWebhookRetryBackoff(),
-			RemoteKubeConfigFile: mgrConfig.LoopbackKubeConfigPath,
-			ClientTimeout:        10 * time.Second,
-			AlwaysAllowGroups:    []string{"system:masters"},
-			AlwaysAllowPaths: []string{
-				"/mutate-*", "/validate-*", // Webhooks
-				"/livez", "/readyz", "/metrics", "/debug/*", // Measure
-				"/openapi", "/openapi/*", // OpenAPI
-				"/swagger", "/swagger/*", // Swagger
-			},
-		}
-	}
+	authn, authz := o.buildAuthOptions(mgrConfig.LoopbackKubeConfigPath)
 
 	audit := genericoptions.NewAuditOptions()
 	audit.PolicyFile = o.AuditPolicyFile
@@ -437,4 +409,35 @@ func (o *Options) Complete(ctx context.Context) (*Config, error) {
 		KubeNativeClient:   lpCli,
 		KubeNativeInformer: lpInf,
 	}, nil
+}
+
+func (o *Options) buildAuthOptions(kubeConfigPath string) (
+	*genericoptions.DelegatingAuthenticationOptions,
+	*genericoptions.DelegatingAuthorizationOptions,
+) {
+	if o.DisableAuths {
+		return nil, nil
+	}
+
+	authn := &genericoptions.DelegatingAuthenticationOptions{
+		CacheTTL:             o.AuthnTokenWebhookCacheTTL,
+		TokenRequestTimeout:  o.AuthnTokenRequestTimeout,
+		WebhookRetryBackoff:  genericoptions.DefaultAuthWebhookRetryBackoff(),
+		RemoteKubeConfigFile: kubeConfigPath,
+	}
+	authz := &genericoptions.DelegatingAuthorizationOptions{
+		AllowCacheTTL:        o.AuthzAllowCacheTTL,
+		DenyCacheTTL:         o.AuthzDenyCacheTTL,
+		WebhookRetryBackoff:  genericoptions.DefaultAuthWebhookRetryBackoff(),
+		RemoteKubeConfigFile: kubeConfigPath,
+		ClientTimeout:        10 * time.Second,
+		AlwaysAllowGroups:    []string{"system:masters"},
+		AlwaysAllowPaths: []string{
+			"/mutate-*", "/validate-*", // Webhooks
+			"/livez", "/readyz", "/debug/*", // Probes and loopback debug
+			"/openapi", "/swagger", "/swagger/*", // Loopback OpenAPI and Swagger UI
+		},
+	}
+
+	return authn, authz
 }
