@@ -687,7 +687,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 		}
 	}
 	if roleSpecWantsAutoCalibration(roleSpec) && activeCalibratedTarget(roleSpec, rs, curTerm) == nil && nonStock {
-		return r.blockNonStockBaselineCalibration(before, mdf, roleSpec.Name, rs, block, nonStockDetail), nil
+		return r.blockNonStockBaselineCalibration(before, mdf, md, roleSpec.Name, rs, block, nonStockDetail), nil
 	}
 	sloChanged := false
 	if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
@@ -729,7 +729,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	}
 	if podNonStockDetail, podNonStock := roleNonStockKernelArtifactReason(md, mdRole, leaderPod); podNonStock &&
 		roleSpecWantsAutoCalibration(roleSpec) && activeCalibratedTarget(roleSpec, rs, curTerm) == nil {
-		return r.blockNonStockBaselineCalibration(before, mdf, roleSpec.Name, rs, block, podNonStockDetail), nil
+		return r.blockNonStockBaselineCalibration(before, mdf, md, roleSpec.Name, rs, block, podNonStockDetail), nil
 	}
 
 	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
@@ -1079,7 +1079,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		if nonStock {
 			restoreUnburnedActiveGeneration(mdf, rs)
 			rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
-			return r.blockNonStockBaselineCalibration(before, mdf, roleSpec.Name, rs, block, nonStockDetail), nil
+			return r.blockNonStockBaselineCalibration(before, mdf, md, roleSpec.Name, rs, block, nonStockDetail), nil
 		}
 		if gw == nil || gw.TotalCompleted <= 0 {
 			if mode != workercore.ModelDeploymentForgerModeObserveOnly {
@@ -1796,18 +1796,35 @@ func isEnginePluginRequiredError(err error) bool {
 	return strings.Contains(err.Error(), "engine_plugin_required")
 }
 
+func formatStockBaselineRequiredMessage(roleName, nonStockDetail string, targetBound bool) string {
+	if targetBound {
+		return fmt.Sprintf(
+			"cannot calibrate stock Goodput baseline for role %q while a non-stock kernel artifact is active (%s); "+
+				"suspend the forger to release the binding lease before clearing kernelArtifactRef back to pure stock, "+
+				"or configure an explicit absolute SLO target",
+			roleName, nonStockDetail,
+		)
+	}
+	return fmt.Sprintf(
+		"cannot calibrate stock Goodput baseline for role %q while a non-stock kernel artifact is active (%s); "+
+			"clear kernelArtifactRef back to pure stock or configure an explicit absolute SLO target",
+		roleName, nonStockDetail,
+	)
+}
+
 func (r *ModelDeploymentForgerReconciler) blockNonStockBaselineCalibration(
 	before, mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
 	roleName string,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	block *forgerBlockState,
 	nonStockDetail string,
 ) ctrl.Result {
-	msg := fmt.Sprintf(
-		"cannot calibrate stock Goodput baseline for role %q while a non-stock kernel artifact is active (%s); "+
-			"clear kernelArtifactRef back to pure stock or configure an explicit absolute SLO target",
-		roleName, nonStockDetail,
-	)
+	_, targetBound, bindErr := readForgerBinding(md)
+	if bindErr != nil {
+		targetBound = false
+	}
+	msg := formatStockBaselineRequiredMessage(roleName, nonStockDetail, targetBound)
 	if block != nil {
 		block.record(forgerReasonStockBaselineRequired, msg)
 	}

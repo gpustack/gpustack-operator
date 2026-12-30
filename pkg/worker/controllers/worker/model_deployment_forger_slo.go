@@ -880,6 +880,25 @@ func resetForgerRoleDeficitWindows(mdf *workercore.ModelDeploymentForger) {
 	}
 }
 
+// resetForgerRoleSLOOnActiveTransition clears stale ObserveOnly LiveGoodput telemetry and
+// unpromoted deficit counters when transitioning from ObserveOnly to Active so neither live
+// SLO decisions nor Prometheus gauges reflect polluted ObserveOnly traffic during warmup.
+func resetForgerRoleSLOOnActiveTransition(mdf *workercore.ModelDeploymentForger) {
+	if mdf == nil {
+		return
+	}
+	for i := range mdf.Status.Roles {
+		rs := &mdf.Status.Roles[i]
+		if rs.SLOState == nil {
+			continue
+		}
+		rs.SLOState.LiveGoodput = nil
+		if rs.SLOState.PromotedGoodputBaseline != nil && !promotedGoodputBaselineConverged(rs.SLOState.PromotedGoodputBaseline) {
+			rs.SLOState.PromotedGoodputBaseline.DeficitWindows = 0
+		}
+	}
+}
+
 // podMountsKernelArtifact reports whether pod mounts a forged kernel volume or sets the
 // kernel artifact directory environment variable.
 func podMountsKernelArtifact(pod *core.Pod) bool {
@@ -901,8 +920,10 @@ func podMountsKernelArtifact(pod *core.Pod) bool {
 }
 
 // roleNonStockKernelArtifactReason reports whether the target role is not running pure stock
-// because of spec.roles[].kernelArtifactRef, an active/unreadable forger-decision annotation,
-// or a serving Pod still mounting a kernel artifact.
+// because of spec.roles[].kernelArtifactRef, an active bound forger-decision annotation for the
+// current binding term, or a serving Pod still mounting a kernel artifact. A leftover
+// forger-decision annotation on an unbound deployment does not mount volumes on serving Pods
+// and therefore does not trigger a false non-stock block once kernelArtifactRef is cleared.
 func roleNonStockKernelArtifactReason(
 	md *workercore.ModelDeployment,
 	mdRole *workercore.ModelDeploymentRole,
@@ -914,13 +935,16 @@ func roleNonStockKernelArtifactReason(
 		}
 	}
 	if md != nil && mdRole != nil {
-		decision, hasDec, decErr := readForgerDecision(md)
-		if decErr != nil {
-			return fmt.Sprintf("target ModelDeployment %q has an unreadable forger-decision annotation: %v", md.Name, decErr), true
-		}
-		if hasDec {
-			if ref := strings.TrimSpace(decision.KernelArtifacts[mdRole.Name]); ref != "" {
-				return fmt.Sprintf("target ModelDeployment %q forger-decision references kernel artifact %q for role %q", md.Name, ref, mdRole.Name), true
+		if binding, hasBinding, bindErr := readForgerBinding(md); bindErr == nil && hasBinding {
+			decision, hasDec, decErr := readForgerDecision(md)
+			if decErr != nil {
+				return fmt.Sprintf("target ModelDeployment %q has an unreadable forger-decision annotation: %v", md.Name, decErr), true
+			}
+			owned, _, _ := parseForgerDecisionID(decision.DecisionID, binding.ForgerUID)
+			if hasDec && owned && decision.Term == binding.Term {
+				if ref := strings.TrimSpace(decision.KernelArtifacts[mdRole.Name]); ref != "" {
+					return fmt.Sprintf("target ModelDeployment %q forger-decision references kernel artifact %q for role %q", md.Name, ref, mdRole.Name), true
+				}
 			}
 		}
 	}
@@ -928,6 +952,84 @@ func roleNonStockKernelArtifactReason(
 		return fmt.Sprintf("serving Pod %s still mounts a non-stock kernel artifact", pod.Name), true
 	}
 	return "", false
+}
+
+func roleNeedsStockBaselineCalibration(
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	curTerm int64,
+	nonStock bool,
+) bool {
+	if !roleSpecWantsAutoCalibration(roleSpec) {
+		return false
+	}
+	if activeCalibratedTarget(roleSpec, rs, curTerm) != nil {
+		return false
+	}
+	if nonStock && rs != nil && rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil &&
+		curTerm > 0 && rs.SLOState.CalibratedTarget.BindingTerm > 0 {
+		return false
+	}
+	return true
+}
+
+func forgerHasPromotingRole(mdf *workercore.ModelDeploymentForger) bool {
+	if mdf == nil {
+		return false
+	}
+	for i := range mdf.Status.Roles {
+		if mdf.Status.Roles[i].Phase == workercore.ModelDeploymentForgerRolePhasePromoting {
+			return true
+		}
+	}
+	return false
+}
+
+// forgerAllTargetRolesBlockedOnNonStockSpec reports whether every non-tokenize target role in
+// mdf requires stock auto-calibration and is currently blocked by non-stock deployment state
+// (e.g. spec.roles[].kernelArtifactRef still set), with no role actively promoting or carrying
+// a pending explicit promoteArtifact request.
+func forgerAllTargetRolesBlockedOnNonStockSpec(
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	curTerm int64,
+) (roleName, detail string, allBlocked bool) {
+	if mdf == nil || md == nil {
+		return "", "", false
+	}
+	targetRoles := 0
+	blockedRoles := 0
+	for i := range mdf.Spec.Roles {
+		roleSpec := &mdf.Spec.Roles[i]
+		mdRole := findModelDeploymentSpecRole(md, roleSpec.Name)
+		if mdRole == nil || modelDeploymentRoleIsTokenize(mdRole) {
+			continue
+		}
+		targetRoles++
+		rs := forgerRoleStatusPtr(mdf, roleSpec.Name)
+		var lastPromote *workercore.ModelDeploymentForgerPromoteRequestStatus
+		if rs != nil {
+			lastPromote = rs.LastPromoteRequest
+			if rs.Phase != "" && rs.Phase != workercore.ModelDeploymentForgerRolePhaseIdle {
+				return "", "", false
+			}
+		}
+		if roleSpec.PromoteArtifact != nil && !promoteRequestIsTerminal(roleSpec.PromoteArtifact, lastPromote) {
+			return "", "", false
+		}
+		d, nonStock := roleNonStockKernelArtifactReason(md, mdRole, nil)
+		if nonStock && roleNeedsStockBaselineCalibration(roleSpec, rs, curTerm, nonStock) {
+			blockedRoles++
+			if roleName == "" {
+				roleName = roleSpec.Name
+				detail = d
+			}
+		}
+	}
+	if targetRoles > 0 && blockedRoles == targetRoles {
+		return roleName, detail, true
+	}
+	return "", "", false
 }
 
 func effectiveRoleSLOMetric(

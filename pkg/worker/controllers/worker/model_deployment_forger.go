@@ -413,6 +413,38 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		term = max(modelDeploymentForgerInitialTerm, mdf.Status.Binding.Term+1)
 	}
 
+	// Refuse to acquire (and release if held without any owned promoted artifacts) forger-binding
+	// when every targeted role requires stock auto-calibration but still carries non-stock kernel
+	// artifacts on ModelDeployment. Keeping the target unbound avoids deadlocking the user behind
+	// the ModelDeploymentWebhook 403 fence when clearing spec.roles[].kernelArtifactRef.
+	if blockedRole, blockedDetail, allBlocked := forgerAllTargetRolesBlockedOnNonStockSpec(mdf, md, term); allBlocked &&
+		!targetMountsOwnedPromotedKernelArtifact(mdf, md) && !forgerHasPromotingRole(mdf) {
+		if hasBinding && binding.ForgerUID == string(mdf.UID) {
+			if relErr := r.releaseOwnedBinding(ctx, mdf, md); relErr != nil {
+				return ctrl.Result{}, relErr
+			}
+		}
+		before := mdf.DeepCopy()
+		ensureForgerRoleStatuses(mdf)
+		msg := formatStockBaselineRequiredMessage(blockedRole, blockedDetail, false)
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeBound, meta.ConditionFalse,
+			forgerReasonStockBaselineRequired, "waiting for target roles to return to pure stock before acquiring the forger lease", now)
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeActive, meta.ConditionFalse,
+			forgerReasonStockBaselineRequired, msg, now)
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeBlocked, meta.ConditionTrue,
+			forgerReasonStockBaselineRequired, msg, now)
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeReady, meta.ConditionTrue,
+			workercore.ModelDeploymentForgerReasonIdle, "all targeted roles are idle awaiting pure stock baseline", now)
+		mdf.Status.ObservedGeneration = mdf.Generation
+		if err := r.updateStatus(ctx, before, mdf); err != nil {
+			return ctrl.Result{}, err
+		}
+		if r.Recorder != nil && prevBlockedReason != forgerReasonStockBaselineRequired {
+			r.Recorder.Event(mdf, core.EventTypeWarning, forgerReasonStockBaselineRequired, msg)
+		}
+		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
+
 	wantPluginImg, wantPluginPullPolicy := desiredForgerEnginePluginBinding(mdf)
 	if !hasBinding || binding.ForgerUID != string(mdf.UID) || binding.Term != term ||
 		binding.EnginePluginImage != wantPluginImg ||
@@ -474,7 +506,7 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 
 	before := mdf.DeepCopy()
 	if transitionedFromObserveOnly {
-		resetForgerRoleDeficitWindows(mdf)
+		resetForgerRoleSLOOnActiveTransition(mdf)
 	}
 	mdf.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
 		TargetUID:  string(md.UID),

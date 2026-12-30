@@ -21,6 +21,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 
+	gpustack "gpustack.ai/gpustack/api/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
@@ -1882,6 +1883,20 @@ func TestModelDeploymentForger_ExplicitSLOTransientDipDoesNotLaunchGen1(t *testi
 func TestRoleNonStockKernelArtifactReason(t *testing.T) {
 	t.Parallel()
 
+	bindTerm1, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+		ForgerName: "forger-a",
+		ForgerUID:  "old-uid",
+		Term:       1,
+	})
+	require.NoError(t, err)
+
+	bindTerm2, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+		ForgerName: "forger-a",
+		ForgerUID:  "old-uid",
+		Term:       2,
+	})
+	require.NoError(t, err)
+
 	decWithDecode, err := json.Marshal(forgerDecisionPayload{
 		ModelDeploymentForgerDecision: workercore.ModelDeploymentForgerDecision{
 			DecisionID:      "old-uid-1-1-1000",
@@ -1926,7 +1941,7 @@ func TestRoleNonStockKernelArtifactReason(t *testing.T) {
 			wantSubstr:   "old-forger-decode-gen-1",
 		},
 		{
-			name: "forger-decision references kernel artifact for target role",
+			name: "stale forger-decision on unbound pure-stock deployment does not block",
 			md: &workercore.ModelDeployment{
 				ObjectMeta: meta.ObjectMeta{
 					Name: "md-a",
@@ -1936,15 +1951,59 @@ func TestRoleNonStockKernelArtifactReason(t *testing.T) {
 				},
 			},
 			mdRole:       &workercore.ModelDeploymentRole{Name: "decode"},
-			wantNonStock: true,
-			wantSubstr:   "forger-decision",
+			pod:          &core.Pod{ObjectMeta: meta.ObjectMeta{Name: "md-a-decode-0"}},
+			wantNonStock: false,
 		},
 		{
-			name: "forger-decision only references another role",
+			name: "bound forger-decision matching active term references kernel artifact for target role",
 			md: &workercore.ModelDeployment{
 				ObjectMeta: meta.ObjectMeta{
 					Name: "md-a",
 					Annotations: map[string]string{
+						workercore.ModelDeploymentForgerBindingAnnotationKey:  string(bindTerm1),
+						workercore.ModelDeploymentForgerDecisionAnnotationKey: string(decWithDecode),
+					},
+				},
+			},
+			mdRole:       &workercore.ModelDeploymentRole{Name: "decode"},
+			wantNonStock: true,
+			wantSubstr:   "forger-decision",
+		},
+		{
+			name: "bound forger-decision from previous deleted forger UID at same term does not block",
+			md: &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{
+					Name: "md-a",
+					Annotations: map[string]string{
+						workercore.ModelDeploymentForgerBindingAnnotationKey:  `{"forgerName":"new-forger","forgerUID":"new-uid","term":1}`,
+						workercore.ModelDeploymentForgerDecisionAnnotationKey: string(decWithDecode),
+					},
+				},
+			},
+			mdRole:       &workercore.ModelDeploymentRole{Name: "decode"},
+			wantNonStock: false,
+		},
+		{
+			name: "bound forger-decision from older term does not falsely block pure stock",
+			md: &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{
+					Name: "md-a",
+					Annotations: map[string]string{
+						workercore.ModelDeploymentForgerBindingAnnotationKey:  string(bindTerm2),
+						workercore.ModelDeploymentForgerDecisionAnnotationKey: string(decWithDecode),
+					},
+				},
+			},
+			mdRole:       &workercore.ModelDeploymentRole{Name: "decode"},
+			wantNonStock: false,
+		},
+		{
+			name: "bound forger-decision only references another role",
+			md: &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{
+					Name: "md-a",
+					Annotations: map[string]string{
+						workercore.ModelDeploymentForgerBindingAnnotationKey:  string(bindTerm1),
 						workercore.ModelDeploymentForgerDecisionAnnotationKey: string(decWithPrefillOnly),
 					},
 				},
@@ -1953,7 +2012,22 @@ func TestRoleNonStockKernelArtifactReason(t *testing.T) {
 			wantNonStock: false,
 		},
 		{
-			name: "unreadable forger-decision fails closed",
+			name: "unreadable forger-decision on bound deployment fails closed",
+			md: &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{
+					Name: "md-a",
+					Annotations: map[string]string{
+						workercore.ModelDeploymentForgerBindingAnnotationKey:  string(bindTerm1),
+						workercore.ModelDeploymentForgerDecisionAnnotationKey: "{not-json",
+					},
+				},
+			},
+			mdRole:       &workercore.ModelDeploymentRole{Name: "decode"},
+			wantNonStock: true,
+			wantSubstr:   "unreadable forger-decision",
+		},
+		{
+			name: "unreadable stale forger-decision on unbound pure-stock deployment does not block",
 			md: &workercore.ModelDeployment{
 				ObjectMeta: meta.ObjectMeta{
 					Name: "md-a",
@@ -1963,8 +2037,7 @@ func TestRoleNonStockKernelArtifactReason(t *testing.T) {
 				},
 			},
 			mdRole:       &workercore.ModelDeploymentRole{Name: "decode"},
-			wantNonStock: true,
-			wantSubstr:   "unreadable forger-decision",
+			wantNonStock: false,
 		},
 		{
 			name:   "serving pod still mounts gpustack-kernels volume",
@@ -2082,15 +2155,25 @@ func TestModelDeploymentForger_NonStockCalibrationBlockedAndStockCalibrationImmu
 	ctx := context.Background()
 	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
 
-	// 1. Recreated forger must fail closed and refuse calibrating against the 273.68 tok/s non-stock pods.
+	// 1. Recreated forger must fail closed WITHOUT acquiring forger-binding on md (so the user
+	// can freely clear spec.roles[].kernelArtifactRef without hitting ModelDeploymentWebhook 403).
 	for range 3 {
 		_, err := rec.Reconcile(ctx, req)
 		require.NoError(t, err)
 	}
 	assert.Equal(t, 0, sentinel.ProbeStartCalls, "must not probe to calibrate while kernelArtifactRef is still attached")
 
+	var liveMD workercore.ModelDeployment
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	assert.Empty(t, liveMD.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey],
+		"must NOT acquire forger-binding when all target roles are blocked on StockBaselineRequired")
+
 	var liveMDF workercore.ModelDeploymentForger
 	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	bound := findForgerCondition(&liveMDF, workercore.ModelDeploymentForgerConditionTypeBound)
+	require.NotNil(t, bound)
+	assert.Equal(t, meta.ConditionFalse, bound.Status)
+	assert.Equal(t, forgerReasonStockBaselineRequired, bound.Reason)
 	blocked := findForgerCondition(&liveMDF, workercore.ModelDeploymentForgerConditionTypeBlocked)
 	require.NotNil(t, blocked)
 	assert.Equal(t, meta.ConditionTrue, blocked.Status)
@@ -2108,6 +2191,25 @@ func TestModelDeploymentForger_NonStockCalibrationBlockedAndStockCalibrationImmu
 	}
 	assert.Len(t, warnEvents, 1, "expected a single StockBaselineRequired transition event without spam")
 
+	// 1b. If an owned forger-binding already existed with zero promoted artifacts while blocked
+	// on kernelArtifactRef, Reconcile must release it so the user is never deadlocked behind 403.
+	preBindRaw, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+		ForgerName: mdf.Name,
+		ForgerUID:  string(mdf.UID),
+		Term:       1,
+	})
+	require.NoError(t, err)
+	if liveMD.Annotations == nil {
+		liveMD.Annotations = map[string]string{}
+	}
+	liveMD.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey] = string(preBindRaw)
+	require.NoError(t, cli.Update(ctx, &liveMD))
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	assert.Empty(t, liveMD.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey],
+		"owned binding with zero promoted artifacts must be released when blocked on StockBaselineRequired")
+
 	// 2. Defense-in-depth: finishCompletedProbe must also refuse calibration and baseline seeding on non-stock pods.
 	probeResp := &runtimecontrol.ProbeResponse{
 		BootID:  sentinel.BootID,
@@ -2115,7 +2217,7 @@ func TestModelDeploymentForger_NonStockCalibrationBlockedAndStockCalibrationImmu
 		Payload: sentinel.ProbePayload,
 	}
 	blockState := &forgerBlockState{}
-	_, err := rec.finishCompletedProbe(
+	_, err = rec.finishCompletedProbe(
 		ctx, liveMDF.DeepCopy(), &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0],
 		findForgerRoleStatus(&liveMDF, "decode"), blockState, "node-0", probeResp, curNow, curNow,
 	)
@@ -2124,13 +2226,27 @@ func TestModelDeploymentForger_NonStockCalibrationBlockedAndStockCalibrationImmu
 	assert.Equal(t, forgerReasonStockBaselineRequired, blockState.Reason)
 	assert.Nil(t, findForgerRoleStatus(&liveMDF, "decode").SLOState)
 
-	// 3. Clearing spec.roles[0].kernelArtifactRef while the old pod still mounts gpustack-kernels
-	// must continue blocking until the pod rolls back to pure stock.
-	var liveMD workercore.ModelDeployment
+	// 3. Clearing spec.roles[0].kernelArtifactRef (even with a leftover stale forger-decision
+	// annotation from the deleted forger at Term 1) while the old pod still mounts gpustack-kernels
+	// must continue blocking on the pod mount until the pod rolls back to pure stock.
+	staleDecRaw, err := json.Marshal(forgerDecisionPayload{
+		ModelDeploymentForgerDecision: workercore.ModelDeploymentForgerDecision{
+			DecisionID:      "deleted-forger-uid-1-1-1000",
+			Term:            1,
+			KernelArtifacts: map[string]string{"decode": "old-forger-decode-gen-1"},
+		},
+	})
+	require.NoError(t, err)
 	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(md), &liveMD))
 	liveMD.Spec.Roles[0].KernelArtifactRef = nil
+	if liveMD.Annotations == nil {
+		liveMD.Annotations = map[string]string{}
+	}
+	liveMD.Annotations[workercore.ModelDeploymentForgerDecisionAnnotationKey] = string(staleDecRaw)
 	require.NoError(t, cli.Update(ctx, &liveMD))
 
+	// First reconcile after clearing kernelArtifactRef acquires forger-binding (term 1), while
+	// still blocking on podMountsKernelArtifact(leaderPod) before probing.
 	_, err = rec.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
@@ -2141,8 +2257,9 @@ func TestModelDeploymentForger_NonStockCalibrationBlockedAndStockCalibrationImmu
 	assert.Contains(t, blocked.Message, pod.Name)
 	assert.Equal(t, 0, sentinel.ProbeStartCalls)
 
-	// 4. Once the serving pod rolls back to pure stock (259.77 tok/s), block clears and calibration
-	// anchors strictly to pure stock (259.77 * 1.05 = 272.76 tok/s).
+	// 4. Once the serving pod rolls back to pure stock (259.77 tok/s), even with the stale
+	// deleted-forger decision annotation still present, block clears and calibration anchors
+	// strictly to pure stock (259.77 * 1.05).
 	var livePod core.Pod
 	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), &livePod))
 	livePod.Spec.Volumes = nil
@@ -2413,9 +2530,25 @@ func TestModelDeploymentForger_ObserveOnlyToActiveResetsDeficitsAndEnforcesWarmu
 	rs := findForgerRoleStatus(&liveMDF, "decode")
 	require.NotNil(t, rs)
 	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
-	assert.Equal(t, int32(0), rs.SLOState.LiveGoodput.DeficitWindows,
-		"ObserveOnly -> Active must reset any stale DeficitWindows to 0")
+	assert.Nil(t, rs.SLOState.LiveGoodput,
+		"ObserveOnly -> Active must clear stale ObserveOnly LiveGoodput telemetry and DeficitWindows")
+	assert.Equal(t, int32(0), effectiveLiveOrPromotedSLO(rs.SLOState).DeficitWindows)
 	assert.Empty(t, rs.SLOState.LastPostDeployFeedback)
+
+	// Prometheus collector during warmup must NOT export stale ObserveOnly slo_met=0;
+	// with LiveGoodput cleared and poller skipped, it falls back cleanly to converged baseline (slo_met=1).
+	collector := NewModelDeploymentForgerCollector(cli, nil, func() bool { return true })
+	collector.now = func() time.Time { return curNow }
+	regWarmup := prometheus.NewPedanticRegistry()
+	require.NoError(t, regWarmup.Register(collector))
+	warmupFamilies, err := regWarmup.Gather()
+	require.NoError(t, err)
+	warmupByName := make(map[string]*dto.MetricFamily, len(warmupFamilies))
+	for _, mf := range warmupFamilies {
+		warmupByName[mf.GetName()] = mf
+	}
+	assertMetricValue(t, warmupByName, "gpustack_forger_slo_met", map[string]string{"role": "decode"}, 1.0)
+	assertMetricValue(t, warmupByName, "gpustack_forger_slo_deficit_windows", map[string]string{"role": "decode"}, 0.0)
 
 	// 3. Simulate controller restart halfway through warmup (T+90s) while benchmark traffic is still
 	// in the rolling 180s window: fresh reconciler instance and poller must both honor persisted warmup.
@@ -2507,4 +2640,440 @@ func TestGoodputWindowSteadyWarmupRemaining_InconclusiveReasonDefers(t *testing.
 	)
 	assert.False(t, steady)
 	assert.Equal(t, forgerGoodputRampRetryMaxWait, wait)
+}
+
+func TestModelDeploymentForger_UnboundStaleDecisionDoesNotBlockPureStockCalibration(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.12, 0.171},
+	}
+
+	readyAt := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(300 * time.Second)
+
+	staleDecRaw, err := json.Marshal(forgerDecisionPayload{
+		ModelDeploymentForgerDecision: workercore.ModelDeploymentForgerDecision{
+			DecisionID:      "deleted-forger-uid-1-1-1000",
+			Term:            1,
+			KernelArtifacts: map[string]string{"decode": "old-forger-decode-gen-1"},
+		},
+	})
+	require.NoError(t, err)
+
+	// Unbound pure-stock deployment (kernelArtifactRef == nil, pure-stock pod) with a leftover
+	// forger-decision annotation from an earlier deleted forger.
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+		d.Spec.Roles[0].KernelArtifactRef = nil
+		if d.Annotations == nil {
+			d.Annotations = map[string]string{}
+		}
+		d.Annotations[workercore.ModelDeploymentForgerDecisionAnnotationKey] = string(staleDecRaw)
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:            180,
+			Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+		}
+	})
+
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                         180,
+			TotalCompleted:                        150,
+			GoodputRequestsPerSecond:              1.2,
+			GoodputRequestsPerSecondCILow:         1.1,
+			GoodputGenerationTokensPerSecond:      260.0,
+			GoodputGenerationTokensPerSecondCILow: 250.0,
+			InFlightAtWindowStart:                 ptr.To[int64](3),
+			CompletedBeforeWindow:                 ptr.To[int64](20),
+			PriorWindowCompleted:                  ptr.To[int64](20),
+			HalfWindowTokenRampZ:                  ptr.To(0.2),
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(16),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+	// Reconcile adds finalizer, acquires binding at Term 1, ignores the stale deleted-forger
+	// forger-decision annotation (even at Term 1!), and calibrates cleanly against pure stock.
+	for range 3 {
+		_, err = rec.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	blocked := findForgerCondition(&liveMDF, workercore.ModelDeploymentForgerConditionTypeBlocked)
+	require.NotNil(t, blocked)
+	assert.Equal(t, meta.ConditionFalse, blocked.Status, "stale forger-decision on pure-stock deployment must not trigger StockBaselineRequired")
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	require.NotNil(t, rs.SLOState.CalibratedTarget)
+	assert.InDelta(t, 260.0, rs.SLOState.CalibratedTarget.BaselineGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+}
+
+func TestModelDeploymentForger_MultiRolePureStockSiblingRunsWhileNonStockBlocked(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.12, 0.171},
+	}
+
+	readyAt := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(300 * time.Second)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		prefillRole := d.Spec.Roles[0].DeepCopy()
+		prefillRole.Name = "prefill"
+		prefillRole.Replicas = 1
+		prefillRole.KernelArtifactRef = nil
+
+		decodeRole := d.Spec.Roles[0].DeepCopy()
+		decodeRole.Name = "decode"
+		decodeRole.Replicas = 1
+		decodeRole.KernelArtifactRef = &core.LocalObjectReference{Name: "old-forger-decode-gen-1"}
+
+		d.Spec.Roles = []workercore.ModelDeploymentRole{*prefillRole, *decodeRole}
+	})
+	prefillPod := newAutoSLOTestServingPod(md, "prefill", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	decodePod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles = []workercore.ModelDeploymentForgerRoleSpec{
+			{
+				Name: "prefill",
+				SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+					WindowSeconds:            180,
+					Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+					TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+				},
+			},
+			{
+				Name: "decode",
+				SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+					WindowSeconds:            180,
+					Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+					TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+				},
+			},
+		}
+	})
+
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                         180,
+			TotalCompleted:                        150,
+			GoodputRequestsPerSecond:              1.2,
+			GoodputRequestsPerSecondCILow:         1.1,
+			GoodputGenerationTokensPerSecond:      260.0,
+			GoodputGenerationTokensPerSecondCILow: 250.0,
+			InFlightAtWindowStart:                 ptr.To[int64](3),
+			CompletedBeforeWindow:                 ptr.To[int64](20),
+			PriorWindowCompleted:                  ptr.To[int64](20),
+			HalfWindowTokenRampZ:                  ptr.To(0.2),
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, prefillPod, decodePod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(16),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	for range 3 {
+		_, err := rec.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+
+	// Pure-stock sibling role prefill calibrates cleanly and advances to Forging.
+	prefillRS := findForgerRoleStatus(&liveMDF, "prefill")
+	require.NotNil(t, prefillRS)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, prefillRS.Phase)
+	require.NotNil(t, prefillRS.SLOState)
+	require.NotNil(t, prefillRS.SLOState.CalibratedTarget)
+	assert.InDelta(t, 260.0, prefillRS.SLOState.CalibratedTarget.BaselineGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+
+	// Non-stock sibling role decode stays Idle without calibrating and reports Blocked=StockBaselineRequired
+	// with bound-deployment guidance mentioning suspend.
+	decodeRS := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, decodeRS)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, decodeRS.Phase)
+	assert.Nil(t, decodeRS.SLOState)
+
+	blocked := findForgerCondition(&liveMDF, workercore.ModelDeploymentForgerConditionTypeBlocked)
+	require.NotNil(t, blocked)
+	assert.Equal(t, meta.ConditionTrue, blocked.Status)
+	assert.Equal(t, forgerReasonStockBaselineRequired, blocked.Reason)
+	assert.Contains(t, blocked.Message, "suspend the forger")
+}
+
+func TestModelDeploymentForger_ExplicitSLOOnNonStockDoesNotBlockOrSeedUnpromotedBaseline(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.12, 0.20},
+	}
+
+	readyAt := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(300 * time.Second)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+		d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: "old-forger-decode-gen-1"}
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:                   180,
+			Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("300")),
+		}
+	})
+
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                         180,
+			TotalCompleted:                        150,
+			GoodputRequestsPerSecond:              1.25,
+			GoodputRequestsPerSecondCILow:         1.15,
+			GoodputGenerationTokensPerSecond:      273.68,
+			GoodputGenerationTokensPerSecondCILow: 262.0,
+			InFlightAtWindowStart:                 ptr.To[int64](3),
+			CompletedBeforeWindow:                 ptr.To[int64](20),
+			PriorWindowCompleted:                  ptr.To[int64](20),
+			HalfWindowTokenRampZ:                  ptr.To(0.2),
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(16),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	for range 3 {
+		_, err := rec.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	blocked := findForgerCondition(&liveMDF, workercore.ModelDeploymentForgerConditionTypeBlocked)
+	require.NotNil(t, blocked)
+	assert.Equal(t, meta.ConditionFalse, blocked.Status, "explicit absolute SLO must not block with StockBaselineRequired")
+
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	require.NotNil(t, rs.SLOState)
+	assert.Nil(t, rs.SLOState.CalibratedTarget)
+	// seedPrePromotionGoodputBaseline must NOT record 273.68 non-stock throughput as an unpromoted stock baseline.
+	if rs.SLOState.PromotedGoodputBaseline != nil {
+		assert.Nil(t, rs.SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond,
+			"non-stock pod must not seed unpromoted PromotedGoodputBaseline throughput")
+		assert.Equal(t, int64(0), rs.SLOState.PromotedGoodputBaseline.SampleCount)
+	}
+}
+
+func TestModelDeploymentForger_ObserveOnlyToActiveMidProbeEnforcesWarmup(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.12, 0.171},
+	}
+
+	readyAt := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(10 * time.Minute)
+	promotedAt := meta.NewTime(readyAt.Add(5 * time.Minute))
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		m.Spec.Mode = workercore.ModelDeploymentForgerModeActive
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:            180,
+			Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+		}
+		m.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+			TargetUID:  string(md.UID),
+			TargetName: md.Name,
+			Term:       1,
+		}
+		m.Status.Conditions = []gpustack.Condition{{
+			Type:               workercore.ModelDeploymentForgerConditionTypeActive,
+			Status:             meta.ConditionFalse,
+			Reason:             workercore.ModelDeploymentForgerReasonObserveOnlyMode,
+			LastTransitionTime: promotedAt,
+		}}
+		m.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+			Name:             "decode",
+			Phase:            workercore.ModelDeploymentForgerRolePhaseProbing,
+			ActiveGeneration: 2,
+			SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+				CalibratedTarget: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+					BindingTerm:                       1,
+					AppliedImprovementPercent:         forgerDecimalQuantity(5.0),
+					BaselineGenerationTokensPerSecond: forgerDecimalQuantity(259.77),
+					TargetGenerationTokensPerSecond:   forgerDecimalQuantity(272.76),
+					CalibratedAt:                      &promotedAt,
+				},
+				LiveGoodput: &workercore.ModelDeploymentForgerGoodputBaseline{
+					SampleCount:    120,
+					DeficitWindows: 1,
+				},
+			},
+		}}
+	})
+
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    180,
+			TotalCompleted:                   150,
+			GoodputGenerationTokensPerSecond: 210.0,
+			InFlightAtWindowStart:            ptr.To[int64](3),
+			CompletedBeforeWindow:            ptr.To[int64](20),
+			PriorWindowCompleted:             ptr.To[int64](20),
+			HalfWindowTokenRampZ:             ptr.To(0.2),
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(16),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+	// Pre-arm completed probe on sentinel as if started during ObserveOnly just before switching to Active.
+	_, err := rec.probeClient().StartProbe(
+		context.Background(),
+		runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port},
+		runtimecontrol.ProbeRequest{ExpectedBootID: sentinel.BootID, Steps: 4},
+	)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	res, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 180*time.Second, res.RequeueAfter,
+		"probe completing right after ObserveOnly -> Active must abort evaluation and wait full warmup")
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+	assert.Equal(t, int64(0), rs.ActiveGeneration, "unburned ActiveGeneration must be restored")
+	assert.Nil(t, rs.SLOState.LiveGoodput, "stale ObserveOnly LiveGoodput must stay cleared during warmup")
+	assert.Empty(t, rs.SLOState.LastPostDeployFeedback)
+}
+
+func TestEffectiveRoleActiveWarmupWindowSeconds(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	md := newForgerTestDeployment()
+	mdRole := &md.Spec.Roles[0]
+
+	cases := []struct {
+		name     string
+		roleSLO  *workercore.ModelDeploymentForgerRoleSLOSpec
+		sloGate  *workercore.ModelDeploymentForgerSLOGateSpec
+		wantSecs float64
+	}{
+		{
+			name:     "neither SLO nor SLOGate configured returns 0",
+			wantSecs: 0,
+		},
+		{
+			name:     "SLOGate larger than role SLO uses SLOGate ObservationWindowSeconds",
+			roleSLO:  &workercore.ModelDeploymentForgerRoleSLOSpec{WindowSeconds: 60},
+			sloGate:  &workercore.ModelDeploymentForgerSLOGateSpec{Enabled: true, ObservationWindowSeconds: 240},
+			wantSecs: 240,
+		},
+		{
+			name:     "role SLO larger than SLOGate uses role SLO WindowSeconds",
+			roleSLO:  &workercore.ModelDeploymentForgerRoleSLOSpec{WindowSeconds: 300},
+			sloGate:  &workercore.ModelDeploymentForgerSLOGateSpec{Enabled: true, ObservationWindowSeconds: 120},
+			wantSecs: 300,
+		},
+		{
+			name:     "disabled SLOGate does not override role SLO WindowSeconds",
+			roleSLO:  &workercore.ModelDeploymentForgerRoleSLOSpec{WindowSeconds: 60},
+			sloGate:  &workercore.ModelDeploymentForgerSLOGateSpec{Enabled: false, ObservationWindowSeconds: 300},
+			wantSecs: 60,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = tc.roleSLO
+				m.Spec.Rollout.SLOGate = tc.sloGate
+			})
+			got := effectiveRoleActiveWarmupWindowSeconds(ctx, nil, mdf, md, &mdf.Spec.Roles[0], mdRole)
+			assert.Equal(t, tc.wantSecs, got)
+		})
+	}
 }
