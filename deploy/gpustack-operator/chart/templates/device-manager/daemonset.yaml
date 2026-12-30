@@ -276,9 +276,10 @@ spec:
         {{- end }}
       {{- end }}
       {{- /*
-        This manufacturer's user-space driver reaches a container only through its container
-        runtime, so the device-manager has to run under it to read the management library at all.
-        Every other vendor's is on a hostPath mount below.
+        This manufacturer's user-space driver (or required host UB libraries, on Ascend 950)
+        reaches a container only through its container runtime, so the device-manager runs under
+        it. Manufacturers that also need host-side installer metadata or toolkit trees (Ascend)
+        keep their read-only hostPath mounts below alongside the RuntimeClass.
       */}}
       {{- if $identity.runtimeInjectsDriver }}
       runtimeClassName: {{ $identity.runtimeName }}
@@ -395,6 +396,17 @@ spec:
               value: "all"
             - name: NVIDIA_MIG_MONITOR_DEVICES
               value: "all"
+            {{- end }}
+            {{- /*
+              The Ascend container runtime injects the driver and the UB user-space libraries
+              (liburma, on the 950 generation) only into a container that names its devices;
+              without this variable it injects nothing at all. It accepts integers and a-b ranges
+              only, so "all" aborts container creation. One id activates detection of every NPU
+              because DCMI enumerates through the manager device.
+            */}}
+            {{- if and (eq $manu "ascend") (not (hasKey ($root.Values.deviceManager.env | default dict) "ASCEND_VISIBLE_DEVICES")) }}
+            - name: ASCEND_VISIBLE_DEVICES
+              value: "0"
             {{- end }}
             # DLRT injects its management library and devices only for an explicit selection.
             {{- if eq $manu "denglin" }}

@@ -189,6 +189,195 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 		"enflame declares runtimeInjectsDriver and runtimeInjectsDevices, so RuntimeClass enflame renders")
 }
 
+// TestChartAscendDeviceManagerAndRuntimeClass pins Ascend's rendered chart contract:
+// RuntimeClass ascend with handler ascend, device-manager-ascend running under ascend with
+// ASCEND_VISIBLE_DEVICES=0 (overridable by deviceManager.env) so ascend-docker-runtime injects
+// Ascend 950 UB libraries, standard PCI vendor NFD selector, preserved read-only /usr/local/dcmi
+// and /usr/local/Ascend hostPath mounts, and runtimeInjectsDriver=false opt-out.
+func TestChartAscendDeviceManagerAndRuntimeClass(t *testing.T) {
+	type renderedDS struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					RuntimeClassName string            `yaml:"runtimeClassName"`
+					NodeSelector     map[string]string `yaml:"nodeSelector"`
+					InitContainers   []struct {
+						Name string `yaml:"name"`
+						Env  []struct {
+							Name  string `yaml:"name"`
+							Value string `yaml:"value"`
+						} `yaml:"env"`
+					} `yaml:"initContainers"`
+					Containers []struct {
+						Name string `yaml:"name"`
+						Env  []struct {
+							Name  string `yaml:"name"`
+							Value string `yaml:"value"`
+						} `yaml:"env"`
+						VolumeMounts []struct {
+							Name      string `yaml:"name"`
+							MountPath string `yaml:"mountPath"`
+							ReadOnly  bool   `yaml:"readOnly"`
+						} `yaml:"volumeMounts"`
+					} `yaml:"containers"`
+					Volumes []struct {
+						Name     string `yaml:"name"`
+						HostPath *struct {
+							Path string `yaml:"path"`
+							Type string `yaml:"type"`
+						} `yaml:"hostPath"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+
+	parseDS := func(t *testing.T, rendered map[string]renderedObject, manu string) renderedDS {
+		t.Helper()
+		dsKey := "DaemonSet/" + SystemNamespaceName + "/gpustack-operator-device-manager-" + manu
+		dsObj, ok := rendered[dsKey]
+		require.True(t, ok, "the chart renders device-manager-%s", manu)
+		var ds renderedDS
+		require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+		return ds
+	}
+
+	mainEnvOf := func(t *testing.T, ds renderedDS) map[string]string {
+		t.Helper()
+		for _, ctr := range ds.Spec.Template.Spec.Containers {
+			if ctr.Name != "main" {
+				continue
+			}
+			env := make(map[string]string, len(ctr.Env))
+			for _, e := range ctr.Env {
+				assert.NotContains(t, env, e.Name,
+					"main container env %q must not be duplicated", e.Name)
+				env[e.Name] = e.Value
+			}
+			return env
+		}
+		t.Fatal("main container missing from DaemonSet")
+		return nil
+	}
+
+	testCases := []struct {
+		name              string
+		values            map[string]any
+		wantRuntimeClass  string
+		wantVisibleDevice string
+		wantRC            bool
+	}{
+		{
+			name:              "default enables ascend RuntimeClass and ASCEND_VISIBLE_DEVICES=0",
+			values:            nil,
+			wantRuntimeClass:  "ascend",
+			wantVisibleDevice: "0",
+			wantRC:            true,
+		},
+		{
+			name: "deviceManager.env overrides default ASCEND_VISIBLE_DEVICES",
+			values: map[string]any{
+				"deviceManager": map[string]any{
+					"env": map[string]any{
+						"ASCEND_VISIBLE_DEVICES": "1",
+					},
+				},
+			},
+			wantRuntimeClass:  "ascend",
+			wantVisibleDevice: "1",
+			wantRC:            true,
+		},
+		{
+			name: "runtimeInjectsDriver=false omits runtimeClassName while keeping RuntimeClass for workloads",
+			values: map[string]any{
+				"global": map[string]any{
+					"manufacturers": map[string]any{
+						"ascend": map[string]any{
+							"runtimeInjectsDriver": false,
+						},
+					},
+				},
+			},
+			wantRuntimeClass:  "",
+			wantVisibleDevice: "0",
+			wantRC:            true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered := renderChart(t, tc.values)
+
+			rcObj, hasRC := rendered["RuntimeClass//ascend"]
+			require.Equal(t, tc.wantRC, hasRC, "RuntimeClass ascend presence")
+			if tc.wantRC {
+				var rc struct {
+					Handler string `yaml:"handler"`
+				}
+				require.NoError(t, yaml.Unmarshal([]byte(rcObj.manifest), &rc))
+				assert.Equal(t, "ascend", rc.Handler)
+			}
+
+			ds := parseDS(t, rendered, nodefeature.ManufacturerAscend)
+			assert.Equal(t, tc.wantRuntimeClass, ds.Spec.Template.Spec.RuntimeClassName)
+			assert.Equal(t, map[string]string{
+				fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present", nodefeature.GetPciVendorID(nodefeature.ManufacturerAscend)): "true",
+			}, ds.Spec.Template.Spec.NodeSelector)
+
+			env := mainEnvOf(t, ds)
+			assert.Equal(t, tc.wantVisibleDevice, env["ASCEND_VISIBLE_DEVICES"])
+
+			for _, initCtr := range ds.Spec.Template.Spec.InitContainers {
+				for _, e := range initCtr.Env {
+					assert.NotEqual(t, "ASCEND_VISIBLE_DEVICES", e.Name,
+						"initContainer %s must not declare ASCEND_VISIBLE_DEVICES", initCtr.Name)
+				}
+			}
+
+			if tc.values == nil {
+				for _, manu := range nodefeature.GetKnownAcceleratableManufacturers() {
+					if manu == nodefeature.ManufacturerAscend {
+						continue
+					}
+					otherEnv := mainEnvOf(t, parseDS(t, rendered, manu))
+					assert.NotContains(t, otherEnv, "ASCEND_VISIBLE_DEVICES",
+						"device-manager-%s must not declare ASCEND_VISIBLE_DEVICES", manu)
+				}
+			}
+
+			wantMounts := map[string]string{
+				"gpustack-ascend-driver":  "/usr/local/dcmi",
+				"gpustack-ascend-toolkit": "/usr/local/Ascend",
+			}
+			gotMounts := map[string]string{}
+			for _, ctr := range ds.Spec.Template.Spec.Containers {
+				if ctr.Name != "main" {
+					continue
+				}
+				for _, m := range ctr.VolumeMounts {
+					if _, want := wantMounts[m.Name]; want {
+						assert.True(t, m.ReadOnly, "mount %s must stay read-only", m.Name)
+						gotMounts[m.Name] = m.MountPath
+					}
+				}
+			}
+			assert.Equal(t, wantMounts, gotMounts,
+				"device-manager-ascend retains read-only /usr/local/dcmi and /usr/local/Ascend mounts")
+
+			gotVols := map[string]string{}
+			for _, v := range ds.Spec.Template.Spec.Volumes {
+				if _, want := wantMounts[v.Name]; want {
+					require.NotNil(t, v.HostPath)
+					assert.Equal(t, "DirectoryOrCreate", v.HostPath.Type)
+					gotVols[v.Name] = v.HostPath.Path
+				}
+			}
+			assert.Equal(t, wantMounts, gotVols,
+				"device-manager-ascend defines hostPath volumes for /usr/local/dcmi and /usr/local/Ascend")
+		})
+	}
+}
+
 // TestChartBirenDeviceManager pins Biren's rendered chart contract: no RuntimeClass, standard
 // PCI vendor selector from pkg/nodefeature, read-only /usr/local/birensupa hostPath mount
 // (DirectoryOrCreate), and never bind-mounting host /usr/lib onto container /usr/lib.

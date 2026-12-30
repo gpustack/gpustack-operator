@@ -38,9 +38,9 @@ and `/dev` discovery).
 ## Preflight commands
 
 Run the command for your hardware vendor. On `containerd`, replace `docker run` with `nerdctl run`
-(except on Denglin, Enflame, Moore Threads, and NVIDIA, noted below). Verify each host driver path
-exists first, because `docker run -v` creates missing host directories empty and causes detection
-to report `0` cards.
+(except on Ascend 950, Denglin, Enflame, Moore Threads, and NVIDIA, noted below). Verify each host
+driver path exists first, because `docker run -v` creates missing host directories empty and causes
+detection to report `0` cards.
 
 ### AMD
 
@@ -58,16 +58,22 @@ installations (or mount `-v /opt/rocm/core-<ver>:/opt/rocm:ro` to test one versi
 ### Ascend
 
 ```bash
-docker run --rm --privileged --network=host \
+docker run --rm --privileged --network=host --runtime ascend \
+  -e ASCEND_VISIBLE_DEVICES=0 \
   -v /:/host -v /dev:/dev -v /sys:/sys \
   -v /usr/local/Ascend:/usr/local/Ascend:ro -v /usr/local/dcmi:/usr/local/dcmi:ro \
   gpustack/gpustack-operator:<tag> \
   gpustack-operator device-manager preflight --manufacturer=ascend
 ```
 
-The outer container needs no `--runtime ascend` because `/dev` is already mounted; inner Ascend
-probe containers pass `--runtime ascend` automatically under `docker` (and emit commands under
-`nerdctl`).
+Pass `--runtime ascend` with `ASCEND_VISIBLE_DEVICES=0` so `ascend-docker-runtime` injects host
+UnifiedBus libraries (`/usr/lib64/liburma*`) required by `libdcmi.so` on Ascend 950. For Docker,
+register `ascend` in `/etc/docker/daemon.json` first (`nerdctl --runtime` expects an OCI shim name
+and cannot invoke `ascend` directly).
+
+Inner Ascend probe containers pass `--runtime ascend` automatically under `docker` and emit
+commands under `nerdctl`. On older Ascend generations (`910B`, `910C`, `310P`), the mounted
+`/usr/local/Ascend` and `/usr/local/dcmi` paths suffice without `--runtime ascend`.
 
 ### Biren
 
