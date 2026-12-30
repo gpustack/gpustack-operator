@@ -3183,3 +3183,166 @@ func TestModelDeploymentForger_ObserveOnlyToActiveRetryPreservesWarmupStamp(t *t
 	assert.Empty(t, observed.Annotations[forgerActiveWarmupSinceAnnotationKey],
 		"re-entering ObserveOnly must clear stale active-warmup-since annotation")
 }
+
+func TestModelDeploymentForger_AutoCalibrationStockWarmupDriftDoesNotReportSLOMetBeforePromotion(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.04, 0.0573},
+	}
+
+	readyAt := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(200 * time.Second)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Mode = workercore.ModelDeploymentForgerModeActive
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:            180,
+			Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+			TTFTTargetMilliseconds:   ptr.To(resource.MustParse("1500")),
+			ITLTargetMilliseconds:    ptr.To(resource.MustParse("50")),
+			MaxErrorRate:             ptr.To(resource.MustParse("0.01")),
+		}
+	})
+
+	// Initial steady-state calibration pins baseline=509.844 and target=~524.882 (+2.95%).
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                         180,
+			TotalCompleted:                        150,
+			GoodputRequestsPerSecond:              1.65,
+			GoodputRequestsPerSecondCILow:         1.55,
+			GoodputGenerationTokensPerSecond:      509.844,
+			GoodputGenerationTokensPerSecondCILow: 495.0,
+			TTFTMilliseconds:                      210.0,
+			TTFTMillisecondsCIHigh:                250.0,
+			ITLMilliseconds:                       8.5,
+			ITLMillisecondsCIHigh:                 10.0,
+			ErrorRate:                             0,
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(32),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(
+			context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod,
+		) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	for range 3 {
+		_, err := rec.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	assert.Empty(t, rs.ActiveKernelArtifact)
+	require.NotNil(t, rs.SLOState)
+	require.NotNil(t, rs.SLOState.CalibratedTarget)
+
+	// Simulate Gen 1 failing without promoting any kernel, while stock RadixCache warms up
+	// to 531.15 tok/s (> calibratedTarget ~524.882). Next probe must NOT falsely mark SLO MET
+	// or skip Gen 2 with Reason=SLOMet.
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	rs.ActiveSandbox = nil
+	finAt := meta.NewTime(curNow)
+	rs.Generations = []workercore.ModelDeploymentForgerGenerationStatus{{
+		Generation: 1,
+		Outcome:    workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
+		Reason:     forgerReasonRunnerNoKernel,
+		FinishedAt: &finAt,
+	}}
+	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+	curNow = curNow.Add(effectiveProbeCooldown(mdf) + time.Minute)
+	gc.resp.GoodputGenerationTokensPerSecond = 531.15
+	gc.resp.GoodputGenerationTokensPerSecondCILow = 518.0
+	gc.resp.TTFTMilliseconds = 199.8
+	gc.resp.TTFTMillisecondsCIHigh = 240.0
+	gc.resp.ITLMilliseconds = 8.14
+	gc.resp.ITLMillisecondsCIHigh = 9.5
+
+	for range 2 {
+		_, err := rec.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase,
+		"stock warm-up drift without a promoted kernel must not skip forging with SLOMet")
+	require.NotNil(t, rs.SLOState.LiveGoodput)
+	assert.False(t, rs.SLOState.LiveGoodput.ServingSLOMet)
+	require.NotNil(t, rs.SLOState.PromotedGoodputBaseline)
+	assert.False(t, rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
+
+	// Verify collector reports gpustack_forger_slo_met == 0 during Forging even with liveObs.ServingSLOMet=true.
+	poller := NewModelDeploymentForgerPoller(cli)
+	key := ForgerHistoryKey{Namespace: liveMDF.Namespace, Forger: liveMDF.Name, Role: "decode"}
+	poller.round.Store(&ForgerLiveRound{
+		CollectedAt: curNow,
+		LiveSLO: map[ForgerHistoryKey]*ForgerLiveSLOObservation{
+			key: {
+				ObservedAt:                       curNow,
+				GoodputRequestsPerSecond:         1.72,
+				GoodputGenerationTokensPerSecond: 531.15,
+				TTFTMilliseconds:                 199.8,
+				ITLMilliseconds:                  8.14,
+				ErrorRate:                        0,
+				SampleCount:                      150,
+				HasTarget:                        true,
+				ServingSLOMet:                    true,
+			},
+		},
+	})
+	collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+	collector.now = func() time.Time { return curNow }
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(collector))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	byName := make(map[string]*dto.MetricFamily, len(families))
+	for _, mf := range families {
+		byName[mf.GetName()] = mf
+	}
+	assertMetricValue(t, byName, "gpustack_forger_slo_met", map[string]string{"role": "decode"}, 0)
+
+	// Once a kernel artifact is promoted and converges in Idle, ServingSLOMet and gpustack_forger_slo_met report 1.
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	rs.ActiveSandbox = nil
+	rs.ActiveKernelArtifact = liveMDF.Name + "-decode-gen-2"
+	rec.updateRoleSLOStateOnPromotion(ctx, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0], rs, "sha256:promoted2", curNow)
+	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+	assert.True(t, rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
+
+	reg2 := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg2.Register(collector))
+	families2, err := reg2.Gather()
+	require.NoError(t, err)
+	byName2 := make(map[string]*dto.MetricFamily, len(families2))
+	for _, mf := range families2 {
+		byName2[mf.GetName()] = mf
+	}
+	assertMetricValue(t, byName2, "gpustack_forger_slo_met", map[string]string{"role": "decode"}, 1)
+}
