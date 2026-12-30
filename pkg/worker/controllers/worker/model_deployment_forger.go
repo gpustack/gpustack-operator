@@ -340,6 +340,7 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 
 		if mode == workercore.ModelDeploymentForgerModeObserveOnly {
 			r.cleanupAllForgerSandboxes(ctx, mdf)
+			resetForgerRoleDeficitWindows(mdf)
 			for i := range mdf.Status.Roles {
 				rs := &mdf.Status.Roles[i]
 				rs.ActiveSandbox = nil
@@ -445,7 +446,36 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		}
 	}
 
+	prevActiveStatus := modelDeploymentForgerConditionStatus(
+		mdf, workercore.ModelDeploymentForgerConditionTypeActive,
+	)
+	prevActiveReason := modelDeploymentForgerConditionReason(
+		mdf, workercore.ModelDeploymentForgerConditionTypeActive,
+	)
+	transitionedFromObserveOnly := prevActiveStatus == meta.ConditionFalse &&
+		prevActiveReason == workercore.ModelDeploymentForgerReasonObserveOnlyMode
+	if transitionedFromObserveOnly {
+		if mdf.Annotations == nil {
+			mdf.Annotations = make(map[string]string)
+		}
+		mdf.Annotations[forgerActiveWarmupSinceAnnotationKey] = now.UTC().Format(time.RFC3339Nano)
+		if err := r.Client.Update(ctx, mdf); err != nil {
+			return ctrl.Result{}, err
+		}
+		if r.Recorder != nil {
+			r.Recorder.Event(
+				mdf,
+				core.EventTypeNormal,
+				"ActiveModeWarmupStarted",
+				"transitioned from ObserveOnly to Active; reset SLO deficit counters and started fresh observation warmup window",
+			)
+		}
+	}
+
 	before := mdf.DeepCopy()
+	if transitionedFromObserveOnly {
+		resetForgerRoleDeficitWindows(mdf)
+	}
 	mdf.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
 		TargetUID:  string(md.UID),
 		TargetName: md.Name,

@@ -857,6 +857,12 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 				if !shouldPollForgerRoleLiveSLO(mdf, md, rs) {
 					continue
 				}
+				mdRole := findModelDeploymentSpecRole(md, rs.Name)
+				roleSpec := findForgerSpecRole(mdf, rs.Name)
+				warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, p.client, mdf, md, roleSpec, mdRole)
+				if activeModeWarmupRemaining(mdf, warmupWinSec, now) > 0 {
+					continue
+				}
 				key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
 				activeSLOKeys[key] = struct{}{}
 				if md == nil {
@@ -865,7 +871,6 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 				if lastAt, polled := p.lastSLOPolled[key]; polled && now.Sub(lastAt) < sloInterval {
 					continue
 				}
-				mdRole := findModelDeploymentSpecRole(md, rs.Name)
 				if mdRole == nil {
 					continue
 				}

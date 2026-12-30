@@ -672,10 +672,22 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 		return ctrl.Result{}, err
 	}
 	curTerm := forgerTerm(mdf)
-	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil &&
-		(!roleSpecWantsAutoCalibration(roleSpec) || rs.SLOState.CalibratedTarget.BindingTerm != curTerm) {
-		rs.SLOState.CalibratedTarget = nil
-		clearUnpromotedGoodputBaseline(rs, mdRole)
+	nonStockDetail, nonStock := roleNonStockKernelArtifactReason(md, mdRole, nil)
+	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil {
+		if !roleSpecWantsAutoCalibration(roleSpec) {
+			rs.SLOState.CalibratedTarget = nil
+			clearUnpromotedGoodputBaseline(rs, mdRole)
+		} else if rs.SLOState.CalibratedTarget.BindingTerm != curTerm {
+			if nonStock && curTerm > 0 && rs.SLOState.CalibratedTarget.BindingTerm > 0 {
+				rs.SLOState.CalibratedTarget.BindingTerm = curTerm
+			} else {
+				rs.SLOState.CalibratedTarget = nil
+				clearUnpromotedGoodputBaseline(rs, mdRole)
+			}
+		}
+	}
+	if roleSpecWantsAutoCalibration(roleSpec) && activeCalibratedTarget(roleSpec, rs, curTerm) == nil && nonStock {
+		return r.blockNonStockBaselineCalibration(before, mdf, roleSpec.Name, rs, block, nonStockDetail), nil
 	}
 	sloChanged := false
 	if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
@@ -714,6 +726,15 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	}
 	if leaderPod == nil {
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
+	if podNonStockDetail, podNonStock := roleNonStockKernelArtifactReason(md, mdRole, leaderPod); podNonStock &&
+		roleSpecWantsAutoCalibration(roleSpec) && activeCalibratedTarget(roleSpec, rs, curTerm) == nil {
+		return r.blockNonStockBaselineCalibration(before, mdf, roleSpec.Name, rs, block, podNonStockDetail), nil
+	}
+
+	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+	if rem := activeModeWarmupRemaining(mdf, warmupWinSec, now); rem > 0 {
+		return ctrl.Result{RequeueAfter: rem}, nil
 	}
 
 	if winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole); winSec > 0 {
@@ -996,6 +1017,12 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	mode := effectiveForgerMode(mdf)
 	cooldown := effectiveProbeCooldown(mdf)
 	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+	if rem := activeModeWarmupRemaining(mdf, warmupWinSec, now); rem > 0 {
+		restoreUnburnedActiveGeneration(mdf, rs)
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+		return ctrl.Result{RequeueAfter: rem}, nil
+	}
 
 	var leaderPod *core.Pod
 	var gw *runtimecontrol.GoodputWindowResponse
@@ -1032,14 +1059,28 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	trafficSnap := buildForgeTrafficSnapshot(mdRole, probeResp.Payload, gw)
 
 	curTerm := forgerTerm(mdf)
-	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil &&
-		(!roleSpecWantsAutoCalibration(roleSpec) || rs.SLOState.CalibratedTarget.BindingTerm != curTerm) {
-		rs.SLOState.CalibratedTarget = nil
-		clearUnpromotedGoodputBaseline(rs, mdRole)
+	nonStockDetail, nonStock := roleNonStockKernelArtifactReason(md, mdRole, leaderPod)
+	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil {
+		if !roleSpecWantsAutoCalibration(roleSpec) {
+			rs.SLOState.CalibratedTarget = nil
+			clearUnpromotedGoodputBaseline(rs, mdRole)
+		} else if rs.SLOState.CalibratedTarget.BindingTerm != curTerm {
+			if nonStock && curTerm > 0 && rs.SLOState.CalibratedTarget.BindingTerm > 0 {
+				rs.SLOState.CalibratedTarget.BindingTerm = curTerm
+			} else {
+				rs.SLOState.CalibratedTarget = nil
+				clearUnpromotedGoodputBaseline(rs, mdRole)
+			}
+		}
 	}
 
 	justCalibrated := false
 	if roleSpecWantsAutoCalibration(roleSpec) && activeCalibratedTarget(roleSpec, rs, curTerm) == nil {
+		if nonStock {
+			restoreUnburnedActiveGeneration(mdf, rs)
+			rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+			return r.blockNonStockBaselineCalibration(before, mdf, roleSpec.Name, rs, block, nonStockDetail), nil
+		}
 		if gw == nil || gw.TotalCompleted <= 0 {
 			if mode != workercore.ModelDeploymentForgerModeObserveOnly {
 				rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
@@ -1092,9 +1133,13 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	if justCalibrated || explicitSLOChanged {
 		clearUnpromotedGoodputBaseline(rs, mdRole)
 	}
-	seedPrePromotionGoodputBaseline(rs, sloCtx, gw, now)
-	populateLiveGoodputFromWindow(rs, sloCtx, gw, useCalibratedPoint, now)
-	if hasTarget {
+	if !nonStock && mode != workercore.ModelDeploymentForgerModeObserveOnly {
+		seedPrePromotionGoodputBaseline(rs, sloCtx, gw, now)
+	}
+	populateLiveGoodputFromWindowWithDeficit(
+		rs, sloCtx, gw, useCalibratedPoint, mode != workercore.ModelDeploymentForgerModeObserveOnly, now,
+	)
+	if hasTarget && mode != workercore.ModelDeploymentForgerModeObserveOnly {
 		var curBase *workercore.ModelDeploymentForgerGoodputBaseline
 		if rs.SLOState != nil {
 			curBase = rs.SLOState.PromotedGoodputBaseline
@@ -1751,6 +1796,36 @@ func isEnginePluginRequiredError(err error) bool {
 	return strings.Contains(err.Error(), "engine_plugin_required")
 }
 
+func (r *ModelDeploymentForgerReconciler) blockNonStockBaselineCalibration(
+	before, mdf *workercore.ModelDeploymentForger,
+	roleName string,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	block *forgerBlockState,
+	nonStockDetail string,
+) ctrl.Result {
+	msg := fmt.Sprintf(
+		"cannot calibrate stock Goodput baseline for role %q while a non-stock kernel artifact is active (%s); "+
+			"clear kernelArtifactRef back to pure stock or configure an explicit absolute SLO target",
+		roleName, nonStockDetail,
+	)
+	if block != nil {
+		block.record(forgerReasonStockBaselineRequired, msg)
+	}
+	if modelDeploymentForgerConditionReason(before, workercore.ModelDeploymentForgerConditionTypeBlocked) !=
+		forgerReasonStockBaselineRequired {
+		if r.Recorder != nil {
+			r.Recorder.Event(mdf, core.EventTypeWarning, forgerReasonStockBaselineRequired, msg)
+		}
+	}
+	if rs != nil {
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	}
+	if effectiveForgerMode(mdf) == workercore.ModelDeploymentForgerModeObserveOnly {
+		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}
+	}
+	return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}
+}
+
 // tryRefreshPostPromotionBaseline captures the steady-state post-promotion Goodput baseline once
 // a newly promoted leader Pod finishes its post-ready windowSeconds warmup, without triggering a
 // premature probe during cooldown. It returns the remaining warmup duration when still warming up.
@@ -1766,6 +1841,9 @@ func (r *ModelDeploymentForgerReconciler) tryRefreshPostPromotionBaseline(
 	if rs == nil || rs.SLOState == nil || rs.SLOState.PromotedGoodputBaseline == nil {
 		return 0
 	}
+	if effectiveForgerMode(mdf) == workercore.ModelDeploymentForgerModeObserveOnly {
+		return 0
+	}
 	base := rs.SLOState.PromotedGoodputBaseline
 	if base.PromotedManifestDigest == "" || base.SampleCount > 0 {
 		return 0
@@ -1773,6 +1851,10 @@ func (r *ModelDeploymentForgerReconciler) tryRefreshPostPromotionBaseline(
 	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
 	if winSec <= 0 {
 		return 0
+	}
+	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+	if rem := activeModeWarmupRemaining(mdf, warmupWinSec, now); rem > 0 {
+		return rem
 	}
 	leaderPod, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name)
 	if err != nil || leaderPod == nil {

@@ -37,6 +37,8 @@ const (
 	forgerVerifiedExecutionModeAnnotationKey   = "forger.gpustack.ai/verified-execution-mode"
 	forgerSLOFingerprintAnnotationKey          = "forger.gpustack.ai/slo-fingerprint"
 	forgerStateTreeManifestDigestAnnotationKey = "worker.gpustack.ai/forger-state-tree-manifest-digest"
+	forgerActiveWarmupSinceAnnotationKey       = "forger.gpustack.ai/active-warmup-since"
+	forgerReasonStockBaselineRequired          = "StockBaselineRequired"
 
 	defaultForgerSLOWindowSeconds         = 60.0
 	defaultForgerSLOLatencyQuantile       = 0.95
@@ -809,6 +811,125 @@ func podGoodputWindowWarmupRemaining(pod *core.Pod, windowSeconds float64, now t
 	return windowDur - elapsed
 }
 
+// activeModeWarmupRemaining returns how much longer an Active forger must wait after an
+// ObserveOnly -> Active transition before evaluating /gpustack/v1/goodput_window so rolling
+// window metrics from ObserveOnly benchmark traffic cannot pollute active SLO decisions.
+func activeModeWarmupRemaining(
+	mdf *workercore.ModelDeploymentForger, windowSeconds float64, now time.Time,
+) time.Duration {
+	if mdf == nil || windowSeconds <= 0 || mdf.Spec.Suspend ||
+		effectiveForgerMode(mdf) != workercore.ModelDeploymentForgerModeActive {
+		return 0
+	}
+	raw := strings.TrimSpace(mdf.Annotations[forgerActiveWarmupSinceAnnotationKey])
+	if raw == "" {
+		return 0
+	}
+	since, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return 0
+	}
+	windowDur := time.Duration(windowSeconds * float64(time.Second))
+	elapsed := now.Sub(since)
+	if elapsed >= windowDur {
+		return 0
+	}
+	if elapsed < 0 {
+		return windowDur
+	}
+	return windowDur - elapsed
+}
+
+// effectiveRoleActiveWarmupWindowSeconds returns the observation window duration that must
+// elapse after an ObserveOnly -> Active transition before active SLO evaluation resumes.
+func effectiveRoleActiveWarmupWindowSeconds(
+	ctx context.Context,
+	reader ctrlcli.Reader,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+) float64 {
+	winSec := effectiveRoleSLOWindowSeconds(ctx, reader, mdf, md, roleSpec, mdRole)
+	if mdf != nil && mdf.Spec.Rollout.SLOGate != nil && mdf.Spec.Rollout.SLOGate.Enabled {
+		gateWin := float64(effectiveSLOGateWindowSeconds(mdf.Spec.Rollout.SLOGate))
+		if gateWin > winSec {
+			winSec = gateWin
+		}
+	}
+	return winSec
+}
+
+// resetForgerRoleDeficitWindows clears accumulated live and unpromoted SLO deficit counters
+// across all role statuses without modifying converged PromotedGoodputBaseline records.
+func resetForgerRoleDeficitWindows(mdf *workercore.ModelDeploymentForger) {
+	if mdf == nil {
+		return
+	}
+	for i := range mdf.Status.Roles {
+		rs := &mdf.Status.Roles[i]
+		if rs.SLOState == nil {
+			continue
+		}
+		if rs.SLOState.LiveGoodput != nil {
+			rs.SLOState.LiveGoodput.DeficitWindows = 0
+		}
+		if rs.SLOState.PromotedGoodputBaseline != nil && !promotedGoodputBaselineConverged(rs.SLOState.PromotedGoodputBaseline) {
+			rs.SLOState.PromotedGoodputBaseline.DeficitWindows = 0
+		}
+	}
+}
+
+// podMountsKernelArtifact reports whether pod mounts a forged kernel volume or sets the
+// kernel artifact directory environment variable.
+func podMountsKernelArtifact(pod *core.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if modelDeploymentPodKernelVolumeSource(pod) != nil {
+		return true
+	}
+	for i := range pod.Spec.Containers {
+		for j := range pod.Spec.Containers[i].Env {
+			if pod.Spec.Containers[i].Env[j].Name == modelDeploymentKernelArtifactDirEnv &&
+				strings.TrimSpace(pod.Spec.Containers[i].Env[j].Value) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// roleNonStockKernelArtifactReason reports whether the target role is not running pure stock
+// because of spec.roles[].kernelArtifactRef, an active/unreadable forger-decision annotation,
+// or a serving Pod still mounting a kernel artifact.
+func roleNonStockKernelArtifactReason(
+	md *workercore.ModelDeployment,
+	mdRole *workercore.ModelDeploymentRole,
+	pod *core.Pod,
+) (string, bool) {
+	if mdRole != nil && mdRole.KernelArtifactRef != nil {
+		if ref := strings.TrimSpace(mdRole.KernelArtifactRef.Name); ref != "" {
+			return fmt.Sprintf("spec.roles[%q].kernelArtifactRef is set to %q", mdRole.Name, ref), true
+		}
+	}
+	if md != nil && mdRole != nil {
+		decision, hasDec, decErr := readForgerDecision(md)
+		if decErr != nil {
+			return fmt.Sprintf("target ModelDeployment %q has an unreadable forger-decision annotation: %v", md.Name, decErr), true
+		}
+		if hasDec {
+			if ref := strings.TrimSpace(decision.KernelArtifacts[mdRole.Name]); ref != "" {
+				return fmt.Sprintf("target ModelDeployment %q forger-decision references kernel artifact %q for role %q", md.Name, ref, mdRole.Name), true
+			}
+		}
+	}
+	if pod != nil && podMountsKernelArtifact(pod) {
+		return fmt.Sprintf("serving Pod %s still mounts a non-stock kernel artifact", pod.Name), true
+	}
+	return "", false
+}
+
 func effectiveRoleSLOMetric(
 	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
 ) workercore.ModelDeploymentForgerSLOMetric {
@@ -854,6 +975,13 @@ func goodputWindowSteadyWarmupRemaining(
 	}
 	if gw == nil || gw.TotalCompleted <= 0 {
 		return false, forgerIdleRetryInterval
+	}
+	if strings.TrimSpace(gw.InconclusiveReason) != "" {
+		wait := min(time.Duration(windowSec/4)*time.Second, forgerGoodputRampRetryMaxWait)
+		if wait < forgerIdleRetryInterval {
+			wait = forgerIdleRetryInterval
+		}
+		return false, wait
 	}
 	if !goodputWindowPipelinePrimed(gw) {
 		wait := forgerIdleRetryInterval
@@ -1794,7 +1922,7 @@ func (r *ModelDeploymentForgerReconciler) refreshPreRolloutUnpromotedBaseline(
 	if rs == nil || md == nil || roleSpec == nil || mdRole == nil {
 		return false
 	}
-	if mdRole.KernelArtifactRef != nil && strings.TrimSpace(mdRole.KernelArtifactRef.Name) != "" {
+	if _, nonStock := roleNonStockKernelArtifactReason(md, mdRole, nil); nonStock {
 		return false
 	}
 	if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil &&
@@ -1805,8 +1933,15 @@ func (r *ModelDeploymentForgerReconciler) refreshPreRolloutUnpromotedBaseline(
 	if winSec <= 0 {
 		return false
 	}
+	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+	if activeModeWarmupRemaining(mdf, warmupWinSec, now) > 0 {
+		return false
+	}
 	leaderPod, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name)
 	if err != nil || leaderPod == nil {
+		return false
+	}
+	if _, nonStock := roleNonStockKernelArtifactReason(md, mdRole, leaderPod); nonStock {
 		return false
 	}
 	if podGoodputWindowWarmupRemaining(leaderPod, winSec, now) > 0 {
@@ -2102,6 +2237,17 @@ func populateLiveGoodputFromWindow(
 	useCalibratedPointEstimate bool,
 	now time.Time,
 ) {
+	populateLiveGoodputFromWindowWithDeficit(rs, sloCtx, gw, useCalibratedPointEstimate, true, now)
+}
+
+func populateLiveGoodputFromWindowWithDeficit(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	sloCtx *modelforger.ForgeSLOContext,
+	gw *runtimecontrol.GoodputWindowResponse,
+	useCalibratedPointEstimate bool,
+	accumulateDeficit bool,
+	now time.Time,
+) {
 	if rs == nil || gw == nil || gw.TotalCompleted <= 0 {
 		return
 	}
@@ -2109,10 +2255,12 @@ func populateLiveGoodputFromWindow(
 		rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
 	}
 	var prevDeficit int32
-	if rs.SLOState.LiveGoodput != nil {
-		prevDeficit = rs.SLOState.LiveGoodput.DeficitWindows
-	} else if rs.SLOState.PromotedGoodputBaseline != nil {
-		prevDeficit = rs.SLOState.PromotedGoodputBaseline.DeficitWindows
+	if accumulateDeficit {
+		if rs.SLOState.LiveGoodput != nil {
+			prevDeficit = rs.SLOState.LiveGoodput.DeficitWindows
+		} else if rs.SLOState.PromotedGoodputBaseline != nil {
+			prevDeficit = rs.SLOState.PromotedGoodputBaseline.DeficitWindows
+		}
 	}
 	if rs.SLOState.LiveGoodput == nil {
 		rs.SLOState.LiveGoodput = &workercore.ModelDeploymentForgerGoodputBaseline{}
@@ -2146,7 +2294,7 @@ func populateLiveGoodputFromWindow(
 	live.PromotedTopologyDigest = ""
 	if hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPointEstimate); hasTarget {
 		live.ServingSLOMet = met
-		if met {
+		if met || !accumulateDeficit {
 			live.DeficitWindows = 0
 		} else {
 			live.DeficitWindows = prevDeficit + 1
@@ -2284,23 +2432,29 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotionWithWait(
 	var gw *runtimecontrol.GoodputWindowResponse
 	var warmupWait time.Duration
 	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
-	if leader, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); err == nil && leader != nil {
-		if rem := podGoodputWindowWarmupRemaining(leader, winSec, now); rem > 0 {
-			warmupWait = rem
-		} else {
-			q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0)
-			readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
-			if gwErr != nil {
-				ctrl.LoggerFrom(ctx).V(1).Info("goodput window unavailable during promotion SLO baseline snapshot", "pod", leader.Name, "err", gwErr)
-			} else if readGW != nil {
-				if winSec <= 0 {
-					gw = readGW
-				} else if steady, wait := goodputWindowSteadyWarmupRemaining(
-					leader, readGW, effectiveRoleSLOMetric(roleSpec), int32(math.Round(winSec)), now,
-				); steady {
-					gw = readGW
-				} else {
-					warmupWait = wait
+	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+	if rem := activeModeWarmupRemaining(mdf, warmupWinSec, now); rem > 0 {
+		warmupWait = rem
+	}
+	if warmupWait == 0 {
+		if leader, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); err == nil && leader != nil {
+			if rem := podGoodputWindowWarmupRemaining(leader, winSec, now); rem > 0 {
+				warmupWait = rem
+			} else {
+				q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0)
+				readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
+				if gwErr != nil {
+					ctrl.LoggerFrom(ctx).V(1).Info("goodput window unavailable during promotion SLO baseline snapshot", "pod", leader.Name, "err", gwErr)
+				} else if readGW != nil {
+					if winSec <= 0 {
+						gw = readGW
+					} else if steady, wait := goodputWindowSteadyWarmupRemaining(
+						leader, readGW, effectiveRoleSLOMetric(roleSpec), int32(math.Round(winSec)), now,
+					); steady {
+						gw = readGW
+					} else {
+						warmupWait = wait
+					}
 				}
 			}
 		}
