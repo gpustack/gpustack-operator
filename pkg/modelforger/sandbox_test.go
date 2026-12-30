@@ -2376,3 +2376,76 @@ func TestBuildSandboxPod_ExternalManufacturerResolutionWithAcceleratorResourceNa
 		})
 	}
 }
+
+func TestBuildSandboxPod_BaselineTimeoutBudget(t *testing.T) {
+	t.Parallel()
+
+	forger := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "mdf-baseline-budget",
+			Namespace: "default",
+			UID:       "uid-baseline-budget",
+		},
+	}
+	hw := modelkernelkey.NodeHardware{
+		Manufacturer:   "nvidia",
+		Arch:           "sm_90",
+		SelectorLabels: map[string]string{"gpu.arch": "sm_90"},
+	}
+
+	cases := []struct {
+		name           string
+		activeDeadline int64
+		wantTimeoutSec string
+	}{
+		{name: "below floor clamps to 30s", activeDeadline: 120, wantTimeoutSec: "30"},
+		{name: "300s deadline yields 30s", activeDeadline: 300, wantTimeoutSec: "30"},
+		{name: "900s deadline yields 90s", activeDeadline: 900, wantTimeoutSec: "90"},
+		{name: "1800s deadline yields 180s", activeDeadline: 1800, wantTimeoutSec: "180"},
+		{name: "4500s deadline clamps to 180s", activeDeadline: 4500, wantTimeoutSec: "180"},
+		{name: "default deadline clamps to 180s", activeDeadline: 0, wantTimeoutSec: "180"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod, err := BuildSandboxPod(SandboxPodSpec{
+				Forger:             forger,
+				Name:               "sb-baseline-budget",
+				RoleName:           "decode",
+				Generation:         1,
+				InputConfigMapName: "cm-1",
+				EntranceQueue:      "lq-1",
+				Hardware:           hw,
+				OperatorImage:      "gpustack/operator:v1.0.0",
+				EngineImage:        "lmsysorg/sglang:v1.0.1",
+				SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+					ActiveDeadlineSeconds: tc.activeDeadline,
+					RunnerMode:            workercore.ModelDeploymentForgerRunnerModeExternal,
+					Runner: &workercore.ModelDeploymentForgerSandboxRunner{
+						Image: "registry.local/runner:v1.0.0",
+					},
+				},
+			})
+			require.NoError(t, err)
+
+			baselineCtr := initContainerByName(t, pod, BaselineContainerName)
+			var gotEnv string
+			for _, envVar := range baselineCtr.Env {
+				if envVar.Name == EnvForgeBaselineTimeoutSeconds {
+					gotEnv = envVar.Value
+					break
+				}
+			}
+			require.Equal(t, tc.wantTimeoutSec, gotEnv)
+
+			var gotArg string
+			for i := 0; i+1 < len(baselineCtr.Args); i++ {
+				if baselineCtr.Args[i] == "--timeout-seconds" {
+					gotArg = baselineCtr.Args[i+1]
+					break
+				}
+			}
+			require.Equal(t, tc.wantTimeoutSec, gotArg)
+		})
+	}
+}

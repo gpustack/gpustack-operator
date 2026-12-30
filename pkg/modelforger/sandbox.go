@@ -1109,7 +1109,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		}
 		switch {
 		case enableEnginePlugin:
-			baselineTimeoutSec := min(int64(60), max(int64(15), deadlineSeconds/20))
+			baselineTimeoutSec := min(int64(180), max(int64(30), deadlineSeconds/10))
 			baselineEnv := []core.EnvVar{
 				{Name: envPythonPath, Value: SentinelMountPath},
 				{Name: envEngineSentinelEnable, Value: "0"},
