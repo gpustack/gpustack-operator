@@ -327,7 +327,8 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 		roleMetaMap = round.RoleMeta
 	}
 
-	// Load ModelDeployments from local informer cache only as fallback when poller meta is absent.
+	// Load ModelDeployments once from local informer cache for role metadata fallback and
+	// promoted kernelArtifactRef lookup.
 	var mdByKey map[types.NamespacedName]*workercore.ModelDeployment
 	loadMD := func(ns, name string) *workercore.ModelDeployment {
 		if mdByKey == nil {
@@ -376,6 +377,7 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- forgerGauge(c.cumulativeTokens, float64(cum.Total), ns, forgerName, target, "total")
 		ch <- forgerGauge(c.cumulativeCostMicrousd, float64(cum.CostMicrousd), ns, forgerName, target)
 
+		md := loadMD(ns, target)
 		roles := EffectiveForgerRoleStatuses(mdf)
 		seenRoles := make(map[string]struct{}, len(roles))
 		for j := range roles {
@@ -399,7 +401,7 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 
 			metaInfo, hasMeta := roleMetaMap[histKey]
 			if !hasMeta {
-				metaInfo = ResolveForgerRoleTargetMeta(loadMD(ns, target), rs, live, nil)
+				metaInfo = ResolveForgerRoleTargetMeta(md, rs, live, nil)
 			}
 			engine := metaInfo.Engine
 			if engine == "" {
@@ -469,11 +471,13 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 
 			// SLO Target vs Observed & Amdahl optimizable share.
 			roleSpec := FindForgerRoleSpec(mdf, rs.Name)
+			mdRole := findModelDeploymentSpecRole(md, rs.Name)
+			canReportSLOMet := forgerRoleCanReportSLOMet(mdf, roleSpec, mdRole, rs)
 			var liveObs *ForgerLiveSLOObservation
 			if liveSLOMap != nil {
 				liveObs = liveSLOMap[histKey]
 			}
-			c.collectSLO(ch, ns, forgerName, target, forgerTerm(mdf), roleSpec, rs, live, liveObs)
+			c.collectSLO(ch, ns, forgerName, target, forgerTerm(mdf), roleSpec, rs, live, liveObs, canReportSLOMet)
 
 			// Attention alerts (emitted only when active).
 			attention := EvaluateForgerRoleAttention(mdf, roleSpec, rs, live, now)
@@ -736,6 +740,7 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	live *worker.ModelDeploymentForgerLiveSandboxMetrics,
 	liveObs *ForgerLiveSLOObservation,
+	canReportSLOMet bool,
 ) {
 	// SLO Targets: explicit spec.roles[].slo targets always take precedence, followed by a pinned
 	// auto-calibrated target for the current binding term, then live.slo fallback.
@@ -833,6 +838,13 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 		emitQuantity(c.sloPromotedBaseline, "error_rate", base.ErrorRate)
 	}
 
+	emitSLOMet := func(met bool) {
+		if !canReportSLOMet {
+			met = false
+		}
+		ch <- forgerGauge(c.sloMet, forgerBoolFloat(met), ns, forgerName, target, rs.Name)
+	}
+
 	baseHasMetrics := base != nil && (base.SampleCount > 0 || goodputBaselineHasObservedMetrics(base))
 	switch {
 	case liveObs != nil && liveObs.SampleCount > 0:
@@ -860,11 +872,11 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 		}
 		switch {
 		case liveObs.HasTarget:
-			ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveObs.ServingSLOMet), ns, forgerName, target, rs.Name)
+			emitSLOMet(liveObs.ServingSLOMet)
 		case liveGP != nil && liveGP.SampleCount > 0:
-			ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveGP.ServingSLOMet), ns, forgerName, target, rs.Name)
+			emitSLOMet(liveGP.ServingSLOMet)
 		case baseHasMetrics || (base != nil && base.ServingSLOMet):
-			ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
+			emitSLOMet(base.ServingSLOMet)
 		}
 	case liveGP != nil && liveGP.SampleCount > 0:
 		emitObservedQuantity("goodput_rps", liveGP.GoodputRequestsPerSecond)
@@ -883,7 +895,7 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 		if liveSLO != nil && liveSLO.ObservedPromptTokensPerSecond != nil {
 			ch <- forgerGauge(c.sloObserved, *liveSLO.ObservedPromptTokensPerSecond, ns, forgerName, target, rs.Name, "prompt_tps")
 		}
-		ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveGP.ServingSLOMet), ns, forgerName, target, rs.Name)
+		emitSLOMet(liveGP.ServingSLOMet)
 	case baseHasMetrics:
 		emitObservedQuantity("goodput_rps", base.GoodputRequestsPerSecond)
 		emitObservedQuantity("gen_tps", base.GoodputGenerationTokensPerSecond)
@@ -893,7 +905,7 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 		if liveSLO != nil && liveSLO.ObservedPromptTokensPerSecond != nil {
 			ch <- forgerGauge(c.sloObserved, *liveSLO.ObservedPromptTokensPerSecond, ns, forgerName, target, rs.Name, "prompt_tps")
 		}
-		ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
+		emitSLOMet(base.ServingSLOMet)
 	}
 
 	if liveGP != nil {

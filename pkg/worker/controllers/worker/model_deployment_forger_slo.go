@@ -2345,6 +2345,61 @@ func promotedGoodputBaselineConverged(base *workercore.ModelDeploymentForgerGood
 	return base != nil && strings.TrimSpace(base.PromotedManifestDigest) != "" && base.SampleCount > 0
 }
 
+// forgerRoleHasPromotedKernel reports whether a role currently has a converged promoted kernel
+// artifact serving traffic, as opposed to pure stock engine kernels, a Shadow-only published
+// artifact, or an uncommitted first-time Promoting canary rollout.
+func forgerRoleHasPromotedKernel(
+	mdf *workercore.ModelDeploymentForger,
+	mdRole *workercore.ModelDeploymentRole,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+) bool {
+	if rs == nil {
+		return false
+	}
+	if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil &&
+		strings.TrimSpace(rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest) != "" {
+		return true
+	}
+	if rs.Phase == workercore.ModelDeploymentForgerRolePhasePromoting {
+		return strings.TrimSpace(rs.PreviousKernelArtifact) != ""
+	}
+	if mdRole != nil && mdRole.KernelArtifactRef != nil &&
+		strings.TrimSpace(mdRole.KernelArtifactRef.Name) != "" {
+		return true
+	}
+	if effectiveForgerMode(mdf) != workercore.ModelDeploymentForgerModeShadow &&
+		strings.TrimSpace(rs.ActiveKernelArtifact) != "" {
+		return true
+	}
+	return false
+}
+
+// forgerRoleCanReportSLOMet reports whether a role may emit gpustack_forger_slo_met = 1.
+// Before any kernel artifact has been promoted, stock warm-up drift must not report SLO MET
+// while the role is in an active closed-loop phase (Probing, Forging, Verifying, Publishing,
+// Promoting) or while an auto-calibrated relative improvement target (targetImprovementPercent)
+// remains unachieved by a promoted kernel.
+func forgerRoleCanReportSLOMet(
+	mdf *workercore.ModelDeploymentForger,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+) bool {
+	if rs == nil {
+		return false
+	}
+	if forgerRoleHasPromotedKernel(mdf, mdRole, rs) {
+		return true
+	}
+	if isForgerRoleActiveForLiveSLO(rs.Phase) {
+		return false
+	}
+	if roleSpecWantsAutoCalibration(roleSpec) {
+		return false
+	}
+	return true
+}
+
 func effectiveLiveOrPromotedSLO(
 	sloState *workercore.ModelDeploymentForgerRoleSLOStatus,
 ) *workercore.ModelDeploymentForgerGoodputBaseline {
@@ -2364,7 +2419,7 @@ func populateLiveGoodputFromWindow(
 	useCalibratedPointEstimate bool,
 	now time.Time,
 ) {
-	populateLiveGoodputFromWindowWithDeficit(rs, sloCtx, gw, useCalibratedPointEstimate, true, now)
+	populateLiveGoodputFromWindowWithDeficit(rs, sloCtx, gw, useCalibratedPointEstimate, true, true, now)
 }
 
 func populateLiveGoodputFromWindowWithDeficit(
@@ -2373,6 +2428,7 @@ func populateLiveGoodputFromWindowWithDeficit(
 	gw *runtimecontrol.GoodputWindowResponse,
 	useCalibratedPointEstimate bool,
 	accumulateDeficit bool,
+	allowSLOMet bool,
 	now time.Time,
 ) {
 	if rs == nil || gw == nil || gw.TotalCompleted <= 0 {
@@ -2420,6 +2476,9 @@ func populateLiveGoodputFromWindowWithDeficit(
 	live.PromotedManifestDigest = ""
 	live.PromotedTopologyDigest = ""
 	if hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPointEstimate); hasTarget {
+		if !allowSLOMet {
+			met = false
+		}
 		live.ServingSLOMet = met
 		if met || !accumulateDeficit {
 			live.DeficitWindows = 0

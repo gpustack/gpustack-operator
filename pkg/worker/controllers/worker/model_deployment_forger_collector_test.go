@@ -494,20 +494,21 @@ func TestModelDeploymentForgerCollector_LiveSLOObservedPrecedenceAndFallback(t *
 	}
 
 	cases := []struct {
-		name        string
-		phase       workercore.ModelDeploymentForgerRolePhase
-		baseline    *workercore.ModelDeploymentForgerGoodputBaseline
-		liveObs     *ForgerLiveSLOObservation
-		wantGenTPS  float64
-		wantRPS     float64
-		wantTTFT    float64
-		wantITL     float64
-		wantErrRate float64
-		wantSLOMet  *float64
-		wantDeficit *float64
+		name           string
+		phase          workercore.ModelDeploymentForgerRolePhase
+		promotedDigest string
+		baseline       *workercore.ModelDeploymentForgerGoodputBaseline
+		liveObs        *ForgerLiveSLOObservation
+		wantGenTPS     float64
+		wantRPS        float64
+		wantTTFT       float64
+		wantITL        float64
+		wantErrRate    float64
+		wantSLOMet     *float64
+		wantDeficit    *float64
 	}{
 		{
-			name:     "forging prefers fresh live observation over frozen cold-start baseline",
+			name:     "forging without promoted kernel prefers live observed metrics while suppressing false SLO MET",
 			phase:    workercore.ModelDeploymentForgerRolePhaseForging,
 			baseline: baseline.DeepCopy(),
 			liveObs: &ForgerLiveSLOObservation{
@@ -526,7 +527,31 @@ func TestModelDeploymentForgerCollector_LiveSLOObservedPrecedenceAndFallback(t *
 			wantTTFT:    210.0,
 			wantITL:     21.5,
 			wantErrRate: 0.001,
-			wantSLOMet:  ptr.To(1.0), // live observation governs slo_met while CR baseline stays intact
+			wantSLOMet:  ptr.To(0.0), // unpromoted active forging must not report SLO MET from stock warm-up drift
+			wantDeficit: ptr.To(2.0),
+		},
+		{
+			name:           "forging with promoted kernel prefers fresh live observation including SLO MET",
+			phase:          workercore.ModelDeploymentForgerRolePhaseForging,
+			promotedDigest: "sha256:promoted-gen-1",
+			baseline:       baseline.DeepCopy(),
+			liveObs: &ForgerLiveSLOObservation{
+				ObservedAt:                       now,
+				GoodputRequestsPerSecond:         4.5,
+				GoodputGenerationTokensPerSecond: 182.0,
+				TTFTMilliseconds:                 210.0,
+				ITLMilliseconds:                  21.5,
+				ErrorRate:                        0.001,
+				SampleCount:                      64,
+				HasTarget:                        true,
+				ServingSLOMet:                    true,
+			},
+			wantGenTPS:  182.0,
+			wantRPS:     4.5,
+			wantTTFT:    210.0,
+			wantITL:     21.5,
+			wantErrRate: 0.001,
+			wantSLOMet:  ptr.To(1.0), // promoted kernel serving live traffic governs slo_met while CR baseline stays intact
 			wantDeficit: ptr.To(2.0),
 		},
 		{
@@ -596,7 +621,7 @@ func TestModelDeploymentForgerCollector_LiveSLOObservedPrecedenceAndFallback(t *
 			wantDeficit: ptr.To(2.0),
 		},
 		{
-			name:     "live observation works before baseline is seeded",
+			name:     "live observation works before baseline is seeded while suppressing pre-promotion probing SLO MET",
 			phase:    workercore.ModelDeploymentForgerRolePhaseProbing,
 			baseline: nil,
 			liveObs: &ForgerLiveSLOObservation{
@@ -615,7 +640,7 @@ func TestModelDeploymentForgerCollector_LiveSLOObservedPrecedenceAndFallback(t *
 			wantTTFT:    180.0,
 			wantITL:     18.0,
 			wantErrRate: 0.0,
-			wantSLOMet:  ptr.To(1.0),
+			wantSLOMet:  ptr.To(0.0),
 		},
 	}
 
@@ -629,8 +654,12 @@ func TestModelDeploymentForgerCollector_LiveSLOObservedPrecedenceAndFallback(t *
 				ActiveGeneration: 1,
 			}
 			if tc.baseline != nil {
+				base := tc.baseline.DeepCopy()
+				if tc.promotedDigest != "" {
+					base.PromotedManifestDigest = tc.promotedDigest
+				}
 				roleStatus.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{
-					PromotedGoodputBaseline: tc.baseline,
+					PromotedGoodputBaseline: base,
 				}
 			}
 			mdf := &workercore.ModelDeploymentForger{
@@ -1658,6 +1687,305 @@ func TestModelDeploymentForgerCollector_LiveGoodputPriorityAndPromotedBaselineGa
 			} else {
 				assertMetricAbsent(t, byName, "gpustack_forger_slo_promoted_baseline", map[string]string{"role": "Server", "metric": "gen_tps"})
 			}
+		})
+	}
+}
+
+func TestModelDeploymentForgerCollector_SLOMetPrePromotionGating(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 30, 16, 0, 0, 0, time.UTC)
+
+	autoSLO := func() *workercore.ModelDeploymentForgerRoleSLOSpec {
+		return &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:            180,
+			Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+			TTFTTargetMilliseconds:   ptr.To(resource.MustParse("1500")),
+			ITLTargetMilliseconds:    ptr.To(resource.MustParse("50")),
+			MaxErrorRate:             ptr.To(resource.MustParse("0.01")),
+		}
+	}
+	explicitSLO := func() *workercore.ModelDeploymentForgerRoleSLOSpec {
+		return &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:                   180,
+			Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("500")),
+			TTFTTargetMilliseconds:          ptr.To(resource.MustParse("1500")),
+			ITLTargetMilliseconds:           ptr.To(resource.MustParse("50")),
+			MaxErrorRate:                    ptr.To(resource.MustParse("0.01")),
+		}
+	}
+	calibratedTarget := func() *workercore.ModelDeploymentForgerCalibratedSLOTarget {
+		return &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+			BindingTerm:                       1,
+			AppliedImprovementPercent:         ptr.To(resource.MustParse("2.95")),
+			BaselineGenerationTokensPerSecond: ptr.To(resource.MustParse("509.844")),
+			TargetGenerationTokensPerSecond:   ptr.To(resource.MustParse("524.882")),
+		}
+	}
+	stockSeedBaseline := func() *workercore.ModelDeploymentForgerGoodputBaseline {
+		return &workercore.ModelDeploymentForgerGoodputBaseline{
+			GoodputRequestsPerSecond:         ptr.To(resource.MustParse("1.65")),
+			GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("509.844")),
+			TTFTMilliseconds:                 ptr.To(resource.MustParse("210.0")),
+			ITLMilliseconds:                  ptr.To(resource.MustParse("8.5")),
+			ErrorRate:                        ptr.To(resource.MustParse("0")),
+			SampleCount:                      120,
+			ServingSLOMet:                    false,
+			DeficitWindows:                   1,
+		}
+	}
+	warmLiveObs := func(genTPS float64, met bool) *ForgerLiveSLOObservation {
+		return &ForgerLiveSLOObservation{
+			ObservedAt:                       now,
+			GoodputRequestsPerSecond:         1.72,
+			GoodputGenerationTokensPerSecond: genTPS,
+			TTFTMilliseconds:                 199.8,
+			ITLMilliseconds:                  8.14,
+			ErrorRate:                        0,
+			SampleCount:                      140,
+			HasTarget:                        true,
+			ServingSLOMet:                    met,
+		}
+	}
+
+	cases := []struct {
+		name               string
+		mode               workercore.ModelDeploymentForgerMode
+		phase              workercore.ModelDeploymentForgerRolePhase
+		sloSpec            *workercore.ModelDeploymentForgerRoleSLOSpec
+		mdKernelRef        string
+		activeKernel       string
+		prevKernel         string
+		calibrated         *workercore.ModelDeploymentForgerCalibratedSLOTarget
+		promotedBaseline   *workercore.ModelDeploymentForgerGoodputBaseline
+		liveGoodput        *workercore.ModelDeploymentForgerGoodputBaseline
+		liveObs            *ForgerLiveSLOObservation
+		wantObservedGenTPS float64
+		wantTargetGenTPS   float64
+		wantSLOMet         float64
+	}{
+		{
+			name:               "measured H200 SGLang scenario: Forging gen 1 with zero promoted kernel suppresses false SLO MET",
+			mode:               workercore.ModelDeploymentForgerModeActive,
+			phase:              workercore.ModelDeploymentForgerRolePhaseForging,
+			sloSpec:            autoSLO(),
+			calibrated:         calibratedTarget(),
+			promotedBaseline:   stockSeedBaseline(),
+			liveObs:            warmLiveObs(531.15, true),
+			wantObservedGenTPS: 531.15,
+			wantTargetGenTPS:   524.882,
+			wantSLOMet:         0,
+		},
+		{
+			name:               "unpromoted Probing suppresses false SLO MET from stock warm-up drift",
+			mode:               workercore.ModelDeploymentForgerModeActive,
+			phase:              workercore.ModelDeploymentForgerRolePhaseProbing,
+			sloSpec:            autoSLO(),
+			calibrated:         calibratedTarget(),
+			promotedBaseline:   stockSeedBaseline(),
+			liveObs:            warmLiveObs(531.15, true),
+			wantObservedGenTPS: 531.15,
+			wantTargetGenTPS:   524.882,
+			wantSLOMet:         0,
+		},
+		{
+			name:               "first-time Promoting canary not yet converged suppresses false SLO MET",
+			mode:               workercore.ModelDeploymentForgerModeActive,
+			phase:              workercore.ModelDeploymentForgerRolePhasePromoting,
+			sloSpec:            autoSLO(),
+			mdKernelRef:        "qwen4-forger-server-gen-1",
+			activeKernel:       "qwen4-forger-server-gen-1",
+			prevKernel:         "",
+			calibrated:         calibratedTarget(),
+			promotedBaseline:   stockSeedBaseline(),
+			liveObs:            warmLiveObs(531.15, true),
+			wantObservedGenTPS: 531.15,
+			wantTargetGenTPS:   524.882,
+			wantSLOMet:         0,
+		},
+		{
+			name:               "unpromoted Idle with auto-calibrated target suppresses false SLO MET",
+			mode:               workercore.ModelDeploymentForgerModeActive,
+			phase:              workercore.ModelDeploymentForgerRolePhaseIdle,
+			sloSpec:            autoSLO(),
+			calibrated:         calibratedTarget(),
+			promotedBaseline:   stockSeedBaseline(),
+			liveObs:            warmLiveObs(531.15, true),
+			wantObservedGenTPS: 531.15,
+			wantTargetGenTPS:   524.882,
+			wantSLOMet:         0,
+		},
+		{
+			name:               "shadow-only ActiveKernelArtifact without promotion suppresses false SLO MET",
+			mode:               workercore.ModelDeploymentForgerModeShadow,
+			phase:              workercore.ModelDeploymentForgerRolePhaseIdle,
+			sloSpec:            autoSLO(),
+			activeKernel:       "qwen4-forger-server-shadow-gen-1",
+			calibrated:         calibratedTarget(),
+			promotedBaseline:   stockSeedBaseline(),
+			liveObs:            warmLiveObs(531.15, true),
+			wantObservedGenTPS: 531.15,
+			wantTargetGenTPS:   524.882,
+			wantSLOMet:         0,
+		},
+		{
+			name:         "post-promotion convergence in Idle with promoted artifact reports SLO MET",
+			mode:         workercore.ModelDeploymentForgerModeActive,
+			phase:        workercore.ModelDeploymentForgerRolePhaseIdle,
+			sloSpec:      autoSLO(),
+			mdKernelRef:  "qwen4-forger-server-gen-1",
+			activeKernel: "qwen4-forger-server-gen-1",
+			calibrated:   calibratedTarget(),
+			promotedBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+				PromotedManifestDigest:           "sha256:promoted-gen-1",
+				GoodputRequestsPerSecond:         ptr.To(resource.MustParse("1.75")),
+				GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("540.0")),
+				TTFTMilliseconds:                 ptr.To(resource.MustParse("195.0")),
+				ITLMilliseconds:                  ptr.To(resource.MustParse("7.9")),
+				ErrorRate:                        ptr.To(resource.MustParse("0")),
+				SampleCount:                      160,
+				ServingSLOMet:                    true,
+			},
+			liveObs:            warmLiveObs(542.0, true),
+			wantObservedGenTPS: 542.0,
+			wantTargetGenTPS:   524.882,
+			wantSLOMet:         1,
+		},
+		{
+			name:         "ObserveOnly with promoted artifact preserves SLO MET",
+			mode:         workercore.ModelDeploymentForgerModeObserveOnly,
+			phase:        workercore.ModelDeploymentForgerRolePhaseIdle,
+			sloSpec:      autoSLO(),
+			mdKernelRef:  "qwen4-forger-server-gen-1",
+			activeKernel: "qwen4-forger-server-gen-1",
+			calibrated:   calibratedTarget(),
+			promotedBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+				PromotedManifestDigest:           "sha256:promoted-gen-1",
+				GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("540.0")),
+				SampleCount:                      160,
+				ServingSLOMet:                    true,
+			},
+			liveObs:            warmLiveObs(541.0, true),
+			wantObservedGenTPS: 541.0,
+			wantTargetGenTPS:   524.882,
+			wantSLOMet:         1,
+		},
+		{
+			name:    "explicit static SLO target without auto-calibration preserves Idle SLO MET on stock",
+			mode:    workercore.ModelDeploymentForgerModeActive,
+			phase:   workercore.ModelDeploymentForgerRolePhaseIdle,
+			sloSpec: explicitSLO(),
+			liveGoodput: &workercore.ModelDeploymentForgerGoodputBaseline{
+				GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("531.15")),
+				SampleCount:                      140,
+				ServingSLOMet:                    true,
+			},
+			liveObs:            warmLiveObs(531.15, true),
+			wantObservedGenTPS: 531.15,
+			wantTargetGenTPS:   500.0,
+			wantSLOMet:         1,
+		},
+		{
+			name:         "promoted artifact in Idle flips SLO MET to 0 when live observation regresses",
+			mode:         workercore.ModelDeploymentForgerModeActive,
+			phase:        workercore.ModelDeploymentForgerRolePhaseIdle,
+			sloSpec:      autoSLO(),
+			mdKernelRef:  "qwen4-forger-server-gen-1",
+			activeKernel: "qwen4-forger-server-gen-1",
+			calibrated:   calibratedTarget(),
+			promotedBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+				PromotedManifestDigest:           "sha256:promoted-gen-1",
+				GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("540.0")),
+				SampleCount:                      160,
+				ServingSLOMet:                    true,
+			},
+			liveObs:            warmLiveObs(490.0, false),
+			wantObservedGenTPS: 490.0,
+			wantTargetGenTPS:   524.882,
+			wantSLOMet:         0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mdRole := workercore.ModelDeploymentRole{Name: "server"}
+			if tc.mdKernelRef != "" {
+				mdRole.KernelArtifactRef = &core.LocalObjectReference{Name: tc.mdKernelRef}
+			}
+			md := &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{Name: "qwen4-35b-sglang-h200", Namespace: "team-a"},
+				Spec: workercore.ModelDeploymentSpec{
+					Model:  workercore.ModelDeploymentModel{Name: "Qwen/Qwen3-35B"},
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineSGLang},
+					Roles:  []workercore.ModelDeploymentRole{mdRole},
+				},
+			}
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{
+					Name:      "qwen4-35b-sglang-h200-forger",
+					Namespace: "team-a",
+					UID:       "uid-h200",
+				},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: md.Name},
+					Mode:      tc.mode,
+					Roles: []workercore.ModelDeploymentForgerRoleSpec{
+						{Name: "server", SLO: tc.sloSpec},
+					},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Binding: &workercore.ModelDeploymentForgerBindingStatus{
+						TargetUID:  "md-uid",
+						TargetName: md.Name,
+						Term:       1,
+					},
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{
+						{
+							Name:                   "server",
+							Phase:                  tc.phase,
+							ActiveGeneration:       1,
+							ActiveKernelArtifact:   tc.activeKernel,
+							PreviousKernelArtifact: tc.prevKernel,
+							SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+								CalibratedTarget:        tc.calibrated,
+								PromotedGoodputBaseline: tc.promotedBaseline,
+								LiveGoodput:             tc.liveGoodput,
+							},
+						},
+					},
+				},
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(md, mdf).Build()
+			poller := NewModelDeploymentForgerPoller(cli)
+			key := ForgerHistoryKey{Namespace: "team-a", Forger: mdf.Name, Role: "server"}
+			round := &ForgerLiveRound{CollectedAt: now}
+			if tc.liveObs != nil {
+				round.LiveSLO = map[ForgerHistoryKey]*ForgerLiveSLOObservation{key: tc.liveObs}
+			}
+			poller.round.Store(round)
+
+			collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+			collector.now = func() time.Time { return now }
+			reg := prometheus.NewPedanticRegistry()
+			require.NoError(t, reg.Register(collector))
+			families, err := reg.Gather()
+			require.NoError(t, err)
+			byName := make(map[string]*dto.MetricFamily, len(families))
+			for _, mf := range families {
+				byName[mf.GetName()] = mf
+			}
+
+			assertMetricValue(t, byName, "gpustack_forger_slo_observed",
+				map[string]string{"role": "server", "metric": "gen_tps"}, tc.wantObservedGenTPS)
+			assertMetricValue(t, byName, "gpustack_forger_slo_target",
+				map[string]string{"role": "server", "metric": "gen_tps"}, tc.wantTargetGenTPS)
+			assertMetricValue(t, byName, "gpustack_forger_slo_met",
+				map[string]string{"role": "server"}, tc.wantSLOMet)
 		})
 	}
 }

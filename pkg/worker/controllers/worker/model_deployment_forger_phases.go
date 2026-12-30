@@ -1124,7 +1124,11 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	sloCtx := resolveForgeSLOContextForRole(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, gw)
 
 	useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
+	allowAutoSLOMet := !useCalibratedPoint || forgerRoleHasPromotedKernel(mdf, mdRole, rs)
 	hasTarget, sloMet, deficitRatio := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPoint)
+	if !allowAutoSLOMet {
+		sloMet = false
+	}
 	explicitSLOChanged := gw != nil && gw.TotalCompleted > 0 &&
 		sloCtx != nil && rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" &&
 		sloContractChangedIgnoringRoleReplicas(sloCtx, topo, rs.SLOState.SLOFingerprint)
@@ -1135,7 +1139,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		seedPrePromotionGoodputBaseline(rs, sloCtx, gw, now)
 	}
 	populateLiveGoodputFromWindowWithDeficit(
-		rs, sloCtx, gw, useCalibratedPoint, mode != workercore.ModelDeploymentForgerModeObserveOnly, now,
+		rs, sloCtx, gw, useCalibratedPoint, mode != workercore.ModelDeploymentForgerModeObserveOnly, allowAutoSLOMet, now,
 	)
 	if hasTarget && mode != workercore.ModelDeploymentForgerModeObserveOnly {
 		var curBase *workercore.ModelDeploymentForgerGoodputBaseline
