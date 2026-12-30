@@ -355,10 +355,23 @@ func ModelDeploymentEffectiveKVTransferBackend(
 			return ""
 		}
 	}
-	if manufacturer == nodefeature.ManufacturerAscend {
+	switch manufacturer {
+	case nodefeature.ManufacturerAscend:
 		return inject.KVTransferBackendHIXL
+	case nodefeature.ManufacturerIntel:
+		return inject.KVTransferBackendNIXL
+	default:
+		return inject.KVTransferBackendMooncake
 	}
-	return inject.KVTransferBackendMooncake
+}
+
+// modelDeploymentVLLMUsesNIXLHandshake reports whether a vLLM prefill/decode leg uses the
+// two-step NIXL relay handshake (nixl on vllm-router, nixlv2 on llm-d-router's decode sidecar)
+// rather than Mooncake's bootstrap handshake.
+func modelDeploymentVLLMUsesNIXLHandshake(manufacturer, effectiveKVBackend string) bool {
+	return manufacturer == nodefeature.ManufacturerAscend ||
+		effectiveKVBackend == inject.KVTransferBackendNIXL ||
+		effectiveKVBackend == inject.KVTransferBackendHIXL
 }
 
 // modelDeploymentUsesKVTransfer reports whether this role runs the engine side of a routed

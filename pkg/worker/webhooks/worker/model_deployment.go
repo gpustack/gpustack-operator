@@ -1728,10 +1728,10 @@ func modelDeploymentRouterReservedPorts(
 		// matching listener, so 8998 is reserved on prefill and decode alike.
 		// HIXL stays on the prefill-only 8998 branch because the vLLM-Ascend transfer connector
 		// renders kv_port=8998 (VLLMMooncakeBootstrapPort) even though the routing sidecar uses the
-		// two-step nixlv2 HTTP relay. The backend is read from the spec because this rule cannot
-		// see the vendor; the renderer renders the listeners for every pool that names this
-		// backend, so reserving for the declared value is the only answer that cannot release a
-		// port the render binds.
+		// two-step nixlv2 HTTP relay. This helper stays vendor-blind and reads only the declared
+		// backend; pools whose omitted backend defaults to NIXL (such as Intel XPU) guard decode
+		// port 8998 in validateModelDeploymentKVTransferBackendAgainstAcceleratorTypes, where the
+		// role's AcceleratorType is already loaded.
 		if workerctrl.ModelDeploymentDeclaresBothHalves(md) {
 			if md.Spec.KVTransfer != nil &&
 				md.Spec.KVTransfer.Backend == workercore.ModelDeploymentKVTransferBackendNIXL {
@@ -3222,17 +3222,54 @@ func validateModelDeploymentKVTransferBackendAgainstAcceleratorTypes(
 				errs = append(errs, field.Invalid(backendPath, backend,
 					"backend NIXL is not supported on an Ascend AcceleratorType; use HIXL or Mooncake"))
 			}
+		case "":
+			role := &md.Spec.Roles[i]
+			if kind == workercore.ModelDeploymentRoleKindDecode &&
+				md.Spec.Engine.Name == workercore.ModelDeploymentEngineVLLM &&
+				md.Spec.Router != nil &&
+				len(role.Command) == 0 &&
+				workerctrl.ModelDeploymentEffectiveKVTransferBackend(md, manufacturer) == inject.KVTransferBackendNIXL {
+				rolePath := field.NewPath("spec", "roles").Index(i)
+				for _, port := range role.Ports {
+					if port.Port == inject.VLLMNIXLSideChannelPort {
+						errs = append(errs, field.Invalid(rolePath.Child("ports"), port.Port, fmt.Sprintf(
+							"role %q declares port %d, which is reserved for the vLLM NIXL side channel on pools defaulting to NIXL",
+							role.Name, inject.VLLMNIXLSideChannelPort)))
+					}
+				}
+				if listen, ok := workerctrl.ModelDeploymentRoleListenPort(md.Spec.Engine.Name, role); ok &&
+					listen == inject.VLLMNIXLSideChannelPort {
+					errs = append(errs, field.Invalid(rolePath.Child("extraArgs"), fmt.Sprintf("--port=%d", listen), fmt.Sprintf(
+						"role %q passes --port=%d, which is reserved for the vLLM NIXL side channel on pools defaulting to NIXL",
+						role.Name, inject.VLLMNIXLSideChannelPort)))
+				}
+			}
 		}
 	}
 
 	if workerctrl.ModelDeploymentDeclaresBothHalves(md) && len(pairManufacturers) > 1 {
 		firstAscend := pairManufacturers[0] == nodefeature.ManufacturerAscend
+		mixedAscend := false
 		for _, manufacturer := range pairManufacturers[1:] {
 			if (manufacturer == nodefeature.ManufacturerAscend) != firstAscend {
 				errs = append(errs, field.Invalid(field.NewPath("spec", "roles"), md.Spec.Roles,
 					"a prefill/decode pair cannot mix Ascend and non-Ascend AcceleratorTypes: the two "+
 						"halves would run transfer backends that cannot exchange blocks"))
+				mixedAscend = true
 				break
+			}
+		}
+		if !mixedAscend {
+			firstBackend := workerctrl.ModelDeploymentEffectiveKVTransferBackend(md, pairManufacturers[0])
+			for _, manufacturer := range pairManufacturers[1:] {
+				otherBackend := workerctrl.ModelDeploymentEffectiveKVTransferBackend(md, manufacturer)
+				if firstBackend != "" && otherBackend != "" && otherBackend != firstBackend {
+					errs = append(errs, field.Invalid(field.NewPath("spec", "roles"), md.Spec.Roles,
+						fmt.Sprintf(
+							"a prefill/decode pair resolves conflicting default kvTransfer backends (%s and %s) across roles; set spec.kvTransfer.backend explicitly or use AcceleratorTypes with the same default backend",
+							firstBackend, otherBackend)))
+					break
+				}
 			}
 		}
 	}

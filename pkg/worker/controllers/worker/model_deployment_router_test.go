@@ -2535,6 +2535,21 @@ func TestModelDeploymentVLLMRouterKVConnector(t *testing.T) {
 			want:          "nixl",
 		},
 		{
+			name:          "an unset backend on Intel uses the nixl relay handshake",
+			engine:        workercore.ModelDeploymentEngineVLLM,
+			manufacturers: map[string]string{"prefill": nodefeature.ManufacturerIntel, "decode": nodefeature.ManufacturerIntel},
+			want:          "nixl",
+		},
+		{
+			name:    "explicit mooncake on Intel keeps the mooncake handshake",
+			engine:  workercore.ModelDeploymentEngineVLLM,
+			backend: workercore.ModelDeploymentKVTransferBackendMooncake,
+			manufacturers: map[string]string{
+				"prefill": nodefeature.ManufacturerIntel, "decode": nodefeature.ManufacturerIntel,
+			},
+			want: "mooncake",
+		},
+		{
 			name:   "a non-Ascend pair keeps the mooncake handshake",
 			engine: workercore.ModelDeploymentEngineVLLM,
 			manufacturers: map[string]string{

@@ -189,7 +189,7 @@ router paths:
 ## Direct KV transports
 
 *`spec.kvTransfer.backend`* selects `Mooncake`, `NIXL` or `HIXL`. If omitted, it defaults to
-`Mooncake` on non-Ascend pools and `HIXL` on Ascend pools.
+`HIXL` on Ascend pools, `NIXL` on Intel XPU pools, and `Mooncake` on other pools.
 
 ```diff
  apiVersion: worker.gpustack.ai/v1
@@ -202,8 +202,9 @@ router paths:
 +    backend: NIXL
 ```
 
-- **Backend refusals**: Admission rejects `HIXL` off Ascend (or CPU-only), `NIXL` on Ascend, and
-  mixed Ascend/non-Ascend *PD* pairs (see [Admission refusals](configuration.md#admission-refusals)).
+- **Backend refusals**: Admission rejects `HIXL` off Ascend (or CPU-only), `NIXL` on Ascend,
+  mixed Ascend/non-Ascend *PD* pairs, and mixed-vendor *PD* pairs with conflicting default backends
+  when *`spec.kvTransfer.backend`* is omitted (see [Admission refusals](configuration.md#admission-refusals)).
 - **Fabric derivation**: Mooncake selects `ascend` on Ascend, `efa` when both roles set
   *`resources.interface > 0`* under EFA, `hip` on AMD ROCm, `rdma` when both roles set
   *`resources.interface > 0`*, and `tcp` otherwise. NIXL selects `LIBFABRIC` when `aws-efa-enabled`
@@ -334,7 +335,9 @@ the deployment atomically (see [Replica admission groups](configuration.md#repli
 [Worker-managed resources](../../operate/installation-modes.md#worker-managed-resources)).
 
 Different manufacturers use separate pool queues (`credits.gpustack.ai/<manufacturer>`). Mixed
-Ascend/non-Ascend *PD* pairs fail admission; mixed non-Ascend pairs are admitted but unmeasured.
+Ascend/non-Ascend *PD* pairs always fail admission; other mixed-vendor pairs fail admission when
+*`spec.kvTransfer.backend`* is omitted and their roles resolve conflicting default backends, and
+are admitted (unmeasured) when an explicit compatible backend is set.
 
 ### Role endpoints
 

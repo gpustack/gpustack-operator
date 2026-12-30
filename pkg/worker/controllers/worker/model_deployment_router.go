@@ -18,7 +18,6 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubemeta"
-	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/systemmeta"
 	"gpustack.ai/gpustack/pkg/utils/json"
 	"gpustack.ai/gpustack/pkg/utils/slicex"
@@ -83,7 +82,7 @@ func modelDeploymentRouterProtectedRole(md *workercore.ModelDeployment) bool {
 
 // modelDeploymentVLLMRouterKVConnector selects the --kv-connector handshake for vllm-router.
 // Non-vLLM deployments return empty; deployments without a prefill/decode pair return "mooncake";
-// Ascend pairs and NIXL or HIXL backends return "nixl"; all other vLLM pairs return "mooncake".
+// Ascend pairs and pairs resolving to NIXL or HIXL return "nixl"; all other vLLM pairs return "mooncake".
 func modelDeploymentVLLMRouterKVConnector(md *workercore.ModelDeployment, manufacturers map[string]string) string {
 	if md == nil || md.Spec.Engine.Name != workercore.ModelDeploymentEngineVLLM {
 		return ""
@@ -97,14 +96,10 @@ func modelDeploymentVLLMRouterKVConnector(md *workercore.ModelDeployment, manufa
 			kind != workercore.ModelDeploymentRoleKindDecode {
 			continue
 		}
-		if manufacturers[md.Spec.Roles[i].Name] == nodefeature.ManufacturerAscend {
+		mfr := manufacturers[md.Spec.Roles[i].Name]
+		if modelDeploymentVLLMUsesNIXLHandshake(mfr, ModelDeploymentEffectiveKVTransferBackend(md, mfr)) {
 			return "nixl"
 		}
-	}
-	if md.Spec.KVTransfer != nil &&
-		(md.Spec.KVTransfer.Backend == workercore.ModelDeploymentKVTransferBackendNIXL ||
-			md.Spec.KVTransfer.Backend == workercore.ModelDeploymentKVTransferBackendHIXL) {
-		return "nixl"
 	}
 	return "mooncake"
 }

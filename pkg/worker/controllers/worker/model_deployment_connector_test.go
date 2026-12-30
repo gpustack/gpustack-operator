@@ -2144,7 +2144,8 @@ func TestModelDeploymentConnectorFieldIsInert(t *testing.T) {
 
 // TestModelDeploymentEffectiveKVTransferBackend pins the resolver one row per input: the pair
 // gate, the hardware defaults per manufacturer, and the three explicit backends. When both halves
-// are declared and no backend is set, Ascend defaults to HIXL and non-Ascend defaults to Mooncake.
+// are declared and no backend is set, Ascend defaults to HIXL, Intel defaults to NIXL, and other
+// manufacturers default to Mooncake.
 func TestModelDeploymentEffectiveKVTransferBackend(t *testing.T) {
 	deployment := func(engine, backend string, bothHalves bool) *workercore.ModelDeployment {
 		return newRenderDeployment(func(md *workercore.ModelDeployment) {
@@ -2199,6 +2200,21 @@ func TestModelDeploymentEffectiveKVTransferBackend(t *testing.T) {
 			name: "unset on Ascend SGLang resolves HIXL", bothHalves: true, backend: "",
 			engine:       workercore.ModelDeploymentEngineSGLang,
 			manufacturer: nodefeature.ManufacturerAscend, want: inject.KVTransferBackendHIXL,
+		},
+		{
+			name: "no kvTransfer block on Intel resolves NIXL", bothHalves: true, backend: "nil",
+			engine:       workercore.ModelDeploymentEngineVLLM,
+			manufacturer: nodefeature.ManufacturerIntel, want: inject.KVTransferBackendNIXL,
+		},
+		{
+			name: "unset on Intel resolves NIXL", bothHalves: true, backend: "",
+			engine:       workercore.ModelDeploymentEngineVLLM,
+			manufacturer: nodefeature.ManufacturerIntel, want: inject.KVTransferBackendNIXL,
+		},
+		{
+			name: "explicit mooncake on Intel resolves mooncake", bothHalves: true, backend: workercore.ModelDeploymentKVTransferBackendMooncake,
+			engine:       workercore.ModelDeploymentEngineVLLM,
+			manufacturer: nodefeature.ManufacturerIntel, want: inject.KVTransferBackendMooncake,
 		},
 		{
 			name: "mooncake resolves mooncake", bothHalves: true, backend: workercore.ModelDeploymentKVTransferBackendMooncake,
