@@ -1831,12 +1831,20 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 		assert.Empty(t, fbTrunc.AffectedKernelKeys)
 		require.NoError(t, modelforger.ValidatePostDeployFeedback(forgePostDeployFeedbackFromStatus(rsTrunc.SLOState)))
 
-		// 3. Unstructured crash message still records artifact-wide QuarantinedHard feedback.
+		// 3. Signal/OOM/empty infra exits (not a recognizable forge-verifier rejection) must NOT
+		// append QuarantinedHard feedback so healthy incumbents are not falsely demoted.
 		rsCrash := &workercore.ModelDeploymentForgerRoleStatus{Name: "server"}
 		recordVerificationFailedFeedback(rsCrash, 6, "SIGKILL OOM", "SIGKILL OOM", now)
-		require.Len(t, rsCrash.SLOState.LastPostDeployFeedback, 1)
-		assert.Empty(t, rsCrash.SLOState.LastPostDeployFeedback[0].AffectedKernelKeys)
-		require.NoError(t, modelforger.ValidatePostDeployFeedback(forgePostDeployFeedbackFromStatus(rsCrash.SLOState)))
+		recordVerificationFailedFeedback(rsCrash, 6, "", "", now)
+		assert.Nil(t, rsCrash.SLOState)
+
+		// 4. Reconcile retries for the same (generation, VerificationFailed) must be idempotent
+		// while a subsequent generation still appends cleanly.
+		recordVerificationFailedFeedback(rs, 5, completeMsg, completeMsg, now.Add(time.Second))
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
+		recordVerificationFailedFeedback(rs, 6, truncMsg, truncMsg, now.Add(2*time.Second))
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 2)
+		assert.Equal(t, int64(6), rs.SLOState.LastPostDeployFeedback[1].Generation)
 	})
 }
 

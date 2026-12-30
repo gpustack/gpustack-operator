@@ -3271,9 +3271,44 @@ func extractVerificationFailedKernelKeys(rawMsg string) ([]string, bool) {
 	return sanitized, true
 }
 
+const verifierFailedMessagePrefix = "forge-verifier FAILED:"
+
+// hasPostDeployFeedbackFor reports whether rs already carries a persisted post-deploy feedback
+// entry for the given generation and reason so reconcile retries do not duplicate entries in the
+// bounded FIFO ring buffer.
+func hasPostDeployFeedbackFor(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	generation int64,
+	reason string,
+) bool {
+	if rs == nil || rs.SLOState == nil || len(rs.SLOState.LastPostDeployFeedback) == 0 {
+		return false
+	}
+	clampedGen := modelforger.ClampPostDeployCounter(generation)
+	cleanReason := modelforger.SanitizePostDeployText(reason, modelforger.MaxPostDeployReasonBytes, true)
+	for i := range rs.SLOState.LastPostDeployFeedback {
+		fb := &rs.SLOState.LastPostDeployFeedback[i]
+		if fb.Generation == clampedGen && fb.Reason == cleanReason {
+			return true
+		}
+	}
+	return false
+}
+
+// isRecognizableVerifierRejection reports whether rawVerifierMsg came from an actual
+// forge-verifier rejection (as opposed to an infra kill such as SIGKILL/OOM or empty message).
+func isRecognizableVerifierRejection(rawVerifierMsg string) bool {
+	return strings.Contains(rawVerifierMsg, verifierFailedMessagePrefix) ||
+		strings.Contains(rawVerifierMsg, "Zero candidate kernels passed verification")
+}
+
 // recordVerificationFailedFeedback appends a QuarantinedHard feedback entry when forge-verifier
 // rejects a sandbox generation so the next outer generation demotes the rejected incumbent(s)
 // from ForgeState instead of repeatedly re-shipping the same failing kernel(s).
+//
+// It is idempotent per (generation, Reason="VerificationFailed") across reconcile retries and
+// skips unstructured infra/signal/OOM terminations so non-verdict exits do not falsely demote
+// healthy incumbents.
 func recordVerificationFailedFeedback(
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	generation int64,
@@ -3281,15 +3316,17 @@ func recordVerificationFailedFeedback(
 	trimmedMsg string,
 	now time.Time,
 ) {
-	if rs == nil {
+	if rs == nil || hasPostDeployFeedbackFor(rs, generation, "VerificationFailed") {
 		return
 	}
 	failedKeys, complete := extractVerificationFailedKernelKeys(rawVerifierMsg)
 	if !complete {
-		// Truncated or unstructured verifier failure (e.g. "Zero candidate kernels passed
-		// verification" cut off at the 4 KiB termination-message cap): omit AffectedKernelKeys
-		// so forge-runner applies artifact-wide demotion for this generation and does not miss
-		// failed keys that appeared past the truncation point.
+		if !isRecognizableVerifierRejection(rawVerifierMsg) {
+			return
+		}
+		// Truncated verifier rejection (e.g. "forge-verifier FAILED: ..." cut off at Kubernetes'
+		// 4 KiB termination-message cap): omit AffectedKernelKeys so forge-runner applies
+		// artifact-wide demotion for this generation without missing truncated keys.
 		failedKeys = nil
 	}
 	observedAt := meta.NewTime(now)
