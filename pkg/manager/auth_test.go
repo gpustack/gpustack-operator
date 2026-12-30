@@ -17,6 +17,7 @@ import (
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
+	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
@@ -391,8 +392,10 @@ func TestAuthFilter_DelegatingTokenReviewAndSAR(t *testing.T) {
 			}
 
 			called := false
-			downstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			var gotUser user.Info
+			downstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				called = true
+				gotUser, _ = request.UserFrom(r.Context())
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("ok"))
 			})
@@ -407,6 +410,10 @@ func TestAuthFilter_DelegatingTokenReviewAndSAR(t *testing.T) {
 
 			assert.Equal(t, tc.wantStatus, rec.Code)
 			assert.Equal(t, tc.wantDownstreamCall, called)
+			if tc.wantDownstreamCall && !tc.disableAuths {
+				require.NotNil(t, gotUser)
+				assert.Equal(t, tc.wantSARUser, gotUser.GetName())
+			}
 
 			trCount, sars := fakeAPI.snapshotCounts()
 			assert.Equal(t, tc.wantTokenReviews, trCount)
@@ -868,6 +875,30 @@ func TestAuthFilter_ForAudiences(t *testing.T) {
 			assert.Len(t, sars, tc.wantSARCalls)
 		})
 	}
+
+	t.Run("configured audiences fail closed when authenticator returns empty audiences", func(t *testing.T) {
+		filter := &AuthFilter{
+			audiences: authenticator.Audiences{"gpustack.ai/node-agent"},
+			authenticator: authenticator.RequestFunc(func(*http.Request) (*authenticator.Response, bool, error) {
+				return &authenticator.Response{
+					User: &user.DefaultInfo{Name: "alice"},
+				}, true, nil
+			}),
+			authorizer: authorizer.AuthorizerFunc(func(context.Context, authorizer.Attributes) (authorizer.Decision, string, error) {
+				return authorizer.DecisionAllow, "", nil
+			}),
+		}
+
+		called := false
+		rec := httptest.NewRecorder()
+		filter.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/monitor/snapshot", nil))
+
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.False(t, called)
+	})
 }
 
 func TestAuthFilter_Disabled(t *testing.T) {

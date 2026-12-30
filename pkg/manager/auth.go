@@ -12,6 +12,7 @@ import (
 	"k8s.io/apiserver/pkg/authentication/authenticatorfactory"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/authorization/authorizerfactory"
+	"k8s.io/apiserver/pkg/endpoints/request"
 	genericoptions "k8s.io/apiserver/pkg/server/options"
 	authenticationv1 "k8s.io/client-go/kubernetes/typed/authentication/v1"
 	authorizationv1 "k8s.io/client-go/kubernetes/typed/authorization/v1"
@@ -174,7 +175,7 @@ func (f *AuthFilter) Wrap(next http.Handler) http.Handler {
 			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 			return
 		}
-		if len(f.audiences) > 0 && len(resp.Audiences) > 0 && len(f.audiences.Intersect(resp.Audiences)) == 0 {
+		if len(f.audiences) > 0 && (len(resp.Audiences) == 0 || len(f.audiences.Intersect(resp.Audiences)) == 0) {
 			klog.V(4).InfoS("audience mismatch", "method", r.Method, "path", r.URL.Path)
 			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 			return
@@ -204,6 +205,6 @@ func (f *AuthFilter) Wrap(next http.Handler) http.Handler {
 			return
 		}
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(request.WithUser(r.Context(), resp.User)))
 	})
 }
