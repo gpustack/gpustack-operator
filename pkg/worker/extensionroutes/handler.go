@@ -11,7 +11,9 @@ import (
 	"gpustack.ai/gpustack/pkg/extensionroute"
 )
 
-func Index() http.Handler {
+// Index returns the loopback-only Swagger and OpenAPI handler, reading
+// OpenAPI v3 documents in-process from source.
+func Index(source http.Handler) http.Handler {
 	r := mux.NewRouter()
 
 	openapiGVs := []meta.GroupVersion{
@@ -20,7 +22,7 @@ func Index() http.Handler {
 	}
 
 	// Extend routes.
-	extensionroute.Route(openapiGVs, r)
+	extensionroute.RouteWithSource(openapiGVs, r, source)
 
 	return r
 }

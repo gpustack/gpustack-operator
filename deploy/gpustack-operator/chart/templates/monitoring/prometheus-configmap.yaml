@@ -51,6 +51,9 @@ data:
         scheme: https
         metrics_path: /metrics
         honor_labels: false
+        authorization:
+          type: Bearer
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
         tls_config:
           insecure_skip_verify: true
         kubernetes_sd_configs:
@@ -73,6 +76,9 @@ data:
         scheme: https
         metrics_path: /metrics
         honor_labels: false
+        authorization:
+          type: Bearer
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
         tls_config:
           insecure_skip_verify: true
         kubernetes_sd_configs:

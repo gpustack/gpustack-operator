@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes"
@@ -115,7 +117,6 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	reporter.RegistryExports = exports.Status
 
-	cm.GetWebhookServer().Register(modelstore.DownloadsPath, newDownloadsHandler(materializer.Progress))
 	ingestAdmit, err := ingest.NewTokenAdmit(
 		systemname.NamespaceName,
 		m.IngestServiceAccount,
@@ -136,14 +137,13 @@ func (m *Manager) Start(ctx context.Context) error {
 		Exports:     exports,
 		Now:         time.Now,
 	}
-	cm.GetWebhookServer().Register(modelstore.IngestTreesPath, ingestServer.Handler())
 	kernelSourcesServer := &KernelSourcesServer{
 		Store:      m.Store,
 		Admit:      ingestAdmit,
 		Ready:      m.ready.Load,
 		MaxStreams: defaultKernelSourcesMaxStreams,
 	}
-	cm.GetWebhookServer().Register(modelstore.KernelSourcesPath, kernelSourcesServer.Handler())
+	m.registerRoutes(cm.GetWebhookServer(), materializer.Progress, ingestAdmit, ingestServer, kernelSourcesServer)
 
 	d := &driver.Driver{
 		Name:         modelstore.DriverName,
@@ -225,6 +225,38 @@ func (m *Manager) Start(ctx context.Context) error {
 	gp.Go(exports.Run)
 
 	return gp.Wait()
+}
+
+// wrapWithIngestAuth wraps next with the audience-bound ingest token admission check.
+// When authentication is disabled on the shared manager, next is returned unchanged.
+// Otherwise a nil or failing admit check rejects the request with 401 Unauthorized.
+func (m *Manager) wrapWithIngestAuth(next http.Handler, admit func(*http.Request) error) http.Handler {
+	if next == nil {
+		next = http.NotFoundHandler()
+	}
+	if m != nil && m.Manager != nil && m.Manager.AuthFilter.Disabled() {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if admit == nil || admit(r) != nil {
+			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// registerRoutes registers the model-manager HTTP endpoints on the shared server.
+func (m *Manager) registerRoutes(
+	ms ctrlwebhook.Server,
+	progress func() map[string]materialize.DownloadProgress,
+	ingestAdmit func(*http.Request) error,
+	ingestServer *ingest.Server,
+	kernelSourcesServer *KernelSourcesServer,
+) {
+	ms.Register(modelstore.DownloadsPath, m.wrapWithIngestAuth(newDownloadsHandler(progress), ingestAdmit))
+	ms.Register(modelstore.IngestTreesPath, ingestServer.Handler())
+	ms.Register(modelstore.KernelSourcesPath, kernelSourcesServer.Handler())
 }
 
 // newExportQueue opens the registry export ledger and builds the worker over it. A ledger that

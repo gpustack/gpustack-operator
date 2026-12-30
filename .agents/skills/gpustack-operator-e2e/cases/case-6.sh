@@ -82,10 +82,25 @@ cleanup() {
 trap cleanup EXIT
 
 scrape_dm_pod() {
-  local pod="$1" endpoint="${2:-metrics}" port
+  local pod="$1" endpoint="${2:-metrics}" port sa token
+  local -a token_args=()
+  endpoint="${endpoint#/}"
   port="$(kubectl -n "$NS" get pod "$pod" \
-    -o jsonpath='{.spec.containers[0].ports[?(@.name=="https")].containerPort}' 2>/dev/null)"
-  kubectl get --raw "/api/v1/namespaces/${NS}/pods/https:${pod}:${port:-32443}/proxy/${endpoint}" 2>/dev/null
+    -o jsonpath='{.spec.containers[0].ports[?(@.name=="https")].containerPort}' 2>/dev/null || true)"
+  sa="$(kubectl -n "$NS" get pods -l app.kubernetes.io/component=worker \
+    -o jsonpath='{.items[0].spec.serviceAccountName}' 2>/dev/null || true)"
+  [ -n "$sa" ] || sa="$(kubectl -n "$NS" get pods -l app.kubernetes.io/component=operator \
+    -o jsonpath='{.items[0].spec.serviceAccountName}' 2>/dev/null || true)"
+  sa="${sa:-gpustack-operator-worker}"
+  case "$endpoint" in
+    monitor/snapshot|topology/snapshot)
+      token_args=(--audience=gpustack-device-manager)
+      ;;
+  esac
+  token="$(kubectl -n "$NS" create token "$sa" "${token_args[@]}" 2>/dev/null)" || return 1
+  kubectl exec -n "$NS" "$pod" -- curl -sk \
+    -H "Authorization: Bearer ${token}" \
+    "https://127.0.0.1:${port:-32443}/${endpoint}" 2>/dev/null
 }
 
 ready_dm_pods_on_node() {

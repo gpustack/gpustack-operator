@@ -2,6 +2,8 @@ package workergateway
 
 import (
 	"context"
+	"net"
+	"strings"
 
 	"gpustack.ai/gpustack/pkg/webserver"
 	"gpustack.ai/gpustack/pkg/workergateway/manager"
@@ -27,7 +29,12 @@ func (c *Config) Apply(ctx context.Context) (*WorkerGateway, error) {
 	}
 
 	return &WorkerGateway{
-		Manager: mgr,
-		Server:  srv,
+		Manager:    mgr,
+		Server:     srv,
+		UnixSocket: isUnixListener(c.ServerConfig.Listener),
 	}, nil
+}
+
+func isUnixListener(lis net.Listener) bool {
+	return lis != nil && lis.Addr() != nil && strings.HasPrefix(lis.Addr().Network(), "unix")
 }

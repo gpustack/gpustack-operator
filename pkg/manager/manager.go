@@ -26,9 +26,20 @@ import (
 type Manager struct {
 	KubeClient  kubernetes.Interface
 	CtrlManager CtrlManager
+	AuthFilter  *AuthFilter
 
 	sentinel _CtrlManagerSentinel
 	stopped  atomic.Bool
+}
+
+// WrapWithAuth wraps next with the manager's authentication and authorization filter.
+// When authentication is disabled on the manager, next is returned unchanged.
+func (m *Manager) WrapWithAuth(next http.Handler) http.Handler {
+	if m == nil {
+		return (*AuthFilter)(nil).Wrap(next)
+	}
+
+	return m.AuthFilter.Wrap(next)
 }
 
 // Prepare prepares the runtime for the manager,
@@ -61,7 +72,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	ms := cm.GetWebhookServer()
 
 	// Register /metrics.
-	ms.Register("/metrics", newMetricsHandler(ctrlmetrics.Registry))
+	ms.Register("/metrics", m.WrapWithAuth(newMetricsHandler(ctrlmetrics.Registry)))
 
 	// Register /readyz.
 	{

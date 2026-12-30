@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -25,7 +24,6 @@ import (
 	"gpustack.ai/gpustack/pkg/extensionapi"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
-	"gpustack.ai/gpustack/pkg/utils/httpx"
 	"gpustack.ai/gpustack/pkg/utils/json"
 	workerctrl "gpustack.ai/gpustack/pkg/worker/controllers/worker"
 	"gpustack.ai/gpustack/pkg/worker/kuberess"
@@ -252,24 +250,28 @@ func (h *ModelArtifactProgressHandler) downloads(ctx context.Context, url string
 	return fetchPluginDownloads(ctx, url)
 }
 
-// _pluginDownloadsClient reads the plugins' downloads: one keep-alive transport per process.
-var _pluginDownloadsClient = &http.Client{
-	Transport: httpx.Transport(httpx.TransportOptions().WithoutProxy().WithTLSClientConfig(
-		&tls.Config{InsecureSkipVerify: true}, // nolint: gosec
-	)),
-}
-
-// fetchPluginDownloads GETs a plugin's running downloads. The plugin serves a self-signed
-// certificate, as the device manager does, inside the same trust domain; its answer carries no
-// secret, and the body is bounded because the peer is not verified. Proxying is disabled: a
-// proxy must never carry Pod-to-Pod traffic.
+// fetchPluginDownloads GETs a plugin's running downloads using an audience-bound
+// gpustack-model-ingest bearer token over a CA-verified, redirect-disabled, proxy-disabled TLS
+// client. When a bearer token is present, missing or invalid CA material fails closed.
 func fetchPluginDownloads(ctx context.Context, url string) (*modelstore.Downloads, error) {
+	token, err := modelManagerIngestToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	client, err := pluginDownloadsHTTPClient(token != "")
+	if err != nil {
+		return nil, err
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := _pluginDownloadsClient.Do(req)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

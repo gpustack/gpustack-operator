@@ -779,6 +779,10 @@ if grep -Fq 'Source: gpustack-operator/templates/monitoring/' <<<"${disabled}"; 
   echo "default render unexpectedly emitted standalone monitoring resources" >&2
   exit 1
 fi
+if ! grep -Fq 'Source: gpustack-operator/templates/metrics-reader-rbac.yaml' <<<"${disabled}"; then
+  echo "default render missing unconditional metrics-reader ClusterRole" >&2
+  exit 1
+fi
 
 disabled_np="$(render --set deviceManager.networkPolicy.enabled=true --set modelManager.networkPolicy.enabled=true)"
 if grep -Fq 'app.kubernetes.io/component: prometheus' <<<"${disabled_np}"; then
@@ -944,7 +948,10 @@ assert w["kubernetes_sd_configs"][0]["role"] == "endpoints"
 dm = jobs["gpustack-operator-device-manager"]
 assert dm.get("scheme") == "https" and dm.get("metrics_path") == "/metrics"
 assert dm.get("tls_config") == {"insecure_skip_verify": True}
-assert "authorization" not in dm
+assert dm.get("authorization") == {
+    "type": "Bearer",
+    "credentials_file": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+}
 assert dm["kubernetes_sd_configs"][0]["role"] == "endpoints"
 dm_relabels = dm.get("relabel_configs", [])
 assert any(
@@ -965,7 +972,10 @@ assert "gpustack.ai/manufacturer" not in yaml.safe_dump(dm)
 mm = jobs["gpustack-operator-model-manager"]
 assert mm.get("scheme") == "https" and mm.get("metrics_path") == "/metrics"
 assert mm.get("tls_config") == {"insecure_skip_verify": True}
-assert "authorization" not in mm
+assert mm.get("authorization") == {
+    "type": "Bearer",
+    "credentials_file": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+}
 assert mm["kubernetes_sd_configs"][0]["role"] == "endpoints"
 mm_relabels = mm.get("relabel_configs", [])
 assert any(
@@ -1258,14 +1268,21 @@ assert hw.get("authorization", {}).get("type") == "Bearer"
 for job_name in (
     "gpustack-operator-device-manager",
     "gpustack-operator-model-manager",
-    "gpustack-operator-model-deployment",
 ):
     j = h_jobs[job_name]
     assert j.get("tls_config", {}).get("insecure_skip_verify") is True, (
         f"hardened {job_name} must keep insecure_skip_verify: true"
     )
     assert "ca_file" not in j.get("tls_config", {}), f"hardened {job_name} must not set ca_file"
-    assert "authorization" not in j, f"hardened {job_name} must not set authorization"
+    assert j.get("authorization") == {
+        "type": "Bearer",
+        "credentials_file": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+    }, f"hardened {job_name} must set Bearer authorization"
+
+hmd = h_jobs["gpustack-operator-model-deployment"]
+assert hmd.get("tls_config", {}).get("insecure_skip_verify") is True
+assert "ca_file" not in hmd.get("tls_config", {})
+assert "authorization" not in hmd
 
 hkv = h_jobs["gpustack-operator-kv-cache-backend"]
 assert hkv.get("scheme") == "http"
@@ -1306,11 +1323,29 @@ if render \
   exit 1
 fi
 
-# 6. NetworkPolicy admission matrix for device-manager and model-manager (default securePort,
-#    custom securePort, and modelManager.port=0).
+# 6. NetworkPolicy admission matrix for worker, device-manager, and model-manager.
+if render \
+  --set worker.networkPolicy.enabled=true >/dev/null 2>&1; then
+  echo "expected render failure when worker.networkPolicy.enabled=true with empty controlPlane and extraIngress" >&2
+  exit 1
+fi
+
+np_worker_default_file="${tmp_dir}/np-worker-default.yaml"
+np_worker_custom_file="${tmp_dir}/np-worker-custom.yaml"
 np_dm_file="${tmp_dir}/np-dm.yaml"
 np_mm_default_file="${tmp_dir}/np-mm-default.yaml"
 np_mm_custom_port0_file="${tmp_dir}/np-mm-custom-port0.yaml"
+
+render \
+  --set observability.standaloneMonitoring.enabled=true \
+  --set worker.networkPolicy.enabled=true \
+  --set 'worker.networkPolicy.controlPlane[0].ipBlock.cidr=10.0.0.0/8' >"${np_worker_default_file}"
+
+render \
+  --set observability.standaloneMonitoring.enabled=true \
+  --set worker.networkPolicy.enabled=true \
+  --set worker.securePort=35443 \
+  --set 'worker.networkPolicy.controlPlane[0].ipBlock.cidr=10.0.0.0/8' >"${np_worker_custom_file}"
 
 render \
   --set observability.standaloneMonitoring.enabled=true \
@@ -1327,10 +1362,15 @@ render \
   --set modelManager.securePort=34444 \
   --set modelManager.port=0 >"${np_mm_custom_port0_file}"
 
-python3 - "${np_dm_file}" "${np_mm_default_file}" "${np_mm_custom_port0_file}" <<'PY'
+python3 - \
+  "${np_worker_default_file}" \
+  "${np_worker_custom_file}" \
+  "${np_dm_file}" \
+  "${np_mm_default_file}" \
+  "${np_mm_custom_port0_file}" <<'PY'
 import re, sys, yaml
 
-dm_path, mm_default_path, mm_custom_path = sys.argv[1:4]
+worker_default_path, worker_custom_path, dm_path, mm_default_path, mm_custom_path = sys.argv[1:6]
 
 
 def find_source_doc(path, source_suffix, kind):
@@ -1368,7 +1408,14 @@ def has_prom_ingress_on_port(np_doc, port):
     return False
 
 
-# 6a. Device Manager NetworkPolicy on custom securePort=33443.
+# 6a. Worker NetworkPolicy on default securePort=31443 and custom securePort=35443.
+w_default_np = find_source_doc(worker_default_path, "templates/worker/networkpolicy.yaml", "NetworkPolicy")
+assert has_prom_ingress_on_port(w_default_np, 31443), "worker NetworkPolicy missing Prometheus TCP port 31443"
+
+w_custom_np = find_source_doc(worker_custom_path, "templates/worker/networkpolicy.yaml", "NetworkPolicy")
+assert has_prom_ingress_on_port(w_custom_np, 35443), "worker NetworkPolicy missing Prometheus TCP port 35443"
+
+# 6b. Device Manager NetworkPolicy on custom securePort=33443.
 dm_np = find_source_doc(dm_path, "templates/device-manager/networkpolicy.yaml", "NetworkPolicy")
 assert has_prom_ingress_on_port(dm_np, 33443), "device-manager NetworkPolicy missing Prometheus TCP port 33443"
 

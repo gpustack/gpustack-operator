@@ -27,6 +27,7 @@ type Options struct {
 	// Control.
 	GopoolWorkerFactor        int
 	InformerCacheResyncPeriod time.Duration
+	DisableAuths              bool
 
 	// Connect Kubernetes.
 	KubeConnTimeout        time.Duration
@@ -60,6 +61,7 @@ func NewOptions() *Options {
 type (
 	FlagOptions struct {
 		noKubeElectionOptions bool
+		noDisableAuthsOption  bool
 	}
 
 	FlagOption func(opts *FlagOptions)
@@ -68,6 +70,13 @@ type (
 func WithoutKubeElectionOptions() FlagOption {
 	return func(opts *FlagOptions) {
 		opts.noKubeElectionOptions = true
+	}
+}
+
+// WithoutDisableAuthsOption omits the --disable-auths flag when another component registers it.
+func WithoutDisableAuthsOption() FlagOption {
+	return func(opts *FlagOptions) {
+		opts.noDisableAuthsOption = true
 	}
 }
 
@@ -82,6 +91,10 @@ func (o *Options) AddFlags(fs *pflag.FlagSet, opts ...FlagOption) {
 			"it is calculated by the number of CPU cores multiplied by this factor.")
 	fs.DurationVar(&o.InformerCacheResyncPeriod, "informer-cache-resync-period", o.InformerCacheResyncPeriod,
 		"the period at which the informer's cache is resynced.")
+	if !o.noDisableAuthsOption {
+		fs.BoolVar(&o.DisableAuths, "disable-auths", o.DisableAuths,
+			"disable checking authentication and authorization.")
+	}
 
 	// Connect Kubernetes.
 	fs.DurationVar(&o.KubeConnTimeout, "kube-conn-timeout", o.KubeConnTimeout,
@@ -224,6 +237,7 @@ func (o *Options) Complete(ctx context.Context) (*Config, error) {
 
 	return &Config{
 		InformerCacheResyncPeriod: o.InformerCacheResyncPeriod,
+		DisableAuths:              o.DisableAuths,
 		LoopbackKubeConfigPath:    lpCfgPath,
 		LoopbackKubeRestConfig:    *lpRestCfg,
 		LoopbackKubeHTTPClient:    lpHttpCli,

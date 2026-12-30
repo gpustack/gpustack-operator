@@ -222,7 +222,18 @@ plugin_pod() {
 # plugins, the worker and the configured scrapers on the secure port, and drops the apiserver on a
 # CNI that enforces it. The loopback is never filtered, and the image carries curl.
 plugin_metrics() {
-  kubectl -n "$SYSTEM_NS" exec "$(plugin_pod "$1")" -c main -- curl -sk -m 20 https://127.0.0.1:32444/metrics 2>/dev/null
+  local pod sa token
+  pod="$(plugin_pod "$1")" || return 1
+  [ -n "$pod" ] || return 1
+  sa="$(kubectl -n "$SYSTEM_NS" get pods -l app.kubernetes.io/component=worker \
+    -o jsonpath='{.items[0].spec.serviceAccountName}' 2>/dev/null || true)"
+  [ -n "$sa" ] || sa="$(kubectl -n "$SYSTEM_NS" get pods -l app.kubernetes.io/component=operator \
+    -o jsonpath='{.items[0].spec.serviceAccountName}' 2>/dev/null || true)"
+  sa="${sa:-gpustack-operator-worker}"
+  token="$(kubectl -n "$SYSTEM_NS" create token "$sa" 2>/dev/null)" || return 1
+  kubectl -n "$SYSTEM_NS" exec "$pod" -c main -- curl -sk -m 20 \
+    -H "Authorization: Bearer ${token}" \
+    https://127.0.0.1:32444/metrics 2>/dev/null
 }
 
 # plugin_metric NODE METRIC: the plugin's metric on NODE, summed over its labels.

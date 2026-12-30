@@ -210,7 +210,7 @@ func (w *Worker) Start(ctx context.Context) error {
 	}
 
 	// Register extension apis.
-	mu.NotFoundHandler(extensionroutes.Index())
+	mu.NotFoundHandler(extensionroutes.Index(mu))
 
 	// Start.
 	gp := gox.GroupWithContextIn(ctx)

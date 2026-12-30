@@ -41,6 +41,9 @@ type WorkerGateway struct {
 
 	// Server.
 	Server webserver.Server
+
+	// UnixSocket reports whether Server listens on a Unix domain socket.
+	UnixSocket bool
 }
 
 // Prepare prepares the runtime for the worker gateway,
@@ -73,7 +76,7 @@ func (wg *WorkerGateway) Start(ctx context.Context) error {
 			ErrorLog:      klog.NewStandardLogger("WARNING"),
 			ErrorHandling: promhttp.HTTPErrorOnError,
 		}
-		mu.Register("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, h))
+		mu.Register("/metrics", wrapMetricsHandler(promhttp.HandlerFor(ctrlmetrics.Registry, h), wg.UnixSocket))
 	}
 
 	// Register /healthz.
@@ -126,4 +129,13 @@ func (wg *WorkerGateway) Start(ctx context.Context) error {
 
 	klog.Info("starting worker gateway")
 	return mu.Start(ctx)
+}
+
+// wrapMetricsHandler keeps Unix socket metrics open and restricts TCP metrics
+// to loopback callers.
+func wrapMetricsHandler(handler http.Handler, unixSocket bool) http.Handler {
+	if unixSocket {
+		return handler
+	}
+	return httpx.LoopbackAccessHandlerFunc(handler.ServeHTTP)
 }

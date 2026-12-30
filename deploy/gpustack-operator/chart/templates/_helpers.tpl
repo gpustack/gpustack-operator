@@ -455,6 +455,83 @@ Validate chart toggle types and cross-field constraints independently of compone
 {{- end -}}
 {{- end -}}
 
+{{- define "gpustack-operator.validateKVCacheBackend" -}}
+{{- $kvCfg := dict -}}
+{{- if and (hasKey .Values "kvCacheBackend") (not (kindIs "invalid" .Values.kvCacheBackend)) -}}
+{{-   if not (kindIs "map" .Values.kvCacheBackend) -}}
+{{-     fail (printf "kvCacheBackend must be a map, got %v (%T)" .Values.kvCacheBackend .Values.kvCacheBackend) -}}
+{{-   end -}}
+{{-   $kvCfg = .Values.kvCacheBackend -}}
+{{- end -}}
+{{- $npCfg := dict -}}
+{{- if and (hasKey $kvCfg "networkPolicy") (not (kindIs "invalid" $kvCfg.networkPolicy)) -}}
+{{-   if not (kindIs "map" $kvCfg.networkPolicy) -}}
+{{-     fail (printf "kvCacheBackend.networkPolicy must be a map, got %v (%T)" $kvCfg.networkPolicy $kvCfg.networkPolicy) -}}
+{{-   end -}}
+{{-   $npCfg = $kvCfg.networkPolicy -}}
+{{- end -}}
+{{- if and (hasKey $npCfg "enabled") (not (kindIs "invalid" $npCfg.enabled)) -}}
+{{-   if not (kindIs "bool" $npCfg.enabled) -}}
+{{-     fail (printf "kvCacheBackend.networkPolicy.enabled must be a boolean, got %v (%T)" $npCfg.enabled $npCfg.enabled) -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gpustack-operator.validateObservability" -}}
+{{- $obsCfg := dict -}}
+{{- if and (hasKey .Values "observability") (not (kindIs "invalid" .Values.observability)) -}}
+{{-   if not (kindIs "map" .Values.observability) -}}
+{{-     fail (printf "observability must be a map, got %v (%T)" .Values.observability .Values.observability) -}}
+{{-   end -}}
+{{-   $obsCfg = .Values.observability -}}
+{{- end -}}
+{{- $mrCfg := dict -}}
+{{- if and (hasKey $obsCfg "metricsReader") (not (kindIs "invalid" $obsCfg.metricsReader)) -}}
+{{-   if not (kindIs "map" $obsCfg.metricsReader) -}}
+{{-     fail (printf "observability.metricsReader must be a map, got %v (%T)" $obsCfg.metricsReader $obsCfg.metricsReader) -}}
+{{-   end -}}
+{{-   $mrCfg = $obsCfg.metricsReader -}}
+{{- end -}}
+{{- if and (hasKey $mrCfg "subjects") (not (kindIs "invalid" $mrCfg.subjects)) -}}
+{{-   if not (kindIs "slice" $mrCfg.subjects) -}}
+{{-     fail (printf "observability.metricsReader.subjects must be a list, got %v (%T)" $mrCfg.subjects $mrCfg.subjects) -}}
+{{-   end -}}
+{{-   range $idx, $subj := $mrCfg.subjects -}}
+{{-     if not (kindIs "map" $subj) -}}
+{{-       fail (printf "observability.metricsReader.subjects[%d] must be a map with non-empty namespace and name, got %v (%T)" $idx $subj $subj) -}}
+{{-     end -}}
+{{-     if or (not (hasKey $subj "namespace")) (not (kindIs "string" $subj.namespace)) (eq (trim $subj.namespace) "") -}}
+{{-       fail (printf "observability.metricsReader.subjects[%d].namespace must be a non-empty string" $idx) -}}
+{{-     end -}}
+{{-     if or (not (hasKey $subj "name")) (not (kindIs "string" $subj.name)) (eq (trim $subj.name) "") -}}
+{{-       fail (printf "observability.metricsReader.subjects[%d].name must be a non-empty string" $idx) -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gpustack-operator.validateWorker" -}}
+{{- $workerCfg := dict -}}
+{{- if and (hasKey .Values "worker") (not (kindIs "invalid" .Values.worker)) -}}
+{{-   if not (kindIs "map" .Values.worker) -}}
+{{-     fail (printf "worker must be a map, got %v (%T)" .Values.worker .Values.worker) -}}
+{{-   end -}}
+{{-   $workerCfg = .Values.worker -}}
+{{- end -}}
+{{- $npCfg := dict -}}
+{{- if and (hasKey $workerCfg "networkPolicy") (not (kindIs "invalid" $workerCfg.networkPolicy)) -}}
+{{-   if not (kindIs "map" $workerCfg.networkPolicy) -}}
+{{-     fail (printf "worker.networkPolicy must be a map, got %v (%T)" $workerCfg.networkPolicy $workerCfg.networkPolicy) -}}
+{{-   end -}}
+{{-   $npCfg = $workerCfg.networkPolicy -}}
+{{- end -}}
+{{- if and (hasKey $npCfg "enabled") (not (kindIs "invalid" $npCfg.enabled)) -}}
+{{-   if not (kindIs "bool" $npCfg.enabled) -}}
+{{-     fail (printf "worker.networkPolicy.enabled must be a boolean, got %v (%T)" $npCfg.enabled $npCfg.enabled) -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "gpustack-operator.validateDeviceManager" -}}
 {{- $dmCfg := .Values.deviceManager | default dict -}}
 {{- $allocatorCfg := $dmCfg.allocator | default dict -}}
@@ -601,6 +678,9 @@ Validate chart toggle types and cross-field constraints independently of compone
 
 {{- define "gpustack-operator.validate" -}}
 {{- include "gpustack-operator.validateCleanup" . -}}
+{{- include "gpustack-operator.validateKVCacheBackend" . -}}
+{{- include "gpustack-operator.validateObservability" . -}}
+{{- include "gpustack-operator.validateWorker" . -}}
 {{- include "gpustack-operator.validateDeviceManager" . -}}
 {{- include "gpustack-operator.validateManufacturers" . -}}
 {{- end -}}
