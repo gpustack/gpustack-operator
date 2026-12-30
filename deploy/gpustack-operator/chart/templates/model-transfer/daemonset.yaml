@@ -146,9 +146,10 @@ spec:
       {{- /*
         A manufacturer whose user-space driver (or required host UB libraries, on Ascend 950)
         reaches a container through its container runtime runs its source worker under that
-        runtime, as its device-manager does. Ascend omits ASCEND_VISIBLE_DEVICES here and keeps
-        its read-only /usr/local/Ascend/driver and /usr/local/dcmi hostPath mounts below;
-        manufacturers without runtimeInjectsDriver read from hostPath mounts and omit the class.
+        runtime, as its device-manager does. The Ascend source worker loads ACL/HIXL libraries
+        (never libdcmi.so), omits ASCEND_VISIBLE_DEVICES so ascend-docker-runtime stays a
+        pass-through, and keeps its read-only /usr/local/Ascend/driver and /usr/local/dcmi
+        hostPath mounts below; manufacturers without runtimeInjectsDriver omit the class.
       */}}
       {{- if $identity.runtimeInjectsDriver }}
       runtimeClassName: {{ $identity.runtimeName }}
