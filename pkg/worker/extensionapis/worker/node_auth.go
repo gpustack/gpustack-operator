@@ -166,7 +166,7 @@ func (c *_audienceTokenCache) get(ctx context.Context, audience, tokenFile strin
 
 	select {
 	case <-ctx.Done():
-		return "", fmt.Errorf("mint %s token via TokenRequest: %w", audience, ctx.Err())
+		return "", fmt.Errorf("mint %s token: caller canceled while waiting for TokenRequest: %w", audience, ctx.Err())
 	case res := <-ch:
 		if res.Err != nil {
 			return "", res.Err

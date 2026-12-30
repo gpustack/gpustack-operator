@@ -408,6 +408,72 @@ func TestAudienceTokenResolution(t *testing.T) {
 			assert.Equal(t, "coalesced-dm-token", tokens[i])
 		}
 	})
+
+	t.Run("caller cancellation returns distinct error without aborting shared mint", func(t *testing.T) {
+		dir := t.TempDir()
+		withNodeAuthHooks(t,
+			filepath.Join(dir, "missing-dm"),
+			filepath.Join(dir, "missing-mm"),
+			filepath.Join(dir, "missing-ca.crt"),
+			"",
+		)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		fakeCli := kubeclientfake.NewSimpleClientset()
+		fakeCli.PrependReactor("create", "serviceaccounts", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "token" {
+				return false, nil, nil
+			}
+			createAction, ok := action.(ktesting.CreateAction)
+			if !ok {
+				return false, nil, errors.New("unexpected action")
+			}
+			req, ok := createAction.GetObject().(*authenticationv1.TokenRequest)
+			if !ok {
+				return false, nil, errors.New("unexpected token request type")
+			}
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			resp := req.DeepCopy()
+			resp.Status = authenticationv1.TokenRequestStatus{
+				Token:               "detached-dm-token",
+				ExpirationTimestamp: metav1.NewTime(time.Now().Add(time.Hour)),
+			}
+			return true, resp, nil
+		})
+		withLoopbackKubeClient(t, fakeCli)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		canceledErrCh := make(chan error, 1)
+		go func() {
+			_, err := deviceManagerSnapshotToken(canceledCtx)
+			canceledErrCh <- err
+		}()
+		<-started
+
+		siblingTokCh := make(chan string, 1)
+		siblingErrCh := make(chan error, 1)
+		go func() {
+			tok, err := deviceManagerSnapshotToken(context.Background())
+			siblingTokCh <- tok
+			siblingErrCh <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		cancel()
+		err := <-canceledErrCh
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Contains(t, err.Error(), "caller canceled while waiting for TokenRequest")
+
+		close(release)
+		require.NoError(t, <-siblingErrCh)
+		assert.Equal(t, "detached-dm-token", <-siblingTokCh)
+		assert.Equal(t, int32(1), calls.Load())
+	})
 }
 
 func TestPluginDownloadsHTTPClient_TLSFailClosedAndRotation(t *testing.T) {
