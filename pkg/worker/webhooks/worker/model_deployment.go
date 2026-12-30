@@ -3266,7 +3266,8 @@ func validateModelDeploymentKVTransferBackendAgainstAcceleratorTypes(
 				if firstBackend != "" && otherBackend != "" && otherBackend != firstBackend {
 					errs = append(errs, field.Invalid(field.NewPath("spec", "roles"), md.Spec.Roles,
 						fmt.Sprintf(
-							"a prefill/decode pair resolves conflicting default kvTransfer backends (%s and %s) across roles; set spec.kvTransfer.backend explicitly or use AcceleratorTypes with the same default backend",
+							"a prefill/decode pair resolves conflicting default kvTransfer backends (%s and %s) across roles; "+
+								"set spec.kvTransfer.backend explicitly or use AcceleratorTypes with the same default backend",
 							firstBackend, otherBackend)))
 					break
 				}
