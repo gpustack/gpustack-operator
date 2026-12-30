@@ -747,14 +747,21 @@ PY
 }
 
 prepare_peer_sync() {
-  local artifact="$1" sync_dir="${OUT}/peer-sync/$1" plugin plugin_uid uid digest
+  local artifact="$1" sync_dir="${OUT}/peer-sync/$1" plugin plugin_uid uid digest worker_sa metrics_token
   [ ! -f "${sync_dir}/result.json" ] || return 0
   mkdir -p "${sync_dir}"
   check_source "${artifact}" "${sync_dir}" || return 1
   plugin="$(kubectl -n gpustack-system get pods -l app.kubernetes.io/component=model-manager \
     --field-selector "spec.nodeName=${TARGET_NODE}" -o jsonpath='{.items[0].metadata.name}')" || return 1
   plugin_uid="$(kubectl -n gpustack-system get pod "${plugin}" -o jsonpath='{.metadata.uid}')" || return 1
+  worker_sa="$(kubectl -n gpustack-system get pods -l app.kubernetes.io/component=worker \
+    -o jsonpath='{.items[0].spec.serviceAccountName}' 2>/dev/null || true)"
+  [ -n "${worker_sa}" ] || worker_sa="$(kubectl -n gpustack-system get pods -l app.kubernetes.io/component=operator \
+    -o jsonpath='{.items[0].spec.serviceAccountName}' 2>/dev/null || true)"
+  worker_sa="${worker_sa:-gpustack-operator-worker}"
+  metrics_token="$(kubectl -n gpustack-system create token "${worker_sa}")" || return 1
   kubectl -n gpustack-system exec "${plugin}" -c main -- curl -fsk -m 20 \
+    -H "Authorization: Bearer ${metrics_token}" \
     https://127.0.0.1:32444/metrics > "${sync_dir}/before.metrics" || return 1
   uid="$(kubectl -n "${NS}" get modelartifact "${artifact}" -o jsonpath='{.metadata.uid}')" || return 1
   digest="$(kubectl -n "${NS}" get modelartifact "${artifact}" -o jsonpath='{.status.resolved.manifestDigest}')" || return 1
@@ -788,7 +795,9 @@ YAML
   kubectl apply -f "${sync_dir}/consumer.yaml" >/dev/null || return 1
   kubectl -n "${NS}" wait --for=condition=Ready "pod/${ACTIVE_SYNC_POD}" \
     --timeout="${READY_TIMEOUT}s" > "${sync_dir}/wait.txt" 2>&1 || return 1
+  metrics_token="$(kubectl -n gpustack-system create token "${worker_sa}")" || return 1
   kubectl -n gpustack-system exec "${plugin}" -c main -- curl -fsk -m 20 \
+    -H "Authorization: Bearer ${metrics_token}" \
     https://127.0.0.1:32444/metrics > "${sync_dir}/after.metrics" || return 1
   [ "${plugin_uid}" = "$(kubectl -n gpustack-system get pod "${plugin}" -o jsonpath='{.metadata.uid}')" ] || return 1
   kubectl get nodemodelstore "${TARGET_NODE}" -o json > "${sync_dir}/target.json" || return 1
