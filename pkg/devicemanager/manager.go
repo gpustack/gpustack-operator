@@ -3,11 +3,13 @@ package devicemanager
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/component-base/metrics/legacyregistry"
 	klog "k8s.io/klog/v2"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator"
 	"gpustack.ai/gpustack/pkg/devicemanager/controllers"
@@ -29,10 +31,11 @@ func init() {
 }
 
 type Manager struct {
-	Manager   *manager.Manager
-	Detector  *detector.Detector
-	Allocator *allocator.Allocator
-	Exporter  *exporter.Poller
+	Manager            *manager.Manager
+	SnapshotAuthFilter *manager.AuthFilter
+	Detector           *detector.Detector
+	Allocator          *allocator.Allocator
+	Exporter           *exporter.Poller
 }
 
 // Prepare prepares the runtime for the server,
@@ -78,13 +81,37 @@ func (m *Manager) registerCollectors(reg prometheus.Registerer) error {
 	return nil
 }
 
+// wrapWithSnapshotAuth wraps next with the audience-bound snapshot auth filter.
+// When authentication is disabled on the shared manager and no explicit snapshot
+// filter is configured, next is returned unchanged. Otherwise a nil filter fails closed.
+func (m *Manager) wrapWithSnapshotAuth(next http.Handler) http.Handler {
+	if m == nil {
+		return (*manager.AuthFilter)(nil).Wrap(next)
+	}
+	if m.SnapshotAuthFilter != nil {
+		return m.SnapshotAuthFilter.Wrap(next)
+	}
+	if m.Manager != nil && m.Manager.AuthFilter.Disabled() {
+		if next == nil {
+			return http.NotFoundHandler()
+		}
+		return next
+	}
+	return (*manager.AuthFilter)(nil).Wrap(next)
+}
+
+// registerRoutes registers the device-manager HTTP endpoints on the shared server.
+func (m *Manager) registerRoutes(ms ctrlwebhook.Server) {
+	// Register the accelerator monitor and single-node topology snapshot readouts.
+	ms.Register(MonitorSnapshotPath, m.wrapWithSnapshotAuth(newMonitorSnapshotHandler(m.Detector.MonitorSnapshot)))
+	ms.Register(TopologySnapshotPath, m.wrapWithSnapshotAuth(newTopologySnapshotHandler(m.Detector.TopologySnapshot)))
+}
+
 func (m *Manager) Start(ctx context.Context) error {
 	cm := m.Manager.CtrlManager
 	ms := cm.GetWebhookServer()
 
-	// Register the accelerator monitor and single-node topology snapshot readouts.
-	ms.Register(MonitorSnapshotPath, newMonitorSnapshotHandler(m.Detector.MonitorSnapshot))
-	ms.Register(TopologySnapshotPath, newTopologySnapshotHandler(m.Detector.TopologySnapshot))
+	m.registerRoutes(ms)
 
 	// The RDMA selection observer and devices reconciler read this process's verbs observation
 	// through the detector, which no controller setup can reach, so the sources and the

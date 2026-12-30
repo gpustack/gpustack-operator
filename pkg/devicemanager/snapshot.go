@@ -9,8 +9,17 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/httpx"
 )
 
-// MonitorSnapshotPath is the webserver path that serves the latest accelerator monitor snapshot.
-const MonitorSnapshotPath = "/monitor/snapshot"
+const (
+	// MonitorSnapshotPath is the webserver path that serves the latest accelerator monitor snapshot.
+	MonitorSnapshotPath = "/monitor/snapshot"
+
+	// SnapshotAudience is the projected ServiceAccount token audience required by the
+	// device-manager snapshot endpoints (/monitor/snapshot and /topology/snapshot).
+	SnapshotAudience = "gpustack-device-manager"
+
+	// SnapshotTokenFile is the mounted projected ServiceAccount token path carrying SnapshotAudience.
+	SnapshotTokenFile = "/var/run/secrets/gpustack-device-manager/token"
+)
 
 // MonitorSnapshot is the JSON envelope served at MonitorSnapshotPath: the latest accelerator
 // metrics sample plus the time the device manager stored it.

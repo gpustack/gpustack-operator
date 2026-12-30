@@ -3,6 +3,7 @@ package devicemanager
 import (
 	"cmp"
 	"context"
+	"fmt"
 
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -21,11 +22,31 @@ import (
 )
 
 type Config struct {
-	ServerConfig    *webserver.Config
-	ManagerConfig   *manager.Config
-	DetectorConfig  *detector.Config
-	AllocatorConfig *allocator.Config
-	ExporterConfig  *exporter.Config
+	ServerConfig       *webserver.Config
+	ManagerConfig      *manager.Config
+	DetectorConfig     *detector.Config
+	AllocatorConfig    *allocator.Config
+	ExporterConfig     *exporter.Config
+	SnapshotAuthFilter *manager.AuthFilter
+}
+
+func (c *Config) buildSnapshotAuthFilter(mgr *manager.Manager) (*manager.AuthFilter, error) {
+	if c.SnapshotAuthFilter != nil {
+		return c.SnapshotAuthFilter, nil
+	}
+	if mgr != nil && mgr.AuthFilter.Disabled() {
+		return manager.NewDisabledAuthFilter(), nil
+	}
+
+	filter, err := manager.NewAuthFilterForAudiences(
+		&c.ManagerConfig.LoopbackKubeRestConfig,
+		c.ManagerConfig.LoopbackKubeHTTPClient,
+		[]string{SnapshotAudience},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create snapshot auth filter: %w", err)
+	}
+	return filter, nil
 }
 
 func (c *Config) wireMockStores() error {
@@ -99,6 +120,10 @@ func (c *Config) Apply(ctx context.Context) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	snapshotAuthFilter, err := c.buildSnapshotAuthFilter(mgr)
+	if err != nil {
+		return nil, err
+	}
 	det, err := c.DetectorConfig.Apply(ctx)
 	if err != nil {
 		return nil, err
@@ -121,9 +146,10 @@ func (c *Config) Apply(ctx context.Context) (*Manager, error) {
 	}
 
 	return &Manager{
-		Manager:   mgr,
-		Detector:  det,
-		Allocator: alc,
-		Exporter:  exp,
+		Manager:            mgr,
+		SnapshotAuthFilter: snapshotAuthFilter,
+		Detector:           det,
+		Allocator:          alc,
+		Exporter:           exp,
 	}, nil
 }

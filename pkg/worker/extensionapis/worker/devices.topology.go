@@ -238,11 +238,19 @@ func isPreferredDeviceManagerPod(candidate, current *core.Pod) bool {
 // fetchTopologySnapshot GETs and decodes one device manager topology snapshot
 // within _TopologySnapshotMaxBytes.
 func fetchTopologySnapshot(ctx context.Context, url string) (*devicemanager.TopologySnapshot, error) {
+	token, err := deviceManagerSnapshotToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create topology snapshot request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	resp, err := _monitorSnapshotClient.Do(req)
 	if err != nil {

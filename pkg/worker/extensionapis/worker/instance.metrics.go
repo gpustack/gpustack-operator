@@ -337,11 +337,13 @@ func (h *InstanceMetricsHandler) listNodeDeviceManagerPods(ctx context.Context, 
 }
 
 // _monitorSnapshotClient is the shared client for device manager readouts: one keep-alive
-// transport per process instead of one leaked per request.
+// transport per process instead of one leaked per request, with redirects disabled so bearer
+// credentials are never forwarded to another destination.
 var _monitorSnapshotClient = &http.Client{
 	Transport: httpx.Transport(httpx.TransportOptions().WithoutProxy().WithTLSClientConfig(
 		&tls.Config{InsecureSkipVerify: true}, // nolint: gosec
 	)),
+	CheckRedirect: noRedirect,
 }
 
 // fetchMonitorSnapshot GETs and decodes the monitor snapshot readout of a device manager pod.
@@ -352,15 +354,21 @@ var _monitorSnapshotClient = &http.Client{
 // disabled explicitly: the project's transport helpers honor proxy env vars, which must never
 // reroute pod-to-pod traffic.
 func fetchMonitorSnapshot(ctx context.Context, url string) (*devicemanager.MonitorSnapshot, error) {
-	client := _monitorSnapshotClient
+	token, err := deviceManagerSnapshotToken(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create monitor snapshot request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
-	resp, err := client.Do(req)
+	resp, err := _monitorSnapshotClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
