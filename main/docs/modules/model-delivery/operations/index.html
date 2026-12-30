@@ -1469,7 +1469,9 @@ on tie-breaking.</p>
 </span></span><span class="line"><span class="cl">kubectl get nms gpu-node-01 -o yaml
 </span></span><span class="line"><span class="cl">kubectl get nms gpu-node-01 -o <span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.metadata.generation} {.status.observedGeneration}{&#34;\n&#34;}&#39;</span>
 </span></span><span class="line"><span class="cl">kubectl get --raw <span class="s2">&#34;/apis/worker.gpustack.ai/v1/namespaces/&lt;ns&gt;/modelartifacts/&lt;name&gt;/progress&#34;</span>
-</span></span><span class="line"><span class="cl">kubectl get --raw <span class="s2">&#34;/api/v1/namespaces/gpustack-system/pods/https:&lt;plugin-pod&gt;:32444/proxy/metrics&#34;</span>
+</span></span><span class="line"><span class="cl"><span class="nv">TOKEN</span><span class="o">=</span><span class="s2">&#34;</span><span class="k">$(</span>kubectl -n gpustack-system create token gpustack-operator-worker<span class="k">)</span><span class="s2">&#34;</span>
+</span></span><span class="line"><span class="cl">kubectl -n gpustack-system <span class="nb">exec</span> &lt;plugin-pod&gt; -c main -- <span class="se">\
+</span></span></span><span class="line"><span class="cl">  curl -sk -H <span class="s2">&#34;Authorization: Bearer </span><span class="si">${</span><span class="nv">TOKEN</span><span class="si">}</span><span class="s2">&#34;</span> https://127.0.0.1:32444/metrics
 </span></span><span class="line"><span class="cl">kubectl -n gpustack-system logs -l app.kubernetes.io/component<span class="o">=</span>model-manager --tail<span class="o">=</span><span class="m">100</span></span></span></code></pre></div>
 </div>
 <ul>
@@ -1478,6 +1480,9 @@ plugin applied <em><code>spec</code></em>; the <code>Ready</code> message notes 
 <li><strong>Cached digests</strong>: <em><code>status.models</code></em> lists each digest (<code>Ready</code>, <code>Downloading</code>, or <code>Failed</code>),
 <em><code>mounted</code></em> state, and <em><code>downloadedBytes</code></em> (updated every <code>30 s</code> on <code>5%</code> steps) without exposing
 tenant names.</li>
+<li><strong>Metrics access</strong>: <code>/metrics</code> enforces Kubernetes <code>TokenReview</code> and <code>SubjectAccessReview</code>
+(<code>nonResourceURLs: [&quot;/metrics&quot;]</code>, verb <code>get</code>); mint a token for a <code>ServiceAccount</code> bound to
+<code>&lt;fullname&gt;-metrics-reader</code> (or the <code>worker</code> <code>ServiceAccount</code>, <code>gpustack-operator-worker</code>).</li>
 <li><strong>Retry backoff</strong>: <code>Failed</code> entries record <em><code>reason</code></em> and <em><code>retryTime</code></em>; fix the underlying cause
 and wait past <em><code>retryTime</code></em> for the next mount retry.</li>
 </ul>

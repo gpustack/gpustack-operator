@@ -111,7 +111,9 @@ kubectl get nms
 kubectl get nms gpu-node-01 -o yaml
 kubectl get nms gpu-node-01 -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
 kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modelartifacts/<name>/progress"
-kubectl get --raw "/api/v1/namespaces/gpustack-system/pods/https:<plugin-pod>:32444/proxy/metrics"
+TOKEN="$(kubectl -n gpustack-system create token gpustack-operator-worker)"
+kubectl -n gpustack-system exec <plugin-pod> -c main -- \
+  curl -sk -H "Authorization: Bearer ${TOKEN}" https://127.0.0.1:32444/metrics
 kubectl -n gpustack-system logs -l app.kubernetes.io/component=model-manager --tail=100
 ```
 
@@ -120,6 +122,9 @@ kubectl -n gpustack-system logs -l app.kubernetes.io/component=model-manager --t
 - **Cached digests**: *`status.models`* lists each digest (`Ready`, `Downloading`, or `Failed`),
   *`mounted`* state, and *`downloadedBytes`* (updated every `30 s` on `5%` steps) without exposing
   tenant names.
+- **Metrics access**: `/metrics` enforces Kubernetes `TokenReview` and `SubjectAccessReview`
+  (`nonResourceURLs: ["/metrics"]`, verb `get`); mint a token for a `ServiceAccount` bound to
+  `<fullname>-metrics-reader` (or the `worker` `ServiceAccount`, `gpustack-operator-worker`).
 - **Retry backoff**: `Failed` entries record *`reason`* and *`retryTime`*; fix the underlying cause
   and wait past *`retryTime`* for the next mount retry.
 
