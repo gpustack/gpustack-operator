@@ -26,6 +26,11 @@ endpoint files before workloads land on the node.
   carrying `/dev/devmm_svm`, which A5 hosts lack, causing container creation to fail naming that
   device. Read the installed version from
   `/usr/local/Ascend/Ascend-Docker-Runtime/ascend_docker_runtime_install.info`.
+- **Device Manager runtime injection**: On A5, `libdcmi.so` links host UB libraries (`liburma.so.0`,
+  `liburma_common.so.0`) under `/usr/lib64`. The chart sets `global.manufacturers.ascend.runtimeInjectsDriver: true`,
+  runs `gpustack-operator-device-manager-ascend` under `RuntimeClass` `ascend` with
+  `ASCEND_VISIBLE_DEVICES=0` (overridable via `deviceManager.env`), keeps read-only `/usr/local/Ascend`
+  and `/usr/local/dcmi` mounts, and the operator image appends `/usr/lib64` last in `LD_LIBRARY_PATH`.
 - **Ranktable version**: `/etc/hccl_rootinfo.json` must be absent (healthy default) or version
   `2.0`. Format versions map by generation: `1.0` for A2 (`910`/`910B`/`310P`), `1.2` for A3
   (`910C`), and `2.0` for A5 (`950`). A5 loads `libhccl_v2`, which rejects non-`2.0` files on

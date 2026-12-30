@@ -1474,6 +1474,13 @@ on Atlas A5 (<code>950</code> series).</p>
 , GPUStack sets <code>ASCEND_VISIBLE_DEVICES</code> without <code>/dev</code>
 nodes, so the runtime hook must mount the devices. Register the runtime under handler <code>ascend</code> (matching
 the chart&rsquo;s <code>RuntimeClass</code>), or set <code>deviceManager.runtimeClasses.enabled=false</code> and supply your own.</p>
+<p>The chart sets <code>runtimeInjectsDriver: true</code> and <code>runtimeInjectsDevices: true</code> under
+<code>global.manufacturers.ascend</code>, runs <code>gpustack-operator-device-manager-ascend</code> under <code>RuntimeClass</code>
+<code>ascend</code> with <code>ASCEND_VISIBLE_DEVICES=0</code>, and retains read-only <code>/usr/local/Ascend</code> and
+<code>/usr/local/dcmi</code> mounts.</p>
+<p>On Atlas A5 (<code>950</code>), <code>libdcmi.so</code> links host UnifiedBus libraries (<code>liburma.so.0</code>,
+<code>liburma_common.so.0</code>) under <code>/usr/lib64</code>. <code>ascend-docker-runtime</code> mounts those files into the
+container, and the operator image appends <code>/usr/lib64</code> last in <code>LD_LIBRARY_PATH</code>.</p>
 <p>On Atlas A5 (<code>950</code>), install <code>ascend-docker-runtime</code> newer than <code>26.0.x</code><sup id="fnref:1"><a href="#fn:1" class="footnote-ref" role="doc-noteref">1</a></sup>. Releases <code>7.3.x</code> and
 earlier support 910B and older generations only. On A5, an older runtime does not recognize
 <code>Ascend950</code>, falls back to legacy manager devices, and fails container creation on missing

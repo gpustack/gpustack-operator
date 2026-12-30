@@ -1334,9 +1334,9 @@ production allocator injects (<code>--privileged</code> on the outer <code>prefl
 and <code>/dev</code> discovery).</p>
 <h2 id="preflight-commands">Preflight commands</h2>
 <p>Run the command for your hardware vendor. On <code>containerd</code>, replace <code>docker run</code> with <code>nerdctl run</code>
-(except on Denglin, Enflame, Moore Threads, and NVIDIA, noted below). Verify each host driver path
-exists first, because <code>docker run -v</code> creates missing host directories empty and causes detection
-to report <code>0</code> cards.</p>
+(except on Ascend 950, Denglin, Enflame, Moore Threads, and NVIDIA, noted below). Verify each host
+driver path exists first, because <code>docker run -v</code> creates missing host directories empty and causes
+detection to report <code>0</code> cards.</p>
 <h3 id="amd">AMD</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -1351,15 +1351,20 @@ installations (or mount <code>-v /opt/rocm/core-&lt;ver&gt;:/opt/rocm:ro</code> 
 <h3 id="ascend">Ascend</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
-  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --privileged --network<span class="o">=</span>host <span class="se">\
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --privileged --network<span class="o">=</span>host --runtime ascend <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -e <span class="nv">ASCEND_VISIBLE_DEVICES</span><span class="o">=</span><span class="m">0</span> <span class="se">\
 </span></span></span><span class="line"><span class="cl">  -v /:/host -v /dev:/dev -v /sys:/sys <span class="se">\
 </span></span></span><span class="line"><span class="cl">  -v /usr/local/Ascend:/usr/local/Ascend:ro -v /usr/local/dcmi:/usr/local/dcmi:ro <span class="se">\
 </span></span></span><span class="line"><span class="cl">  gpustack/gpustack-operator:&lt;tag&gt; <span class="se">\
 </span></span></span><span class="line"><span class="cl">  gpustack-operator device-manager preflight --manufacturer<span class="o">=</span>ascend</span></span></code></pre></div>
 </div>
-<p>The outer container needs no <code>--runtime ascend</code> because <code>/dev</code> is already mounted; inner Ascend
-probe containers pass <code>--runtime ascend</code> automatically under <code>docker</code> (and emit commands under
-<code>nerdctl</code>).</p>
+<p>Pass <code>--runtime ascend</code> with <code>ASCEND_VISIBLE_DEVICES=0</code> so <code>ascend-docker-runtime</code> injects host
+UnifiedBus libraries (<code>/usr/lib64/liburma*</code>) required by <code>libdcmi.so</code> on Ascend 950. For Docker,
+register <code>ascend</code> in <code>/etc/docker/daemon.json</code> first (<code>nerdctl --runtime</code> expects an OCI shim name
+and cannot invoke <code>ascend</code> directly).</p>
+<p>Inner Ascend probe containers pass <code>--runtime ascend</code> automatically under <code>docker</code> and emit
+commands under <code>nerdctl</code>. On older Ascend generations (<code>910B</code>, <code>910C</code>, <code>310P</code>), the mounted
+<code>/usr/local/Ascend</code> and <code>/usr/local/dcmi</code> paths suffice without <code>--runtime ascend</code>.</p>
 <h3 id="biren">Biren</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
