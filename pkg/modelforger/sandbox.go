@@ -110,6 +110,9 @@ const (
 	StepTerminationPrefix = forgerstep.TerminationPrefix
 	// StepTerminationSkipped marks a wrapped step skipped because an upstream step failed.
 	StepTerminationSkipped = forgerstep.TerminationSkipped
+	// StepSkipReasonNoManifest is the skip reason emitted when forge-verifier is skipped because
+	// forge-runner exited without writing dispatch-manifest.json.
+	StepSkipReasonNoManifest = forgerstep.SkipReasonMissingFilePrefix + DispatchManifestFileName
 	// StepRoleRunner identifies the forge-runner role in step-wrapper invocations.
 	StepRoleRunner = forgerstep.RoleRunner
 	// StepRoleVerifier identifies the forge-verifier role in step-wrapper invocations.
@@ -881,6 +884,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				"--role", StepRoleVerifier,
 				"--step-dir", StepMountPath,
 				"--skip-if-runner-failed",
+				"--skip-if-missing", path.Join(OutputMountPath, DispatchManifestFileName),
 				"--",
 			}
 			mockVerifierArgs = append([]string{"gpustack-operator"}, mockVerifierArgs...)
@@ -1025,6 +1029,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				"--role", StepRoleVerifier,
 				"--step-dir", StepMountPath,
 				"--skip-if-runner-failed",
+				"--skip-if-missing", path.Join(OutputMountPath, DispatchManifestFileName),
 				"--",
 			}
 			extVerifierArgs = append([]string{
@@ -1467,6 +1472,12 @@ func LastNonEmptyLine(message string) string {
 // FormatStepSkipped formats the termination-log payload written when a wrapped step is skipped.
 func FormatStepSkipped() string {
 	return forgerstep.FormatSkipped()
+}
+
+// FormatStepSkippedWithMessage formats the termination-log payload written when a wrapped step is
+// skipped with a concise diagnostic reason.
+func FormatStepSkippedWithMessage(message string) string {
+	return forgerstep.FormatSkippedWithMessage(message)
 }
 
 // FormatStepTermination formats the gpustack-step-v1 termination-log payload capped at

@@ -9256,6 +9256,25 @@ func TestModelDeploymentForger_StepWrappedSandboxOutcomesAndStartTimeTimeout(t *
 			wantReason:       "VerificationFailed",
 			wantDiagContains: "forge-verifier exited with code 1: VerificationError: max_abs_err 0.09 > atol 0.01",
 		},
+		{
+			name:             "step-wrapped verifier skipped for missing dispatch-manifest.json records RunnerNoKernel skip without QuarantinedHard",
+			runnerStepMsg:    modelforger.FormatStepTermination(0, ""),
+			verifierStepMsg:  modelforger.FormatStepSkippedWithMessage(modelforger.StepSkipReasonNoManifest),
+			wantOutcome:      workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
+			wantReason:       forgerReasonRunnerNoKernel,
+			wantDiagContains: "forge-verifier skipped: " + modelforger.StepSkipReasonNoManifest,
+		},
+		{
+			name:          "verifier failing on missing dispatch-manifest.json with empty failed list records RunnerNoKernel skip without QuarantinedHard",
+			runnerStepMsg: modelforger.FormatStepTermination(0, ""),
+			verifierStepMsg: modelforger.FormatStepTermination(
+				1,
+				`forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: Missing required path 'dispatch-manifest.json': [Errno 2] No such file or directory: '/run/gpustack/forge/output/dispatch-manifest.json'", "failed": []}`,
+			),
+			wantOutcome:      workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
+			wantReason:       forgerReasonRunnerNoKernel,
+			wantDiagContains: "forge-runner produced no dispatch-manifest.json",
+		},
 	}
 
 	for _, tc := range cases {
@@ -9325,6 +9344,9 @@ func TestModelDeploymentForger_StepWrappedSandboxOutcomesAndStartTimeTimeout(t *
 			assert.Equal(t, tc.wantReason, rs.Generations[0].Reason)
 			assert.Contains(t, rs.Generations[0].Message, tc.wantDiagContains)
 			assert.NotContains(t, rs.Generations[0].Message, "Traceback (most recent call last):")
+			if rs.SLOState != nil {
+				assert.Empty(t, rs.SLOState.LastPostDeployFeedback, "non-rejection exits must not pollute LastPostDeployFeedback")
+			}
 
 			cond := findForgerCondition(&got, workercore.ModelDeploymentForgerConditionTypeRunnerMisconfigured)
 			if tc.wantMisconf {

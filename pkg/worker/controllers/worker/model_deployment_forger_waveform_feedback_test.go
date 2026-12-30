@@ -1838,6 +1838,33 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 		recordVerificationFailedFeedback(rsCrash, 6, "", "", now)
 		assert.Nil(t, rsCrash.SLOState)
 
+		// 3b. Missing dispatch-manifest.json with empty failed list (runner exited without
+		// emitting a candidate artifact) must NOT be treated as a kernel rejection and must NOT
+		// pollute LastPostDeployFeedback with QuarantinedHard.
+		missingManifestCases := []struct {
+			name string
+			msg  string
+		}{
+			{
+				name: "python verifier missing required path dispatch-manifest.json",
+				msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: Missing required path 'dispatch-manifest.json': [Errno 2] No such file or directory: '/run/gpustack/forge/output/dispatch-manifest.json'", "failed": []}`,
+			},
+			{
+				name: "python verifier ENOENT on dispatch-manifest.json with empty failed list",
+				msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: [Errno 2] No such file or directory: '/var/run/gpustack/forge/output/dispatch-manifest.json'", "failed": []}`,
+			},
+			{
+				name: "go verifier missing dispatch-manifest.json",
+				msg:  `forge-verifier FAILED: invalid dispatch-manifest.json: open /var/run/gpustack/forge/output/dispatch-manifest.json: no such file or directory`,
+			},
+		}
+		for _, tc := range missingManifestCases {
+			assert.False(t, isRecognizableVerifierRejection(tc.msg), tc.name)
+			rsNoManifest := &workercore.ModelDeploymentForgerRoleStatus{Name: "server"}
+			recordVerificationFailedFeedback(rsNoManifest, 3, tc.msg, tc.msg, now)
+			assert.Nil(t, rsNoManifest.SLOState, tc.name)
+		}
+
 		// 4. Reconcile retries for the same (generation, VerificationFailed) must be idempotent
 		// while a subsequent generation still appends cleanly.
 		recordVerificationFailedFeedback(rs, 5, completeMsg, completeMsg, now.Add(time.Second))

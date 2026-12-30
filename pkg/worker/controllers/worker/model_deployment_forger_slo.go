@@ -3354,9 +3354,41 @@ func hasPostDeployFeedbackFor(
 	return false
 }
 
+// isMissingDispatchManifestError reports whether rawVerifierMsg indicates that forge-runner
+// exited without emitting dispatch-manifest.json (so forge-verifier had no candidate artifact
+// to verify, rather than rejecting a candidate kernel).
+func isMissingDispatchManifestError(rawVerifierMsg string) bool {
+	if idx := strings.IndexByte(rawVerifierMsg, '{'); idx >= 0 {
+		var payload verifierFailurePayload
+		if err := json.Unmarshal([]byte(rawVerifierMsg[idx:]), &payload); err == nil {
+			if len(payload.Failed) > 0 {
+				return false
+			}
+			return hasMissingDispatchManifestPhrase(payload.Error)
+		}
+	}
+	if strings.Contains(rawVerifierMsg, `"key"`) {
+		return false
+	}
+	return hasMissingDispatchManifestPhrase(rawVerifierMsg)
+}
+
+func hasMissingDispatchManifestPhrase(msg string) bool {
+	lower := strings.ToLower(msg)
+	if !strings.Contains(lower, modelforger.DispatchManifestFileName) {
+		return false
+	}
+	return strings.Contains(lower, "missing required path") ||
+		strings.Contains(lower, "no such file or directory")
+}
+
 // isRecognizableVerifierRejection reports whether rawVerifierMsg came from an actual
-// forge-verifier rejection (as opposed to an infra kill such as SIGKILL/OOM or empty message).
+// forge-verifier rejection (as opposed to an infra kill such as SIGKILL/OOM, empty message,
+// or missing dispatch-manifest.json when forge-runner produced no candidate artifact).
 func isRecognizableVerifierRejection(rawVerifierMsg string) bool {
+	if isMissingDispatchManifestError(rawVerifierMsg) {
+		return false
+	}
 	return strings.Contains(rawVerifierMsg, verifierFailedMessagePrefix) ||
 		strings.Contains(rawVerifierMsg, "Zero candidate kernels passed verification")
 }
