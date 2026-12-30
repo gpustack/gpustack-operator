@@ -1410,9 +1410,7 @@ func renderModelDeploymentRoutingSidecar(
 			Name:  "SGLANG_BOOTSTRAP_PORT",
 			Value: strconv.Itoa(int(inject.SGLangBootstrapPort)),
 		})
-	case manufacturer == nodefeature.ManufacturerAscend ||
-		kvTransferBackend == inject.KVTransferBackendNIXL ||
-		kvTransferBackend == inject.KVTransferBackendHIXL:
+	case modelDeploymentVLLMUsesNIXLHandshake(manufacturer, kvTransferBackend):
 		args = append(args, "--kv-connector=nixlv2")
 	default:
 		args = append(args,

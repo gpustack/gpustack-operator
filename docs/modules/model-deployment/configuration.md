@@ -384,7 +384,7 @@ Schema and validating webhook checks reject these configurations at apply time:
 |---|---|
 | Role structure | `> 10` roles, duplicate role `name`, `replicas > 1024`, `size > 64`, `kind: Server` mixed with other serving kinds, frozen identity edits, DNS-1035 / colliding `<deployment>-<role>` `Service` names, unnameable members |
 | Resources and placement | Unsupported accelerator mode or whole-card count over pool capacity, accelerator request without `acceleratorType`, slice percentage paired with partition profile, *PD* both logically slicing the same group, invalid `topology.requiredLevel` |
-| Transfer and interfaces | Negative/fractional or unsupported `resources.interface`, incompatible `kvTransfer.backend` (`HIXL` off Ascend, `NIXL` on Ascend, mixed Ascend/non-Ascend *PD*), new binding to mixed-protocol backend |
+| Transfer and interfaces | Negative/fractional or unsupported `resources.interface`, incompatible `kvTransfer.backend` (`HIXL` off Ascend, `NIXL` on Ascend, mixed Ascend/non-Ascend *PD*, or mixed-vendor *PD* with conflicting default backends when `kvTransfer.backend` is omitted), new binding to mixed-protocol backend |
 | Owned keys and ports | Owned arguments/env on managed roles (including conditional `--kv-cache-dtype`; see [Operator-owned keys](#operator-owned-keys)), `--port` mismatching first `ports` entry, reserved listener ports (`5557`/`5558`, `8998`), unparseable parallel flags or per-member width exceeding cards, `ConfigMap` mounts overlapping `/var/lib/gpustack/kernels` (`ConfigMapKernelMountForbidden`) |
 
 Rules that read `AcceleratorType` are skipped during deletion, so a missing type cannot block

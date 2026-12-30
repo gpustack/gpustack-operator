@@ -130,7 +130,7 @@ managed router. It is orthogonal to `KVCache` and composes with a bound pool acc
 flowchart TD
     PAIR["Managed Prefill + Decode pair behind spec.router"] -> BACKEND{"spec.kvTransfer.backend"}
     BACKEND ->|"Mooncake or omitted on NVIDIA/AMD"| MC{"Mooncake link resolution"}
-    BACKEND ->|"NIXL on NVIDIA/AMD"| NIXL{"aws-efa-enabled or EFA pool?"}
+    BACKEND ->|"NIXL, or omitted on Intel XPU"| NIXL{"aws-efa-enabled or EFA pool?"}
     BACKEND ->|"HIXL or omitted on Ascend"| HIXL["HIXL on Ascend: mount /usr/local/Ascend/driver RO, port 8998"]
     MC ->|"1. Ascend pool"| MC_ASC["protocol=ascend: vLLM MooncakeConnectorV1 (<0.30) or V2 (>=0.30) / SGLang mooncake + driver mount"]
     MC ->|"2. Pair interface > 0 + EFA"| MC_EFA["protocol=efa: vLLM mooncake_protocol=efa or SGLang mooncake + vpc.amazonaws.com/efa"]
@@ -146,7 +146,8 @@ flowchart TD
 -->
 
 - **Backend selection**: *`spec.kvTransfer.backend`* selects `Mooncake`, `NIXL`, or `HIXL` (default:
-  `HIXL` on Ascend pools, `Mooncake` on NVIDIA or AMD pools). Every backend uses port `8998`.
+  `HIXL` on Ascend pools, `NIXL` on Intel XPU pools, and `Mooncake` on NVIDIA or AMD pools). Every
+  backend uses port `8998`.
 - **Ascend connector generation**: On `vLLM-Ascend`, effective version `< 0.30.0` (or legacy empty)
   renders `MooncakeConnectorV1` (`prefill tp_size >= decode tp_size`); `>= 0.30.0` renders
   `MooncakeConnectorV2` Pull mode (`max(tp_p, tp_d) % min(tp_p, tp_d) == 0`). Mixing `< 0.30.0` and
@@ -155,9 +156,9 @@ flowchart TD
 | Component | Tier | Engine Version | Trigger | Injected | Note |
 |---|---|---|---|---|---|
 | Engine | Defaulted | All | Transfer injection | `MC_TE_METRIC=1` | User environment wins. |
-| `vLLM` | Owned | All | `Mooncake`, NVIDIA/AMD | `MooncakeConnector` (`mooncake_protocol`: `rdma`, `efa`, `hip`, or `tcp`), *Prefill* `VLLM_MOONCAKE_BOOTSTRAP_PORT=8998` and port `8998` (`mc-bootstrap`) | Composed first in *Prefill* `MultiConnector` with a pool; *Decode* runs direct leg alone. |
-| `vLLM` | Owned | All | `NIXL`, NVIDIA/AMD | `NixlConnector` (`backends: ["UCX"]` or `["LIBFABRIC"]` on EFA), `VLLM_NIXL_SIDE_CHANNEL_HOST` (`status.podIP`), port `8998` (`nixl-side`) on both roles | Composed first in *Prefill* `MultiConnector` with a pool; *Decode* runs `NixlConnector` alone. |
-| `vLLM` | Defaulted | All | `NIXL`, NVIDIA/AMD | `VLLM_NIXL_SIDE_CHANNEL_PORT=8998` | Overrides upstream default `5600`; user environment wins. |
+| `vLLM` | Owned | All | `Mooncake`, NVIDIA/AMD/Intel | `MooncakeConnector` (`mooncake_protocol`: `rdma`, `efa`, `hip`, or `tcp`), *Prefill* `VLLM_MOONCAKE_BOOTSTRAP_PORT=8998` and port `8998` (`mc-bootstrap`) | Composed first in *Prefill* `MultiConnector` with a pool; *Decode* runs direct leg alone. |
+| `vLLM` | Owned | All | `NIXL`, NVIDIA/AMD/Intel | `NixlConnector` (`backends: ["UCX"]` or `["LIBFABRIC"]` on EFA), `VLLM_NIXL_SIDE_CHANNEL_HOST` (`status.podIP`), port `8998` (`nixl-side`) on both roles | Composed first in *Prefill* `MultiConnector` with a pool; *Decode* runs `NixlConnector` alone. |
+| `vLLM` | Defaulted | All | `NIXL`, NVIDIA/AMD/Intel | `VLLM_NIXL_SIDE_CHANNEL_PORT=8998` | Overrides upstream default `5600`; user environment wins. |
 | `vLLM` | Owned | `< 0.30.0` or legacy | `Mooncake` or `HIXL`, Ascend | `MooncakeConnectorV1` (`kv_port: 8998`, `prefill`/`decode` `tp_size` & `dp_size`), *Prefill* port `8998`, read-only `/usr/local/Ascend/driver` | Requires `prefill tp_size >= decode tp_size`. |
 | `vLLM` | Owned | `>= 0.30.0` | `Mooncake` or `HIXL`, Ascend | `MooncakeConnectorV2` Pull mode (`kv_port: 8998`, `prefill`/`decode` `tp_size` & `dp_size`), *Prefill* port `8998`, read-only `/usr/local/Ascend/driver` | Requires `max(tp_p, tp_d) % min(tp_p, tp_d) == 0`; mixed V1/V2 pairs refused. |
 | `vLLM` | Defaulted | All | `HIXL`, Ascend | `ASCEND_AUTO_CONNECT=1` | User environment wins. |
@@ -165,11 +166,11 @@ flowchart TD
 | `vLLM` | Defaulted | All | Ascend A5 (`Family == "950"`), *PD*, `interface: 0` | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` | In-memory HIXL auto-generation; user *`roles[].env`* wins; capacity-neutral. |
 | `vLLM` | Defaulted | All | `Mooncake` TCP | `MC_FORCE_TCP=1`, `--block-size 128`, `MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER=65535`, `MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER=65535`, `MC_TCP_LANES_PER_PEER=16`, `MC_TCP_ADMISSION_TIMEOUT_MS=60000` | `MC_FORCE_TCP` skipped when a non-TCP store shares the process; user values win. |
 | `SGLang` | Owned | All | `Mooncake`, NVIDIA/AMD/Ascend | `--disaggregation-mode=prefill|decode`, `--disaggregation-transfer-backend=mooncake|mooncake_tcp`, *Prefill* `--disaggregation-bootstrap-port 8998`, port `8998` (`bootstrap`), annotation `sglang.ai/bootstrap-port: "8998"`; read-only `/usr/local/Ascend/driver` on Ascend | Operator owns disaggregation flags. |
-| `SGLang` | Owned | All | `NIXL`, NVIDIA/AMD | `--disaggregation-mode=prefill|decode`, `--disaggregation-transfer-backend=nixl`, *Prefill* `--disaggregation-bootstrap-port 8998`, port `8998`, annotation `sglang.ai/bootstrap-port: "8998"` | Operator owns disaggregation flags. |
+| `SGLang` | Owned | All | `NIXL`, NVIDIA/AMD/Intel | `--disaggregation-mode=prefill|decode`, `--disaggregation-transfer-backend=nixl`, *Prefill* `--disaggregation-bootstrap-port 8998`, port `8998`, annotation `sglang.ai/bootstrap-port: "8998"` | Operator owns disaggregation flags. |
 | `SGLang` | Owned | All | `HIXL`, Ascend | `--disaggregation-mode=prefill|decode`, `--disaggregation-transfer-backend=ascend`, *Prefill* `--disaggregation-bootstrap-port 8998`, port `8998`, annotation `sglang.ai/bootstrap-port: "8998"`, read-only `/usr/local/Ascend/driver` | Operator owns disaggregation flags. |
 | `SGLang` | Defaulted | All | Disaggregated *Decode* | `--disaggregation-decode-retraction-backup cpu_tensor` | User *`roles[].extraArgs`* wins. |
 | `SGLang` | Defaulted | All | `Mooncake` TCP | `--page-size 64`, `MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER=65535`, `MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER=65535`, `MC_TCP_LANES_PER_PEER=16`, `MC_TCP_ADMISSION_TIMEOUT_MS=60000` | `mooncake_tcp` sets `MC_FORCE_TCP` inside SGLang; user values win. |
-| `SGLang` | Defaulted | All | `NIXL`, NVIDIA/AMD | `SGLANG_DISAGGREGATION_NIXL_BACKEND=UCX` or `LIBFABRIC` (EFA) | User environment wins. |
+| `SGLang` | Defaulted | All | `NIXL`, NVIDIA/AMD/Intel | `SGLANG_DISAGGREGATION_NIXL_BACKEND=UCX` or `LIBFABRIC` (EFA) | User environment wins. |
 | `SGLang` | Defaulted | All | `HIXL`, Ascend | `ASCEND_MF_TRANSFER_PROTOCOL=sdma` (A2/A3) or `device_urma` (A5, `Family == "950"`) | User environment wins; SGLang omits `/etc/hixlep` and `ASCEND_LOCAL_COMM_RES` on KV-only legs. |
 
 - **A5 KV exclusions**: *Encode*, `SGLang` KV-only legs, and Ascend A2/A3 (`Family != "950"`) never

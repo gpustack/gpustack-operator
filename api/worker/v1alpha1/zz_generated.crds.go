@@ -5699,7 +5699,7 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeployment() *v1.CustomResourceDefini
 											Type:        "object",
 											Properties: map[string]v1.JSONSchemaProps{
 												"backend": {
-													Description: "Backend selects the point-to-point KV transfer backend used on the direct\nprefill-to-decode leg.\nMooncake, NIXL, and HIXL are the supported point-to-point KV transfer backends.\nWhen omitted, the operator selects Mooncake on non-Ascend pools and HIXL on\nAscend pools. Each backend selects the fastest available interconnect automatically\nand falls back to TCP when no high-speed fabric is configured.",
+													Description: "Backend selects the point-to-point KV transfer backend used on the direct\nprefill-to-decode leg.\nMooncake, NIXL, and HIXL are the supported point-to-point KV transfer backends.\nWhen omitted, the operator selects HIXL on Ascend pools, NIXL on Intel XPU pools,\nand Mooncake on other pools. Each backend selects the fastest available interconnect\nautomatically and falls back to TCP when no high-speed fabric is configured.",
 													Type:        "string",
 													Enum: []v1.JSON{
 														{

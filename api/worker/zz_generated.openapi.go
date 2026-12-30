@@ -15857,12 +15857,12 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentKVTransfer(ref common.Re
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ModelDeploymentKVTransfer carries the settings of the point-to-point KV transfer leg between a prefill role and a decode role. It composes with a shared store rather than excluding one: both legs may be configured on one deployment, and the synthesized connector carries the pair together. Mooncake, NIXL, and HIXL are the supported point-to-point KV transfer backends. When omitted, the operator selects Mooncake on non-Ascend pools and HIXL on Ascend pools; each backend selects the fastest available interconnect automatically and falls back to TCP when no high-speed fabric is configured.",
+				Description: "ModelDeploymentKVTransfer carries the settings of the point-to-point KV transfer leg between a prefill role and a decode role. It composes with a shared store rather than excluding one: both legs may be configured on one deployment, and the synthesized connector carries the pair together. Mooncake, NIXL, and HIXL are the supported point-to-point KV transfer backends. When omitted, the operator selects HIXL on Ascend pools, NIXL on Intel XPU pools, and Mooncake on other pools; each backend selects the fastest available interconnect automatically and falls back to TCP when no high-speed fabric is configured.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"backend": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Backend selects the point-to-point KV transfer backend used on the direct prefill-to-decode leg.\n\nMooncake, NIXL, and HIXL are the supported point-to-point KV transfer backends. When omitted, the operator selects Mooncake on non-Ascend pools and HIXL on Ascend pools. Each backend selects the fastest available interconnect automatically and falls back to TCP when no high-speed fabric is configured.",
+							Description: "Backend selects the point-to-point KV transfer backend used on the direct prefill-to-decode leg.\n\nMooncake, NIXL, and HIXL are the supported point-to-point KV transfer backends. When omitted, the operator selects HIXL on Ascend pools, NIXL on Intel XPU pools, and Mooncake on other pools. Each backend selects the fastest available interconnect automatically and falls back to TCP when no high-speed fabric is configured.",
 							Type:        []string{"string"},
 							Format:      "",
 						},

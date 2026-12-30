@@ -5423,6 +5423,9 @@ func TestModelDeploymentWebhook_KVTransferBackendFollowsTheManufacturer(t *testi
 	ascendType := servingAcceleratorType("a2-8x", 8, func(at *worker.AcceleratorType) {
 		at.Status.Detail.Manufacturer = nodefeature.ManufacturerAscend
 	})
+	intelType := servingAcceleratorType("b60-4x", 4, func(at *worker.AcceleratorType) {
+		at.Status.Detail.Manufacturer = nodefeature.ManufacturerIntel
+	})
 	nvidiaType := servingAcceleratorType("h20-8x", 8)
 
 	for _, tc := range []struct {
@@ -5482,10 +5485,75 @@ func TestModelDeploymentWebhook_KVTransferBackendFollowsTheManufacturer(t *testi
 			wantFieldErr:   true,
 			wantErrMessage: "cannot mix Ascend and non-Ascend AcceleratorTypes",
 		},
+		{
+			name: "an Intel pair without kvTransfer is accepted",
+			md:   pair(workercore.ModelDeploymentEngineVLLM, "", "b60-4x", "b60-4x"),
+		},
+		{
+			name:           "a mixed Intel and NVIDIA pair without kvTransfer is refused",
+			md:             pair(workercore.ModelDeploymentEngineVLLM, "", "b60-4x", "h20-8x"),
+			wantFieldErr:   true,
+			wantErrMessage: "resolves conflicting default kvTransfer backends",
+		},
+		{
+			name:           "a mixed Intel and CPU-only pair without kvTransfer is refused",
+			md:             pair(workercore.ModelDeploymentEngineVLLM, "", "b60-4x", ""),
+			wantFieldErr:   true,
+			wantErrMessage: "resolves conflicting default kvTransfer backends",
+		},
+		{
+			name: "a mixed Intel and NVIDIA pair with explicit NIXL is accepted",
+			md:   pair(workercore.ModelDeploymentEngineVLLM, workercore.ModelDeploymentKVTransferBackendNIXL, "b60-4x", "h20-8x"),
+		},
+		{
+			name: "an Intel pair with explicit Mooncake is accepted",
+			md:   pair(workercore.ModelDeploymentEngineVLLM, workercore.ModelDeploymentKVTransferBackendMooncake, "b60-4x", "b60-4x"),
+		},
+		{
+			name: "a mixed Intel and NVIDIA pair with explicit Mooncake is accepted",
+			md:   pair(workercore.ModelDeploymentEngineVLLM, workercore.ModelDeploymentKVTransferBackendMooncake, "b60-4x", "h20-8x"),
+		},
+		{
+			name: "an Intel decode role omitting kvTransfer cannot declare NIXL side-channel port 8998",
+			md: func() *workercore.ModelDeployment {
+				md := pair(workercore.ModelDeploymentEngineVLLM, "", "b60-4x", "b60-4x")
+				md.Spec.Roles[1].Ports = []workercore.ModelDeploymentPort{{Port: inject.VLLMNIXLSideChannelPort}}
+				return md
+			}(),
+			wantFieldErr:   true,
+			wantErrMessage: "reserved for the vLLM NIXL side channel",
+		},
+		{
+			name: "an Intel decode role omitting kvTransfer cannot pass --port=8998",
+			md: func() *workercore.ModelDeployment {
+				md := pair(workercore.ModelDeploymentEngineVLLM, "", "b60-4x", "b60-4x")
+				md.Spec.Roles[1].ExtraArgs = []string{fmt.Sprintf("--port=%d", inject.VLLMNIXLSideChannelPort)}
+				return md
+			}(),
+			wantFieldErr:   true,
+			wantErrMessage: "reserved for the vLLM NIXL side channel",
+		},
+		{
+			name: "an Intel take-over decode role omitting kvTransfer may use port 8998",
+			md: func() *workercore.ModelDeployment {
+				md := pair(workercore.ModelDeploymentEngineVLLM, "", "b60-4x", "b60-4x")
+				md.Spec.Roles[1].Command = []string{"custom-serve"}
+				md.Spec.Roles[1].Ports = []workercore.ModelDeploymentPort{{Port: inject.VLLMNIXLSideChannelPort}}
+				return md
+			}(),
+		},
+		{
+			name: "an NVIDIA decode role omitting kvTransfer may use port 8998",
+			md: func() *workercore.ModelDeployment {
+				md := pair(workercore.ModelDeploymentEngineVLLM, "", "h20-8x", "h20-8x")
+				md.Spec.Roles[1].Ports = []workercore.ModelDeploymentPort{{Port: inject.VLLMNIXLSideChannelPort}}
+				return md
+			}(),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objs := []ctrlcli.Object{
-				nvidiaType, ascendType,
+				nvidiaType, ascendType, intelType,
 				servingAcceleratorType("syncing-type", 8, func(at *worker.AcceleratorType) {
 					at.Status.Detail.Manufacturer = ""
 				}),
