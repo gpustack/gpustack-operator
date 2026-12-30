@@ -774,6 +774,13 @@ EOT
         && rm -rf /tmp/*
 EOF
 
+## Search the host's /usr/lib64 for user-space driver libraries a container
+## runtime bind-mounts there (the Ascend 950 generation's UB family: liburma,
+## libummu). Placed ahead of every vendor section below, each of which prepends
+## its own directories, so /usr/lib64 lands last and never shadows image
+## libraries; the image's own /usr/lib64 stays empty until something mounts there.
+ENV LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib64"
+
 ## AMD
 ## -- Tell container runtime to inject all devices.
 ENV AMD_VISIBLE_DEVICES="all"
