@@ -2973,6 +2973,9 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 			msg = fmt.Sprintf("forge-verifier exited with code %d: %s", verifierTerm.ExitCode, trimmed)
 		}
 		r.recordForgeStateSkipped(mdf, rs, "VerificationFailed", msg)
+		if verifierTerm.ExitCode != 0 {
+			recordVerificationFailedFeedback(rs, rs.ActiveGeneration, verifierTerm.Message, trimmed, now)
+		}
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultVerificationFailed)

@@ -1788,6 +1788,64 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 		assert.Equal(t, int64(4), wire[len(wire)-1].Generation)
 		require.NoError(t, modelforger.ValidatePostDeployFeedback(wire))
 	})
+
+	t.Run("verification_failed_records_quarantined_hard_feedback", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 30, 9, 39, 22, 0, time.UTC)
+		const (
+			k1 = "vllm/0.36/amd/gfx942/moe_grouped_gemm/38eb0212b5d4af15"
+			k2 = "vllm/0.36/amd/gfx942/moe_grouped_gemm/8d19b3e4c5249601"
+		)
+
+		// 1. Complete JSON failure lists both failed keys verbatim.
+		rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "server"}
+		completeMsg := fmt.Sprintf(
+			`forge-verifier FAILED: {"error":"Zero candidate kernels passed verification","failed":[{"key":%q,"passed":false,"reason":"speedup_factor 0.919 below minSpeedupRatio 1.05"},{"key":%q,"passed":false,"reason":"speedup_factor 1.01 below minSpeedupRatio 1.05"}]}`,
+			k1, k2,
+		)
+		recordVerificationFailedFeedback(rs, 5, completeMsg, completeMsg, now)
+		require.NotNil(t, rs.SLOState)
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
+		fb := rs.SLOState.LastPostDeployFeedback[0]
+		assert.Equal(t, int64(5), fb.Generation)
+		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard, fb.Verdict)
+		assert.Equal(t, "VerificationFailed", fb.Reason)
+		assert.Equal(t, []string{k1, k2}, fb.AffectedKernelKeys)
+		wire := forgePostDeployFeedbackFromStatus(rs.SLOState)
+		require.Len(t, wire, 1)
+		require.NoError(t, modelforger.ValidatePostDeployFeedback(wire))
+
+		// 2. Truncated termination JSON (e.g. MI300X Gen-5 cut off at 4 KiB) falls back to
+		// artifact-wide demotion (empty AffectedKernelKeys) so truncated keys are not missed.
+		rsTrunc := &workercore.ModelDeploymentForgerRoleStatus{Name: "server"}
+		truncMsg := fmt.Sprintf(
+			`forge-verifier FAILED: {"error": "Zero candidate kernels passed verification", "failed": [{"key": %q, "passed": false, "reason": "speedup_factor 0.919 below minSpeedupRatio 1.05 (buckets: num_tokens=4...`,
+			k1,
+		)
+		recordVerificationFailedFeedback(rsTrunc, 5, truncMsg, truncMsg, now)
+		require.NotNil(t, rsTrunc.SLOState)
+		require.Len(t, rsTrunc.SLOState.LastPostDeployFeedback, 1)
+		fbTrunc := rsTrunc.SLOState.LastPostDeployFeedback[0]
+		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard, fbTrunc.Verdict)
+		assert.Equal(t, "VerificationFailed", fbTrunc.Reason)
+		assert.Empty(t, fbTrunc.AffectedKernelKeys)
+		require.NoError(t, modelforger.ValidatePostDeployFeedback(forgePostDeployFeedbackFromStatus(rsTrunc.SLOState)))
+
+		// 3. Signal/OOM/empty infra exits (not a recognizable forge-verifier rejection) must NOT
+		// append QuarantinedHard feedback so healthy incumbents are not falsely demoted.
+		rsCrash := &workercore.ModelDeploymentForgerRoleStatus{Name: "server"}
+		recordVerificationFailedFeedback(rsCrash, 6, "SIGKILL OOM", "SIGKILL OOM", now)
+		recordVerificationFailedFeedback(rsCrash, 6, "", "", now)
+		assert.Nil(t, rsCrash.SLOState)
+
+		// 4. Reconcile retries for the same (generation, VerificationFailed) must be idempotent
+		// while a subsequent generation still appends cleanly.
+		recordVerificationFailedFeedback(rs, 5, completeMsg, completeMsg, now.Add(time.Second))
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
+		recordVerificationFailedFeedback(rs, 6, truncMsg, truncMsg, now.Add(2*time.Second))
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 2)
+		assert.Equal(t, int64(6), rs.SLOState.LastPostDeployFeedback[1].Generation)
+	})
 }
 
 // Verify ctrl.Request import stays cleanly used if extended; keep compiler happy.
