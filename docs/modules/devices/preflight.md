@@ -67,8 +67,9 @@ docker run --rm --privileged --network=host --runtime ascend \
 ```
 
 Pass `--runtime ascend` with `ASCEND_VISIBLE_DEVICES=0` so `ascend-docker-runtime` injects host
-UnifiedBus libraries (`/usr/lib64/liburma*`) required by `libdcmi.so` on Ascend 950 (`nerdctl
---runtime` expects an OCI shim name and cannot invoke `ascend` directly).
+UnifiedBus libraries (`/usr/lib64/liburma*`) required by `libdcmi.so` on Ascend 950. For Docker,
+register `ascend` in `/etc/docker/daemon.json` first (`nerdctl --runtime` expects an OCI shim name
+and cannot invoke `ascend` directly).
 
 Inner Ascend probe containers pass `--runtime ascend` automatically under `docker` and emit
 commands under `nerdctl`. On older Ascend generations (`910B`, `910C`, `310P`), the mounted
