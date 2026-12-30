@@ -27,6 +27,7 @@ import (
 
 type Config struct {
 	InformerCacheResyncPeriod time.Duration
+	DisableAuths              bool
 	LoopbackKubeConfigPath    string
 	LoopbackKubeRestConfig    rest.Config
 	LoopbackKubeHTTPClient    *http.Client
@@ -39,13 +40,35 @@ type Config struct {
 	// Internal assigned fields.
 	// Override these fields before call Apply.
 	WebhookServer webserver.Server
+	AuthFilter    *AuthFilter
 	// CacheByObject narrows what the informer cache watches per object type. A component whose
 	// RBAC covers one namespace or one object must say so here, or its informer's cluster-wide
 	// list is refused and the cache never syncs.
 	CacheByObject map[ctrlcli.Object]ctrlcache.ByObject
 }
 
+func (c *Config) buildAuthFilter() (*AuthFilter, error) {
+	if c.AuthFilter != nil {
+		return c.AuthFilter, nil
+	}
+	if c.DisableAuths {
+		return NewDisabledAuthFilter(), nil
+	}
+
+	filter, err := NewAuthFilter(&c.LoopbackKubeRestConfig, c.LoopbackKubeHTTPClient)
+	if err != nil {
+		return nil, fmt.Errorf("create auth filter: %w", err)
+	}
+
+	return filter, nil
+}
+
 func (c *Config) Apply(ctx context.Context) (*Manager, error) {
+	authFilter, err := c.buildAuthFilter()
+	if err != nil {
+		return nil, err
+	}
+
 	// Set controller logger.
 	ctrl.SetLogger(klog.Background().V(3).WithName("ctrl"))
 
@@ -133,7 +156,7 @@ func (c *Config) Apply(ctx context.Context) (*Manager, error) {
 
 	// Add controller manager sentinel.
 	sentinel := _CtrlManagerSentinel{done: make(chan struct{})}
-	err := ctrlManager.Add(sentinel)
+	err = ctrlManager.Add(sentinel)
 	if err != nil {
 		return nil, fmt.Errorf("add controller manager sentinel: %w", err)
 	}
@@ -145,6 +168,7 @@ func (c *Config) Apply(ctx context.Context) (*Manager, error) {
 	return &Manager{
 		KubeClient:  c.LoopbackKubeClient,
 		CtrlManager: ctrlManager,
+		AuthFilter:  authFilter,
 		sentinel:    sentinel,
 	}, nil
 }
