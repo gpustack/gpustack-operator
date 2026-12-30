@@ -140,12 +140,13 @@ global:
   #
   #   `runtimeInjectsDevices` marks a manufacturer whose allocator contributes no device node of
   #   its own, so its container runtime is the only thing that turns an allocation into `/dev`
-  #   entries inside the container. This is the WORKLOAD's need, not the device-manager's: such a
-  #   device-manager still reads its library from a hostPath and does not run under the class.
-  #   Ascend and Iluvatar are the cases in point: their allocators emit `ASCEND_VISIBLE_DEVICES` and
-  #   `IX_VISIBLE_DEVICES` and no device node, so without their runtime the container starts with the
-  #   variable set and no accelerator behind it — and no error anywhere. AMD used to be a third and
-  #   is not any more: its allocator injects `/dev/kfd` and the accelerator's DRM nodes itself.
+  #   entries inside the container. This is the WORKLOAD's need, not the device-manager's: a
+  #   manufacturer with only this flag (such as Iluvatar, which emits `IX_VISIBLE_DEVICES`) still
+  #   reads its library from a hostPath and does not run under the class. Ascend sets both
+  #   `runtimeInjectsDevices` and `runtimeInjectsDriver`: its 950 (A5) generation's `libdcmi.so`
+  #   links host UB libraries (`liburma`, `libummu`) under `/usr/lib64` that reach a container
+  #   only through `ascend-docker-runtime`. AMD used to set `runtimeInjectsDevices` and is not any
+  #   more: its allocator injects `/dev/kfd` and the accelerator's DRM nodes itself.
   #
   # Either of the two — never `runtimeName` — is what decides which RuntimeClasses this chart
   # creates (`deviceManager.runtimeClasses.enabled`), because either one means the runtime's
@@ -197,6 +198,7 @@ global:
       pciVendorID: "19e5"
       resourceName: huawei.com/npu
       runtimeName: ascend
+      runtimeInjectsDriver: true
       runtimeInjectsDevices: true
       allocator:
         # @schema

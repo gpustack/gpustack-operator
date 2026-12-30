@@ -144,11 +144,11 @@ spec:
         {{- end }}
       {{- end }}
       {{- /*
-        A manufacturer whose user-space driver reaches a container only through its container
-        runtime runs its source worker under that runtime, exactly as its device-manager does;
-        the vendor image links the driver, and nothing else puts it there. A manufacturer that
-        injects device nodes but not the driver (Ascend) reads its driver from the hostPath
-        mounts below instead and needs no class.
+        A manufacturer whose user-space driver (or required host UB libraries, on Ascend 950)
+        reaches a container through its container runtime runs its source worker under that
+        runtime, as its device-manager does. Ascend omits ASCEND_VISIBLE_DEVICES here and keeps
+        its read-only /usr/local/Ascend/driver and /usr/local/dcmi hostPath mounts below;
+        manufacturers without runtimeInjectsDriver read from hostPath mounts and omit the class.
       */}}
       {{- if $identity.runtimeInjectsDriver }}
       runtimeClassName: {{ $identity.runtimeName }}

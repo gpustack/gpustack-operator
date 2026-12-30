@@ -213,9 +213,9 @@ if [[ "$(grep -c '^            - python3$' <<<"${daemonsets}")" -ne 2 ]] \
   exit 1
 fi
 
-# Both vendors use privileged workers with host /dev and /sys. NVIDIA uses
-# its RuntimeClass; Ascend mounts driver and DCMI libraries separately from
-# the image's CANN toolkit. The cache is writable for
+# Both vendors use privileged workers with host /dev and /sys and run under
+# their vendor RuntimeClass; Ascend also mounts driver and DCMI libraries
+# separately from the image's CANN toolkit. The cache is writable for
 # the broker and read-only for the worker; the ledger and the bootstrap file
 # have exactly one writer each.
 nvidia_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-nvidia$/{on=1} on' <<<"${daemonsets}")"
@@ -223,6 +223,14 @@ ascend_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-asce
 
 if ! grep -q '^      runtimeClassName: nvidia$' <<<"${nvidia_doc}"; then
   echo 'nvidia: the source Pod must run under the nvidia RuntimeClass' >&2
+  exit 1
+fi
+if ! grep -q '^      runtimeClassName: ascend$' <<<"${ascend_doc}"; then
+  echo 'ascend: the source Pod must run under the ascend RuntimeClass' >&2
+  exit 1
+fi
+if grep -q 'ASCEND_VISIBLE_DEVICES' <<<"${ascend_doc}"; then
+  echo 'ascend: model-transfer must not set ASCEND_VISIBLE_DEVICES so ascend-docker-runtime stays a pass-through' >&2
   exit 1
 fi
 for vendor_doc in "${nvidia_doc}" "${ascend_doc}"; do
