@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +30,7 @@ import (
 const (
 	_nodeTokenExpirationSeconds        = int64(3600)
 	_nodeTokenRefreshMargin            = 5 * time.Minute
+	_nodeTokenMintTimeout              = 10 * time.Second
 	_defaultWorkerServiceAccount       = "gpustack-operator-worker"
 	_defaultModelManagerServiceAccount = "gpustack-operator-model-manager"
 	_defaultModelManagerCAFile         = "/var/run/gpustack/model-manager-certs/ca.crt"
@@ -50,6 +52,7 @@ type _cachedAudienceToken struct {
 type _audienceTokenCache struct {
 	mu      sync.Mutex
 	entries map[string]_cachedAudienceToken
+	flight  singleflight.Group
 	now     func() time.Time
 }
 
@@ -66,6 +69,18 @@ func (c *_audienceTokenCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = nil
+}
+
+func (c *_audienceTokenCache) cached(audience string) (string, bool) {
+	now := c.nowTime()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[audience]; ok &&
+		entry.token != "" &&
+		now.Add(_nodeTokenRefreshMargin).Before(entry.expiresAt) {
+		return entry.token, true
+	}
+	return "", false
 }
 
 // get resolves an audience-bound bearer token. It reads the projected token file on every call so
@@ -93,58 +108,71 @@ func (c *_audienceTokenCache) get(ctx context.Context, audience, tokenFile strin
 		return "", nil
 	}
 
-	now := c.nowTime()
-	c.mu.Lock()
-	if entry, ok := c.entries[audience]; ok &&
-		entry.token != "" &&
-		now.Add(_nodeTokenRefreshMargin).Before(entry.expiresAt) {
-		c.mu.Unlock()
-		return entry.token, nil
+	if token, ok := c.cached(audience); ok {
+		return token, nil
 	}
-	c.mu.Unlock()
 
-	tr, err := kubeClient.CoreV1().ServiceAccounts(kuberess.SystemNamespaceName).CreateToken(
-		ctx,
-		workerServiceAccountName(),
-		&authenticationv1.TokenRequest{
-			Spec: authenticationv1.TokenRequestSpec{
-				Audiences:         []string{audience},
-				ExpirationSeconds: ptr.To(_nodeTokenExpirationSeconds),
+	ch := c.flight.DoChan(audience, func() (any, error) {
+		if token, ok := c.cached(audience); ok {
+			return token, nil
+		}
+
+		mintCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), _nodeTokenMintTimeout)
+		defer cancel()
+
+		tr, err := kubeClient.CoreV1().ServiceAccounts(kuberess.SystemNamespaceName).CreateToken(
+			mintCtx,
+			workerServiceAccountName(),
+			&authenticationv1.TokenRequest{
+				Spec: authenticationv1.TokenRequestSpec{
+					Audiences:         []string{audience},
+					ExpirationSeconds: ptr.To(_nodeTokenExpirationSeconds),
+				},
 			},
-		},
-		meta.CreateOptions{},
-	)
-	if err != nil {
-		if kerrors.IsNotFound(err) {
-			klog.V(4).InfoS("service account token mint unavailable; omitting bearer token",
-				"audience", audience, "err", err)
+			meta.CreateOptions{},
+		)
+		if err != nil {
+			if kerrors.IsNotFound(err) {
+				klog.V(4).InfoS("service account token mint unavailable; omitting bearer token",
+					"audience", audience, "err", err)
+				return "", nil
+			}
+			return "", fmt.Errorf("mint %s token via TokenRequest: %w", audience, err)
+		}
+		token := strings.TrimSpace(tr.Status.Token)
+		if token == "" {
+			klog.V(4).InfoS("service account token mint returned empty token; omitting bearer token",
+				"audience", audience)
 			return "", nil
 		}
-		return "", fmt.Errorf("mint %s token via TokenRequest: %w", audience, err)
-	}
-	token := strings.TrimSpace(tr.Status.Token)
-	if token == "" {
-		klog.V(4).InfoS("service account token mint returned empty token; omitting bearer token",
-			"audience", audience)
-		return "", nil
-	}
 
-	expiresAt := tr.Status.ExpirationTimestamp.Time
-	if expiresAt.IsZero() {
-		expiresAt = c.nowTime().Add(time.Duration(_nodeTokenExpirationSeconds) * time.Second)
-	}
+		expiresAt := tr.Status.ExpirationTimestamp.Time
+		if expiresAt.IsZero() {
+			expiresAt = c.nowTime().Add(time.Duration(_nodeTokenExpirationSeconds) * time.Second)
+		}
 
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[string]_cachedAudienceToken)
-	}
-	c.entries[audience] = _cachedAudienceToken{
-		token:     token,
-		expiresAt: expiresAt,
-	}
-	c.mu.Unlock()
+		c.mu.Lock()
+		if c.entries == nil {
+			c.entries = make(map[string]_cachedAudienceToken)
+		}
+		c.entries[audience] = _cachedAudienceToken{
+			token:     token,
+			expiresAt: expiresAt,
+		}
+		c.mu.Unlock()
 
-	return token, nil
+		return token, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return "", fmt.Errorf("mint %s token via TokenRequest: %w", audience, ctx.Err())
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Val.(string), nil
+	}
 }
 
 func workerServiceAccountName() string {

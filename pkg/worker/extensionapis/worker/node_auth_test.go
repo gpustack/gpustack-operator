@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -336,6 +337,76 @@ func TestAudienceTokenResolution(t *testing.T) {
 		_, err = deviceManagerSnapshotToken(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "mint "+devicemanager.SnapshotAudience+" token via TokenRequest")
+	})
+
+	t.Run("coalesces concurrent TokenRequest mints for the same audience", func(t *testing.T) {
+		dir := t.TempDir()
+		withNodeAuthHooks(t,
+			filepath.Join(dir, "missing-dm"),
+			filepath.Join(dir, "missing-mm"),
+			filepath.Join(dir, "missing-ca.crt"),
+			"",
+		)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		fakeCli := kubeclientfake.NewSimpleClientset()
+		fakeCli.PrependReactor("create", "serviceaccounts", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "token" {
+				return false, nil, nil
+			}
+			createAction, ok := action.(ktesting.CreateAction)
+			if !ok {
+				return false, nil, errors.New("unexpected action")
+			}
+			req, ok := createAction.GetObject().(*authenticationv1.TokenRequest)
+			if !ok {
+				return false, nil, errors.New("unexpected token request type")
+			}
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			resp := req.DeepCopy()
+			resp.Status = authenticationv1.TokenRequestStatus{
+				Token:               "coalesced-dm-token",
+				ExpirationTimestamp: metav1.NewTime(time.Now().Add(time.Hour)),
+			}
+			return true, resp, nil
+		})
+		withLoopbackKubeClient(t, fakeCli)
+
+		const callers = 6
+		tokens := make([]string, callers)
+		errs := make([]error, callers)
+		var wg sync.WaitGroup
+		wg.Add(callers)
+
+		// Start the first caller so it enters CreateToken before siblings arrive.
+		go func() {
+			defer wg.Done()
+			tokens[0], errs[0] = deviceManagerSnapshotToken(context.Background())
+		}()
+		<-started
+
+		for i := 1; i < callers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				tokens[idx], errs[idx] = deviceManagerSnapshotToken(context.Background())
+			}(i)
+		}
+
+		// Give sibling goroutines a brief moment to join the in-flight singleflight call.
+		time.Sleep(20 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		assert.Equal(t, int32(1), calls.Load())
+		for i := range callers {
+			require.NoError(t, errs[i])
+			assert.Equal(t, "coalesced-dm-token", tokens[i])
+		}
 	})
 }
 
