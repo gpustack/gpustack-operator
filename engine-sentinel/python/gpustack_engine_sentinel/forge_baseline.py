@@ -37,6 +37,7 @@ DEFAULT_BASELINE_WARMUP_ITERS = 10
 DEFAULT_BASELINE_BENCH_ITERS = 30
 MIN_BASELINE_TIMEOUT_SECONDS = 5.0
 MAX_BASELINE_TIMEOUT_SECONDS = 300.0
+MIN_PER_KEY_BASELINE_SLICE_SECONDS = 25.0
 BASELINE_SCRATCH_DIRS: tuple[str, ...] = (
     "/tmp/forge-baseline-triton",
     "/tmp/forge-baseline-inductor",
@@ -78,6 +79,21 @@ def _resolve_timeout_seconds(override: float | None = None) -> float:
     if not math.isfinite(parsed):
         parsed = DEFAULT_FORGE_BASELINE_TIMEOUT_SECONDS
     return max(MIN_BASELINE_TIMEOUT_SECONDS, min(MAX_BASELINE_TIMEOUT_SECONDS, parsed))
+
+
+def _compute_key_deadline(now: float, deadline: float, remaining_keys: int) -> float:
+    """Return a fair per-key deadline so one slow key cannot starve later keys."""
+    if remaining_keys <= 1:
+        return deadline
+    remaining = max(0.0, deadline - now)
+    fair_share = remaining / remaining_keys
+    # Preserve a 25s cold-JIT floor when budget allows, capped at half the remaining
+    # time so one slow key cannot exhaust 100% of the session budget.
+    slice_budget = max(
+        fair_share,
+        min(remaining * 0.5, MIN_PER_KEY_BASELINE_SLICE_SECONDS),
+    )
+    return min(deadline, now + slice_budget)
 
 
 def _configure_isolated_scratch_dirs(
@@ -261,11 +277,6 @@ def _measure_single_key(
                 seed=1337 + idx,
             )
             args = fv._normalize_plugin_generated_inputs(raw_inputs, capture_unit)
-            fv.run_gpu_clock_wakeup(
-                torch_mod,
-                device=device,
-                deadline_monotonic=deadline_monotonic,
-            )
             timed_out = False
             for _ in range(max(1, warmup_iters)):
                 if time.monotonic() >= deadline_monotonic:
@@ -403,11 +414,19 @@ def run_forge_baseline(
             tmod = torch_mod
         device = resolve_verifier_device(tmod)
 
+        if target_keys and any(key in capture_units for key in target_keys):
+            fv.run_gpu_clock_wakeup(
+                tmod,
+                device=device,
+                deadline_monotonic=deadline,
+            )
+
         any_failed = False
         entries: list[dict[str, Any]] = []
         observed_mode = ""
-        for key in target_keys:
-            if time.monotonic() >= deadline:
+        for idx, key in enumerate(target_keys):
+            now = time.monotonic()
+            if now >= deadline:
                 any_failed = True
                 entries.append(
                     {
@@ -431,6 +450,8 @@ def run_forge_baseline(
                 )
                 continue
             wls = _select_workloads_for_key(key, cu, workloads_by_def, definitions)
+            remaining_keys = sum(1 for k in target_keys[idx:] if k in capture_units)
+            key_deadline = _compute_key_deadline(now, deadline, remaining_keys)
             try:
                 entry, tmode = _measure_single_key(
                     torch_mod=tmod,
@@ -441,7 +462,7 @@ def run_forge_baseline(
                     workloads=wls,
                     warmup_iters=warmup_iters,
                     bench_iters=bench_iters,
-                    deadline_monotonic=deadline,
+                    deadline_monotonic=key_deadline,
                     require_engine_native=eff_require_native,
                 )
                 if not observed_mode:

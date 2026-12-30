@@ -586,3 +586,268 @@ def test_run_gpu_clock_wakeup_noop_and_deadline_bounds(monkeypatch: Any) -> None
     assert res["ran"] is True
     assert res["iterations"] == 3  # 0.0 -> 0.01 -> 0.02 -> 0.03 >= 0.025s
     assert res["elapsed_ms"] <= 50.0
+
+
+def _setup_multi_key_input_dir(
+    tmp_path: Path,
+    key_specs: list[tuple[str, int, list[int]]],
+) -> tuple[Path, list[str]]:
+    in_dir = tmp_path / "input-multi"
+    (in_dir / "definitions").mkdir(parents=True)
+    (in_dir / "workloads").mkdir(parents=True)
+    (in_dir / "capture-units").mkdir(parents=True)
+
+    keys: list[str] = []
+    capture_units: list[dict[str, Any]] = []
+    for idx, (op_family, hidden_size, token_buckets) in enumerate(key_specs):
+        key = format_local_kernel_key(
+            engine="sglang",
+            engine_version="1.0.1",
+            manufacturer="nvidia",
+            arch="sm_90",
+            op_family=op_family,
+            const_axes={"hidden_size": hidden_size},
+            input_dtypes=["bfloat16"],
+            output_dtypes=["bfloat16"],
+        )
+        def_name = f"{op_family}_{idx}"
+        keys.append(key)
+        capture_units.append(
+            {
+                "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+                "captureId": f"cap_{def_name}",
+                "kind": "custom_op",
+                "definition": def_name,
+                "localKernelKey": key,
+                "targetOp": f"sglang.ops.{def_name}",
+            }
+        )
+        (in_dir / "definitions" / f"{def_name}.json").write_text(
+            json.dumps({"name": def_name, "local_kernel_key": key}),
+            encoding="utf-8",
+        )
+        wl_lines = [
+            json.dumps(
+                {
+                    "uuid": f"wl-{def_name}-{tok}",
+                    "definition": def_name,
+                    "local_kernel_key": key,
+                    "axes": {"num_tokens": tok},
+                    "inputs": {"x": {"type": "random"}},
+                    "observed_duration_us": 10.0,
+                    "call_count": 4,
+                }
+            )
+            for tok in token_buckets
+        ]
+        (in_dir / "workloads" / f"{def_name}.jsonl").write_text(
+            "\n".join(wl_lines) + "\n", encoding="utf-8"
+        )
+
+    req = {
+        "schemaVersion": "gpustack-forge-request/v1",
+        "engine": "sglang",
+        "engineVersion": "1.0.1",
+        "manufacturer": "nvidia",
+        "architecture": "sm_90",
+        "targetKernelKeys": keys,
+        "minSpeedupRatio": 1.05,
+        "atol": 1e-2,
+        "rtol": 1e-2,
+        "captureUnits": capture_units,
+    }
+    (in_dir / "forge-request.json").write_text(json.dumps(req), encoding="utf-8")
+    return in_dir, keys
+
+
+def test_forge_baseline_runs_gpu_clock_wakeup_once_per_session(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    in_dir, keys = _setup_multi_key_input_dir(
+        tmp_path,
+        [
+            ("moe_fused_block", 2048, [1, 8, 64]),
+            ("moe_grouped_gemm", 1024, [1, 8, 64]),
+        ],
+    )
+    out_file = tmp_path / "baseline" / "single-wakeup.json"
+    scratch = (
+        str(tmp_path / "fb-sw-triton"),
+        str(tmp_path / "fb-sw-inductor"),
+        str(tmp_path / "fb-sw-cache"),
+    )
+
+    events: list[str] = []
+    wakeup_calls: list[dict[str, Any]] = []
+
+    def _spy_wakeup(
+        torch_mod: Any,
+        *,
+        device: str,
+        deadline_monotonic: float | None = None,
+        **kw: Any,
+    ) -> dict[str, Any]:
+        del torch_mod, kw
+        events.append("wakeup")
+        wakeup_calls.append({"device": device, "deadline": deadline_monotonic})
+        return {"ran": True, "iterations": 1, "elapsed_ms": 50.0}
+
+    monkeypatch.setattr(fb.fv, "run_gpu_clock_wakeup", _spy_wakeup)
+
+    class _FakePlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            cap_id = cu["captureId"]
+
+            def _op(x: Any) -> Any:
+                events.append(f"ref:{cap_id}")
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.02
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+        )
+    )
+
+    rep = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_file,
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_FakePlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep["status"] == "ok"
+    assert [entry["localKernelKey"] for entry in rep["entries"]] == keys
+    assert all(len(entry["buckets"]) == 3 for entry in rep["entries"])
+    # Wakeup runs once per session rather than once per bucket (6 buckets total).
+    assert len(wakeup_calls) == 1
+    assert wakeup_calls[0]["device"] == "cuda"
+    assert events[0] == "wakeup"
+    assert events.count("wakeup") == 1
+
+
+def test_forge_baseline_per_key_fair_slicing_prevents_starvation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # Verify per-key deadline helper bounds for both large and tight budgets.
+    assert fb._compute_key_deadline(100.0, 280.0, 8) == 125.0  # 25s cold-JIT floor
+    assert fb._compute_key_deadline(100.0, 280.0, 2) == 190.0  # 180 / 2 = 90s share
+    assert fb._compute_key_deadline(100.0, 130.0, 2) == 115.0  # capped at 50% of 30s
+    assert fb._compute_key_deadline(100.0, 120.0, 2) == 110.0  # never starves key #2
+    assert fb._compute_key_deadline(100.0, 150.0, 1) == 150.0  # last key gets all
+
+    in_dir, keys = _setup_multi_key_input_dir(
+        tmp_path,
+        [
+            ("moe_fused_block", 2048, [1, 8, 64]),
+            ("moe_grouped_gemm", 1024, [1, 8]),
+        ],
+    )
+    out_file = tmp_path / "baseline" / "fair-slice.json"
+    scratch = (
+        str(tmp_path / "fb-fs-triton"),
+        str(tmp_path / "fb-fs-inductor"),
+        str(tmp_path / "fb-fs-cache"),
+    )
+
+    clock = [1000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        fb.fv,
+        "run_gpu_clock_wakeup",
+        lambda *a, **kw: {"ran": True, "iterations": 1, "elapsed_ms": 1.0},
+    )
+
+    slow_key, fast_key = keys
+
+    class _SlowThenFastPlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            is_slow = cu["localKernelKey"] == slow_key
+
+            def _op(x: Any) -> Any:
+                # Key #1 consumes 40s per invocation so it hits its 90s per-key slice
+                # before exhausting the 180s session budget; key #2 stays fast.
+                clock[0] += 40.0 if is_slow else 0.05
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.015
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+        )
+    )
+
+    rep = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_file,
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_SlowThenFastPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep["status"] == "degraded"
+    assert len(rep["entries"]) == 2
+
+    entry_slow, entry_fast = rep["entries"]
+    assert entry_slow["localKernelKey"] == slow_key
+    assert entry_slow["status"] == "degraded"
+    assert any(b.get("error") == "baseline_timeout" for b in entry_slow["buckets"])
+    assert any("latencyUs" in b for b in entry_slow["buckets"])
+
+    # Key #2 must retain budget and measure all buckets cleanly without baseline_timeout.
+    assert entry_fast["localKernelKey"] == fast_key
+    assert entry_fast["status"] == "ok"
+    assert [b["bucketKey"] for b in entry_fast["buckets"]] == [
+        "num_tokens=1",
+        "num_tokens=8",
+    ]
+    assert all("latencyUs" in b and "error" not in b for b in entry_fast["buckets"])
