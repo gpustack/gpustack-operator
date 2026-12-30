@@ -268,6 +268,9 @@ func TestRouteWithSourceErrorsDoNotPoisonCache(t *testing.T) {
 			rec1 := httptest.NewRecorder()
 			router.ServeHTTP(rec1, req)
 			assert.Equal(t, tt.wantFirstCode, rec1.Code)
+			if tt.firstStatus != http.StatusOK {
+				assert.Contains(t, rec1.Body.String(), tt.firstBody)
+			}
 
 			rec2 := httptest.NewRecorder()
 			router.ServeHTTP(rec2, req)

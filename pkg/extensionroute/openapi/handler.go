@@ -91,6 +91,10 @@ func (l *interceptor) Proxy(r *http.Request) ([]byte, error) {
 			rec := newBufferedResponseWriter()
 			l.source.ServeHTTP(rec, req)
 			if rec.code != http.StatusOK {
+				detail := stringx.TruncateRunes(strings.TrimSpace(rec.body.String()), 512, "...")
+				if detail != "" {
+					return nil, fmt.Errorf("fetch openapi %s: unexpected status %d: %s", reqPath, rec.code, detail)
+				}
 				return nil, fmt.Errorf("fetch openapi %s: unexpected status %d", reqPath, rec.code)
 			}
 
