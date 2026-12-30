@@ -3077,3 +3077,109 @@ func TestEffectiveRoleActiveWarmupWindowSeconds(t *testing.T) {
 		})
 	}
 }
+
+func TestActiveModeWarmupRemaining_UnparseableAnnotationFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	missing := newTestModelDeploymentForger()
+	assert.Equal(t, time.Duration(0), activeModeWarmupRemaining(missing, 180, now))
+	assert.False(t, hasActiveModeWarmupAnnotation(missing))
+
+	corrupt := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Annotations = map[string]string{
+			forgerActiveWarmupSinceAnnotationKey: "not-a-timestamp",
+		}
+	})
+	assert.True(t, hasActiveModeWarmupAnnotation(corrupt))
+	assert.Equal(t, 180*time.Second, activeModeWarmupRemaining(corrupt, 180, now))
+}
+
+func TestBlockNonStockBaselineCalibration_UnreadableBindingFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Annotations = map[string]string{
+			workercore.ModelDeploymentForgerBindingAnnotationKey: "{corrupt-json",
+		}
+	})
+	mdf := newTestModelDeploymentForger()
+	before := mdf.DeepCopy()
+	rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhaseProbing}
+	block := &forgerBlockState{}
+
+	r := &ModelDeploymentForgerReconciler{}
+	r.blockNonStockBaselineCalibration(before, mdf, md, "decode", rs, block, "spec sets kernelArtifactRef")
+
+	assert.Equal(t, forgerReasonStockBaselineRequired, block.Reason)
+	assert.Contains(t, block.Message, "suspend")
+}
+
+func TestModelDeploymentForger_ObserveOnlyToActiveRetryPreservesWarmupStamp(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	observeEnteredAt := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	firstStampAt := observeEnteredAt.Add(2 * time.Minute)
+	retryNow := firstStampAt.Add(45 * time.Second)
+	curNow := retryNow
+
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, observeEnteredAt.Add(-30*time.Minute))
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		m.Spec.Mode = workercore.ModelDeploymentForgerModeActive
+		m.Annotations = map[string]string{
+			// Simulate partial failure where annotation update succeeded on an earlier reconcile
+			// before status transitioned away from ObserveOnlyMode.
+			forgerActiveWarmupSinceAnnotationKey: firstStampAt.Format(time.RFC3339Nano),
+		}
+		m.Status.Conditions = []gpustack.Condition{
+			{
+				Type:               workercore.ModelDeploymentForgerConditionTypeActive,
+				Status:             meta.ConditionFalse,
+				Reason:             workercore.ModelDeploymentForgerReasonObserveOnlyMode,
+				LastTransitionTime: meta.NewTime(observeEnteredAt),
+			},
+		}
+	})
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(16),
+		Now:           func() time.Time { return curNow },
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	_, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)})
+	require.NoError(t, err)
+
+	var updated workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(mdf), &updated))
+	assert.Equal(t, firstStampAt.Format(time.RFC3339Nano), updated.Annotations[forgerActiveWarmupSinceAnnotationKey],
+		"retry after partial status failure must preserve original warmup stamp instead of extending the window")
+
+	// Switching back to ObserveOnly clears the stale warmup annotation so a future
+	// ObserveOnly -> Active transition stamps a fresh timestamp.
+	updated.Spec.Mode = workercore.ModelDeploymentForgerModeObserveOnly
+	updated.Generation++
+	require.NoError(t, cli.Update(ctx, &updated))
+	curNow = retryNow.Add(10 * time.Minute)
+	_, err = rec.Reconcile(ctx, ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)})
+	require.NoError(t, err)
+
+	var observed workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(mdf), &observed))
+	assert.Empty(t, observed.Annotations[forgerActiveWarmupSinceAnnotationKey],
+		"re-entering ObserveOnly must clear stale active-warmup-since annotation")
+}

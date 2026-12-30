@@ -294,6 +294,14 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 	mode := effectiveForgerMode(mdf)
 
 	if mdf.Spec.Suspend || mode != workercore.ModelDeploymentForgerModeActive {
+		if !mdf.Spec.Suspend && mode == workercore.ModelDeploymentForgerModeObserveOnly {
+			if _, hasWarmup := mdf.Annotations[forgerActiveWarmupSinceAnnotationKey]; hasWarmup {
+				delete(mdf.Annotations, forgerActiveWarmupSinceAnnotationKey)
+				if err := r.Client.Update(ctx, mdf); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+		}
 		before := mdf.DeepCopy()
 		if err := r.rollbackUncommittedPromotions(ctx, mdf, md, now); err != nil {
 			return ctrl.Result{}, err
@@ -478,29 +486,38 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		}
 	}
 
-	prevActiveStatus := modelDeploymentForgerConditionStatus(
+	prevActiveCond := modelDeploymentForgerCondition(
 		mdf, workercore.ModelDeploymentForgerConditionTypeActive,
 	)
-	prevActiveReason := modelDeploymentForgerConditionReason(
-		mdf, workercore.ModelDeploymentForgerConditionTypeActive,
-	)
-	transitionedFromObserveOnly := prevActiveStatus == meta.ConditionFalse &&
-		prevActiveReason == workercore.ModelDeploymentForgerReasonObserveOnlyMode
+	transitionedFromObserveOnly := prevActiveCond != nil &&
+		prevActiveCond.Status == meta.ConditionFalse &&
+		prevActiveCond.Reason == workercore.ModelDeploymentForgerReasonObserveOnlyMode
 	if transitionedFromObserveOnly {
-		if mdf.Annotations == nil {
-			mdf.Annotations = make(map[string]string)
+		alreadyStamped := false
+		if raw := strings.TrimSpace(mdf.Annotations[forgerActiveWarmupSinceAnnotationKey]); raw != "" {
+			if existing, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil {
+				if prevActiveCond.LastTransitionTime.IsZero() ||
+					!existing.Before(prevActiveCond.LastTransitionTime.Time) {
+					alreadyStamped = true
+				}
+			}
 		}
-		mdf.Annotations[forgerActiveWarmupSinceAnnotationKey] = now.UTC().Format(time.RFC3339Nano)
-		if err := r.Client.Update(ctx, mdf); err != nil {
-			return ctrl.Result{}, err
-		}
-		if r.Recorder != nil {
-			r.Recorder.Event(
-				mdf,
-				core.EventTypeNormal,
-				"ActiveModeWarmupStarted",
-				"transitioned from ObserveOnly to Active; reset SLO deficit counters and started fresh observation warmup window",
-			)
+		if !alreadyStamped {
+			if mdf.Annotations == nil {
+				mdf.Annotations = make(map[string]string)
+			}
+			mdf.Annotations[forgerActiveWarmupSinceAnnotationKey] = now.UTC().Format(time.RFC3339Nano)
+			if err := r.Client.Update(ctx, mdf); err != nil {
+				return ctrl.Result{}, err
+			}
+			if r.Recorder != nil {
+				r.Recorder.Event(
+					mdf,
+					core.EventTypeNormal,
+					"ActiveModeWarmupStarted",
+					"transitioned from ObserveOnly to Active; reset SLO deficit counters and started fresh observation warmup window",
+				)
+			}
 		}
 	}
 

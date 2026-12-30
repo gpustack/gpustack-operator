@@ -46,15 +46,18 @@ func modelDeploymentForgerConditionReason(mdf *workercore.ModelDeploymentForger,
 	return ""
 }
 
-func modelDeploymentForgerConditionStatus(
+func modelDeploymentForgerCondition(
 	mdf *workercore.ModelDeploymentForger, conditionType string,
-) meta.ConditionStatus {
+) *gpustack.Condition {
+	if mdf == nil {
+		return nil
+	}
 	for i := range mdf.Status.Conditions {
 		if mdf.Status.Conditions[i].Type == conditionType {
-			return mdf.Status.Conditions[i].Status
+			return &mdf.Status.Conditions[i]
 		}
 	}
-	return ""
+	return nil
 }
 
 func (r *ModelDeploymentForgerReconciler) setCondition(

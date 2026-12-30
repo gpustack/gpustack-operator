@@ -859,8 +859,7 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 				}
 				mdRole := findModelDeploymentSpecRole(md, rs.Name)
 				roleSpec := findForgerSpecRole(mdf, rs.Name)
-				warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, p.client, mdf, md, roleSpec, mdRole)
-				if activeModeWarmupRemaining(mdf, warmupWinSec, now) > 0 {
+				if roleActiveModeWarmupRemaining(ctx, p.client, mdf, md, roleSpec, mdRole, now) > 0 {
 					continue
 				}
 				key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}

@@ -732,8 +732,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 		return r.blockNonStockBaselineCalibration(before, mdf, md, roleSpec.Name, rs, block, podNonStockDetail), nil
 	}
 
-	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
-	if rem := activeModeWarmupRemaining(mdf, warmupWinSec, now); rem > 0 {
+	if rem := roleActiveModeWarmupRemaining(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, now); rem > 0 {
 		return ctrl.Result{RequeueAfter: rem}, nil
 	}
 
@@ -1017,8 +1016,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	mode := effectiveForgerMode(mdf)
 	cooldown := effectiveProbeCooldown(mdf)
 	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
-	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
-	if rem := activeModeWarmupRemaining(mdf, warmupWinSec, now); rem > 0 {
+	if rem := roleActiveModeWarmupRemaining(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, now); rem > 0 {
 		restoreUnburnedActiveGeneration(mdf, rs)
 		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 		return ctrl.Result{RequeueAfter: rem}, nil
@@ -1822,7 +1820,9 @@ func (r *ModelDeploymentForgerReconciler) blockNonStockBaselineCalibration(
 ) ctrl.Result {
 	_, targetBound, bindErr := readForgerBinding(md)
 	if bindErr != nil {
-		targetBound = false
+		// Fail closed: an unreadable binding annotation may still enforce the webhook fence,
+		// so advise suspending/unbinding rather than steering the user into a 403 error.
+		targetBound = true
 	}
 	msg := formatStockBaselineRequiredMessage(roleName, nonStockDetail, targetBound)
 	if block != nil {
@@ -1869,8 +1869,7 @@ func (r *ModelDeploymentForgerReconciler) tryRefreshPostPromotionBaseline(
 	if winSec <= 0 {
 		return 0
 	}
-	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
-	if rem := activeModeWarmupRemaining(mdf, warmupWinSec, now); rem > 0 {
+	if rem := roleActiveModeWarmupRemaining(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, now); rem > 0 {
 		return rem
 	}
 	leaderPod, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name)

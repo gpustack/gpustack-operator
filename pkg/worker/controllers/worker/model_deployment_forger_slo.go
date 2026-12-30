@@ -811,25 +811,33 @@ func podGoodputWindowWarmupRemaining(pod *core.Pod, windowSeconds float64, now t
 	return windowDur - elapsed
 }
 
+// hasActiveModeWarmupAnnotation reports whether an Active non-suspended forger carries a
+// non-empty ObserveOnly -> Active warmup annotation, allowing callers to short-circuit before
+// resolving per-role SLO windows from external config/API reads.
+func hasActiveModeWarmupAnnotation(mdf *workercore.ModelDeploymentForger) bool {
+	if mdf == nil || mdf.Spec.Suspend ||
+		effectiveForgerMode(mdf) != workercore.ModelDeploymentForgerModeActive {
+		return false
+	}
+	return strings.TrimSpace(mdf.Annotations[forgerActiveWarmupSinceAnnotationKey]) != ""
+}
+
 // activeModeWarmupRemaining returns how much longer an Active forger must wait after an
 // ObserveOnly -> Active transition before evaluating /gpustack/v1/goodput_window so rolling
 // window metrics from ObserveOnly benchmark traffic cannot pollute active SLO decisions.
+// A non-empty but unparseable annotation fails closed with the full warmup window.
 func activeModeWarmupRemaining(
 	mdf *workercore.ModelDeploymentForger, windowSeconds float64, now time.Time,
 ) time.Duration {
-	if mdf == nil || windowSeconds <= 0 || mdf.Spec.Suspend ||
-		effectiveForgerMode(mdf) != workercore.ModelDeploymentForgerModeActive {
+	if !hasActiveModeWarmupAnnotation(mdf) || windowSeconds <= 0 {
 		return 0
 	}
 	raw := strings.TrimSpace(mdf.Annotations[forgerActiveWarmupSinceAnnotationKey])
-	if raw == "" {
-		return 0
-	}
+	windowDur := time.Duration(windowSeconds * float64(time.Second))
 	since, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
-		return 0
+		return windowDur
 	}
-	windowDur := time.Duration(windowSeconds * float64(time.Second))
 	elapsed := now.Sub(since)
 	if elapsed >= windowDur {
 		return 0
@@ -838,6 +846,24 @@ func activeModeWarmupRemaining(
 		return windowDur
 	}
 	return windowDur - elapsed
+}
+
+// roleActiveModeWarmupRemaining short-circuits when no active warmup annotation is present so
+// steady-state callers avoid resolving SLO context on every poll/reconcile.
+func roleActiveModeWarmupRemaining(
+	ctx context.Context,
+	reader ctrlcli.Reader,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+	now time.Time,
+) time.Duration {
+	if !hasActiveModeWarmupAnnotation(mdf) {
+		return 0
+	}
+	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, reader, mdf, md, roleSpec, mdRole)
+	return activeModeWarmupRemaining(mdf, warmupWinSec, now)
 }
 
 // effectiveRoleActiveWarmupWindowSeconds returns the observation window duration that must
@@ -2035,8 +2061,7 @@ func (r *ModelDeploymentForgerReconciler) refreshPreRolloutUnpromotedBaseline(
 	if winSec <= 0 {
 		return false
 	}
-	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
-	if activeModeWarmupRemaining(mdf, warmupWinSec, now) > 0 {
+	if roleActiveModeWarmupRemaining(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, now) > 0 {
 		return false
 	}
 	leaderPod, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name)
@@ -2534,8 +2559,7 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotionWithWait(
 	var gw *runtimecontrol.GoodputWindowResponse
 	var warmupWait time.Duration
 	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
-	warmupWinSec := effectiveRoleActiveWarmupWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
-	if rem := activeModeWarmupRemaining(mdf, warmupWinSec, now); rem > 0 {
+	if rem := roleActiveModeWarmupRemaining(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, now); rem > 0 {
 		warmupWait = rem
 	}
 	if warmupWait == 0 {
