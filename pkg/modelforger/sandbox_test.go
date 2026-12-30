@@ -946,6 +946,7 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 			"--role", StepRoleVerifier,
 			"--step-dir", StepMountPath,
 			"--skip-if-runner-failed",
+			"--skip-if-missing", path.Join(OutputMountPath, DispatchManifestFileName),
 			"--",
 		}, verifierCtr.Command)
 		require.Equal(t, []string{
@@ -1068,6 +1069,7 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 			"--role", StepRoleVerifier,
 			"--step-dir", StepMountPath,
 			"--skip-if-runner-failed",
+			"--skip-if-missing", path.Join(OutputMountPath, DispatchManifestFileName),
 			"--",
 		}, verifierCtr.Command)
 		require.Equal(t, []string{

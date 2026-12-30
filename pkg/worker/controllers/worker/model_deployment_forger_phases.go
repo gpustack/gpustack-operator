@@ -2962,6 +2962,21 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 	}
 	if hasVerifier && verifierState.Terminated != nil && (verifierTerm.ExitCode != 0 || verifierTerm.Skipped) {
 		trimmed := forgerTrimTerminationMessage(verifierTerm.Message)
+		if isVerifierNoManifestSkip(verifierTerm) {
+			var msg string
+			if verifierTerm.Skipped && verifierTerm.ExitCode == 0 {
+				msg = fmt.Sprintf("forge-verifier skipped: %s", trimmed)
+			} else {
+				msg = fmt.Sprintf("forge-runner produced no %s: %s", modelforger.DispatchManifestFileName, trimmed)
+			}
+			r.recordForgeStateSkipped(mdf, rs, forgerReasonRunnerNoKernel, msg)
+			r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
+			rs.ActiveSandbox = nil
+			recordForgerSandboxMetric(runnerMode, forgerSandboxResultFailed)
+			r.recordSkippedGeneration(mdf, rs, forgerReasonRunnerNoKernel, msg, startedAt, now)
+			_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
+			return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
+		}
 		var msg string
 		if verifierTerm.Skipped && verifierTerm.ExitCode == 0 {
 			if trimmed != "" {
@@ -3044,6 +3059,17 @@ func findInitContainerState(statuses []core.ContainerStatus, name string) (core.
 		}
 	}
 	return core.ContainerState{}, false
+}
+
+// isVerifierNoManifestSkip reports whether forge-verifier did not verify any candidate kernel
+// because forge-runner exited without writing dispatch-manifest.json (either short-circuited by
+// gpustack-forge-step --skip-if-missing or reported as missing dispatch-manifest.json by an
+// unwrapped verifier).
+func isVerifierNoManifestSkip(term modelforger.StepTermination) bool {
+	if term.Skipped && term.ExitCode == 0 {
+		return strings.Contains(term.Message, modelforger.StepSkipReasonNoManifest)
+	}
+	return term.ExitCode != 0 && isMissingDispatchManifestError(term.Message)
 }
 
 // forgerStateOutputEnabled reports whether the forger's sandboxes write a campaign state tree.

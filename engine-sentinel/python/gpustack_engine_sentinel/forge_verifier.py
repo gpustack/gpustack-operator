@@ -633,8 +633,10 @@ def _verify_regular_file(
         cur = cur / part
         try:
             st = os.lstat(cur)
-        except OSError as exc:
+        except FileNotFoundError as exc:
             raise ValueError(f"Missing required path {rel_path!r}: {exc}") from exc
+        except OSError as exc:
+            raise ValueError(f"Unreadable required path {rel_path!r}: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
             raise ValueError(f"Symlinks are forbidden in forge output: {rel_path!r}")
 

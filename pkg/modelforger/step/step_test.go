@@ -305,6 +305,95 @@ func TestRun_SkipIfRunnerFailed(t *testing.T) {
 	}
 }
 
+func TestRun_SkipIfMissingPath(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		runnerExitCode string
+		createManifest bool
+		wantTerm       string
+		wantMarker     bool
+	}{
+		{
+			name:           "runner failed takes precedence over missing manifest",
+			runnerExitCode: "1\n",
+			createManifest: false,
+			wantTerm:       FormatSkipped(),
+			wantMarker:     false,
+		},
+		{
+			name:           "runner exited 0 without dispatch-manifest.json skips verifier with reason",
+			runnerExitCode: "0\n",
+			createManifest: false,
+			wantTerm:       FormatSkippedWithMessage(SkipReasonMissingFile("dispatch-manifest.json")),
+			wantMarker:     false,
+		},
+		{
+			name:           "runner exited 0 with dispatch-manifest.json runs verifier",
+			runnerExitCode: "0\n",
+			createManifest: true,
+			wantTerm:       "gpustack-step-v1:0\n",
+			wantMarker:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			root := t.TempDir()
+			stepDir := filepath.Join(root, "step")
+			outDir := filepath.Join(root, "output")
+			termLog := filepath.Join(root, "termination-log")
+			marker := filepath.Join(root, "ran")
+			manifestPath := filepath.Join(outDir, "dispatch-manifest.json")
+
+			if err := os.MkdirAll(stepDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(outDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stepDir, RunnerExitCodeFile), []byte(tc.runnerExitCode), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.createManifest {
+				if err := os.WriteFile(manifestPath, []byte(`{"entries":[]}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := Run(context.Background(), Options{
+				Role:               RoleVerifier,
+				StepDir:            stepDir,
+				TerminationLogPath: termLog,
+				SkipIfRunnerFailed: true,
+				SkipIfMissingPath:  manifestPath,
+				Command:            []string{"/bin/sh", "-c", "printf ok > \"$1\"", "--", marker},
+				Stdout:             io.Discard,
+				Stderr:             io.Discard,
+			})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+
+			if gotTerm := mustReadString(t, termLog); gotTerm != tc.wantTerm {
+				t.Fatalf("want termination log %q, got %q", tc.wantTerm, gotTerm)
+			}
+			if tc.wantMarker {
+				if got := mustReadString(t, marker); got != "ok" {
+					t.Fatalf("expected verifier marker 'ok', got %q", got)
+				}
+			} else {
+				if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("child command must not run when skipped")
+				}
+			}
+		})
+	}
+}
+
 func TestRun_PreStartContextCanceledSkipsChild(t *testing.T) {
 	t.Parallel()
 

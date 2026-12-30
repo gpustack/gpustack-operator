@@ -220,6 +220,47 @@ func TestCLI_ContractCases(t *testing.T) {
 		}
 	})
 
+	t.Run("verifier skips when --skip-if-missing file is absent", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		stepDir := filepath.Join(root, "step")
+		termLog := filepath.Join(root, "termination-log")
+		marker := filepath.Join(root, "ran")
+		manifest := filepath.Join(root, "output", "dispatch-manifest.json")
+
+		if err := os.MkdirAll(stepDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stepDir, step.RunnerExitCodeFile), []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := exec.Command(
+			bin,
+			"--role", step.RoleVerifier,
+			"--step-dir", stepDir,
+			"--termination-log", termLog,
+			"--skip-if-runner-failed",
+			"--skip-if-missing", manifest,
+			"--",
+			"/bin/sh", "-c", "printf ok > \"$1\"", "--", marker,
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected exit 0, got %v\n%s", err, string(out))
+		}
+		gotTerm, err := os.ReadFile(termLog)
+		if err != nil {
+			t.Fatalf("read termination-log: %v", err)
+		}
+		wantTerm := step.FormatSkippedWithMessage(step.SkipReasonMissingFile(manifest))
+		if string(gotTerm) != wantTerm {
+			t.Fatalf("want termination log %q, got %q", wantTerm, string(gotTerm))
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatalf("verifier child must not run when dispatch-manifest.json is missing")
+		}
+	})
+
 	t.Run("live SIGTERM forwards to child and preserves exit code 42", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()

@@ -29,6 +29,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		stepDir            string
 		termLogPath        string
 		skipIfRunnerFailed bool
+		skipIfMissingPath  string
 		showVersion        bool
 	)
 	fs.StringVar(&role, "role", "", "Step role inside ForgeSandbox (runner or verifier).")
@@ -39,6 +40,12 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		"skip-if-runner-failed",
 		false,
 		"Skip execution and record gpustack-step-v1:skipped when runner-exit-code is non-zero or missing.",
+	)
+	fs.StringVar(
+		&skipIfMissingPath,
+		"skip-if-missing",
+		"",
+		"Skip execution and record gpustack-step-v1:skipped when the given file path does not exist.",
 	)
 	fs.BoolVar(&showVersion, "version", false, "Print version information and exit.")
 
@@ -66,6 +73,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		StepDir:            stepDir,
 		TerminationLogPath: termLogPath,
 		SkipIfRunnerFailed: skipIfRunnerFailed,
+		SkipIfMissingPath:  skipIfMissingPath,
 		Command:            cmdArgs,
 		Stdout:             stdout,
 		Stderr:             stderr,

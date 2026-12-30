@@ -22,6 +22,7 @@ type Options struct {
 	StepDir            string
 	TerminationLogPath string
 	SkipIfRunnerFailed bool
+	SkipIfMissingPath  string
 	PipeDrainGrace     time.Duration
 	Command            []string
 	Stdout             io.Writer
@@ -78,6 +79,11 @@ func Run(ctx context.Context, opts Options) error {
 
 	if opts.SkipIfRunnerFailed && !RunnerExitedZero(stepDir) {
 		return writeTerminationFile(termLogPath, FormatSkipped())
+	}
+	if missingPath := strings.TrimSpace(opts.SkipIfMissingPath); missingPath != "" {
+		if _, err := os.Stat(missingPath); errors.Is(err, os.ErrNotExist) {
+			return writeTerminationFile(termLogPath, FormatSkippedWithMessage(SkipReasonMissingFile(missingPath)))
+		}
 	}
 
 	stdout := opts.Stdout

@@ -18,6 +18,8 @@ const (
 	TerminationPrefix = "gpustack-step-v1:"
 	// TerminationSkipped marks a wrapped step skipped because an upstream step failed.
 	TerminationSkipped = "skipped"
+	// SkipReasonMissingFilePrefix prefixes the diagnostic written when a required file is absent.
+	SkipReasonMissingFilePrefix = "missing required file "
 	// RunnerExitCodeFile names the file inside StepDir recording forge-runner's exit code.
 	RunnerExitCodeFile = "runner-exit-code"
 	// RoleRunner identifies the forge-runner role in step-wrapper invocations.
@@ -62,6 +64,29 @@ func LastNonEmptyLine(message string) string {
 // FormatSkipped formats the termination-log payload written when a wrapped step is skipped.
 func FormatSkipped() string {
 	return TerminationPrefix + TerminationSkipped + "\n"
+}
+
+// SkipReasonMissingFile formats the skip reason recorded when SkipIfMissingPath does not exist.
+func SkipReasonMissingFile(path string) string {
+	return SkipReasonMissingFilePrefix + filepath.Base(path)
+}
+
+// FormatSkippedWithMessage formats the termination-log payload written when a wrapped step is
+// skipped with a concise diagnostic reason.
+func FormatSkippedWithMessage(message string) string {
+	header := TerminationPrefix + TerminationSkipped + "\n"
+	trimmed := strings.TrimSpace(LastNonEmptyLine(message))
+	if trimmed == "" {
+		return header
+	}
+	budget := MaxTerminationBytes - len(header)
+	if budget <= 0 {
+		return header[:MaxTerminationBytes]
+	}
+	if len(trimmed)+1 <= budget {
+		return header + trimmed + "\n"
+	}
+	return header + truncateUTF8Prefix(trimmed, budget)
 }
 
 // FormatTermination formats the gpustack-step-v1 termination-log payload capped at
