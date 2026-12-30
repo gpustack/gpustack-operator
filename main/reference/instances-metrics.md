@@ -591,4 +591,4 @@ it is accepted and never enforced, so the port stays open.
 
 **See also** — [Observability](../docs/operate/observability/index.md) (dashboards, standalone stack, and external scraping) · [Architecture](../docs/getting-started/architecture/index.md) · [Device
 Discovery](devices-discovery.md) for how the Device Manager samples accelerators ·
-[Internals](https://github.com/gpustack/gpustack-operator/blob/6b568daca21920e5fbea382afd87f2b787fdf334/docs/contribute/internals.md) for the Device Manager's subcommands and flags.
+[Internals](https://github.com/gpustack/gpustack-operator/blob/c5a7970d340dfe8b65d637f1c9a0a694e85349e0/docs/contribute/internals.md) for the Device Manager's subcommands and flags.
