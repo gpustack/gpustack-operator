@@ -1061,7 +1061,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			)
 		}
 		resolvedManu, manuErr := resolveSandboxManufacturer(spec)
-		isAMD := manuErr == nil && strings.EqualFold(resolvedManu, "amd")
+		if manuErr != nil {
+			return nil, manuErr
+		}
+		isAMD := strings.EqualFold(resolvedManu, "amd")
 		if isAMD {
 			verifierEnv = append(verifierEnv, rocmBenchmarkNoInterceptEnvVars...)
 		}
@@ -1297,6 +1300,8 @@ var sandboxDefaultScratchEnvVars = []core.EnvVar{
 	{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
 }
 
+// Keep in sync with _ROCM_NO_INTERCEPT_DEFAULTS in
+// engine-sentinel/python/gpustack_engine_sentinel/forge_verifier.py.
 var rocmBenchmarkNoInterceptEnvVars = []core.EnvVar{
 	{Name: "HSA_TOOLS_DISABLE_REGISTER", Value: "1"},
 	{Name: "ROCPROFILER_REGISTER_ENABLED", Value: "0"},

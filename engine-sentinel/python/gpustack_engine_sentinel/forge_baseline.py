@@ -351,7 +351,7 @@ def run_forge_baseline(
     require_engine_native_baseline: bool | None = None,
 ) -> dict[str, Any]:
     """Measure clean-engine per-bucket baselines fail-open and write gpustack-forge-baseline/v1."""
-    fv._configure_rocm_no_intercept_env()
+    fv.configure_rocm_no_intercept_env()
     started = time.monotonic()
     eff_timeout = _resolve_timeout_seconds(timeout_seconds)
     deadline = started + eff_timeout
@@ -479,7 +479,7 @@ def run_forge_baseline(
 
 
 def main(argv: list[str] | None = None) -> int:
-    fv._configure_rocm_no_intercept_env()
+    fv.configure_rocm_no_intercept_env()
     parser = argparse.ArgumentParser(
         description="Measure clean-engine per-bucket baseline latencies for ForgeSandbox."
     )

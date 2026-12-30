@@ -419,6 +419,7 @@ CHILD_ENV_ALLOWLIST_EXACT: frozenset[str] = frozenset(
     }
 )
 
+# Keep in sync with rocmBenchmarkNoInterceptEnvVars in pkg/modelforger/sandbox.go.
 _ROCM_NO_INTERCEPT_DEFAULTS: tuple[tuple[str, str], ...] = (
     ("HSA_TOOLS_DISABLE_REGISTER", "1"),
     ("ROCPROFILER_REGISTER_ENABLED", "0"),
@@ -3031,7 +3032,7 @@ def _is_rocm_host_env(env: Mapping[str, str] | None = None) -> bool:
     )
 
 
-def _configure_rocm_no_intercept_env() -> bool:
+def configure_rocm_no_intercept_env() -> bool:
     """Suppress ROCm profiler queue-interception before libhsa loads; strict no-op on CUDA/CPU."""
     if not _is_rocm_host_env(os.environ):
         return False
@@ -10078,7 +10079,7 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _configure_rocm_no_intercept_env()
+    configure_rocm_no_intercept_env()
     parser = argparse.ArgumentParser(
         description="Verify ForgeSandbox candidate kernels against reference definitions and held-out workloads."
     )

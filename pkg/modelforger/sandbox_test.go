@@ -2295,3 +2295,84 @@ func TestBuildSandboxPod_NvidiaEnvUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildSandboxPod_ExternalManufacturerResolutionWithAcceleratorResourceName(t *testing.T) {
+	t.Parallel()
+
+	forger := sampleForger()
+	cases := []struct {
+		name         string
+		manufacturer string
+		wantErr      bool
+		wantROCmEnv  bool
+	}{
+		{
+			name:         "empty manufacturer fails when AcceleratorResourceName is set",
+			manufacturer: "",
+			wantErr:      true,
+		},
+		{
+			name:         "unknown manufacturer fails when AcceleratorResourceName is set",
+			manufacturer: "unknown-vendor",
+			wantErr:      true,
+		},
+		{
+			name:         "valid AMD manufacturer succeeds and injects ROCm env",
+			manufacturer: "amd",
+			wantErr:      false,
+			wantROCmEnv:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pod, err := BuildSandboxPod(SandboxPodSpec{
+				Forger:                  forger,
+				Name:                    "qwen-accel-res-sb-1",
+				RoleName:                "decode",
+				Generation:              1,
+				InputConfigMapName:      "qwen-accel-res-input-1",
+				EntranceQueue:           "amd-mi300x-lq",
+				Manufacturer:            tc.manufacturer,
+				AcceleratorResourceName: core.ResourceName("amd.com/gpu"),
+				Hardware: modelkernelkey.NodeHardware{
+					Key:          "amd-mi300x",
+					Manufacturer: tc.manufacturer,
+					Arch:         "gfx942",
+					SelectorLabels: map[string]string{
+						"feature.node.kubernetes.io/gpustack-acceleratable-amd-mi300x": "true",
+					},
+				},
+				OperatorImage: "gpustack/operator:v1.0.0",
+				EngineImage:   "gpustack/runner:rocm10.1-vllm0.36.0",
+				SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+					RunnerMode: workercore.ModelDeploymentForgerRunnerModeExternal,
+					Runner: &workercore.ModelDeploymentForgerSandboxRunner{
+						Image: "gpustack/forgevo:v0.2.0-rocm10.1",
+					},
+				},
+			})
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Nil(t, pod)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, pod)
+			if tc.wantROCmEnv {
+				for _, cname := range []string{BaselineContainerName, VerifierContainerName} {
+					ctr := initContainerByName(t, pod, cname)
+					envMap := make(map[string]string, len(ctr.Env))
+					for _, e := range ctr.Env {
+						envMap[e.Name] = e.Value
+					}
+					require.Equal(t, "1", envMap["HSA_TOOLS_DISABLE_REGISTER"])
+					require.Equal(t, "0", envMap["ROCPROFILER_REGISTER_ENABLED"])
+					require.Equal(t, "0", envMap["ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY"])
+				}
+			}
+		})
+	}
+}

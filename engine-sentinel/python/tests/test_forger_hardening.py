@@ -1326,8 +1326,8 @@ def test_rocm_no_intercept_env_guard_and_child_allowlist(
     from gpustack_engine_sentinel import forge_baseline as fb
     from gpustack_engine_sentinel.forge_verifier import (
         _build_isolated_child_env,
-        _configure_rocm_no_intercept_env,
         _is_rocm_host_env,
+        configure_rocm_no_intercept_env,
     )
 
     real_exists = Path.exists
@@ -1356,7 +1356,7 @@ def test_rocm_no_intercept_env_guard_and_child_allowlist(
     monkeypatch.setenv("ROCPROFILER_REGISTER_LIBRARY", "/lib/x.so")
 
     assert _is_rocm_host_env() is True
-    assert _configure_rocm_no_intercept_env() is True
+    assert configure_rocm_no_intercept_env() is True
     assert os.environ["HSA_TOOLS_DISABLE_REGISTER"] == "1"
     assert os.environ["ROCPROFILER_REGISTER_ENABLED"] == "0"
     assert os.environ["ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY"] == "0"
@@ -1400,14 +1400,14 @@ def test_rocm_no_intercept_env_guard_and_child_allowlist(
     before_env = dict(os.environ)
 
     assert _is_rocm_host_env() is False
-    assert _configure_rocm_no_intercept_env() is False
+    assert configure_rocm_no_intercept_env() is False
     assert dict(os.environ) == before_env
 
-    # 3. forge_baseline invokes _configure_rocm_no_intercept_env before torch import.
+    # 3. forge_baseline invokes configure_rocm_no_intercept_env before torch import.
     baseline_guard_calls = [0]
     monkeypatch.setattr(
         fb.fv,
-        "_configure_rocm_no_intercept_env",
+        "configure_rocm_no_intercept_env",
         lambda: (
             baseline_guard_calls.__setitem__(0, baseline_guard_calls[0] + 1),
             False,
