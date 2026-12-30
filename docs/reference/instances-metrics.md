@@ -307,8 +307,10 @@ Every Device Manager publishes the `Instance`s of **its own node** as Prometheus
 `/metrics` route of its secure port (`32443` by default, HTTPS):
 
 ```bash
+TOKEN="$(kubectl -n gpustack-system create token gpustack-operator-worker)"
 kubectl exec -n gpustack-system <device-manager-pod> -- \
-  curl -sk https://127.0.0.1:32443/metrics | grep gpustack_instance_
+  curl -sk -H "Authorization: Bearer ${TOKEN}" https://127.0.0.1:32443/metrics \
+  | grep gpustack_instance_
 ```
 
 The figures are sampled by a **background loop on the monitor period**, never at scrape time: a
@@ -479,6 +481,9 @@ scrape_configs:
         namespaces:
           names:
             - gpustack-system
+    authorization:
+      type: Bearer
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
     # The serving certificate is self-signed unless the Device Manager is given --cert-dir,
     # so either skip verification or supply that CA here.
     tls_config:
@@ -504,8 +509,11 @@ scrape_configs:
         replacement: $1:$2
 ```
 
-Two things are worth knowing before adapting it:
+Three things are worth knowing before adapting it:
 
+- **Bind the scraper `ServiceAccount` to `<fullname>-metrics-reader`.** `/metrics` enforces
+  Kubernetes `TokenReview` and `SubjectAccessReview` (`nonResourceURLs: ["/metrics"]`, verb `get`);
+  bind the Prometheus `ServiceAccount` to `<fullname>-metrics-reader`.
 - **Leave `honor_labels` at its default.** The exposed label set is chosen to avoid the target
   labels; turning it on would let a series overwrite `instance` or `job`.
 - **Scrape endpoints, not the `Service`.** `role: endpoints` yields one target per Device Manager
@@ -514,9 +522,10 @@ Two things are worth knowing before adapting it:
 
 ## Restricting scrape access
 
-`/metrics` is **unauthenticated**, and it lists every `Instance` running on the node (names,
-namespaces, declared sizes, live usage and accelerator IDs) to anything that can reach port
-32443. The chart ships an opt-in `NetworkPolicy` for it:
+`/metrics` enforces Kubernetes `TokenReview` authentication and `SubjectAccessReview`
+authorization (`nonResourceURLs: ["/metrics"]`, verb `get`), granted via the chart's
+`<fullname>-metrics-reader` `ClusterRole`. For defense-in-depth network isolation on port 32443,
+the chart also ships an opt-in `NetworkPolicy`:
 
 ```yaml
 deviceManager:

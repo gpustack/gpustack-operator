@@ -1,0 +1,57 @@
+{{- include "gpustack-operator.validateKVCacheBackend" . -}}
+{{- if .Values.kvCacheBackend.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "gpustack-operator.fullname" . }}-kv-cache-backend-leader
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.commonLabels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kv-cache-backend
+      app.kubernetes.io/component: leader
+  # Ingress only: keeps RPC port 50051 open for inference engines and storage members
+  # while restricting the unauthenticated admin and /metrics port 9003.
+  policyTypes:
+    - Ingress
+  ingress:
+    # Inference engines and storage members dial the leader RPC port across namespaces.
+    - ports:
+        - protocol: TCP
+          port: 50051
+    # The worker scrapes /metrics and reconciles tenant quotas on the leader admin port.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gpustack-operator.worker.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 9003
+    {{- if .Values.observability.standaloneMonitoring.enabled }}
+    # Standalone Prometheus scrapes /metrics on the leader admin port when enabled.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gpustack-operator.prometheus.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 9003
+    {{- end }}
+    {{- with .Values.kvCacheBackend.networkPolicy.scrapers }}
+    # External /metrics scrapers.
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 9003
+    {{- end }}
+    {{- with .Values.kvCacheBackend.networkPolicy.extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

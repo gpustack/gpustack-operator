@@ -697,7 +697,7 @@
           "type": "object"
         },
         "networkPolicy": {
-          "description": "Restrict who may reach the device-manager's secure port.\n\nThat port serves `/metrics`, which lists every Instance running on the node — names,\nnamespaces, declared sizes, live usage and accelerator IDs — to anything that can reach it,\nand it is unauthenticated. Enabling this is recommended on a multi-tenant cluster.",
+          "description": "Restrict who may reach the device-manager's secure port.\n\nThat port serves `/metrics` (which lists every Instance running on the node) and internal\nsnapshot endpoints. Enabling this is recommended on a multi-tenant cluster.",
           "properties": {
             "enabled": {
               "default": false,
@@ -2046,6 +2046,46 @@
       "title": "kueue",
       "type": "object"
     },
+    "kvCacheBackend": {
+      "description": "Optional standalone observability stack for development and testing without an external\nPrometheus or Grafana deployment. Disabled by default so production GPUStack clusters keep\nusing their own monitoring stack without port or lifecycle conflicts.\nManaged KVCacheBackend leader network isolation settings.",
+      "properties": {
+        "networkPolicy": {
+          "description": "Restrict ingress to managed KVCacheBackend leader Pods' admin and `/metrics` port (`9003`)\nto the operator worker, standalone Prometheus (when enabled), and configured `scrapers`, while\nkeeping RPC port `50051` open for inference engines and storage members.",
+          "properties": {
+            "enabled": {
+              "default": true,
+              "description": "Create the KVCacheBackend leader Ingress NetworkPolicy. Enabled by default so tenant Pods\ncannot reach the unauthenticated admin API or `/metrics` on port `9003`.",
+              "title": "enabled",
+              "type": "boolean"
+            },
+            "extraIngress": {
+              "description": "Raw NetworkPolicyIngressRule entries appended verbatim to the leader NetworkPolicy.",
+              "items": {
+                "required": [],
+                "type": "object"
+              },
+              "title": "extraIngress",
+              "type": "array"
+            },
+            "scrapers": {
+              "description": "Additional Kubernetes NetworkPolicyPeer entries admitted on leader admin/metrics port\n`9003` (for example, an external Prometheus namespaceSelector or podSelector).",
+              "items": {
+                "required": [],
+                "type": "object"
+              },
+              "title": "scrapers",
+              "type": "array"
+            }
+          },
+          "required": [],
+          "title": "networkPolicy",
+          "type": "object"
+        }
+      },
+      "required": [],
+      "title": "kvCacheBackend",
+      "type": "object"
+    },
     "ledgerReleaseTerminatedPods": {
       "default": true,
       "description": "Whether the accelerator ledger stops charging a Pod that has finished (phase Succeeded or\nFailed) for the exclusive cards, shared cards and logical slices kubelet has taken back from it.\nA hardware partition, and a MetaX or Cambricon slice, stay charged until the Pod object is gone,\nbecause they are destroyed only then. Set it to false to charge every finished Pod until its\nobject is gone, as before; the sliced Allocate gate then charges it too, which it did not do\nbefore. Rendered as GPUSTACK_LEDGER_RELEASE_TERMINATED_PODS on the worker,\nwhose node-devices check rebuilds the ledger, and on every device-manager, which publishes it.",
@@ -2927,13 +2967,42 @@
       "type": "object"
     },
     "observability": {
-      "description": "Optional standalone observability stack for development and testing without an external\nPrometheus or Grafana deployment. Disabled by default so production GPUStack clusters keep\nusing their own monitoring stack without port or lifecycle conflicts.",
       "properties": {
+        "metricsReader": {
+          "properties": {
+            "subjects": {
+              "description": "External Prometheus ServiceAccounts granted read access to `/metrics` across\n`worker`, `device-manager`, and `model-manager`. When non-empty, the chart renders a\n`ClusterRoleBinding` (`\u003cfullname\u003e-metrics-reader`) binding each listed ServiceAccount\n(`{namespace, name}`) to the `\u003cfullname\u003e-metrics-reader` `ClusterRole`. Leave empty\nto create only the `ClusterRole` with zero default bindings.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "namespace": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "namespace",
+                  "name"
+                ],
+                "type": "object"
+              },
+              "title": "subjects",
+              "type": "array"
+            }
+          },
+          "required": [],
+          "title": "metricsReader",
+          "type": "object"
+        },
         "standaloneMonitoring": {
           "properties": {
             "enabled": {
               "default": false,
-              "description": "Deploy standalone Prometheus 3.5.1 (scraping worker, device-manager, model-manager,\nkv-cache-backend, and optional model-deployment workload /metrics endpoints, and\nautomatically admitted by device-manager and model-manager NetworkPolicies when enabled)\nand Grafana 12.2.4 with per-module dashboards preloaded under\n/etc/dashboards/{forger,devices,instances,rdma,kv-cache,model-deployment,model-delivery}.\nKeep false in production clusters that already provide monitoring.",
+              "description": "Deploy standalone Prometheus 3.5.1 (scraping worker, device-manager, model-manager,\nkv-cache-backend, and optional model-deployment workload /metrics endpoints, and\nautomatically admitted by worker, device-manager, and model-manager NetworkPolicies when\nenabled) and Grafana 12.2.4 with per-module dashboards preloaded under\n/etc/dashboards/{forger,devices,instances,rdma,kv-cache,model-deployment,model-delivery}.\nKeep false in production clusters that already provide monitoring.",
               "title": "enabled",
               "type": "boolean"
             },
@@ -3434,6 +3503,47 @@
           },
           "title": "networkIsolationPodCIDRs",
           "type": "array"
+        },
+        "networkPolicy": {
+          "description": "Restrict who may reach the worker's secure port (aggregated APIs, admission webhooks,\nand /metrics). Disabled by default because kube-apiserver reaches webhooks differently across\nKubernetes distributions; when enabled, `controlPlane` or `extraIngress` must be non-empty\nso kube-apiserver is never locked out.",
+          "properties": {
+            "controlPlane": {
+              "description": "Control-plane peers admitted to `worker.securePort` as NetworkPolicy `from` entries\n(`podSelector`, `namespaceSelector`, `ipBlock`), covering kube-apiserver and kubelet probes.\nExamples:\n  1. Node or control-plane subnet CIDR (kubeadm / managed control-plane nodes):\n     `[{ipBlock: {cidr: 10.0.0.0/8}}]`\n  2. Control-plane Pod selector (self-hosted kube-apiserver in kube-system):\n     `[{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {component: kube-apiserver}}}]`\n  3. External control plane excluding cluster pod CIDRs (EKS/GKE/AKS):\n     `[{ipBlock: {cidr: 0.0.0.0/0, except: [10.244.0.0/16]}}]`",
+              "items": {
+                "required": [],
+                "type": "object"
+              },
+              "title": "controlPlane",
+              "type": "array"
+            },
+            "enabled": {
+              "default": false,
+              "description": "Deploy the NetworkPolicy. Requires a CNI that enforces NetworkPolicy and at least one\nentry in `controlPlane` or `extraIngress`. On a CNI that does not exempt node-local\nkubelet probe traffic, also admit the node CIDR in `controlPlane` or `extraIngress`.",
+              "title": "enabled",
+              "type": "boolean"
+            },
+            "extraIngress": {
+              "description": "Whole ingress rules appended verbatim, for what `controlPlane` and `scrapers` cannot\nexpress.",
+              "items": {
+                "required": [],
+                "type": "object"
+              },
+              "title": "extraIngress",
+              "type": "array"
+            },
+            "scrapers": {
+              "description": "Peers admitted to `worker.securePort` besides `controlPlane`, as NetworkPolicy `from`\nentries (`podSelector`, `namespaceSelector`, `ipBlock`). This is where an external\nPrometheus living outside the operator's namespace goes, e.g.\n`[{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]`.",
+              "items": {
+                "required": [],
+                "type": "object"
+              },
+              "title": "scrapers",
+              "type": "array"
+            }
+          },
+          "required": [],
+          "title": "networkPolicy",
+          "type": "object"
         },
         "nodeSelector": {
           "description": "Node selector for the worker; falls back to `global.nodeSelector` when empty.",

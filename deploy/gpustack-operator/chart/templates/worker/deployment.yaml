@@ -215,6 +215,9 @@ spec:
             - name: gpustack-model-ingest-token
               mountPath: /var/run/secrets/gpustack-model-ingest
               readOnly: true
+            - name: gpustack-device-manager-token
+              mountPath: /var/run/secrets/gpustack-device-manager
+              readOnly: true
             {{- if .Values.modelManager.enabled }}
             - name: gpustack-model-manager-certs
               mountPath: /var/run/gpustack/model-manager-certs
@@ -235,6 +238,14 @@ spec:
             sources:
               - serviceAccountToken:
                   audience: gpustack-model-ingest
+                  expirationSeconds: 3600
+                  path: token
+        - name: gpustack-device-manager-token
+          projected:
+            defaultMode: 420
+            sources:
+              - serviceAccountToken:
+                  audience: gpustack-device-manager
                   expirationSeconds: 3600
                   path: token
         {{- if .Values.modelManager.enabled }}

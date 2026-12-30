@@ -1,0 +1,41 @@
+{{- include "gpustack-operator.validateObservability" . -}}
+{{- $name := printf "%s-metrics-reader" (include "gpustack-operator.fullname" .) -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "gpustack-operator.commonLabels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+rules:
+  - nonResourceURLs:
+      - /metrics
+    verbs:
+      - get
+{{- $subjects := ((.Values.observability | default dict).metricsReader | default dict).subjects | default list }}
+{{- if $subjects }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "gpustack-operator.commonLabels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  {{- range $subjects }}
+  - kind: ServiceAccount
+    name: {{ trim .name | quote }}
+    namespace: {{ trim .namespace | quote }}
+  {{- end }}
+{{- end }}

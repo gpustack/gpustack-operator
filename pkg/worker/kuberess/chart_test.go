@@ -3442,3 +3442,600 @@ func TestChartExternalSharedValidationEnvAndKueue(t *testing.T) {
 		}
 	})
 }
+
+func TestChartMetricsRBACAndWorkerNetworkPolicy(t *testing.T) {
+	t.Parallel()
+
+	t.Run("metrics-reader ClusterRole renders unconditionally", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name     string
+			values   map[string]any
+			wantName string
+		}{
+			{
+				name:     "default release without standaloneMonitoring",
+				values:   nil,
+				wantName: "gpustack-operator-metrics-reader",
+			},
+			{
+				name: "standaloneMonitoring enabled",
+				values: map[string]any{
+					"observability": map[string]any{
+						"standaloneMonitoring": map[string]any{"enabled": true},
+					},
+				},
+				wantName: "gpustack-operator-metrics-reader",
+			},
+			{
+				name: "custom fullnameOverride",
+				values: map[string]any{
+					"fullnameOverride": "custom-op",
+				},
+				wantName: "custom-op-metrics-reader",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				rendered := renderChart(t, tc.values)
+				obj, ok := rendered["ClusterRole//"+tc.wantName]
+				require.True(t, ok, "expected ClusterRole %s", tc.wantName)
+
+				var cr struct {
+					Rules []struct {
+						NonResourceURLs []string `yaml:"nonResourceURLs"`
+						Verbs           []string `yaml:"verbs"`
+					} `yaml:"rules"`
+				}
+				require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &cr))
+				require.Len(t, cr.Rules, 1)
+				assert.Equal(t, []string{"/metrics"}, cr.Rules[0].NonResourceURLs)
+				assert.Equal(t, []string{"get"}, cr.Rules[0].Verbs)
+
+				_, hasBinding := rendered["ClusterRoleBinding//"+tc.wantName]
+				assert.False(t, hasBinding, "default empty subjects must not render ClusterRoleBinding %s", tc.wantName)
+			})
+		}
+	})
+
+	t.Run("observability.metricsReader.subjects renders ClusterRoleBinding and validates entries", func(t *testing.T) {
+		t.Parallel()
+
+		rendered := renderChart(t, map[string]any{
+			"observability": map[string]any{
+				"metricsReader": map[string]any{
+					"subjects": []any{
+						map[string]any{"namespace": "monitoring", "name": "prometheus-k8s"},
+						map[string]any{"namespace": "obs", "name": "vmagent"},
+					},
+				},
+			},
+		})
+		obj, ok := rendered["ClusterRoleBinding//gpustack-operator-metrics-reader"]
+		require.True(t, ok, "expected ClusterRoleBinding gpustack-operator-metrics-reader")
+
+		var crb struct {
+			RoleRef struct {
+				APIGroup string `yaml:"apiGroup"`
+				Kind     string `yaml:"kind"`
+				Name     string `yaml:"name"`
+			} `yaml:"roleRef"`
+			Subjects []struct {
+				Kind      string `yaml:"kind"`
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"subjects"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &crb))
+		assert.Equal(t, "rbac.authorization.k8s.io", crb.RoleRef.APIGroup)
+		assert.Equal(t, "ClusterRole", crb.RoleRef.Kind)
+		assert.Equal(t, "gpustack-operator-metrics-reader", crb.RoleRef.Name)
+		require.Len(t, crb.Subjects, 2)
+		assert.Equal(t, "ServiceAccount", crb.Subjects[0].Kind)
+		assert.Equal(t, "prometheus-k8s", crb.Subjects[0].Name)
+		assert.Equal(t, "monitoring", crb.Subjects[0].Namespace)
+		assert.Equal(t, "ServiceAccount", crb.Subjects[1].Kind)
+		assert.Equal(t, "vmagent", crb.Subjects[1].Name)
+		assert.Equal(t, "obs", crb.Subjects[1].Namespace)
+
+		invalidCases := []struct {
+			name       string
+			values     map[string]any
+			skipSchema bool
+			wantErr    string
+		}{
+			{
+				name: "missing namespace rejected under schema validation",
+				values: map[string]any{
+					"observability": map[string]any{
+						"metricsReader": map[string]any{
+							"subjects": []any{map[string]any{"name": "prometheus-k8s"}},
+						},
+					},
+				},
+				skipSchema: false,
+				wantErr:    "namespace",
+			},
+			{
+				name: "blank name rejected under skip-schema-validation",
+				values: map[string]any{
+					"observability": map[string]any{
+						"metricsReader": map[string]any{
+							"subjects": []any{map[string]any{"namespace": "monitoring", "name": "  "}},
+						},
+					},
+				},
+				skipSchema: true,
+				wantErr:    "observability.metricsReader.subjects[0].name must be a non-empty string",
+			},
+			{
+				name: "non-list subjects rejected under skip-schema-validation",
+				values: map[string]any{
+					"observability": map[string]any{
+						"metricsReader": map[string]any{
+							"subjects": "prometheus-k8s",
+						},
+					},
+				},
+				skipSchema: true,
+				wantErr:    "observability.metricsReader.subjects must be a list",
+			},
+		}
+
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				chart, err := helmloader.Load(chartDir)
+				require.NoError(t, err)
+				_, err = renderReleaseErr(t, chart, tc.values, tc.skipSchema)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("model-manager ClusterRole grants tokenreviews and subjectaccessreviews create", func(t *testing.T) {
+		t.Parallel()
+
+		rendered := renderChart(t, nil)
+		obj, ok := rendered["ClusterRole//gpustack-operator-model-manager"]
+		require.True(t, ok, "expected model-manager ClusterRole")
+
+		var cr struct {
+			Rules []struct {
+				APIGroups []string `yaml:"apiGroups"`
+				Resources []string `yaml:"resources"`
+				Verbs     []string `yaml:"verbs"`
+			} `yaml:"rules"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &cr))
+
+		type ruleKey struct {
+			group    string
+			resource string
+			verb     string
+		}
+		got := sets.New[ruleKey]()
+		for _, r := range cr.Rules {
+			for _, g := range r.APIGroups {
+				for _, res := range r.Resources {
+					for _, v := range r.Verbs {
+						got.Insert(ruleKey{group: g, resource: res, verb: v})
+					}
+				}
+			}
+		}
+		assert.True(t, got.Has(ruleKey{group: "authentication.k8s.io", resource: "tokenreviews", verb: "create"}),
+			"model-manager ClusterRole must grant authentication.k8s.io/tokenreviews create")
+		assert.True(t, got.Has(ruleKey{group: "authorization.k8s.io", resource: "subjectaccessreviews", verb: "create"}),
+			"model-manager ClusterRole must grant authorization.k8s.io/subjectaccessreviews create")
+	})
+
+	t.Run("worker.networkPolicy validation errors", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name       string
+			values     map[string]any
+			skipSchema bool
+			wantErr    string
+		}{
+			{
+				name: "string enabled rejected under schema validation",
+				values: map[string]any{
+					"worker": map[string]any{
+						"networkPolicy": map[string]any{"enabled": "true"},
+					},
+				},
+				skipSchema: false,
+				wantErr:    "enabled",
+			},
+			{
+				name: "string enabled rejected under skip-schema-validation",
+				values: map[string]any{
+					"worker": map[string]any{
+						"networkPolicy": map[string]any{"enabled": "true"},
+					},
+				},
+				skipSchema: true,
+				wantErr:    "worker.networkPolicy.enabled must be a boolean",
+			},
+			{
+				name: "non-map worker.networkPolicy rejected under skip-schema-validation",
+				values: map[string]any{
+					"worker": map[string]any{
+						"networkPolicy": "invalid",
+					},
+				},
+				skipSchema: true,
+				wantErr:    "worker.networkPolicy must be a map",
+			},
+			{
+				name: "enabled with empty controlPlane and extraIngress fails fast",
+				values: map[string]any{
+					"worker": map[string]any{
+						"networkPolicy": map[string]any{"enabled": true},
+					},
+				},
+				skipSchema: false,
+				wantErr:    "worker.networkPolicy.enabled=true requires at least one entry in worker.networkPolicy.controlPlane or worker.networkPolicy.extraIngress",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				chart, err := helmloader.Load(chartDir)
+				require.NoError(t, err)
+				_, err = renderReleaseErr(t, chart, tc.values, tc.skipSchema)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("worker.networkPolicy rendering matrix", func(t *testing.T) {
+		t.Parallel()
+
+		npKey := "NetworkPolicy/" + SystemNamespaceName + "/gpustack-operator-worker"
+
+		type ingressRule struct {
+			From []struct {
+				IPBlock *struct {
+					CIDR   string   `yaml:"cidr"`
+					Except []string `yaml:"except"`
+				} `yaml:"ipBlock"`
+				PodSelector *struct {
+					MatchLabels map[string]string `yaml:"matchLabels"`
+				} `yaml:"podSelector"`
+				NamespaceSelector *struct {
+					MatchLabels map[string]string `yaml:"matchLabels"`
+				} `yaml:"namespaceSelector"`
+			} `yaml:"from"`
+			Ports []struct {
+				Protocol string `yaml:"protocol"`
+				Port     int    `yaml:"port"`
+			} `yaml:"ports"`
+		}
+		type npSpec struct {
+			Spec struct {
+				PodSelector struct {
+					MatchLabels map[string]string `yaml:"matchLabels"`
+				} `yaml:"podSelector"`
+				PolicyTypes []string      `yaml:"policyTypes"`
+				Ingress     []ingressRule `yaml:"ingress"`
+			} `yaml:"spec"`
+		}
+
+		cases := []struct {
+			name            string
+			values          map[string]any
+			wantRendered    bool
+			wantPort        int
+			wantRuleCount   int
+			wantHasProm     bool
+			wantHasScraper  bool
+			wantHasExtra    bool
+			wantControlCIDR string
+		}{
+			{
+				name:         "default off omits NetworkPolicy",
+				values:       nil,
+				wantRendered: false,
+			},
+			{
+				name: "enabled with controlPlane only",
+				values: map[string]any{
+					"worker": map[string]any{
+						"networkPolicy": map[string]any{
+							"enabled": true,
+							"controlPlane": []any{
+								map[string]any{"ipBlock": map[string]any{"cidr": "10.0.0.0/8"}},
+							},
+						},
+					},
+				},
+				wantRendered:    true,
+				wantPort:        31443,
+				wantRuleCount:   1,
+				wantControlCIDR: "10.0.0.0/8",
+			},
+			{
+				name: "enabled with extraIngress only",
+				values: map[string]any{
+					"worker": map[string]any{
+						"networkPolicy": map[string]any{
+							"enabled": true,
+							"extraIngress": []any{
+								map[string]any{
+									"from": []any{
+										map[string]any{"ipBlock": map[string]any{"cidr": "192.168.0.0/16"}},
+									},
+									"ports": []any{
+										map[string]any{"protocol": "TCP", "port": 31443},
+									},
+								},
+							},
+						},
+					},
+				},
+				wantRendered:  true,
+				wantPort:      31443,
+				wantRuleCount: 1,
+				wantHasExtra:  true,
+			},
+			{
+				name: "enabled with controlPlane, scrapers, standaloneMonitoring, extraIngress, and custom securePort",
+				values: map[string]any{
+					"observability": map[string]any{
+						"standaloneMonitoring": map[string]any{"enabled": true},
+					},
+					"worker": map[string]any{
+						"securePort": 35443,
+						"networkPolicy": map[string]any{
+							"enabled": true,
+							"controlPlane": []any{
+								map[string]any{"ipBlock": map[string]any{"cidr": "0.0.0.0/0", "except": []any{"10.244.0.0/16"}}},
+							},
+							"scrapers": []any{
+								map[string]any{"namespaceSelector": map[string]any{"matchLabels": map[string]any{"kubernetes.io/metadata.name": "monitoring"}}},
+							},
+							"extraIngress": []any{
+								map[string]any{
+									"from": []any{
+										map[string]any{"ipBlock": map[string]any{"cidr": "192.168.0.0/16"}},
+									},
+									"ports": []any{
+										map[string]any{"protocol": "TCP", "port": 35443},
+									},
+								},
+							},
+						},
+					},
+				},
+				wantRendered:    true,
+				wantPort:        35443,
+				wantRuleCount:   4,
+				wantHasProm:     true,
+				wantHasScraper:  true,
+				wantHasExtra:    true,
+				wantControlCIDR: "0.0.0.0/0",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				rendered := renderChart(t, tc.values)
+				obj, ok := rendered[npKey]
+				assert.Equal(t, tc.wantRendered, ok)
+				if !tc.wantRendered {
+					return
+				}
+
+				var np npSpec
+				require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &np))
+				assert.Equal(t, map[string]string{
+					"app.kubernetes.io/part-of":   "gpustack-operator",
+					"app.kubernetes.io/component": "operator",
+					"app.kubernetes.io/name":      "gpustack-operator-worker",
+				}, np.Spec.PodSelector.MatchLabels)
+				assert.Equal(t, []string{"Ingress"}, np.Spec.PolicyTypes)
+				require.Len(t, np.Spec.Ingress, tc.wantRuleCount)
+
+				var sawControl, sawProm, sawScraper, sawExtra bool
+				for _, rule := range np.Spec.Ingress {
+					require.NotEmpty(t, rule.Ports)
+					assert.Equal(t, "TCP", rule.Ports[0].Protocol)
+					assert.Equal(t, tc.wantPort, rule.Ports[0].Port)
+					for _, peer := range rule.From {
+						if peer.IPBlock != nil && peer.IPBlock.CIDR == tc.wantControlCIDR {
+							sawControl = true
+						}
+						if peer.IPBlock != nil && peer.IPBlock.CIDR == "192.168.0.0/16" {
+							sawExtra = true
+						}
+						if peer.PodSelector != nil &&
+							peer.PodSelector.MatchLabels["app.kubernetes.io/component"] == "prometheus" &&
+							peer.PodSelector.MatchLabels["app.kubernetes.io/name"] == "gpustack-operator-prometheus" {
+							sawProm = true
+						}
+						if peer.NamespaceSelector != nil &&
+							peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] == "monitoring" {
+							sawScraper = true
+						}
+					}
+				}
+				assert.Equal(t, tc.wantControlCIDR != "", sawControl)
+				assert.Equal(t, tc.wantHasProm, sawProm)
+				assert.Equal(t, tc.wantHasScraper, sawScraper)
+				assert.Equal(t, tc.wantHasExtra, sawExtra)
+			})
+		}
+	})
+
+	t.Run("worker Deployment mounts projected device-manager token", func(t *testing.T) {
+		t.Parallel()
+
+		rendered := renderChart(t, nil)
+		obj, ok := rendered["Deployment/"+SystemNamespaceName+"/gpustack-operator-worker"]
+		require.True(t, ok, "expected worker Deployment")
+
+		var deploy struct {
+			Spec struct {
+				Template struct {
+					Spec struct {
+						Containers []struct {
+							Name         string `yaml:"name"`
+							VolumeMounts []struct {
+								Name      string `yaml:"name"`
+								MountPath string `yaml:"mountPath"`
+								ReadOnly  bool   `yaml:"readOnly"`
+							} `yaml:"volumeMounts"`
+						} `yaml:"containers"`
+						Volumes []struct {
+							Name      string `yaml:"name"`
+							Projected *struct {
+								DefaultMode int32 `yaml:"defaultMode"`
+								Sources     []struct {
+									ServiceAccountToken *struct {
+										Audience          string `yaml:"audience"`
+										ExpirationSeconds int64  `yaml:"expirationSeconds"`
+										Path              string `yaml:"path"`
+									} `yaml:"serviceAccountToken"`
+								} `yaml:"sources"`
+							} `yaml:"projected"`
+						} `yaml:"volumes"`
+					} `yaml:"spec"`
+				} `yaml:"template"`
+			} `yaml:"spec"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &deploy))
+
+		var sawMount bool
+		for _, ctr := range deploy.Spec.Template.Spec.Containers {
+			if ctr.Name != "main" {
+				continue
+			}
+			for _, vm := range ctr.VolumeMounts {
+				if vm.Name == "gpustack-device-manager-token" {
+					sawMount = true
+					assert.Equal(t, "/var/run/secrets/gpustack-device-manager", vm.MountPath)
+					assert.True(t, vm.ReadOnly)
+				}
+			}
+		}
+		assert.True(t, sawMount, "expected gpustack-device-manager-token volumeMount on worker main container")
+
+		var sawVolume bool
+		for _, vol := range deploy.Spec.Template.Spec.Volumes {
+			if vol.Name != "gpustack-device-manager-token" {
+				continue
+			}
+			sawVolume = true
+			require.NotNil(t, vol.Projected)
+			assert.Equal(t, int32(420), vol.Projected.DefaultMode)
+			require.Len(t, vol.Projected.Sources, 1)
+			require.NotNil(t, vol.Projected.Sources[0].ServiceAccountToken)
+			assert.Equal(t, "gpustack-device-manager", vol.Projected.Sources[0].ServiceAccountToken.Audience)
+			assert.Equal(t, int64(3600), vol.Projected.Sources[0].ServiceAccountToken.ExpirationSeconds)
+			assert.Equal(t, "token", vol.Projected.Sources[0].ServiceAccountToken.Path)
+		}
+		assert.True(t, sawVolume, "expected gpustack-device-manager-token projected volume on worker Deployment")
+	})
+
+	t.Run("kvCacheBackend.networkPolicy rendering and validation", func(t *testing.T) {
+		t.Parallel()
+
+		npKey := "NetworkPolicy/" + SystemNamespaceName + "/gpustack-operator-kv-cache-backend-leader"
+
+		type npDoc struct {
+			Spec struct {
+				PodSelector struct {
+					MatchLabels map[string]string `yaml:"matchLabels"`
+				} `yaml:"podSelector"`
+				PolicyTypes []string `yaml:"policyTypes"`
+				Ingress     []struct {
+					From []struct {
+						PodSelector *struct {
+							MatchLabels map[string]string `yaml:"matchLabels"`
+						} `yaml:"podSelector"`
+						NamespaceSelector *struct {
+							MatchLabels map[string]string `yaml:"matchLabels"`
+						} `yaml:"namespaceSelector"`
+					} `yaml:"from"`
+					Ports []struct {
+						Protocol string `yaml:"protocol"`
+						Port     int    `yaml:"port"`
+					} `yaml:"ports"`
+				} `yaml:"ingress"`
+			} `yaml:"spec"`
+		}
+
+		// Default enabled: admits RPC 50051 from anywhere and admin 9003 only from worker.
+		rendered := renderChart(t, nil)
+		obj, ok := rendered[npKey]
+		require.True(t, ok, "kvCacheBackend.networkPolicy must render by default")
+
+		var np npDoc
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &np))
+		assert.Equal(t, map[string]string{
+			"app.kubernetes.io/name":      "kv-cache-backend",
+			"app.kubernetes.io/component": "leader",
+		}, np.Spec.PodSelector.MatchLabels)
+		assert.Equal(t, []string{"Ingress"}, np.Spec.PolicyTypes)
+		require.Len(t, np.Spec.Ingress, 2)
+		assert.Empty(t, np.Spec.Ingress[0].From, "RPC port 50051 must stay open to all peers")
+		require.Len(t, np.Spec.Ingress[0].Ports, 1)
+		assert.Equal(t, 50051, np.Spec.Ingress[0].Ports[0].Port)
+		require.Len(t, np.Spec.Ingress[1].Ports, 1)
+		assert.Equal(t, 9003, np.Spec.Ingress[1].Ports[0].Port)
+		require.Len(t, np.Spec.Ingress[1].From, 1)
+		require.NotNil(t, np.Spec.Ingress[1].From[0].PodSelector)
+		assert.Equal(t, "operator", np.Spec.Ingress[1].From[0].PodSelector.MatchLabels["app.kubernetes.io/component"])
+
+		// Disabled omits NetworkPolicy.
+		disabled := renderChart(t, map[string]any{
+			"kvCacheBackend": map[string]any{
+				"networkPolicy": map[string]any{"enabled": false},
+			},
+		})
+		_, ok = disabled[npKey]
+		assert.False(t, ok, "kvCacheBackend.networkPolicy.enabled=false must omit NetworkPolicy")
+
+		// Standalone Prometheus + external scrapers admitted on port 9003.
+		withScrapers := renderChart(t, map[string]any{
+			"observability": map[string]any{
+				"standaloneMonitoring": map[string]any{"enabled": true},
+			},
+			"kvCacheBackend": map[string]any{
+				"networkPolicy": map[string]any{
+					"enabled": true,
+					"scrapers": []any{
+						map[string]any{"namespaceSelector": map[string]any{"matchLabels": map[string]any{"kubernetes.io/metadata.name": "monitoring"}}},
+					},
+				},
+			},
+		})
+		obj, ok = withScrapers[npKey]
+		require.True(t, ok)
+		var npWithScrapers npDoc
+		require.NoError(t, yaml.Unmarshal([]byte(obj.manifest), &npWithScrapers))
+		require.Len(t, npWithScrapers.Spec.Ingress, 4)
+
+		// Invalid non-bool enabled rejected under both schema and skip-schema validation.
+		for _, skipSchema := range []bool{false, true} {
+			chart, err := helmloader.Load(chartDir)
+			require.NoError(t, err)
+			_, err = renderReleaseErr(t, chart, map[string]any{
+				"kvCacheBackend": map[string]any{
+					"networkPolicy": map[string]any{"enabled": "true"},
+				},
+			}, skipSchema)
+			require.Error(t, err)
+		}
+	})
+}

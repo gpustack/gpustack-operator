@@ -165,12 +165,12 @@ To require login instead of anonymous `Viewer` access in Grafana, add
   `observability.standaloneMonitoring.prometheus.insecureSkipVerify=false` and
   `observability.standaloneMonitoring.prometheus.caConfigMapName` to verify a custom worker CA.
 - **Device Manager scrape job (`gpustack-operator-device-manager`)**: Scrapes
-  `gpustack-operator-device-manager` endpoints over HTTPS (`:32443`, `/metrics`) with
-  `insecure_skip_verify: true` and no Bearer token because Device Manager serves ephemeral
-  self-signed certificates.
+  `gpustack-operator-device-manager` endpoints over HTTPS (`:32443`, `/metrics`) with a Bearer
+  token and `insecure_skip_verify: true` because Device Manager serves ephemeral self-signed
+  certificates.
 - **Model Manager scrape job (`gpustack-operator-model-manager`)**: Scrapes
-  `gpustack-operator-model-manager` endpoints over HTTPS (`:32444`, `/metrics`) with
-  `insecure_skip_verify: true` when `modelManager.enabled=true`, relabeling
+  `gpustack-operator-model-manager` endpoints over HTTPS (`:32444`, `/metrics`) with a Bearer
+  token and `insecure_skip_verify: true` when `modelManager.enabled=true`, relabeling
   `__meta_kubernetes_endpoint_node_name` to `node`.
 - **KV Cache Backend scrape job (`gpustack-operator-kv-cache-backend`)**: Discovers managed
   `KVCacheBackend` leader `Service`s (`app.kubernetes.io/name=kv-cache-backend`,
@@ -183,11 +183,9 @@ To require login instead of anonymous `Viewer` access in Grafana, add
   Prometheus gets cluster-wide read-only `get/list/watch` on `Pod`s and scrapes Running
   `ModelDeployment` engine and router `Pod`s (`prometheus.io/scrape="true"`). Set `scrapeWorkloads=false`
   to omit this job and restrict discovery to the operator namespace.
-- **Automatic `NetworkPolicy` admission**: When `observability.standaloneMonitoring.enabled=true` is
-  set alongside `deviceManager.networkPolicy.enabled=true` (default `false`) or
-  `modelManager.networkPolicy.enabled=true` (default `true`), the chart automatically admits
-  standalone Prometheus `Pod`s on `deviceManager.securePort` (default `32443`) and
-  `modelManager.securePort` (default `32444`).
+- **Automatic `NetworkPolicy` admission**: With `observability.standaloneMonitoring.enabled=true`,
+  enabled `NetworkPolicy` resources (`worker`, `deviceManager`, `modelManager`, `kvCacheBackend`)
+  admit standalone Prometheus `Pod`s on ports `31443`, `32443`, `32444`, and `9003` respectively.
 
 ### Accessing dashboards
 
@@ -201,6 +199,42 @@ kubectl -n gpustack-system port-forward svc/gpustack-operator-prometheus 9090:90
 ```
 
 ## External monitoring integration
+
+### Metrics RBAC binding
+
+`worker`, `device-manager`, and `model-manager` enforce Kubernetes `TokenReview` and
+`SubjectAccessReview` (`nonResourceURLs: ["/metrics"]`, verb `get`) on `/metrics`. The Helm chart
+installs a shared `<fullname>-metrics-reader` `ClusterRole` (`gpustack-operator-metrics-reader` for
+release `gpustack-operator`) with zero default bindings.
+
+Grant your external Prometheus `ServiceAccount` access directly through Helm values (which renders
+a `ClusterRoleBinding` named `<fullname>-metrics-reader`):
+
+```yaml
+observability:
+  metricsReader:
+    subjects:
+      - namespace: monitoring
+        name: prometheus-k8s
+```
+
+If you manage RBAC outside the operator Helm release, create a `ClusterRoleBinding` referencing
+`<fullname>-metrics-reader` directly:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: external-prometheus-gpustack-metrics
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-k8s
+    namespace: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gpustack-operator-metrics-reader
+```
 
 ### Scrape configuration
 
@@ -239,6 +273,9 @@ scrape_configs:
     scheme: https
     metrics_path: /metrics
     honor_labels: false
+    authorization:
+      type: Bearer
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
     tls_config:
       insecure_skip_verify: true  # Device Manager serves ephemeral self-signed TLS certs.
     kubernetes_sd_configs:
@@ -260,6 +297,9 @@ scrape_configs:
     scheme: https
     metrics_path: /metrics
     honor_labels: false
+    authorization:
+      type: Bearer
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
     tls_config:
       insecure_skip_verify: true  # Model Manager TLS SANs match Service DNS names, not Pod IPs.
     kubernetes_sd_configs:
@@ -406,9 +446,10 @@ scrape_configs:
         regex: '^(vllm:|sglang:|llm_d_epp_|vllm_router_|sgl_router_|smg_).*'
 ```
 
-Use `role: endpoints` for Device Manager (`32443`), Model Manager (`32444`), and managed
-`KVCacheBackend` leader `Service`s (`admin` port `9003` on Ready leader endpoints only). Keep
-`honor_labels: false` on every job so workload labels never collide with Prometheus target identity.
+Use `role: endpoints` with Bearer token authentication for `worker` (`31443`), Device Manager
+(`32443`), and Model Manager (`32444`), and `role: endpoints` over HTTP (`admin` port `9003`) for
+managed `KVCacheBackend` leader `Service`s. Keep `honor_labels: false` on every job so workload
+labels never collide with Prometheus target identity.
 
 For `ModelDeployment` workloads, use `role: pod` with IPv4/IPv6 `__meta_kubernetes_pod_ip`
 rewriting, `prometheus.io/path` restricted to `^/metrics$`, and `metric_relabel_configs`
@@ -416,12 +457,36 @@ allowlisting engine and router metric prefixes.
 
 ### Scraper network policy
 
-`modelManager.networkPolicy.enabled` defaults to `true` (restricting port `32444`), while
-`deviceManager.networkPolicy.enabled` defaults to `false` (restricting port `32443` when enabled).
-Admit external Prometheus scraper `Pod`s through `modelManager.networkPolicy.scrapers` and
-`deviceManager.networkPolicy.scrapers`:
+`modelManager.networkPolicy.enabled` (`32444`) and `kvCacheBackend.networkPolicy.enabled`
+(`KVCacheBackend` leader admin and `/metrics` port `9003`, leaving RPC port `50051` open) default
+to `true`, while `deviceManager.networkPolicy.enabled` (`32443`) and `worker.networkPolicy.enabled`
+(`31443`) default to `false`. Admit external Prometheus scraper `Pod`s through each component's
+`scrapers` list.
+
+When enabling `worker.networkPolicy`, configure `controlPlane` (or `extraIngress`) so
+`kube-apiserver` webhooks and aggregated APIs stay reachable. Helm rejects
+`worker.networkPolicy.enabled=true` when both `controlPlane` and `extraIngress` are empty:
 
 ```yaml
+worker:
+  networkPolicy:
+    enabled: true
+    controlPlane:
+      - ipBlock:
+          cidr: 10.0.0.0/8
+    scrapers:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+
+kvCacheBackend:
+  networkPolicy:
+    enabled: true
+    scrapers:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+
 modelManager:
   networkPolicy:
     enabled: true
