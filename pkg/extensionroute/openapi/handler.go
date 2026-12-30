@@ -1,7 +1,9 @@
 package openapi
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -20,24 +22,33 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 )
 
+var errSourceUnavailable = errors.New("openapi source handler is not configured")
+
 // Extender extends the given OpenAPI3 spec and return it.
 type Extender func(spec *openspec3.OpenAPI) *openspec3.OpenAPI
 
-// Route registers the OpenAPI route with the given extenders.
-func Route(gvs []meta.GroupVersion, r *mux.Route, extenders ...Extender) {
+// RouteWithSource registers the loopback-only OpenAPI route, reading OpenAPI v3
+// documents in-process from source and extending the merged spec with extenders.
+func RouteWithSource(gvs []meta.GroupVersion, r *mux.Route, source http.Handler, extenders ...Extender) {
 	p, _ := r.GetPathTemplate()
-	r.Handler(http.StripPrefix(p, index(gvs, extenders...)))
+	h := http.StripPrefix(p, index(gvs, source, extenders...))
+	r.Handler(httpx.LoopbackAccessHandlerFunc(h.ServeHTTP))
 }
 
-func index(gvs []meta.GroupVersion, extenders ...Extender) http.Handler {
+func index(gvs []meta.GroupVersion, source http.Handler, extenders ...Extender) http.Handler {
 	in := interceptor{
-		gvs: gvs,
-		e:   extenders,
+		gvs:    gvs,
+		source: source,
+		e:      extenders,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bs, err := in.Proxy(r)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			status := http.StatusInternalServerError
+			if errors.Is(err, errSourceUnavailable) {
+				status = http.StatusServiceUnavailable
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 
@@ -47,13 +58,18 @@ func index(gvs []meta.GroupVersion, extenders ...Extender) http.Handler {
 }
 
 type interceptor struct {
-	gvs []meta.GroupVersion
-	e   []Extender
-	v   atomic.Value
-	g   singleflight.Group
+	gvs    []meta.GroupVersion
+	source http.Handler
+	e      []Extender
+	v      atomic.Value
+	g      singleflight.Group
 }
 
 func (l *interceptor) Proxy(r *http.Request) ([]byte, error) {
+	if l.source == nil {
+		return nil, errSourceUnavailable
+	}
+
 	if v := l.v.Load(); v != nil {
 		return v.([]byte), nil
 	}
@@ -64,27 +80,34 @@ func (l *interceptor) Proxy(r *http.Request) ([]byte, error) {
 
 		var s *openspec3.OpenAPI
 		for _, gv := range l.gvs {
-			reqURL := fmt.Sprintf("https://%s/openapi/v3/apis/%s/%s", r.Host, gv.Group, gv.Version)
+			reqPath := fmt.Sprintf("/openapi/v3/apis/%s/%s", gv.Group, gv.Version)
 
-			req, err := httpx.NewGetRequestWithContext(ctx, reqURL)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqPath, nil)
 			if err != nil {
 				return nil, fmt.Errorf("new request: %w", err)
 			}
+			req.Header.Set("Accept", "application/json")
 
-			resp, err := httpx.DefaultInsecureClient.Do(req)
-			if err != nil {
-				return nil, fmt.Errorf("do request: %w", err)
+			rec := newBufferedResponseWriter()
+			l.source.ServeHTTP(rec, req)
+			if rec.code != http.StatusOK {
+				return nil, fmt.Errorf("fetch openapi %s: unexpected status %d", reqPath, rec.code)
 			}
 
 			oas := new(openspec3.OpenAPI)
-			_ = json.NewDecoder(resp.Body).Decode(oas)
-			httpx.Close(resp)
+			if err := json.NewDecoder(&rec.body).Decode(oas); err != nil {
+				return nil, fmt.Errorf("decode openapi %s: %w", reqPath, err)
+			}
 
 			if s == nil {
 				s = oas
 				continue
 			}
 			mergeOpenAPI(oas, s)
+		}
+
+		if s == nil {
+			s = &openspec3.OpenAPI{}
 		}
 
 		s = decorate(s)
@@ -108,6 +131,39 @@ func (l *interceptor) Proxy(r *http.Request) ([]byte, error) {
 	}
 
 	return j.([]byte), nil
+}
+
+type bufferedResponseWriter struct {
+	header      http.Header
+	body        bytes.Buffer
+	code        int
+	wroteHeader bool
+}
+
+func newBufferedResponseWriter() *bufferedResponseWriter {
+	return &bufferedResponseWriter{
+		header: make(http.Header),
+		code:   http.StatusOK,
+	}
+}
+
+func (w *bufferedResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if w.wroteHeader {
+		return
+	}
+	w.code = statusCode
+	w.wroteHeader = true
+}
+
+func (w *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.body.Write(p)
 }
 
 func decorate(spec *openspec3.OpenAPI) *openspec3.OpenAPI {
@@ -326,6 +382,9 @@ func (gvkl _GroupVersionKindList) Validate() bool {
 
 func mergeOpenAPI(src, dst *openspec3.OpenAPI) {
 	if src.Paths != nil {
+		if dst.Paths == nil {
+			dst.Paths = &openspec3.Paths{}
+		}
 		for path, pathV := range src.Paths.Paths {
 			if dst.Paths.Paths == nil {
 				dst.Paths.Paths = make(map[string]*openspec3.Path)
@@ -344,6 +403,9 @@ func mergeOpenAPI(src, dst *openspec3.OpenAPI) {
 		}
 	}
 	if src.Components != nil {
+		if dst.Components == nil {
+			dst.Components = &openspec3.Components{}
+		}
 		for loc, schema := range src.Components.Schemas {
 			if dst.Components.Schemas == nil {
 				dst.Components.Schemas = make(map[string]*openvalidatespec.Schema)

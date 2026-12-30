@@ -10,10 +10,11 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/httpx"
 )
 
-// Route registers Swagger UI into the given mux route.
+// Route registers loopback-only Swagger UI into the given mux route.
 func Route(r *mux.Route) {
 	p, _ := r.GetPathTemplate()
-	r.Handler(http.StripPrefix(p, index()))
+	h := http.StripPrefix(p, index())
+	r.Handler(httpx.LoopbackAccessHandlerFunc(h.ServeHTTP))
 }
 
 func index() http.Handler {
