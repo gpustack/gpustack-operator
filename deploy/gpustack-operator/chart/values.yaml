@@ -1686,9 +1686,6 @@ topograph:
         drop:
           - ALL
 
-# -- Optional standalone observability stack for development and testing without an external
-# Prometheus or Grafana deployment. Disabled by default so production GPUStack clusters keep
-# using their own monitoring stack without port or lifecycle conflicts.
 # -- Managed KVCacheBackend leader network isolation settings.
 kvCacheBackend:
   # -- Restrict ingress to managed KVCacheBackend leader Pods' admin and `/metrics` port (`9003`)
@@ -1714,6 +1711,9 @@ kvCacheBackend:
     # -- Raw NetworkPolicyIngressRule entries appended verbatim to the leader NetworkPolicy.
     extraIngress: []
 
+# -- Optional standalone observability stack for development and testing without an external
+# Prometheus or Grafana deployment. Disabled by default so production GPUStack clusters keep
+# using their own monitoring stack without port or lifecycle conflicts.
 observability:
   metricsReader:
     # @schema

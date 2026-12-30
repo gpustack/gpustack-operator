@@ -2047,7 +2047,7 @@
       "type": "object"
     },
     "kvCacheBackend": {
-      "description": "Optional standalone observability stack for development and testing without an external\nPrometheus or Grafana deployment. Disabled by default so production GPUStack clusters keep\nusing their own monitoring stack without port or lifecycle conflicts.\nManaged KVCacheBackend leader network isolation settings.",
+      "description": "Managed KVCacheBackend leader network isolation settings.",
       "properties": {
         "networkPolicy": {
           "description": "Restrict ingress to managed KVCacheBackend leader Pods' admin and `/metrics` port (`9003`)\nto the operator worker, standalone Prometheus (when enabled), and configured `scrapers`, while\nkeeping RPC port `50051` open for inference engines and storage members.",
@@ -2967,6 +2967,7 @@
       "type": "object"
     },
     "observability": {
+      "description": "Optional standalone observability stack for development and testing without an external\nPrometheus or Grafana deployment. Disabled by default so production GPUStack clusters keep\nusing their own monitoring stack without port or lifecycle conflicts.",
       "properties": {
         "metricsReader": {
           "properties": {
