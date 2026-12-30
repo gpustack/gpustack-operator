@@ -3228,6 +3228,81 @@ func appendPostDeployFeedback(
 	}
 }
 
+type verifierFailurePayload struct {
+	Error  string `json:"error"`
+	Failed []struct {
+		Key    string `json:"key"`
+		Passed bool   `json:"passed"`
+		Reason string `json:"reason"`
+	} `json:"failed"`
+}
+
+// extractVerificationFailedKernelKeys parses the structured JSON failure summary emitted by
+// forge-verifier (e.g. `forge-verifier FAILED: {"error": "...", "failed": [...]}`).
+// When the JSON is complete and lists failed keys, it returns those sanitized keys with
+// complete=true. When the termination message was truncated (for example at Kubernetes' 4 KiB
+// cap) or unparseable, it returns complete=false so callers can fall back to artifact-wide
+// demotion rather than missing truncated keys.
+func extractVerificationFailedKernelKeys(rawMsg string) ([]string, bool) {
+	idx := strings.IndexByte(rawMsg, '{')
+	if idx < 0 {
+		return nil, false
+	}
+	var payload verifierFailurePayload
+	if err := json.Unmarshal([]byte(rawMsg[idx:]), &payload); err != nil {
+		return nil, false
+	}
+	if len(payload.Failed) == 0 {
+		return nil, false
+	}
+	keys := make([]string, 0, len(payload.Failed))
+	for _, item := range payload.Failed {
+		if item.Passed {
+			continue
+		}
+		if k := strings.TrimSpace(item.Key); k != "" {
+			keys = append(keys, k)
+		}
+	}
+	sanitized := sanitizeAffectedKernelKeys(keys)
+	if len(sanitized) == 0 {
+		return nil, false
+	}
+	return sanitized, true
+}
+
+// recordVerificationFailedFeedback appends a QuarantinedHard feedback entry when forge-verifier
+// rejects a sandbox generation so the next outer generation demotes the rejected incumbent(s)
+// from ForgeState instead of repeatedly re-shipping the same failing kernel(s).
+func recordVerificationFailedFeedback(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	generation int64,
+	rawVerifierMsg string,
+	trimmedMsg string,
+	now time.Time,
+) {
+	if rs == nil {
+		return
+	}
+	failedKeys, complete := extractVerificationFailedKernelKeys(rawVerifierMsg)
+	if !complete {
+		// Truncated or unstructured verifier failure (e.g. "Zero candidate kernels passed
+		// verification" cut off at the 4 KiB termination-message cap): omit AffectedKernelKeys
+		// so forge-runner applies artifact-wide demotion for this generation and does not miss
+		// failed keys that appeared past the truncation point.
+		failedKeys = nil
+	}
+	observedAt := meta.NewTime(now)
+	appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
+		Generation:         generation,
+		Verdict:            workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard,
+		Reason:             "VerificationFailed",
+		Message:            trimmedMsg,
+		AffectedKernelKeys: failedKeys,
+		ObservedAt:         &observedAt,
+	})
+}
+
 // forgePostDeployFeedbackFromStatus converts persisted role SLO post-deploy feedback entries into
 // the ForgeRequest wire schema, bounded to MaxPostDeployFeedbackEntries (8) and 64 KiB serialized.
 func forgePostDeployFeedbackFromStatus(
