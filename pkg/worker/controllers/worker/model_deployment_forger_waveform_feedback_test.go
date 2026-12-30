@@ -1875,6 +1875,74 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 	})
 }
 
+func TestIsMissingDispatchManifestError(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		msg  string
+		want bool
+	}{
+		{
+			name: "missing required path with ENOENT",
+			msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: Missing required path 'dispatch-manifest.json': [Errno 2] No such file or directory: '/run/gpustack/forge/output/dispatch-manifest.json'", "failed": []}`,
+			want: true,
+		},
+		{
+			name: "localized ENOENT with errno 2 only",
+			msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: [Errno 2] Datei oder Verzeichnis nicht gefunden", "failed": []}`,
+			want: true,
+		},
+		{
+			name: "go open ENOENT",
+			msg:  `forge-verifier FAILED: invalid dispatch-manifest.json: open /var/run/gpustack/forge/output/dispatch-manifest.json: no such file or directory`,
+			want: true,
+		},
+		{
+			name: "unreadable required path EACCES is not missing",
+			msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: Unreadable required path 'dispatch-manifest.json': [Errno 13] Permission denied: '/run/gpustack/forge/output/dispatch-manifest.json'", "failed": []}`,
+			want: false,
+		},
+		{
+			name: "legacy missing required path with EACCES is not missing",
+			msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: Missing required path 'dispatch-manifest.json': [Errno 13] Permission denied: '/run/gpustack/forge/output/dispatch-manifest.json'", "failed": []}`,
+			want: false,
+		},
+		{
+			name: "ELOOP too many levels is not missing",
+			msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: Missing required path 'dispatch-manifest.json': [Errno 40] Too many levels of symbolic links", "failed": []}`,
+			want: false,
+		},
+		{
+			name: "EISDIR is a directory is not missing",
+			msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: Missing required path 'dispatch-manifest.json': [Errno 21] Is a directory", "failed": []}`,
+			want: false,
+		},
+		{
+			name: "EIO input/output error is not missing",
+			msg:  `forge-verifier FAILED: {"error": "Invalid dispatch-manifest.json: Missing required path 'dispatch-manifest.json': [Errno 5] Input/output error", "failed": []}`,
+			want: false,
+		},
+		{
+			name: "non-empty failed array is never missing manifest",
+			msg:  `forge-verifier FAILED: {"error": "Missing required path 'dispatch-manifest.json': [Errno 2]", "failed": [{"key": "sglang/0.5/nvidia/sm_90a/moe_fused_block/0123456789abcdef"}]}`,
+			want: false,
+		},
+		{
+			name: "other file ENOENT is not missing dispatch manifest",
+			msg:  `forge-verifier FAILED: {"error": "Missing required path 'kernel.so': [Errno 2] No such file or directory", "failed": []}`,
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, isMissingDispatchManifestError(tc.msg))
+		})
+	}
+}
+
 // Verify ctrl.Request import stays cleanly used if extended; keep compiler happy.
 var _ = ctrl.Request{}
 

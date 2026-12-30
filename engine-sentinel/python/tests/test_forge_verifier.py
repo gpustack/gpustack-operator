@@ -6011,3 +6011,38 @@ def test_opus_g1_normalize_and_guard_row_canary_positional_zero_hole_12_and_4_te
     assert dense_out.shape == (4, 2)
     assert len(dense_out._backing) == (4 + DEFAULT_GUARD_CANARY_ROWS) * 2
     assert dense_out._vals == [float(i + 1) * 0.5 for i in range(8)]
+
+
+def test_verify_regular_file_distinguishes_missing_and_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    from gpustack_engine_sentinel.forge_verifier import _verify_regular_file
+
+    with pytest.raises(
+        ValueError,
+        match=r"Missing required path 'dispatch-manifest\.json': .*\[Errno 2\]",
+    ):
+        _verify_regular_file(tmp_path, "dispatch-manifest.json")
+
+    def _raise_eacces(path: os.PathLike[str] | str) -> os.stat_result:
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(os, "lstat", _raise_eacces)
+    with pytest.raises(
+        ValueError,
+        match=r"Unreadable required path 'dispatch-manifest\.json': .*\[Errno 13\]",
+    ) as exc_info:
+        _verify_regular_file(tmp_path, "dispatch-manifest.json")
+    assert "Missing required path" not in str(exc_info.value)
+
+    def _raise_eio(path: os.PathLike[str] | str) -> os.stat_result:
+        raise OSError(errno.EIO, "Input/output error", str(path))
+
+    monkeypatch.setattr(os, "lstat", _raise_eio)
+    with pytest.raises(
+        ValueError,
+        match=r"Unreadable required path 'dispatch-manifest\.json': .*\[Errno 5\]",
+    ):
+        _verify_regular_file(tmp_path, "dispatch-manifest.json")

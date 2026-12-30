@@ -3378,7 +3378,23 @@ func hasMissingDispatchManifestPhrase(msg string) bool {
 	if !strings.Contains(lower, modelforger.DispatchManifestFileName) {
 		return false
 	}
+	for _, nonMissing := range [...]string{
+		"unreadable required path",
+		"permission denied",
+		"[errno 13]",
+		"too many levels",
+		"[errno 40]",
+		"is a directory",
+		"[errno 21]",
+		"input/output error",
+		"[errno 5]",
+	} {
+		if strings.Contains(lower, nonMissing) {
+			return false
+		}
+	}
 	return strings.Contains(lower, "missing required path") ||
+		strings.Contains(lower, "[errno 2]") ||
 		strings.Contains(lower, "no such file or directory")
 }
 
