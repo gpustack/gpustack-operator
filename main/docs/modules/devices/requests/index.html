@@ -1346,7 +1346,7 @@ See <a href="#pool-troubleshooting">Pool troubleshooting</a>
 views (<code>EX</code>, <code>SH</code>, <code>SL</code>, and <code>PT</code>).</p>
 <h3 id="resource-keys">Resource keys</h3>
 <p><code>&lt;base&gt;</code> is the vendor extended resource (<code>nvidia.com/gpu</code>, <code>huawei.com/npu</code>, <code>amd.com/gpu</code>,
-<code>intel.com/gpu</code>, and others in <a href="https://github.com/gpustack/gpustack-operator/blob/c14e6f2cdc19a3f59f99baa350505b4d29f9447d/README.md#accelerator-support">Accelerator Support</a>
+<code>intel.com/gpu</code>, and others in <a href="https://github.com/gpustack/gpustack-operator/blob/3446d1b0cf1fbb828a4d203f6bedca7888a9f518/README.md#accelerator-support">Accelerator Support</a>
 ):</p>
 <table>
 	<thead>
@@ -1623,6 +1623,47 @@ request size, returned in ascending hardware order.</li>
 <li><strong>Unsupported modes</strong>: Hardware partitioning (<code>Partitioned</code> / MIG) ignores preferred-card
 annotations.</li>
 <li><strong>Pod scope</strong>: Both annotations apply at <code>Pod</code> scope across all containers requesting accelerators.</li>
+</ul>
+<h3 id="required-accelerator-placement">Required accelerator placement</h3>
+<p>Confine a <code>Pod</code> to specific accelerators on its scheduled <code>Node</code>, with no fallback to other cards:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Pod</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">required-card-pod</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">annotations</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">device.gpustack.ai/accelerator.required-index</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;0&#34;</span><span class="w">  </span><span class="c"># comma-separated Devices index list</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="c"># device.gpustack.ai/accelerator.required-id: &#34;GPU-...&#34;  # takes precedence over required-index</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">nodeName</span><span class="p">:</span><span class="w"> </span><span class="l">gpu-node-0 </span><span class="w"> </span><span class="c"># annotations constrain cards inside one node; pin the node separately</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">containers</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">main</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">ubuntu:24.04</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">limits</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">nvidia.com/gpu</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span></span></span></code></pre></div>
+</div>
+<ul>
+<li><strong>Annotation precedence</strong>: Presence of <code>device.gpustack.ai/accelerator.required-id</code> (even when
+empty) overrides <code>device.gpustack.ai/accelerator.required-index</code>, matching <code>preferred-id</code> over
+<code>preferred-index</code>.</li>
+<li><strong>Fail-closed enforcement</strong>: <code>GetPreferredAllocation</code> filters candidate cards to the required set,
+and <code>Allocate</code> rejects any card outside that set with <code>FailedPrecondition</code> (kubelet reports
+<code>UnexpectedAdmissionError</code>) instead of falling back to another card. Empty, malformed, or
+unmatched values allow no card.</li>
+<li><strong>All managed modes</strong>: Enforced across <code>Exclusive</code>, <code>Shared</code>, <code>Sliced</code>, and <code>Partitioned</code>
+allocations served by GPUStack&rsquo;s <code>Managed</code> device plugin. Nodes using external vendor device
+plugins (<code>External</code> mode) do not read these annotations.</li>
+<li><strong>Composes with preferred annotations</strong>: When both <code>required-*</code> and <code>preferred-*</code> annotations are
+set, <code>required-*</code> defines the allowed set and <code>preferred-*</code> ranks cards within that set.</li>
+<li><strong>Pod scope</strong>: Applies at <code>Pod</code> scope across all containers requesting accelerators. Only the
+current container&rsquo;s prior claim can exempt a card on replay. Queued Pods cannot supply
+<code>device.gpustack.ai/accelerator.allocated</code> on creation.</li>
+<li><strong>Index format</strong>: Use unsigned ASCII decimal indices without leading zeros, except for <code>0</code>.</li>
+<li><strong>Queue admission</strong>: Kueue AdmissionCheck does not inspect <code>required-*</code>. A queued Pod can be
+admitted while its required card is busy. If its controller recreates the failed Pod, admission
+and device-plugin refusal can repeat until the card becomes available.</li>
 </ul>
 <h2 id="request-rules">Request rules</h2>
 <p>Admission groups containers by lifetime: standard <em><code>spec.initContainers</code></em> (without
@@ -2066,6 +2107,7 @@ is on <code>Hold</code> (<code>empty-plan-hold</code> or <code>spec.inactive: tr
         <li><a href="#pod-request-examples">Pod request examples</a></li>
         <li><a href="#instance-api-requests">Instance API requests</a></li>
         <li><a href="#preferred-accelerator-placement">Preferred accelerator placement</a></li>
+        <li><a href="#required-accelerator-placement">Required accelerator placement</a></li>
       </ul>
     </li>
     <li><a href="#request-rules">Request rules</a>
