@@ -231,8 +231,8 @@ func TestResourceServer_RequiredAccelerators_PreferredAllocation(t *testing.T) {
 	t.Run("required-id filters out other cards even when preferred names another", func(t *testing.T) {
 		pod := &core.Pod{ObjectMeta: meta.ObjectMeta{
 			Annotations: map[string]string{
-				RequiredAcceleratorIDAnnoKey:    "dev-1",
-				_PreferredAcceleratorIDAnnoKey:  "dev-0",
+				RequiredAcceleratorIDAnnoKey:   "dev-1",
+				_PreferredAcceleratorIDAnnoKey: "dev-0",
 			},
 		}}
 		resp, err := s.getContainerPreferredAllocationResponse(&ContainerPreferredAllocationRequest{

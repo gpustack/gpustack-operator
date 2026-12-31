@@ -875,15 +875,14 @@ with no fallback:
   `Devices.spec.groups[].accelerators[].index` values resolved within the resource server's
   manufacturer when `required-id` is absent.
 
-In `GetPreferredAllocation` (`Exclusive`, `Shared`, `Sliced`), cards outside the required set are
-removed from the candidate pool before `preferred-*` ranking or fallback runs. In `Allocate`
-(`Exclusive`, `Shared`, `Sliced`, `Partitioned`), any card outside the required set (and not already
-held by the `Pod`) is rejected with gRPC `FailedPrecondition` (`UnexpectedAdmissionError` in
-kubelet), and malformed/empty/unmatched values fail closed. When multiple unclaimed pending `Pod`s
-on the node disagree on their required-card verdict and kubelet's pending record cannot disambiguate
-them, `getAllocatingPod` refuses the ambiguous call rather than risk cross-`Pod` misassignment.
-For queued `Pod`s, `PodWebhook` additionally rejects malformed or empty `required-id` /
-`required-index` values at `CREATE` time. See
+In `GetPreferredAllocation` (`Exclusive`, `Shared`, `Sliced`), disallowed cards are removed before
+`preferred-*` ranking runs. In `Allocate` (`Exclusive`, `Shared`, `Sliced`, `Partitioned`), any card
+outside the required set (and not already held by the `Pod`) fails with gRPC `FailedPrecondition`,
+and malformed, empty, or unmatched values fail closed.
+
+When unclaimed pending `Pod`s disagree on their required-card verdict and kubelet's pending record
+cannot disambiguate them, `getAllocatingPod` refuses the call to prevent cross-`Pod` misassignment.
+For queued `Pod`s, `PodWebhook` also rejects malformed or empty values at `CREATE` time. See
 [Required accelerator placement](../modules/devices/requests.md#required-accelerator-placement).
 
 ### Fungible partition tokens

@@ -1,8 +1,10 @@
 # KEP: Required Intra-Node Accelerator Placement (`required-id` / `required-index`)
 
+Status: Shipped
+Type: Feature
+
 - **Date:** 2026-12-30
-- **Status:** Implemented
-- **PR:** `gpustack/gpustack-operator#1041`
+- **PR:** `gpustack/gpustack-operator#1076` (supersedes `#1041`)
 
 ## Summary
 
