@@ -246,6 +246,43 @@ spec:
   annotations.
 - **Pod scope**: Both annotations apply at `Pod` scope across all containers requesting accelerators.
 
+### Required accelerator placement
+
+Confine a `Pod` to specific accelerators on its scheduled `Node`, with no fallback to other cards:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: required-card-pod
+  annotations:
+    device.gpustack.ai/accelerator.required-index: "0"  # comma-separated Devices index list
+    # device.gpustack.ai/accelerator.required-id: "GPU-..."  # takes precedence over required-index
+spec:
+  nodeName: gpu-node-0  # annotations constrain cards inside one node; pin the node separately
+  containers:
+    - name: main
+      image: ubuntu:24.04
+      resources:
+        limits:
+          nvidia.com/gpu: "1"
+```
+
+- **Annotation precedence**: Presence of `device.gpustack.ai/accelerator.required-id` (even when
+  empty) overrides `device.gpustack.ai/accelerator.required-index`, matching `preferred-id` over
+  `preferred-index`.
+- **Fail-closed enforcement**: `GetPreferredAllocation` filters candidate cards to the required set,
+  and `Allocate` rejects any card outside that set with `FailedPrecondition` (kubelet reports
+  `UnexpectedAdmissionError`) instead of falling back to another card. Empty, malformed, or
+  unmatched values allow no card.
+- **All managed modes**: Enforced across `Exclusive`, `Shared`, `Sliced`, and `Partitioned`
+  allocations served by GPUStack's `Managed` device plugin. Nodes using external vendor device
+  plugins (`External` mode) do not read these annotations.
+- **Composes with preferred annotations**: When both `required-*` and `preferred-*` annotations are
+  set, `required-*` defines the allowed set and `preferred-*` ranks cards within that set.
+- **Pod scope**: Applies at `Pod` scope across all containers requesting accelerators. Cards the
+  `Pod` already holds remain permitted on replayed `Allocate` calls and sibling containers.
+
 ## Request rules
 
 Admission groups containers by lifetime: standard *`spec.initContainers`* (without

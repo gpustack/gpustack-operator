@@ -19,6 +19,7 @@ import (
 	kueuectrlconst "sigs.k8s.io/kueue/pkg/controller/constants"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
 	"gpustack.ai/gpustack/pkg/utils/quantityx"
@@ -1125,6 +1126,14 @@ func validatePodAcceleratorRequest(pod *core.Pod) field.ErrorList {
 		for _, base := range claim[nodefeature.ResourceFamilyPartitioned] {
 			errs = append(errs, validatePartitionRequest(pc.ctr, base, limPath)...)
 		}
+	}
+
+	if key, detail := deviceplugin.ValidateRequiredAcceleratorAnnotations(pod.Annotations); key != "" {
+		errs = append(errs, field.Invalid(
+			field.NewPath("metadata", "annotations").Key(key),
+			pod.Annotations[key],
+			detail,
+		))
 	}
 
 	return errs

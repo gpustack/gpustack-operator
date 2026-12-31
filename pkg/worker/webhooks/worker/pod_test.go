@@ -2396,4 +2396,61 @@ func TestPodWebhook_ExternalShared(t *testing.T) {
 			})
 		})
 	})
+
+	t.Run("required accelerator annotation validation", func(t *testing.T) {
+		const nvidiaWhole = core.ResourceName("nvidia.com/gpu")
+		cases := []struct {
+			name        string
+			annotations map[string]string
+			wantErr     string
+		}{
+			{
+				name:        "valid required-id",
+				annotations: map[string]string{"device.gpustack.ai/accelerator.required-id": "GPU-0,GPU-1"},
+			},
+			{
+				name:        "valid required-index",
+				annotations: map[string]string{"device.gpustack.ai/accelerator.required-index": "0,2"},
+			},
+			{
+				name:        "empty required-id rejected",
+				annotations: map[string]string{"device.gpustack.ai/accelerator.required-id": " , "},
+				wantErr:     "names no accelerator",
+			},
+			{
+				name:        "blank element in required-id rejected",
+				annotations: map[string]string{"device.gpustack.ai/accelerator.required-id": "GPU-0,"},
+				wantErr:     "empty accelerator ID",
+			},
+			{
+				name:        "empty required-index rejected",
+				annotations: map[string]string{"device.gpustack.ai/accelerator.required-index": ""},
+				wantErr:     "names no accelerator index",
+			},
+			{
+				name:        "negative required-index rejected",
+				annotations: map[string]string{"device.gpustack.ai/accelerator.required-index": "-1"},
+				wantErr:     "invalid accelerator index",
+			},
+			{
+				name:        "non-numeric required-index rejected",
+				annotations: map[string]string{"device.gpustack.ai/accelerator.required-index": "0,bad"},
+				wantErr:     "invalid accelerator index",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				pod := slicedPod(map[core.ResourceName]string{nvidiaWhole: "1"})
+				pod.Annotations = tc.annotations
+				errs := validatePodAcceleratorRequest(pod)
+				if tc.wantErr == "" {
+					assert.Empty(t, errs)
+					return
+				}
+				require.NotEmpty(t, errs)
+				assert.Contains(t, errs.ToAggregate().Error(), tc.wantErr)
+			})
+		}
+	})
 }

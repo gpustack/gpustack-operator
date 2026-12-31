@@ -1383,6 +1383,10 @@ type _AllocationMatch struct {
 	// the resource. It outranks every tier below: a candidate kubelet does not report as waiting
 	// is not the one being admitted. Nil when kubelet could not be asked.
 	Kubelet *_KubeletPending
+	// ClaimVerdict, when set, returns what a candidate Pod's required-accelerator constraint makes
+	// of this call. Unclaimed candidates that disagree cannot stand in for one another, so the call
+	// is refused rather than answered for whichever ranks first.
+	ClaimVerdict func(pod *core.Pod) string
 }
 
 func (r *DevicesReconciler) getAllocatingPodWithRetry(
@@ -1439,8 +1443,36 @@ func (r *DevicesReconciler) getAllocatingPod(
 	logger := ctrllog.FromContext(ctx)
 	feasible, infeasible, claimed := r.classifyAllocatingCandidates(podList.Items, match)
 	feasible, infeasible, claimed = narrowToKubeletPending(logger, match, feasible, infeasible, claimed)
+	if err = rejectMixedClaims(match, slices.Concat(feasible, infeasible)); err != nil {
+		return nil, nil, err
+	}
 
 	return rankAllocatingCandidate(logger, match, feasible, infeasible, claimed)
+}
+
+// rejectMixedClaims refuses a call whose unclaimed candidates disagree on what their
+// required-accelerator constraints make of it. The heuristic may pick any of them, and picking
+// wrong would give one Pod an accelerator only the other may take. With kubelet's own record at
+// hand one Pod is left, so this fires only where that record is switched off or names several.
+//
+// Infeasible candidates count although a feasible one outranks them. Feasible tells which Pod could
+// be served, not which one kubelet is admitting: the call may well be the infeasible Pod's own, and
+// answering it for the feasible one would start the infeasible Pod on an accelerator its constraint
+// rules out. The refusal does not last: kubelet asks once per Pod and fails the one refused, which
+// takes it out of the candidates.
+func rejectMixedClaims(match _AllocationMatch, unclaimed []_AllocatingCandidate) error {
+	if match.ClaimVerdict == nil || len(unclaimed) < 2 {
+		return nil
+	}
+	first := match.ClaimVerdict(unclaimed[0].pod)
+	for _, c := range unclaimed[1:] {
+		if match.ClaimVerdict(c.pod) != first {
+			return fmt.Errorf("pods %s and %s both wait for %s with different required accelerator constraints, "+
+				"and which one this call serves cannot be told",
+				kubemeta.GetNamespacedNameKey(unclaimed[0].pod), kubemeta.GetNamespacedNameKey(c.pod), match.ResourceName)
+		}
+	}
+	return nil
 }
 
 // narrowToKubeletPending keeps, in every tier, only the candidates kubelet reports as waiting for a
