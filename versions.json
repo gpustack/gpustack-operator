@@ -98,6 +98,12 @@
       "kind": "development"
     },
     {
+      "name": "v0.14.0-rc3",
+      "path": "v0.14.0-rc3/",
+      "commit": "3446d1b0cf1fbb828a4d203f6bedca7888a9f518",
+      "kind": "prerelease"
+    },
+    {
       "name": "v0.14.0-rc2",
       "path": "v0.14.0-rc2/",
       "commit": "b73499cd07d7173ab71f6b8b0db054f0322a93d9",
@@ -205,6 +211,12 @@
       "name": "v0.14.0-rc2",
       "path": "v0.14.0-rc2/",
       "commit": "b73499cd07d7173ab71f6b8b0db054f0322a93d9",
+      "kind": "prerelease"
+    },
+    {
+      "name": "v0.14.0-rc3",
+      "path": "v0.14.0-rc3/",
+      "commit": "3446d1b0cf1fbb828a4d203f6bedca7888a9f518",
       "kind": "prerelease"
     },
     {
