@@ -4528,12 +4528,10 @@ def _allocate_l2_flush_buffer(
             )
         except Exception:
             pass
-    if not callable(empty_fn):
+    if not callable(empty_fn) or dtype_i32 is None:
         return None
-    elem_bytes = 4 if dtype_i32 is not None else 1
-    fallback_count = max(1, eff_bytes // elem_bytes)
     try:
-        buf = empty_fn((fallback_count,), device=device, dtype=dtype_i32)
+        buf = empty_fn((count,), device=device, dtype=dtype_i32)
     except Exception:
         return None
     fill_fn = getattr(buf, "fill_", None)

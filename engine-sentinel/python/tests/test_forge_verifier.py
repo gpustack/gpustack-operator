@@ -7136,6 +7136,20 @@ def test_allocate_l2_flush_buffer_prefers_uint8_ones_and_fallbacks() -> None:
     assert buf_i32 is not None
     assert i32_calls == [((fv.DEFAULT_L2_FLUSH_MIN_BYTES // 4,), "int32", "cuda")]
 
+    # 4. Returns None instead of calling empty(dtype=None) when both uint8 and int32 are absent.
+    torch_no_dtypes = SimpleNamespace(
+        empty=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("empty must not be called with dtype=None")
+        ),
+        cuda=SimpleNamespace(
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: SimpleNamespace(
+                L2_cache_size=4 * 1024 * 1024
+            ),
+        ),
+    )
+    assert fv._allocate_l2_flush_buffer(torch_no_dtypes, "cuda") is None
+
 
 def test_measure_calibration_anchor_discards_warmup_call_and_emits_used_graph() -> None:
     import contextlib
