@@ -2454,3 +2454,16 @@ func TestPodWebhook_ExternalShared(t *testing.T) {
 		}
 	})
 }
+
+func TestPodWebhookAllocationRecordOnlyAfterCreate(t *testing.T) {
+	webhook := newPodWebhook()
+	pod := slicedPod(nil)
+	original := pod.DeepCopy()
+	const key = "device.gpustack.ai/accelerator.allocated"
+	pod.Annotations = map[string]string{key: `{"main":{}}`}
+	_, err := webhook.ValidateCreate(context.Background(), pod)
+	require.True(t, kerrors.IsInvalid(err))
+	require.ErrorContains(t, err, key)
+	_, err = webhook.ValidateUpdate(context.Background(), original, pod)
+	require.NoError(t, err)
+}

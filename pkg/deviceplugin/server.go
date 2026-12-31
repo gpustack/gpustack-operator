@@ -3,6 +3,7 @@ package deviceplugin
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -375,6 +376,9 @@ func partitionRoomOf(devs *workercore.Devices, res Resource, ceiling int32, unhe
 // The resulting preferred allocation is not guaranteed to be the allocation ultimately performed by the Device Manager.
 // It is only designed to help the Device Manager make a more informed allocation decision when possible.
 func (s *ResourceServer) GetPreferredAllocation(ctx context.Context, req *PreferredAllocationRequest) (*PreferredAllocationResponse, error) {
+	empty := &PreferredAllocationResponse{
+		ContainerResponses: []*ContainerPreferredAllocationResponse{{}},
+	}
 	// The visibility and partition token pools are flat and interchangeable — a visibility token
 	// resolves to the pod's already-reserved device, and a partition token to whatever accelerator
 	// Allocate chooses — so neither has a preference to express. Return an empty response (kubelet
@@ -382,31 +386,33 @@ func (s *ResourceServer) GetPreferredAllocation(ctx context.Context, req *Prefer
 	// the real devices they name.
 	if s.AllocationMode == workercore.DeviceAllocationModeVisibility ||
 		s.AllocationMode == workercore.DeviceAllocationModePartitioned {
-		return &PreferredAllocationResponse{
-			ContainerResponses: []*ContainerPreferredAllocationResponse{{}},
-		}, nil
+		return empty, nil
 	}
 
 	ctrReq := req.GetContainerRequests()[0]
-
 	resName := s.ResourceName()
-	resQuantity := *resource.NewQuantity(int64(ctrReq.GetAllocationSize()), resource.DecimalSI)
-	// Advisory path: do not skip reserved containers (kubelet may ignore this hint, and the
-	// authoritative identification with skip-reserved happens in Allocate).
-	pod, ctr, err := s.Reconciler.getAllocatingPodWithRetry(ctx, _AllocationMatch{
-		ResourceName: resName,
-		Quantity:     resQuantity,
-		Kubelet:      s.Reconciler.kubeletPending(ctx, resName),
-	})
+	pending, err := s.Reconciler.kubeletPending(ctx, resName)
 	if err != nil {
-		s.Logger.Error(err, "get allocating pod for preferred allocation")
-		return nil, grpcstatus.Errorf(grpccodes.Internal, "get allocating pod for preferred allocation: %v", err)
+		s.Logger.Info("skipping preferred allocation without kubelet pod resources", "reason", err.Error())
+		return empty, nil
 	}
-
 	devs, err := s.Reconciler.getDevices(ctx)
 	if err != nil {
 		s.Logger.Error(err, "get devices for preferred allocation")
-		return nil, grpcstatus.Errorf(grpccodes.Internal, "get devices for preferred allocation: %v", err)
+		return empty, nil
+	}
+	// Match Allocate's reservation and constraint checks. An advisory RPC must
+	// never fail admission while the identity of the caller is uncertain.
+	pod, ctr, err := s.Reconciler.getAllocatingPod(ctx, _AllocationMatch{
+		ResourceName: resName,
+		Quantity:     *resource.NewQuantity(int64(ctrReq.GetAllocationSize()), resource.DecimalSI),
+		SkipReserved: true,
+		Kubelet:      pending,
+		ClaimVerdict: s.requiredVerdict(devs),
+	})
+	if err != nil {
+		s.Logger.Info("skipping preferred allocation", "reason", err.Error())
+		return empty, nil
 	}
 
 	// The hint reads the same room the Allocate refusal will: a hint drawn from the ledger alone
@@ -450,10 +456,10 @@ func (s *ResourceServer) getContainerPreferredAllocationResponse(
 
 	// Accelerators the Pod's required-placement annotation rules out are removed before any
 	// preference is weighed, so neither the walk nor its unselected fallback can offer one.
-	// Cards the Pod already holds stay, as Allocate passes them too.
+	// Cards this container already holds stay, as Allocate passes them too.
 	req := RequiredAcceleratorsOf(pod, devs, s.Manufacturer)
 	if req.Constrained() {
-		held := sync.OnceValue(func() sets.Set[Resource] { return s.heldCards(pod) })
+		held := sync.OnceValue(func() sets.Set[Resource] { return s.heldCards(pod, ctr) })
 		maps.DeleteFunc(availableResTokensMap, func(res Resource, _ []ResourceToken) bool {
 			return req.Refusal(res.Device) != "" && !held().Has(res)
 		})
@@ -901,10 +907,13 @@ func (s *ResourceServer) decideAllocation(
 		SkipReserved: true,
 		Feasible:     s.candidateFeasible(devs, tokensByCard, occupied, sliced),
 		Kubelet:      kubelet,
-		ClaimVerdict: s.requiredVerdict(devs, tokensByCard),
+		ClaimVerdict: s.requiredVerdict(devs),
 	})
 	if err != nil {
 		s.Logger.Error(err, "get allocating pod for allocation")
+		if errors.Is(err, errMixedClaims) {
+			return d, grpcstatus.Error(grpccodes.FailedPrecondition, err.Error())
+		}
 		return d, grpcstatus.Errorf(grpccodes.Internal, "get allocating pod for allocation: %v", err)
 	}
 	d.PriorClaim = s.priorClaimOf(d.Pod, d.Container.Name)
@@ -934,7 +943,7 @@ func (s *ResourceServer) decideAllocation(
 		}
 	}
 
-	if err = s.rejectUnrequiredCards(devs, tokensByCard, d.Pod); err != nil {
+	if err = s.rejectUnrequiredCards(devs, tokensByCard, d.Pod, d.Container); err != nil {
 		return d, err
 	}
 
@@ -1363,13 +1372,19 @@ func (s *ResourceServer) choosePartitionCards(
 		cardTokens, placements = priorPartitionTokens(pred.Devices)
 	}
 	if cardTokens == nil {
-		candidates, byID, excluded := s.partitionCandidates(d.Devices, occupied, profile, RequiredAcceleratorsOf(d.Pod, d.Devices, s.Manufacturer))
+		required := RequiredAcceleratorsOf(d.Pod, d.Devices, s.Manufacturer)
+		candidates, byID, excluded := s.partitionCandidates(d.Devices, occupied, profile, required)
 		selections, placed := device.SelectPartitionPlacements(candidates, len(deviceIDs))
 		if !placed {
 			detail := partitionRefusalDetail(candidates, byID, excluded)
 			s.Logger.Error(nil, "no card can host the requested partition profile",
 				"pod", kubemeta.GetNamespacedNameKey(d.Pod), "profile", profile,
 				"instances", len(deviceIDs), "candidates", len(candidates), "cards", detail)
+			if required.Constrained() {
+				return nil, nil, unitsPerToken, grpcstatus.Errorf(grpccodes.FailedPrecondition,
+					"pod %s may take only %s, cannot place %d instance(s) of partition profile %q: %s",
+					kubemeta.GetNamespacedNameKey(d.Pod), required, len(deviceIDs), profile, detail)
+			}
 			return nil, nil, unitsPerToken, grpcstatus.Errorf(grpccodes.ResourceExhausted,
 				"no card on this node can host %d instance(s) of partition profile %q: %s",
 				len(deviceIDs), profile, detail)
@@ -1536,28 +1551,22 @@ func partitionTokens(
 	return tokens, placements
 }
 
-// requiredVerdict tells pending candidates apart by what their required-accelerator constraint
-// makes of this Allocate call: whether it allows every accelerator kubelet offered, or, for a
-// partition, the constraint itself, since partition tokens name no accelerator.
-func (s *ResourceServer) requiredVerdict(
-	devs *workercore.Devices, cardTokens map[Resource][]ResourceToken,
-) func(*core.Pod) string {
-	if s.AllocationMode == workercore.DeviceAllocationModePartitioned {
-		return func(pod *core.Pod) string {
-			return RequiredAcceleratorsOf(pod, devs, s.Manufacturer).String()
-		}
-	}
-	return func(pod *core.Pod) string {
+// requiredVerdict compares the full constraint even when both candidates
+// accept (or refuse) this offer. Only the current container can replay a claim.
+func (s *ResourceServer) requiredVerdict(devs *workercore.Devices) func(*core.Pod, *core.Container) string {
+	return func(pod *core.Pod, ctr *core.Container) string {
 		req := RequiredAcceleratorsOf(pod, devs, s.Manufacturer)
 		if !req.Constrained() {
-			return "allowed"
+			return req.String()
 		}
-		for res := range cardTokens {
-			if req.Refusal(res.Device) != "" {
-				return "refused"
+		var exempt []string
+		for card := range s.heldCards(pod, ctr) {
+			if req.Refusal(card.Device) != "" {
+				exempt = append(exempt, card.String())
 			}
 		}
-		return "allowed"
+		slices.Sort(exempt)
+		return fmt.Sprintf("%q held=%q", req.String(), exempt)
 	}
 }
 
@@ -1565,10 +1574,9 @@ func (s *ResourceServer) requiredVerdict(
 // required-placement annotation rules out. kubelet picks freely once the advisory hint cannot be
 // met, so this is the authoritative node-local backstop.
 //
-// An accelerator the Pod already holds passes so replayed Allocate calls and sibling containers
-// reusing a held card are never broken.
+// An accelerator already held by this container passes on replay.
 func (s *ResourceServer) rejectUnrequiredCards(
-	devs *workercore.Devices, cardTokens map[Resource][]ResourceToken, pod *core.Pod,
+	devs *workercore.Devices, cardTokens map[Resource][]ResourceToken, pod *core.Pod, ctr *core.Container,
 ) error {
 	req := RequiredAcceleratorsOf(pod, devs, s.Manufacturer)
 	if !req.Constrained() {
@@ -1583,7 +1591,7 @@ func (s *ResourceServer) rejectUnrequiredCards(
 	if len(reasons) == 0 {
 		return nil
 	}
-	for res := range s.heldCards(pod) {
+	for res := range s.heldCards(pod, ctr) {
 		delete(reasons, res.String())
 	}
 	if len(reasons) == 0 {
@@ -1597,32 +1605,19 @@ func (s *ResourceServer) rejectUnrequiredCards(
 		kubemeta.GetNamespacedNameKey(pod), req, card, reasons[card])
 }
 
-// heldCards returns the accelerators any container of pod already holds, from in-process
-// reservations and the durable allocation annotation.
-func (s *ResourceServer) heldCards(pod *core.Pod) sets.Set[Resource] {
+// heldCards uses the same reservation and pending-release precedence as replay.
+// A record under another container name cannot exempt a forbidden card.
+func (s *ResourceServer) heldCards(pod *core.Pod, ctr *core.Container) sets.Set[Resource] {
 	held := sets.New[Resource]()
-	if pod == nil {
+	if pod == nil || ctr == nil {
 		return held
 	}
-	add := func(status workercore.DevicesStatus) {
-		for i := range status.Groups {
-			for j := range status.Groups[i].Accelerators {
-				held.Insert(Resource{Group: status.Groups[i].ID, Device: status.Groups[i].Accelerators[j].ID})
+	if prior := s.priorClaimOf(pod, ctr.Name); prior != nil {
+		for _, group := range prior.Devices.Groups {
+			for _, acc := range group.Accelerators {
+				held.Insert(Resource{Group: group.ID, Device: acc.ID})
 			}
 		}
-	}
-	if s.Reconciler != nil {
-		for _, reservation := range s.Reconciler.reservationsFor(pod.UID) {
-			add(reservation.Allocated)
-		}
-	}
-	allocations, err := AllocatedAcceleratorsOf(pod)
-	if err != nil {
-		s.Logger.Error(err, "allocation record unreadable, treating the pod as holding no recorded card",
-			"pod", kubemeta.GetNamespacedNameKey(pod))
-	}
-	for _, allocation := range allocations {
-		add(allocation.Devices)
 	}
 	return held
 }

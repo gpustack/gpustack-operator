@@ -937,6 +937,13 @@ func (r *PodWebhook) partitionContainerUnits(
 func (r *PodWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) (ctrladmission.Warnings, error) {
 	pod := obj.(*core.Pod)
 
+	// Only the device plugin may seed replay state, after admission.
+	if _, supplied := pod.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey]; supplied {
+		return nil, kerrors.NewInvalid(core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name,
+			field.ErrorList{field.Forbidden(field.NewPath("metadata", "annotations").Key(deviceplugin.AllocatedAcceleratorAnnoKey),
+				"allocation records are written by the device plugin after admission")})
+	}
+
 	if errs := validatePodAcceleratorRequest(pod); len(errs) > 0 {
 		return nil, kerrors.NewInvalid(core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name, errs)
 	}

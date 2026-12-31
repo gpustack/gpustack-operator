@@ -2,7 +2,6 @@ package deviceplugin
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -116,7 +115,7 @@ func (r RequiredAccelerators) String() string {
 	case r.invalid != "":
 		return "no accelerator (" + r.invalid + ")"
 	case r.ids != nil && r.ids.Len() > 0:
-		return fmt.Sprintf("required accelerators %v", sets.List(r.ids))
+		return "required accelerators [" + strings.Join(sets.List(r.ids), ",") + "]"
 	case r.label != "":
 		return r.label
 	case r.ids != nil:
@@ -164,24 +163,10 @@ func parseRequiredIndexes(raw string) (sets.Set[int], error) {
 			return nil, fmt.Errorf("annotation %s contains an empty accelerator index", RequiredAcceleratorIndexAnnoKey)
 		}
 		idx, err := strconv.Atoi(token)
-		if err != nil || idx < 0 {
+		if err != nil || idx < 0 || strconv.Itoa(idx) != token {
 			return nil, fmt.Errorf("annotation %s has invalid accelerator index %q", RequiredAcceleratorIndexAnnoKey, token)
 		}
 		indexes.Insert(idx)
 	}
 	return indexes, nil
-}
-
-// Equal reports whether r and o impose the exact same constraint.
-func (r RequiredAccelerators) Equal(o RequiredAccelerators) bool {
-	if r.invalid != o.invalid || r.label != o.label {
-		return false
-	}
-	if (r.ids == nil) != (o.ids == nil) {
-		return false
-	}
-	if r.ids == nil {
-		return true
-	}
-	return slices.Equal(sets.List(r.ids), sets.List(o.ids))
 }

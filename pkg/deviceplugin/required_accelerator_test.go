@@ -6,12 +6,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -323,6 +323,36 @@ func TestResourceServer_Allocate_RequiredAccelerators(t *testing.T) {
 			wantMsg:     "may take only required accelerators [dev-1]",
 		},
 		{
+			name:        "sliced matching required-id succeeds",
+			mode:        workercore.DeviceAllocationModeSliced,
+			annotations: map[string]string{RequiredAcceleratorIDAnnoKey: "dev-1"},
+			offered:     "grp-0:dev-1:0000",
+		},
+		{
+			name:        "sliced mismatched required-id fails",
+			mode:        workercore.DeviceAllocationModeSliced,
+			annotations: map[string]string{RequiredAcceleratorIDAnnoKey: "dev-1"},
+			offered:     "grp-0:dev-0:0000",
+			wantCode:    grpccodes.FailedPrecondition,
+			wantMsg:     "may take only required accelerators [dev-1]",
+		},
+		{
+			name:        "exclusive invalid index fails closed",
+			mode:        workercore.DeviceAllocationModeExclusive,
+			annotations: map[string]string{RequiredAcceleratorIndexAnnoKey: "+0"},
+			offered:     "grp-0:dev-0:0000",
+			wantCode:    grpccodes.FailedPrecondition,
+			wantMsg:     "invalid accelerator index",
+		},
+		{
+			name:        "sliced invalid index fails closed",
+			mode:        workercore.DeviceAllocationModeSliced,
+			annotations: map[string]string{RequiredAcceleratorIndexAnnoKey: "007"},
+			offered:     "grp-0:dev-0:0000",
+			wantCode:    grpccodes.FailedPrecondition,
+			wantMsg:     "invalid accelerator index",
+		},
+		{
 			name:        "empty required-id fails closed",
 			mode:        workercore.DeviceAllocationModeShared,
 			annotations: map[string]string{RequiredAcceleratorIDAnnoKey: "  "},
@@ -439,49 +469,189 @@ func TestResourceServer_PartitionCandidates_RequiredAccelerators(t *testing.T) {
 	}
 }
 
-func TestDevicesReconciler_RejectMixedRequiredClaims(t *testing.T) {
-	const nodeName = "node-mixed"
-	resName := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
-	devs := twoCardDevices(nodeName, workercore.DeviceAllocationModeNone)
-	mkPod := func(name string, annos map[string]string) *core.Pod {
-		return &core.Pod{
-			ObjectMeta: meta.ObjectMeta{Name: name, Namespace: "default", UID: types.UID(name), Annotations: annos},
-			Spec: core.PodSpec{
-				NodeName: nodeName,
-				Containers: []core.Container{{
-					Name: "main",
-					Resources: core.ResourceRequirements{
-						Limits: core.ResourceList{resName: resource.MustParse("1")},
-					},
-				}},
-			},
-		}
+func TestRequiredIndexCanonicalDecimal(t *testing.T) {
+	for _, token := range []string{"+0", "-0", "-1", "007", "０", "9223372036854775808"} {
+		_, err := parseRequiredIndexes(token)
+		require.Error(t, err, token)
 	}
-	podA := mkPod("pod-a", map[string]string{RequiredAcceleratorIDAnnoKey: "dev-0"})
-	podB := mkPod("pod-b", map[string]string{RequiredAcceleratorIDAnnoKey: "dev-1"})
-	cli := ctrlfake.NewClientBuilder().
-		WithScheme(scheme.Scheme).
-		WithObjects(devs, podA, podB).
-		WithIndex(&core.Pod{}, IndexingPodsByNodeName, func(obj ctrlcli.Object) []string {
-			return []string{obj.(*core.Pod).Spec.NodeName}
-		}).
-		Build()
-	rec := &DevicesReconciler{NodeName: nodeName, Client: cli}
-	s := &ResourceServer{
+}
+
+func requiredServer(pods ...*core.Pod) *ResourceServer {
+	const node = "node-mixed"
+	objs := make([]ctrlcli.Object, 1, 1+len(pods))
+	objs[0] = twoCardDevices(node, workercore.DeviceAllocationModeNone)
+	for _, pod := range pods {
+		objs = append(objs, pod)
+	}
+	return &ResourceServer{
 		Manufacturer:   nodefeature.ManufacturerNVIDIA,
 		AllocationMode: workercore.DeviceAllocationModeShared,
-		Reconciler:     rec,
+		Reconciler:     &DevicesReconciler{NodeName: node, Client: nodeFixture(objs...)},
+		Responder:      stubResponder{},
 	}
-	tokens := map[Resource][]ResourceToken{
-		{Group: "grp-0", Device: "dev-0"}: {{Resource: Resource{Group: "grp-0", Device: "dev-0"}, Index: 0}},
+}
+
+func requiredPod(name, id string) *core.Pod {
+	pod := concurrentAllocatePod("node-mixed", name, name, workercore.DeviceAllocationModeShared, 1)
+	if id != "" {
+		pod.Annotations = map[string]string{RequiredAcceleratorIDAnnoKey: id}
 	}
-	_, _, err := rec.getAllocatingPod(context.Background(), _AllocationMatch{
-		ResourceName: resName,
-		Quantity:     resource.MustParse("1"),
-		SkipReserved: true,
-		ClaimVerdict: s.requiredVerdict(devs, tokens),
-	})
-	if err == nil || !strings.Contains(err.Error(), "different required accelerator constraints") {
-		t.Fatalf("expected mixed-claims error, got %v", err)
+	return pod
+}
+
+func requiredOffer(id string) *AllocateRequest {
+	return &AllocateRequest{ContainerRequests: []*ContainerAllocateRequest{{DevicesIds: []string{"grp-0:" + id + ":0000"}}}}
+}
+
+func TestAllocateRejectsMixedRequiredClaims(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		offers              []string
+		lookup              kubeletPodLister
+	}{
+		// The younger caller offers dev-0 first. Assigning that to the oldest
+		// would leave the unrestricted Pod to answer the older caller's dev-1.
+		{"swap with kubelet lookup disabled", "dev-0", "", []string{"dev-0", "dev-1"}, nil},
+		{"swap in same kubelet batch", "dev-0", "", []string{"dev-0", "dev-1"}, kubeletReports(map[string]map[string]bool{"a": {}, "b": {}})},
+		{"both refuse", "dev-1", "dev-2", []string{"dev-0"}, nil},
+		{"overlapping constraints", "dev-0", "dev-0,dev-1", []string{"dev-0"}, nil},
+		{"only one accepts", "dev-0", "dev-1", []string{"dev-0"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := requiredPod("a", tc.first), requiredPod("b", tc.second)
+			b.CreationTimestamp = meta.Now()
+			s := requiredServer(a, b)
+			s.Reconciler.kubeletPods = tc.lookup
+			for _, id := range tc.offers {
+				_, err := s.Allocate(t.Context(), requiredOffer(id))
+				require.Equal(t, grpccodes.FailedPrecondition, grpcstatus.Code(err))
+				require.ErrorContains(t, err, "different required accelerator constraints")
+				for _, pod := range []*core.Pod{a, b} {
+					require.Empty(t, s.Reconciler.reservationsFor(pod.UID))
+					current := new(core.Pod)
+					require.NoError(t, s.Reconciler.Client.Get(t.Context(), ctrlcli.ObjectKeyFromObject(pod), current))
+					require.NotContains(t, current.Annotations, AllocatedAcceleratorAnnoKey)
+				}
+			}
+		})
+	}
+}
+
+func TestRequiredHints(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		other    *core.Pod
+		lookup   kubeletPodLister
+		reserved int
+		want     []string
+	}{
+		{"conflicting", requiredPod("b", "dev-0"), nil, 0, nil},
+		{"unconstrained sibling", requiredPod("b", ""), nil, 0, nil},
+		{"lookup failed", nil, kubeletUnavailable, 0, nil},
+		{"single", nil, nil, 0, []string{"grp-0:dev-1:0000"}},
+		{"all reserved", requiredPod("b", "dev-0"), nil, 2, nil},
+		{"reserved skipped", requiredPod("b", "dev-0"), nil, 1, []string{"grp-0:dev-1:0000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := []*core.Pod{requiredPod("a", "dev-1")}
+			if tc.other != nil {
+				pods = append(pods, tc.other)
+			}
+			s := requiredServer(pods...)
+			s.Reconciler.kubeletPods = tc.lookup
+			if tc.reserved == 2 {
+				reserveWorkload(s.Reconciler, pods[0].UID, visibilityAnnotation("main", "dev-1", 1)["main"].Devices)
+			}
+			if tc.reserved > 0 {
+				reserveWorkload(s.Reconciler, tc.other.UID, visibilityAnnotation("main", "dev-0", 1)["main"].Devices)
+			}
+			resp, err := s.GetPreferredAllocation(t.Context(), &PreferredAllocationRequest{
+				ContainerRequests: []*ContainerPreferredAllocationRequest{{
+					AvailableDeviceIDs: []string{"grp-0:dev-0:0000", "grp-0:dev-1:0000"}, AllocationSize: 1,
+				}},
+			})
+			require.NoError(t, err)
+			require.Len(t, resp.ContainerResponses, 1)
+			require.Equal(t, tc.want, resp.ContainerResponses[0].DeviceIDs)
+		})
+	}
+}
+
+func TestRequiredReplayExemption(t *testing.T) {
+	for _, tc := range []struct {
+		name, container string
+		pending         bool
+	}{
+		{"forged sibling", "other", false},
+		{"void allocation", "main", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := requiredPod("a", "dev-1")
+			pod.Annotations = allocationAnnotation(t, visibilityAnnotation(tc.container, "dev-0", 1))
+			pod.Annotations[RequiredAcceleratorIDAnnoKey] = "dev-1"
+			s := requiredServer(pod)
+			if tc.pending {
+				s.Reconciler.recordPendingRelease(pod.UID, "main", nil)
+			}
+			require.Empty(t, s.heldCards(pod, &pod.Spec.Containers[0]))
+			_, err := s.Allocate(t.Context(), requiredOffer("dev-0"))
+			require.Equal(t, grpccodes.FailedPrecondition, grpcstatus.Code(err))
+			require.ErrorContains(t, err, "may take only")
+		})
+	}
+	a, b := requiredPod("a", "dev-1"), requiredPod("b", "dev-1")
+	a.Annotations = allocationAnnotation(t, visibilityAnnotation("main", "dev-0", 1))
+	a.Annotations[RequiredAcceleratorIDAnnoKey] = "dev-1"
+	_, err := requiredServer(a, b).Allocate(t.Context(), requiredOffer("dev-0"))
+	require.ErrorContains(t, err, "different required accelerator constraints")
+}
+
+func TestPartitionedRequiredAllocation(t *testing.T) {
+	const node, profile = "node-partition", "1g.10gb"
+	placement := workercore.AcceleratorPlacement{Start: 0, Length: 2}
+	for _, id := range []string{"dev-1", "missing", ""} {
+		t.Run("required="+id, func(t *testing.T) {
+			devs := partitionedDevices(node, partitionedCard("dev-0", 0, profile, placement), partitionedCard("dev-1", 1, profile, placement))
+			pod := partitionPod(node, "p", "p", profile, 0)
+			pod.Annotations = map[string]string{RequiredAcceleratorIDAnnoKey: id}
+			rec := &DevicesReconciler{NodeName: node, Client: nodeFixture(devs, pod)}
+			s := partitionServer(rec, physicalActuatorResponder{placements: Placements{
+				{Group: "grp-0", Device: "dev-1"}: {placement},
+			}})
+			_, err := s.Allocate(t.Context(), requiredOffer("dev-0"))
+			if id != "dev-1" {
+				require.Equal(t, grpccodes.FailedPrecondition, grpcstatus.Code(err))
+				require.ErrorContains(t, err, "may take only")
+				require.Empty(t, rec.reservationsFor(pod.UID))
+				return
+			}
+			require.NoError(t, err)
+			held, ok := reservedWorkload(rec, pod.UID)
+			require.True(t, ok)
+			require.Equal(t, id, held.Groups[0].Accelerators[0].ID)
+		})
+	}
+}
+
+func TestAllocateUnambiguousRequiredClaims(t *testing.T) {
+	for _, tc := range []struct {
+		name, second, offer, winner string
+		lookup                      kubeletPodLister
+	}{
+		{"identical constraints", "dev-0", "dev-0", "a", nil},
+		{"kubelet identifies younger caller", "dev-1", "dev-1", "b", kubeletReports(map[string]map[string]bool{"b": {}})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := requiredPod("a", "dev-0"), requiredPod("b", tc.second)
+			b.CreationTimestamp = meta.Now()
+			s := requiredServer(a, b)
+			s.Reconciler.kubeletPods = tc.lookup
+			_, err := s.Allocate(t.Context(), requiredOffer(tc.offer))
+			require.NoError(t, err)
+			for _, pod := range []*core.Pod{a, b} {
+				_, ok := reservedWorkload(s.Reconciler, pod.UID)
+				require.Equal(t, tc.winner == pod.Name, ok)
+			}
+		})
 	}
 }

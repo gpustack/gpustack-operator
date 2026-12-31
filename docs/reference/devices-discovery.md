@@ -877,11 +877,14 @@ with no fallback:
 
 In `GetPreferredAllocation` (`Exclusive`, `Shared`, `Sliced`), disallowed cards are removed before
 `preferred-*` ranking runs. In `Allocate` (`Exclusive`, `Shared`, `Sliced`, `Partitioned`), any card
-outside the required set (and not already held by the `Pod`) fails with gRPC `FailedPrecondition`,
+outside the required set (unless replaying the same container's prior claim) fails with gRPC `FailedPrecondition`,
 and malformed, empty, or unmatched values fail closed.
 
-When unclaimed pending `Pod`s disagree on their required-card verdict and kubelet's pending record
-cannot disambiguate them, `getAllocatingPod` refuses the call to prevent cross-`Pod` misassignment.
+When eligible pending `Pod`s disagree on their required-card verdict and kubelet's pending record
+cannot disambiguate them, `Allocate` returns `FailedPrecondition` to prevent cross-`Pod` misassignment.
+The advisory path returns an empty hint on ambiguity or kubelet lookup failure.
+
+Indices must be ASCII decimal integers without signs or leading zeros (except `0`).
 For queued `Pod`s, `PodWebhook` also rejects malformed or empty values at `CREATE` time. See
 [Required accelerator placement](../modules/devices/requests.md#required-accelerator-placement).
 

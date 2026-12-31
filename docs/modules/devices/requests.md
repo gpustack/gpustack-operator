@@ -280,8 +280,13 @@ spec:
   plugins (`External` mode) do not read these annotations.
 - **Composes with preferred annotations**: When both `required-*` and `preferred-*` annotations are
   set, `required-*` defines the allowed set and `preferred-*` ranks cards within that set.
-- **Pod scope**: Applies at `Pod` scope across all containers requesting accelerators. Cards the
-  `Pod` already holds remain permitted on replayed `Allocate` calls and sibling containers.
+- **Pod scope**: Applies at `Pod` scope across all containers requesting accelerators. Only the
+  current container's prior claim can exempt a card on replay. Queued Pods cannot supply
+  `device.gpustack.ai/accelerator.allocated` on creation.
+- **Index format**: Use unsigned ASCII decimal indices without leading zeros, except for `0`.
+- **Queue admission**: Kueue AdmissionCheck does not inspect `required-*`. A queued Pod can be
+  admitted while its required card is busy. If its controller recreates the failed Pod, admission
+  and device-plugin refusal can repeat until the card becomes available.
 
 ## Request rules
 

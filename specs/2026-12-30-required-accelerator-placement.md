@@ -105,8 +105,9 @@ without forced eviction or recreation, and I want callers to be able to carry bo
 - Fail-closed validation:
   - Empty value, whitespace-only value, or empty comma-separated segments (e.g. `""`, `" , "`,
     `"GPU-0,,GPU-1"`) produce an invalid claim that refuses every accelerator.
-  - Non-integer or negative tokens in `required-index` (e.g. `"abc"`, `"-1"`) produce an invalid
-    claim that refuses every accelerator.
+  - After trimming whitespace, each `required-index` token must be a canonical non-negative
+    ASCII decimal integer fitting a signed 64-bit integer. Signs, leading zeros except for `0`,
+    and non-ASCII digits invalidate the entire claim.
   - `required-index` resolves against `Devices.spec.groups[].accelerators[]` filtered to the
     resource server's `Manufacturer`. If `Devices` is unavailable (`nil`), the claim fails closed.
     If no accelerator on the node matches the requested index(es), the allowed set is non-nil empty
@@ -122,21 +123,26 @@ without forced eviction or recreation, and I want callers to be able to carry bo
   - Removes every accelerator rejected by the Pod's required claim from `availableResTokensMap`
     before `selectPreferredUnits` runs, so neither preference ranking nor unselected fallback can
     offer a disallowed card.
-  - Accelerators the Pod already holds (recorded in in-process reservations or
-    `device.gpustack.ai/accelerator.allocated`) remain allowed so multi-container Pods and replayed
-    calls never fail.
+  - Only the current container's prior claim is exempt on replay. A pending release restores
+    the earlier claim, if any, and voids the failed allocation.
+  - Check reserved candidates only when replay is the sole option, as in `Allocate`. Return an empty hint without a gRPC error on
+    lookup failure or ambiguity.
   - Existing `preferred-id` / `preferred-index` annotations continue to rank cards *within* the
     allowed required set.
 - `Allocate` (`Exclusive`, `Shared`, `Sliced`, `Partitioned`):
   - `decideAllocation` runs `rejectUnrequiredCards` for `Exclusive`, `Shared`, and `Sliced`
     allocations and returns `codes.FailedPrecondition` naming the Pod, required set, rejected card,
     and reason whenever kubelet offers a card outside the required set (and not already held by the
-    Pod).
+    current container).
   - `partitionCandidates` excludes any accelerator rejected by the Pod's required claim in
-    `Partitioned` mode, both in `candidateFeasible` and `choosePartitionCards`.
+    `Partitioned` mode, both in `candidateFeasible` and `choosePartitionCards`. A constrained request
+    with no fitting placement returns `FailedPrecondition`. Unconstrained exhaustion retains
+    `ResourceExhausted`.
   - `getAllocatingPod` runs `rejectMixedClaims` via `_AllocationMatch.ClaimVerdict` when multiple
-    unclaimed pending Pods on the same node have differing required-claim verdicts and kubelet's
-    pending record cannot disambiguate which Pod the RPC serves, preventing cross-Pod misassignment.
+    eligible pending Pods on the same node have differing required-claim verdicts and kubelet's
+    pending record cannot disambiguate which Pod the RPC serves. Compare the resolved constraint
+    and sorted replay exemptions, even when both candidates accept or both refuse the offer.
+    Mixed claims return `FailedPrecondition` before writing a reservation.
 - Acceptance criteria:
   - Unit tests verify `GetPreferredAllocation` filtering + composition with `preferred-*`,
     `Allocate` acceptance on required cards, `Allocate` refusal (`FailedPrecondition`) on
@@ -145,6 +151,8 @@ without forced eviction or recreation, and I want callers to be able to carry bo
 
 #### F3 — `PodWebhook` Admission Validation (`pkg/worker/webhooks/worker/pod.go`)
 
+- `ValidateCreate` rejects prefilled `device.gpustack.ai/accelerator.allocated` on Pods covered by
+  the webhook. Updates remain available for device-plugin bookkeeping.
 - `validatePodAcceleratorRequest` validates `required-id` and `required-index` annotations whenever
   present on Pods handled by `PodWebhook` (queued Pods).
 - Invalid values are rejected immediately at `CREATE` time with `field.Invalid` anchored at
@@ -184,7 +192,7 @@ without forced eviction or recreation, and I want callers to be able to carry bo
 | Risk | Mitigation |
 | --- | --- |
 | Existing Pods with `preferred-index` affected on operator upgrade | `preferred-id` and `preferred-index` remain untouched; `Allocate` only restricts Pods that explicitly set `required-id` or `required-index`. |
-| Multi-container Pod or kubelet `Allocate` replay rejected | `heldCards(pod)` reads both in-process reservations and `device.gpustack.ai/accelerator.allocated`, exempting any card the Pod already holds. |
+| Multi-container Pod or kubelet `Allocate` replay rejected | `heldCards` uses only the current container's prior claim, with reservation and pending-release precedence. |
 | Concurrent pending Pods with different `required-*` claims misidentified when kubelet pending lookup is unavailable | `rejectMixedClaims` refuses ambiguous `Allocate` calls whose unclaimed candidates disagree on their required-claim verdict. |
 | Typo or empty annotation silently falls back to any GPU | Fail-closed parsing in `deviceplugin` rejects every card on empty/malformed values; `PodWebhook` additionally rejects malformed values at `CREATE` time for queued Pods. |
 | External Kueue Pods on the same node take an idle card that an external control plane considers reserved | Explicitly out of scope for `required-*`; operators isolating nodes from external Kubernetes workloads use standard Node labels / `ResourceFlavor` / taints. |
@@ -215,10 +223,10 @@ without forced eviction or recreation, and I want callers to be able to carry bo
 - `pkg/deviceplugin/required_accelerator_test.go`: parsing, validation, precedence (`required-id`
   over `required-index`), manufacturer scoping of `required-index`, fail-closed handling on empty,
   malformed, unknown, and `nil` `Devices` inputs.
-- `pkg/deviceplugin/server_test.go`: `GetPreferredAllocation` filtering & composition with
+- `pkg/deviceplugin/required_accelerator_test.go`: `GetPreferredAllocation` filtering & composition with
   `preferred-*`; `Allocate` acceptance and `FailedPrecondition` refusal across `Exclusive`,
   `Shared`, `Sliced`, and `Partitioned`; already-held card exemption.
-- `pkg/deviceplugin/controller_test.go`: `rejectMixedClaims` when multiple pending Pods have
+- `pkg/deviceplugin/required_accelerator_test.go`: `rejectMixedClaims` when multiple pending Pods have
   conflicting required claims vs identical claims vs single kubelet-narrowed Pod.
 - `pkg/worker/webhooks/worker/pod_test.go`: `PodWebhook.ValidateCreate` acceptance and rejection of
   `required-id` and `required-index` annotations.
