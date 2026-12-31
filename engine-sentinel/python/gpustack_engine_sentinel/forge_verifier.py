@@ -188,7 +188,7 @@ ALLOWED_TIMING_MODES: frozenset[str] = frozenset(
     }
 )
 DEFAULT_GRAPH_REPS = 50
-DEFAULT_GPU_CLOCK_WAKEUP_MS = 50.0
+DEFAULT_GPU_CLOCK_WAKEUP_MS = 150.0
 DEFAULT_GPU_CLOCK_WAKEUP_DIM = 2048
 DEFAULT_GPU_CLOCK_WAKEUP_MIN_LAUNCHES = 24
 DEFAULT_GPU_CLOCK_WAKEUP_MAX_ITERS = 5000
@@ -4500,6 +4500,24 @@ def _allocate_l2_flush_buffer(
         _, eff_bytes = _resolve_device_llc_and_flush_bytes(torch_mod, device)
     else:
         eff_bytes = max(1, int(target_bytes))
+    ones_fn = getattr(torch_mod, "ones", None)
+    dtype_u8 = getattr(torch_mod, "uint8", None)
+    if callable(ones_fn) and dtype_u8 is not None:
+        try:
+            return ones_fn((eff_bytes,), dtype=dtype_u8, device=device)
+        except Exception:
+            pass
+    empty_fn = getattr(torch_mod, "empty", None)
+    if callable(empty_fn) and dtype_u8 is not None:
+        try:
+            buf = empty_fn((eff_bytes,), device=device, dtype=dtype_u8)
+            fill_fn = getattr(buf, "fill_", None)
+            if callable(fill_fn):
+                with contextlib.suppress(Exception):
+                    fill_fn(1)
+            return buf
+        except Exception:
+            pass
     dtype_i32 = getattr(torch_mod, "int32", None)
     count = max(1, eff_bytes // 4)
     randint_fn = getattr(torch_mod, "randint", None)
@@ -4509,22 +4527,11 @@ def _allocate_l2_flush_buffer(
                 0x01010101, 0x7F7F7F7F, (count,), dtype=dtype_i32, device=device
             )
         except Exception:
-            return None
-    ones_fn = getattr(torch_mod, "ones", None)
-    dtype_u8 = getattr(torch_mod, "uint8", None)
-    if callable(ones_fn) and dtype_u8 is not None:
-        try:
-            return ones_fn((eff_bytes,), dtype=dtype_u8, device=device)
-        except Exception:
             pass
-    empty_fn = getattr(torch_mod, "empty", None)
-    if not callable(empty_fn):
+    if not callable(empty_fn) or dtype_i32 is None:
         return None
-    fallback_dtype = dtype_i32 if dtype_i32 is not None else dtype_u8
-    elem_bytes = 4 if fallback_dtype is dtype_i32 and dtype_i32 is not None else 1
-    fallback_count = max(1, eff_bytes // elem_bytes)
     try:
-        buf = empty_fn((fallback_count,), device=device, dtype=fallback_dtype)
+        buf = empty_fn((count,), device=device, dtype=dtype_i32)
     except Exception:
         return None
     fill_fn = getattr(buf, "fill_", None)
@@ -4753,6 +4760,12 @@ def measure_calibration_anchor(
             else:
                 raise
 
+        def _timer_used_graph(timer: Any) -> bool:
+            cache = getattr(timer, "_graph_cache", None)
+            return isinstance(cache, dict) and any(
+                v is not None for v in cache.values()
+            )
+
         def _fn_launch(t_x: Any, t_w: Any) -> Any:
             return mul_fn(t_x, t_w)
 
@@ -4767,10 +4780,13 @@ def measure_calibration_anchor(
             fail_closed_graph=False,
             check_empty_graph=False,
         )
+        # Discard 1 warmup/capture invocation before collecting timed samples.
+        _ = cold_timer(_fn_launch, [x, w])
         launch_cold_samples: list[float] = []
         for _ in range(9):
             ms, _ = cold_timer(_fn_launch, [x, w])
             launch_cold_samples.append(float(ms) * 1000.0)
+        launch_cold_used_graph = _timer_used_graph(cold_timer)
         if hasattr(cold_timer, "clear_cache"):
             cold_timer.clear_cache()
         cold_timer = None
@@ -4785,10 +4801,13 @@ def measure_calibration_anchor(
             fail_closed_graph=False,
             check_empty_graph=False,
         )
+        # Discard 1 warmup/capture invocation before collecting timed samples.
+        _ = hot_timer(_fn_launch, [x, w])
         launch_hot_samples: list[float] = []
         for _ in range(9):
             ms, _ = hot_timer(_fn_launch, [x, w])
             launch_hot_samples.append(float(ms) * 1000.0)
+        launch_hot_used_graph = _timer_used_graph(hot_timer)
         if hasattr(hot_timer, "clear_cache"):
             hot_timer.clear_cache()
         hot_timer = None
@@ -4813,10 +4832,13 @@ def measure_calibration_anchor(
             fail_closed_graph=False,
             check_empty_graph=False,
         )
+        # Discard 1 warmup/capture invocation before collecting timed samples.
+        _ = bw_timer(_fn_bw, [a, b])
         bw_cold_samples: list[float] = []
         for _ in range(7):
             ms, _ = bw_timer(_fn_bw, [a, b])
             bw_cold_samples.append(float(ms) * 1000.0)
+        bw_used_graph = _timer_used_graph(bw_timer)
         if hasattr(bw_timer, "clear_cache"):
             bw_timer.clear_cache()
         bw_timer = None
@@ -4837,12 +4859,14 @@ def measure_calibration_anchor(
                 "bytes": ANCHOR_LAUNCH_BYTES,
                 "coldLatencyUs": round(launch_cold_us, 4),
                 "hotLatencyUs": round(launch_hot_us, 4),
+                "usedGraph": bool(launch_cold_used_graph and launch_hot_used_graph),
             },
             "bandwidthAnchor": {
                 "shape": list(ANCHOR_BANDWIDTH_SHAPE),
                 "bytes": ANCHOR_BANDWIDTH_BYTES,
                 "coldLatencyUs": round(bw_cold_us, 4),
                 "achievedGbps": round(achieved_gbps, 4),
+                "usedGraph": bool(bw_used_graph),
             },
         }
     except Exception as exc:
@@ -4956,8 +4980,13 @@ def run_gpu_clock_wakeup(
             kwargs["dtype"] = dtype
         a = tensor_factory(shape, **kwargs)
         b = tensor_factory(shape, **kwargs)
+        # Run 1 untimed warmup matmul so cuBLAS/rocBLAS JIT load does not
+        # consume the timed boost window.
+        out = matmul_fn(a, b)
         if callable(sync_fn):
             sync_fn()
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return {"ran": True, "iterations": 0, "elapsed_ms": 0.0}
         t_start = float(eff_clock())
         iter_cap = max(1, int(max_iterations))
         while iters < iter_cap:
@@ -5065,6 +5094,7 @@ def _capture_cuda_graph_entry(
     elapsed_fn: Callable[[Any], float],
     end_ev: Any,
     perf_counter: Callable[[], float],
+    timing_stream: Any = None,
 ) -> tuple[
     Any, list[Any], Any, Callable[..., Any], float, float, list[tuple[int, int | None]]
 ]:
@@ -5122,19 +5152,39 @@ def _capture_cuda_graph_entry(
         _restore_clean()
         cuda_sync()
 
-    g = graph_cls()
-    static_out: Any = None
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with stream_ctx(), graph_ctx(g):
-            for _ in range(eff_reps):
-                static_out = fn(*static_args)
-    cuda_sync()
-    for w in caught:
-        if "graph is empty" in str(w.message).lower():
-            raise RuntimeError(
-                "EMPTY_OR_DEGENERATE_GRAPH: CUDA/HIP graph capture emitted 'graph is empty'"
-            )
+    def _run_capture(use_explicit_stream: bool) -> tuple[Any, Any]:
+        g_local = graph_cls()
+        out_local: Any = None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if use_explicit_stream:
+                with graph_ctx(g_local, stream=timing_stream):
+                    for _ in range(eff_reps):
+                        out_local = fn(*static_args)
+            else:
+                with stream_ctx(), graph_ctx(g_local):
+                    for _ in range(eff_reps):
+                        out_local = fn(*static_args)
+        cuda_sync()
+        for w in caught:
+            if "graph is empty" in str(w.message).lower():
+                raise RuntimeError(
+                    "EMPTY_OR_DEGENERATE_GRAPH: CUDA/HIP graph capture emitted 'graph is empty'"
+                )
+        return g_local, out_local
+
+    if timing_stream is not None:
+        try:
+            g, static_out = _run_capture(use_explicit_stream=True)
+        except Exception as exc:
+            if "EMPTY_OR_DEGENERATE_GRAPH" in str(exc):
+                raise
+            if clean_args is not None:
+                _restore_clean()
+            cuda_sync()
+            g, static_out = _run_capture(use_explicit_stream=False)
+    else:
+        g, static_out = _run_capture(use_explicit_stream=False)
 
     poisoned_audit = _poison_non_aliased_outputs(static_out, static_args, torch_mod)
     if poisoned_audit:
@@ -5341,6 +5391,7 @@ def _make_call_timer(
                                 elapsed_fn=elapsed_fn,
                                 end_ev=end_ev,
                                 perf_counter=perf_counter,
+                                timing_stream=timing_stream,
                             )
                         except RuntimeError as exc:
                             if "EMPTY_OR_DEGENERATE_GRAPH" in str(exc):

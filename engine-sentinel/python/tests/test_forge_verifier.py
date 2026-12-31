@@ -6985,3 +6985,481 @@ def test_preflight_seed_bundle_cli_and_gates_n0_n1_n2(
         )
         == 1
     )
+
+
+def test_run_gpu_clock_wakeup_runs_untimed_warmup_before_boost_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    assert fv.DEFAULT_GPU_CLOCK_WAKEUP_MS == 150.0
+
+    events: list[str] = []
+    # Simulated clock: t_start=0.0, then 3 timed iterations reaching 150 ms.
+    ticks = iter([0.0, 0.05, 0.10, 0.15, 0.15])
+
+    def _clock() -> float:
+        events.append("clock")
+        return next(ticks, 0.15)
+
+    def _matmul(a: Any, b: Any) -> tuple[Any, Any]:
+        events.append("matmul")
+        return (a, b)
+
+    def _sync() -> None:
+        events.append("sync")
+
+    fake_torch = SimpleNamespace(
+        float16="float16",
+        ones=lambda shape, **_kw: shape,
+        matmul=_matmul,
+        cuda=SimpleNamespace(is_available=lambda: True, synchronize=_sync),
+    )
+
+    res = fv.run_gpu_clock_wakeup(
+        fake_torch,
+        device="cuda",
+        clock_fn=_clock,
+    )
+    assert res["ran"] is True
+    assert res["iterations"] == 3
+    assert res["elapsed_ms"] == pytest.approx(150.0)
+    # 1 untimed warmup matmul + sync must complete before the first clock read.
+    first_clock_idx = events.index("clock")
+    assert events[:first_clock_idx] == ["matmul", "sync"]
+    assert events.count("matmul") == 4
+
+    # If the untimed warmup consumes the remaining deadline, skip timed loop cleanly.
+    mono_vals = iter([100.0, 101.0])
+    monkeypatch.setattr(fv.time, "monotonic", lambda: next(mono_vals, 101.0))
+    events.clear()
+    res_expired = fv.run_gpu_clock_wakeup(
+        fake_torch,
+        device="cuda",
+        deadline_monotonic=100.5,
+        clock_fn=_clock,
+    )
+    assert res_expired == {"ran": True, "iterations": 0, "elapsed_ms": 0.0}
+    assert events == ["matmul", "sync"]
+
+
+def test_allocate_l2_flush_buffer_prefers_uint8_ones_and_fallbacks() -> None:
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    # 1. Prefers uint8 ones sized to [256 MiB, 512 MiB] without calling randint.
+    for arch, l2_bytes, expected_bytes in (
+        ("gfx942:sramecc+:xnack-", 4 * 1024 * 1024, fv.DEFAULT_L2_FLUSH_MAX_BYTES),
+        ("", 4 * 1024 * 1024, fv.DEFAULT_L2_FLUSH_MIN_BYTES),
+    ):
+        ones_calls: list[tuple[tuple[int, ...], Any, Any]] = []
+        randint_calls: list[Any] = []
+        props = SimpleNamespace(L2_cache_size=l2_bytes)
+        if arch:
+            props.gcnArchName = arch
+        fake_torch = SimpleNamespace(
+            version=SimpleNamespace(
+                hip="10.1.0" if arch else None,
+                cuda=None if arch else "12.9",
+            ),
+            uint8="uint8",
+            int32="int32",
+            ones=lambda shape, dtype=None, device=None, _calls=ones_calls: (
+                _calls.append((shape, dtype, device)),
+                SimpleNamespace(shape=shape, dtype=dtype, device=device),
+            )[1],
+            randint=lambda *a, _calls=randint_calls, **kw: _calls.append((a, kw)),
+            cuda=SimpleNamespace(
+                current_device=lambda: 0,
+                get_device_properties=lambda _idx, _p=props: _p,
+            ),
+        )
+        buf = fv._allocate_l2_flush_buffer(fake_torch, "cuda")
+        assert buf is not None
+        assert ones_calls == [((expected_bytes,), "uint8", "cuda")]
+        assert randint_calls == []
+
+    # 2. Falls back to empty(uint8).fill_(1) when ones is unavailable.
+    fill_vals: list[int] = []
+    empty_calls: list[tuple[tuple[int, ...], Any, Any]] = []
+
+    class _FillableBuf:
+        def __init__(self, shape: tuple[int, ...], dtype: Any, device: Any) -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = device
+
+        def fill_(self, val: int) -> None:
+            fill_vals.append(val)
+
+    torch_empty_u8 = SimpleNamespace(
+        uint8="uint8",
+        int32="int32",
+        empty=lambda shape, dtype=None, device=None: (
+            empty_calls.append((shape, dtype, device)),
+            _FillableBuf(shape, dtype, device),
+        )[1],
+        randint=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("randint must not be used when uint8 empty succeeds")
+        ),
+        cuda=SimpleNamespace(
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: SimpleNamespace(
+                L2_cache_size=4 * 1024 * 1024
+            ),
+        ),
+    )
+    buf_u8 = fv._allocate_l2_flush_buffer(torch_empty_u8, "cuda")
+    assert buf_u8 is not None
+    assert empty_calls == [((fv.DEFAULT_L2_FLUSH_MIN_BYTES,), "uint8", "cuda")]
+    assert fill_vals == [1]
+
+    # 3. Falls back to int32 randint when uint8 is unavailable on a mock.
+    i32_calls: list[tuple[tuple[int, ...], Any, Any]] = []
+    torch_i32_only = SimpleNamespace(
+        int32="int32",
+        randint=lambda _lo, _hi, shape, dtype=None, device=None: (
+            i32_calls.append((shape, dtype, device)),
+            SimpleNamespace(shape=shape, dtype=dtype, device=device),
+        )[1],
+        cuda=SimpleNamespace(
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: SimpleNamespace(
+                L2_cache_size=4 * 1024 * 1024
+            ),
+        ),
+    )
+    buf_i32 = fv._allocate_l2_flush_buffer(torch_i32_only, "cuda")
+    assert buf_i32 is not None
+    assert i32_calls == [((fv.DEFAULT_L2_FLUSH_MIN_BYTES // 4,), "int32", "cuda")]
+
+    # 4. Returns None instead of calling empty(dtype=None) when both uint8 and int32 are absent.
+    torch_no_dtypes = SimpleNamespace(
+        empty=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("empty must not be called with dtype=None")
+        ),
+        cuda=SimpleNamespace(
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: SimpleNamespace(
+                L2_cache_size=4 * 1024 * 1024
+            ),
+        ),
+    )
+    assert fv._allocate_l2_flush_buffer(torch_no_dtypes, "cuda") is None
+
+
+def test_measure_calibration_anchor_discards_warmup_call_and_emits_used_graph() -> None:
+    import contextlib
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+    from gpustack_engine_sentinel.protocol import AMORTIZED_HOT_GRAPH_REPS
+
+    class _AnchorTensor:
+        _NEXT_PTR = 0x800000
+
+        def __init__(self, shape: tuple[int, ...], dtype: Any = "bfloat16") -> None:
+            self.shape = tuple(int(d) for d in shape)
+            self.dtype = dtype
+            self._ptr = _AnchorTensor._NEXT_PTR
+            _AnchorTensor._NEXT_PTR += 0x10000
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self) -> tuple[int, ...]:
+            return (1,) * len(self.shape)
+
+        def clone(self) -> _AnchorTensor:
+            return _AnchorTensor(self.shape, self.dtype)
+
+        def copy_(self, _src: _AnchorTensor) -> None:
+            return None
+
+    def _run_anchor_case(
+        *, fail_graph_capture: bool
+    ) -> tuple[dict[str, Any], list[int]]:
+        # Three timers in order: cold_launch (1+9), hot_launch (1+9), bw_cold (1+7).
+        # Make call 0 a tiny outlier (0.001 ms) and calls 1..4 vs 5..9 asymmetric so
+        # failing to discard call 0 would change every median.
+        per_timer_ms: list[list[float]] = [
+            [0.001] + [0.010] * 4 + [0.020] * 5,
+            [0.001 * AMORTIZED_HOT_GRAPH_REPS]
+            + [0.002 * AMORTIZED_HOT_GRAPH_REPS] * 4
+            + [0.004 * AMORTIZED_HOT_GRAPH_REPS] * 5,
+            [0.001] + [0.040] * 3 + [0.050] * 4,
+        ]
+        timer_idx = [-1]
+        call_counts = [0, 0, 0]
+        event_owner: list[int] = []
+
+        class _FakeStream:
+            def __init__(self, device: Any = None) -> None:
+                self.device = device
+
+        @contextlib.contextmanager
+        def _stream_ctx(_s: Any) -> Any:
+            yield
+
+        class _FakeGraph:
+            def replay(self) -> None:
+                return None
+
+        @contextlib.contextmanager
+        def _graph_ctx(_g: Any, stream: Any = None) -> Any:
+            del stream
+            if fail_graph_capture:
+                raise RuntimeError("graph capture unsupported")
+            yield
+
+        class _FakeEvent:
+            def __init__(self, enable_timing: bool = False) -> None:
+                del enable_timing
+                if len(event_owner) % 2 == 0:
+                    timer_idx[0] += 1
+                self._owner = timer_idx[0]
+                event_owner.append(self._owner)
+
+            def record(self, _stream: Any = None) -> None:
+                return None
+
+            def synchronize(self) -> None:
+                return None
+
+            def elapsed_time(self, _other: Any) -> float:
+                idx = self._owner
+                call_n = call_counts[idx]
+                call_counts[idx] += 1
+                return per_timer_ms[idx][call_n]
+
+        fake_torch = SimpleNamespace(
+            bfloat16="bfloat16",
+            float16="float16",
+            uint8="uint8",
+            int64="int64",
+            ones=lambda shape, dtype=None, device=None: _AnchorTensor(shape, dtype),
+            mul=lambda a, _b: _AnchorTensor(a.shape, a.dtype),
+            add=lambda a, _b: _AnchorTensor(a.shape, a.dtype),
+            sum=lambda buf, dtype=None: buf,
+            cuda=SimpleNamespace(
+                is_available=lambda: True,
+                current_device=lambda: 0,
+                get_device_properties=lambda _idx: SimpleNamespace(
+                    L2_cache_size=4 * 1024 * 1024
+                ),
+                synchronize=lambda: None,
+                Event=_FakeEvent,
+                Stream=_FakeStream,
+                stream=_stream_ctx,
+                CUDAGraph=_FakeGraph,
+                graph=_graph_ctx,
+            ),
+        )
+        res = fv.measure_calibration_anchor(fake_torch, device="cuda")
+        return res, call_counts
+
+    # 1. Graph capture succeeds: 1+9, 1+9, 1+7 calls; call 0 discarded; usedGraph=True.
+    anchor_graph, counts_graph = _run_anchor_case(fail_graph_capture=False)
+    assert anchor_graph["status"] == "ok"
+    assert counts_graph == [10, 10, 8]
+    assert anchor_graph["launchMicroAnchor"]["coldLatencyUs"] == pytest.approx(20.0)
+    assert anchor_graph["launchMicroAnchor"]["hotLatencyUs"] == pytest.approx(4.0)
+    assert anchor_graph["launchMicroAnchor"]["usedGraph"] is True
+    assert anchor_graph["bandwidthAnchor"]["coldLatencyUs"] == pytest.approx(50.0)
+    assert anchor_graph["bandwidthAnchor"]["usedGraph"] is True
+
+    # 2. Graph capture fails cleanly -> eager fallback emits usedGraph=False.
+    anchor_eager, counts_eager = _run_anchor_case(fail_graph_capture=True)
+    assert anchor_eager["status"] == "ok"
+    assert counts_eager == [10, 10, 8]
+    assert anchor_eager["launchMicroAnchor"]["usedGraph"] is False
+    assert anchor_eager["bandwidthAnchor"]["usedGraph"] is False
+
+
+def test_capture_cuda_graph_entry_explicit_stream_and_rocm_safe_fallback() -> None:
+    import contextlib
+    import warnings
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    class _MutTensor:
+        def __init__(self, val: int) -> None:
+            self.val = val
+            self.copy_count = 0
+
+        def clone(self) -> _MutTensor:
+            return _MutTensor(self.val)
+
+        def copy_(self, src: _MutTensor) -> None:
+            self.val = src.val
+            self.copy_count += 1
+
+    class _FakeGraph:
+        def replay(self) -> None:
+            return None
+
+    # 1. Uses graph_ctx(g, stream=timing_stream) directly when supported.
+    graph_calls: list[Any] = []
+    stream_ctx_entries = [0]
+    sentinel_stream = SimpleNamespace(name="timing_stream")
+
+    @contextlib.contextmanager
+    def _stream_ctx() -> Any:
+        stream_ctx_entries[0] += 1
+        yield
+
+    @contextlib.contextmanager
+    def _graph_ctx_ok(_g: Any, stream: Any = None) -> Any:
+        graph_calls.append(stream)
+        yield
+
+    fv._capture_cuda_graph_entry(
+        torch_mod=SimpleNamespace(),
+        fn=lambda x: x,
+        args=[_MutTensor(7)],
+        eff_mode=fv.TIMING_MODE_COLD_L2_GRAPH,
+        eff_reps=1,
+        has_mutable_inputs=False,
+        check_empty_graph=False,
+        graph_cls=_FakeGraph,
+        graph_ctx=_graph_ctx_ok,
+        cuda_sync=lambda: None,
+        stream_ctx=_stream_ctx,
+        record_event=lambda _fn: None,
+        rec_start=lambda: None,
+        rec_end=lambda: None,
+        sync_end=lambda: None,
+        elapsed_fn=lambda _ev: 0.01,
+        end_ev=None,
+        perf_counter=lambda: 0.0,
+        timing_stream=sentinel_stream,
+    )
+    assert graph_calls == [sentinel_stream]
+    # Only the pre-capture warmup entered stream_ctx (capture used explicit stream=).
+    assert stream_ctx_entries[0] == 1
+
+    # 2. Non-EMPTY_OR_DEGENERATE_GRAPH error falls back to stream_ctx + graph_ctx(g)
+    #    after restoring mutable clean_args and syncing.
+    fallback_events: list[str] = []
+    seen_vals_at_capture: list[int] = []
+
+    @contextlib.contextmanager
+    def _stream_ctx_fb() -> Any:
+        fallback_events.append("enter_stream_ctx")
+        yield
+
+    @contextlib.contextmanager
+    def _graph_ctx_fb(_g: Any, **kwargs: Any) -> Any:
+        if "stream" in kwargs:
+            fallback_events.append("explicit_stream_attempt")
+            raise RuntimeError("hipStreamBeginCapture unsupported with explicit stream")
+        fallback_events.append("fallback_graph_ctx")
+        yield
+
+    def _mut_fn(t: _MutTensor) -> _MutTensor:
+        seen_vals_at_capture.append(t.val)
+        t.val += 1
+        return t
+
+    _g, static_args, *_rest = fv._capture_cuda_graph_entry(
+        torch_mod=SimpleNamespace(),
+        fn=_mut_fn,
+        args=[_MutTensor(10)],
+        eff_mode=fv.TIMING_MODE_COLD_L2_GRAPH,
+        eff_reps=1,
+        has_mutable_inputs=True,
+        check_empty_graph=False,
+        graph_cls=_FakeGraph,
+        graph_ctx=_graph_ctx_fb,
+        cuda_sync=lambda: fallback_events.append("cuda_sync"),
+        stream_ctx=_stream_ctx_fb,
+        record_event=lambda _fn: None,
+        rec_start=lambda: None,
+        rec_end=lambda: None,
+        sync_end=lambda: None,
+        elapsed_fn=lambda _ev: 0.01,
+        end_ev=None,
+        perf_counter=lambda: 0.0,
+        timing_stream=sentinel_stream,
+    )
+    assert fallback_events == [
+        "cuda_sync",
+        "enter_stream_ctx",
+        "cuda_sync",
+        "cuda_sync",
+        "explicit_stream_attempt",
+        "cuda_sync",
+        "enter_stream_ctx",
+        "fallback_graph_ctx",
+        "cuda_sync",
+    ]
+    # Both warmup and fallback capture observed the clean initial value 10.
+    assert seen_vals_at_capture == [10, 10]
+    assert static_args[0].copy_count == 2
+
+    # 3. EMPTY_OR_DEGENERATE_GRAPH propagates immediately without fallback.
+    empty_calls: list[Any] = []
+
+    @contextlib.contextmanager
+    def _graph_ctx_empty(_g: Any, **kwargs: Any) -> Any:
+        empty_calls.append(kwargs.get("stream"))
+        warnings.warn("The CUDA Graph is empty.", UserWarning, stacklevel=2)
+        yield
+
+    with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
+        fv._capture_cuda_graph_entry(
+            torch_mod=SimpleNamespace(),
+            fn=lambda x: x,
+            args=[_MutTensor(1)],
+            eff_mode=fv.TIMING_MODE_COLD_L2_GRAPH,
+            eff_reps=1,
+            has_mutable_inputs=False,
+            check_empty_graph=False,
+            graph_cls=_FakeGraph,
+            graph_ctx=_graph_ctx_empty,
+            cuda_sync=lambda: None,
+            stream_ctx=_stream_ctx,
+            record_event=lambda _fn: None,
+            rec_start=lambda: None,
+            rec_end=lambda: None,
+            sync_end=lambda: None,
+            elapsed_fn=lambda _ev: 0.01,
+            end_ev=None,
+            perf_counter=lambda: 0.0,
+            timing_stream=sentinel_stream,
+        )
+    assert empty_calls == [sentinel_stream]
+
+    # 4. timing_stream=None keeps backward-compatible stream_ctx + graph_ctx(g) path.
+    compat_calls: list[dict[str, Any]] = []
+
+    @contextlib.contextmanager
+    def _graph_ctx_compat(_g: Any, **kwargs: Any) -> Any:
+        compat_calls.append(dict(kwargs))
+        yield
+
+    fv._capture_cuda_graph_entry(
+        torch_mod=SimpleNamespace(),
+        fn=lambda x: x,
+        args=[_MutTensor(3)],
+        eff_mode=fv.TIMING_MODE_COLD_L2_GRAPH,
+        eff_reps=1,
+        has_mutable_inputs=False,
+        check_empty_graph=False,
+        graph_cls=_FakeGraph,
+        graph_ctx=_graph_ctx_compat,
+        cuda_sync=lambda: None,
+        stream_ctx=_stream_ctx,
+        record_event=lambda _fn: None,
+        rec_start=lambda: None,
+        rec_end=lambda: None,
+        sync_end=lambda: None,
+        elapsed_fn=lambda _ev: 0.01,
+        end_ev=None,
+        perf_counter=lambda: 0.0,
+    )
+    assert compat_calls == [{}]
