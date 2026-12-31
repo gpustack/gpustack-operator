@@ -980,8 +980,8 @@ def test_forge_baseline_first_bucket_and_hard_session_deadline(
         )
     )
 
-    # 1. Bucket 0 cold JIT (>25s slice, <180s session) completes, while buckets 1-2 respect
-    #    post-import key_deadline and keys 1-7 retain budget.
+    # 1. Bucket 0 cold JIT (>25s slice, <50% post-import cap) completes and preserves a
+    #    post-JIT slice for buckets 1-2 while keys 1-7 retain budget.
     clock_jit = [2000.0]
     monkeypatch.setattr(fb.time, "monotonic", lambda: clock_jit[0])
     key0 = keys[0]
@@ -1020,12 +1020,10 @@ def test_forge_baseline_first_bucket_and_hard_session_deadline(
         torch_mod=fake_torch,
         scratch_dirs=scratch,
     )
-    assert rep_jit["status"] == "degraded"
+    assert rep_jit["status"] == "ok"
     entry0 = rep_jit["entries"][0]
-    assert entry0["status"] == "degraded"
-    assert "latencyUs" in entry0["buckets"][0]
-    assert entry0["buckets"][1]["error"] == "baseline_timeout"
-    assert entry0["buckets"][2]["error"] == "baseline_timeout"
+    assert entry0["status"] == "ok"
+    assert all("latencyUs" in b and "error" not in b for b in entry0["buckets"])
     assert all(e["status"] == "ok" for e in rep_jit["entries"][1:])
 
     # 2. Hard session_deadline is never exceeded even for bucket 0 when import exhausts session.
@@ -1106,3 +1104,249 @@ def test_forge_baseline_first_bucket_and_hard_session_deadline(
     )
     # Keys 3..7 must still have budget and measure cleanly without starvation.
     assert all(e["status"] == "ok" for e in rep_mid["entries"][3:])
+
+
+def test_forge_baseline_preserves_post_jit_slice_for_remaining_buckets(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    key_specs: list[tuple[str, int, list[int]]] = [
+        ("moe_fused_block", 2048, [1, 2, 4, 8, 16, 32]),
+        ("moe_grouped_gemm", 1024, [1, 2, 4, 8]),
+        *[("moe_grouped_gemm", 1025 + i, [1, 8]) for i in range(6)],
+    ]
+    in_dir, keys = _setup_multi_key_input_dir(tmp_path, key_specs)
+    scratch = (
+        str(tmp_path / "fb-pj-triton"),
+        str(tmp_path / "fb-pj-inductor"),
+        str(tmp_path / "fb-pj-cache"),
+    )
+
+    monkeypatch.setattr(
+        fb.fv,
+        "run_gpu_clock_wakeup",
+        lambda *a, **kw: {"ran": True, "iterations": 1, "elapsed_ms": 1.0},
+    )
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.0392
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+        )
+    )
+
+    clock = [5000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock[0])
+    key0, key1 = keys[0], keys[1]
+    key0_jit_done = [False]
+    key1_calls = [0]
+
+    class _ColdJitPlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            ckey = cu["localKernelKey"]
+            if ckey == key0:
+                # 26s one-time engine cold import -> 154s post-import remaining,
+                # 25s initial slice (5051), 77s 50% cap (5103).
+                clock[0] += 26.0
+
+            def _op(x: Any) -> Any:
+                if ckey == key0 and not key0_jit_done[0]:
+                    key0_jit_done[0] = True
+                    # 28s cold JIT on key 0 bucket 0 exceeds 25s initial slice.
+                    clock[0] += 28.0
+                elif ckey == key1 and key1_calls[0] < 2:
+                    key1_calls[0] += 1
+                    # Non-first key bucket 0 finishes warmup in 24s (<25s slice)
+                    # and crosses its initial 25s slice during its final bench call.
+                    clock[0] += 24.0 if key1_calls[0] == 1 else 2.0
+                else:
+                    clock[0] += 0.1
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    rep = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=tmp_path / "post-jit-all-buckets.json",
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_ColdJitPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep["status"] == "ok"
+    assert len(rep["entries"]) == 8
+
+    entry0 = rep["entries"][0]
+    assert entry0["localKernelKey"] == key0
+    assert entry0["status"] == "ok"
+    assert len(entry0["buckets"]) == 6
+    assert all("latencyUs" in b and "error" not in b for b in entry0["buckets"])
+
+    entry1 = rep["entries"][1]
+    assert entry1["localKernelKey"] == key1
+    assert entry1["status"] == "ok"
+    assert len(entry1["buckets"]) == 4
+    assert all("latencyUs" in b and "error" not in b for b in entry1["buckets"])
+    assert all(e["status"] == "ok" for e in rep["entries"][2:])
+
+
+def test_forge_baseline_post_jit_recompute_enforces_half_session_cap(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    key_specs: list[tuple[str, int, list[int]]] = [
+        ("moe_fused_block", 2048, [1, 2, 4, 8, 16, 32]),
+        *[("moe_grouped_gemm", 1024 + i, [1, 8]) for i in range(7)],
+    ]
+    in_dir, keys = _setup_multi_key_input_dir(tmp_path, key_specs)
+    scratch = (
+        str(tmp_path / "fb-cap-triton"),
+        str(tmp_path / "fb-cap-inductor"),
+        str(tmp_path / "fb-cap-cache"),
+    )
+
+    monkeypatch.setattr(
+        fb.fv,
+        "run_gpu_clock_wakeup",
+        lambda *a, **kw: {"ran": True, "iterations": 1, "elapsed_ms": 1.0},
+    )
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.02
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+        )
+    )
+    key0 = keys[0]
+
+    # 1. Key 0 finishes bucket 0 near the 50% post-import cap (65s of 77s cap); recomputed
+    #    slice stays strictly bounded at 50% (77s -> 6103.0) rather than adding a full 25s
+    #    (6116.0), so bucket 1 completes under the cap, buckets 2..5 time out at the cap,
+    #    and keys 1-7 never starve.
+    clock_cap = [6000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock_cap[0])
+    key0_bucket0_done = [False]
+
+    class _NearCapPlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            is_key0 = cu["localKernelKey"] == key0
+            if is_key0:
+                clock_cap[0] += 26.0  # post_import_rem = 154s -> 50% cap at 6103.0
+
+            def _op(x: Any) -> Any:
+                if is_key0:
+                    if not key0_bucket0_done[0]:
+                        key0_bucket0_done[0] = True
+                        clock_cap[0] += (
+                            60.0  # 6086.0 warmup + 5.0 bench = 6091.0 < 6103.0
+                        )
+                    else:
+                        clock_cap[0] += 5.0
+                else:
+                    clock_cap[0] += 0.1
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    rep_cap = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=tmp_path / "post-jit-cap.json",
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_NearCapPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep_cap["status"] == "degraded"
+    entry0_cap = rep_cap["entries"][0]
+    assert entry0_cap["status"] == "degraded"
+    assert "latencyUs" in entry0_cap["buckets"][0]
+    assert "latencyUs" in entry0_cap["buckets"][1]
+    assert all(b.get("error") == "baseline_timeout" for b in entry0_cap["buckets"][2:])
+    assert all(e["status"] == "ok" for e in rep_cap["entries"][1:])
+
+    # 2. If Key 0 bucket 0 itself times out past the 50% cap, deadline_monotonic is NOT
+    #    extended: buckets 1..5 immediately report baseline_timeout without invoking ref_fn.
+    clock_to = [7000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock_to[0])
+    key0_invocations = [0]
+
+    class _Bucket0TimeoutPlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            is_key0 = cu["localKernelKey"] == key0
+            if is_key0:
+                clock_to[0] += 26.0  # post_import_rem = 154s -> 50% cap at 7103.0
+
+            def _op(x: Any) -> Any:
+                if is_key0:
+                    key0_invocations[0] += 1
+                    clock_to[0] += 80.0  # 7106.0 > 7103.0 cap -> warmup times out bench
+                else:
+                    clock_to[0] += 0.1
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    rep_to = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=tmp_path / "bucket0-timeout.json",
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_Bucket0TimeoutPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep_to["status"] == "degraded"
+    entry0_to = rep_to["entries"][0]
+    assert entry0_to["status"] == "degraded"
+    assert key0_invocations[0] == 1
+    assert all(b.get("error") == "baseline_timeout" for b in entry0_to["buckets"])
+    assert all(e["status"] == "ok" for e in rep_to["entries"][1:])
