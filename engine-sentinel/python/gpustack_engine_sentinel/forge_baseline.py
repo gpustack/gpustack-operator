@@ -202,11 +202,20 @@ def _measure_single_key(
     # Recompute per-key slice after build_stock_callable so one-time engine cold-import
     # latency is amortized across the session budget instead of starving key 0.
     post_import_now: float | None = None
+    key_deadline_cap: float | None = None
     if session_deadline_monotonic is not None:
         post_import_now = time.monotonic()
         deadline_monotonic = _compute_key_deadline(
             post_import_now, session_deadline_monotonic, remaining_keys
         )
+        if remaining_keys > 1:
+            post_import_rem = max(0.0, session_deadline_monotonic - post_import_now)
+            key_deadline_cap = min(
+                session_deadline_monotonic,
+                post_import_now + post_import_rem * 0.5,
+            )
+        else:
+            key_deadline_cap = session_deadline_monotonic
     baseline_source, baseline_detail = fv.resolve_callable_baseline_source(ref_fn)
     try:
         fv.enforce_baseline_honesty(
@@ -255,20 +264,8 @@ def _measure_single_key(
     bucket_results: list[dict[str, Any]] = []
     entry_degraded = False
     for idx, wl in enumerate(workloads):
-        if (
-            idx == 0
-            and is_first_key
-            and session_deadline_monotonic is not None
-            and post_import_now is not None
-        ):
-            if remaining_keys > 1:
-                post_import_rem = max(0.0, session_deadline_monotonic - post_import_now)
-                bucket_deadline = max(
-                    deadline_monotonic,
-                    post_import_now + post_import_rem * 0.5,
-                )
-            else:
-                bucket_deadline = session_deadline_monotonic
+        if idx == 0 and is_first_key and key_deadline_cap is not None:
+            bucket_deadline = max(deadline_monotonic, key_deadline_cap)
         else:
             bucket_deadline = deadline_monotonic
         if time.monotonic() >= bucket_deadline:
@@ -352,6 +349,24 @@ def _measure_single_key(
                     med_host_ms / max(med_ms, 1e-9), 4
                 )
             bucket_results.append(bucket_entry)
+            # Recompute the remaining-bucket slice after a successful bucket 0 so
+            # one-time cold JIT compilation does not snap buckets 1..N-1 back to an
+            # already-expired initial deadline, while staying within key_deadline_cap.
+            if (
+                idx == 0
+                and len(workloads) > 1
+                and session_deadline_monotonic is not None
+                and key_deadline_cap is not None
+            ):
+                post_bucket0_now = time.monotonic()
+                if is_first_key or post_bucket0_now >= deadline_monotonic:
+                    refreshed_deadline = _compute_key_deadline(
+                        post_bucket0_now, session_deadline_monotonic, remaining_keys
+                    )
+                    deadline_monotonic = max(
+                        deadline_monotonic,
+                        min(key_deadline_cap, refreshed_deadline),
+                    )
         except Exception as exc:
             entry_degraded = True
             bucket_results.append(
