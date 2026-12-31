@@ -190,6 +190,7 @@ def _measure_single_key(
     require_engine_native: bool = False,
     session_deadline_monotonic: float | None = None,
     remaining_keys: int = 1,
+    is_first_key: bool = False,
 ) -> tuple[dict[str, Any], str]:
     parsed_key = parse_local_kernel_key(key, allow_capture_units=True)
     op_family = parsed_key["op_family"]
@@ -200,9 +201,11 @@ def _measure_single_key(
         raise TypeError("plugin.build_stock_callable must return a callable")
     # Recompute per-key slice after build_stock_callable so one-time engine cold-import
     # latency is amortized across the session budget instead of starving key 0.
+    post_import_now: float | None = None
     if session_deadline_monotonic is not None:
+        post_import_now = time.monotonic()
         deadline_monotonic = _compute_key_deadline(
-            time.monotonic(), session_deadline_monotonic, remaining_keys
+            post_import_now, session_deadline_monotonic, remaining_keys
         )
     baseline_source, baseline_detail = fv.resolve_callable_baseline_source(ref_fn)
     try:
@@ -252,11 +255,22 @@ def _measure_single_key(
     bucket_results: list[dict[str, Any]] = []
     entry_degraded = False
     for idx, wl in enumerate(workloads):
-        bucket_deadline = (
-            session_deadline_monotonic
-            if idx == 0 and session_deadline_monotonic is not None
-            else deadline_monotonic
-        )
+        if (
+            idx == 0
+            and is_first_key
+            and session_deadline_monotonic is not None
+            and post_import_now is not None
+        ):
+            if remaining_keys > 1:
+                post_import_rem = max(0.0, session_deadline_monotonic - post_import_now)
+                bucket_deadline = max(
+                    deadline_monotonic,
+                    post_import_now + post_import_rem * 0.5,
+                )
+            else:
+                bucket_deadline = session_deadline_monotonic
+        else:
+            bucket_deadline = deadline_monotonic
         if time.monotonic() >= bucket_deadline:
             entry_degraded = True
             bucket_results.append(
@@ -479,6 +493,7 @@ def run_forge_baseline(
                     require_engine_native=eff_require_native,
                     session_deadline_monotonic=deadline,
                     remaining_keys=remaining_keys,
+                    is_first_key=(idx == 0),
                 )
                 if not observed_mode:
                     observed_mode = tmode

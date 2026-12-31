@@ -1062,3 +1062,47 @@ def test_forge_baseline_first_bucket_and_hard_session_deadline(
         b.get("error") == "baseline_timeout" for b in rep_hard["entries"][0]["buckets"]
     )
     assert all(e["status"] == "failed" for e in rep_hard["entries"][1:])
+
+    # 3. Non-first key's bucket 0 must obey its per-key slice so a slow middle key
+    #    cannot consume the remaining session budget and starve later keys.
+    clock_mid = [4000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock_mid[0])
+    slow_mid_key = keys[2]
+
+    class _SlowMiddleKeyPlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            is_slow_mid = cu["localKernelKey"] == slow_mid_key
+
+            def _op(x: Any) -> Any:
+                # Exceeds slow_mid_key's per-key slice (~30s) during warmup so bucket 0
+                # times out on key_deadline instead of eating the rest of the 180s session.
+                clock_mid[0] += 35.0 if is_slow_mid else 0.1
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    rep_mid = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=tmp_path / "slow-middle-key.json",
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_SlowMiddleKeyPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep_mid["status"] == "degraded"
+    assert rep_mid["entries"][0]["status"] == "ok"
+    assert rep_mid["entries"][1]["status"] == "ok"
+    assert rep_mid["entries"][2]["status"] == "degraded"
+    assert all(
+        b.get("error") == "baseline_timeout" for b in rep_mid["entries"][2]["buckets"]
+    )
+    # Keys 3..7 must still have budget and measure cleanly without starvation.
+    assert all(e["status"] == "ok" for e in rep_mid["entries"][3:])
