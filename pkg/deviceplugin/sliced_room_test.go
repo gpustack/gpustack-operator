@@ -556,7 +556,8 @@ func TestDevicesReconciler_KubeletPending(t *testing.T) {
 					Containers: []*podresources.ContainerResources{{Name: workloadContainer, Devices: c.devices}},
 				}}, nil
 			}}
-			pending := rec.kubeletPending(context.Background(), resName)
+			pending, err := rec.kubeletPending(context.Background(), resName)
+			require.NoError(t, err)
 			require.NotNil(t, pending)
 			assert.Equal(t, c.wantWaiting, pending.waitsForDevice(pod, &core.Container{Name: workloadContainer}))
 		})
@@ -564,13 +565,19 @@ func TestDevicesReconciler_KubeletPending(t *testing.T) {
 
 	t.Run("a Pod kubelet does not hold is not waiting", func(t *testing.T) {
 		rec := &DevicesReconciler{kubeletPods: kubeletReports(map[string]map[string]bool{"other": {}})}
-		assert.False(t, rec.kubeletPending(context.Background(), resName).waitsForDevice(pod, &core.Container{Name: workloadContainer}))
+		pending, err := rec.kubeletPending(context.Background(), resName)
+		require.NoError(t, err)
+		assert.False(t, pending.waitsForDevice(pod, &core.Container{Name: workloadContainer}))
 	})
 	t.Run("the lookup switched off answers nothing", func(t *testing.T) {
-		assert.Nil(t, (&DevicesReconciler{}).kubeletPending(context.Background(), resName))
+		pending, err := (&DevicesReconciler{}).kubeletPending(context.Background(), resName)
+		require.NoError(t, err)
+		assert.Nil(t, pending)
 	})
 	t.Run("kubelet unreachable answers nothing", func(t *testing.T) {
-		assert.Nil(t, (&DevicesReconciler{kubeletPods: kubeletUnavailable}).kubeletPending(context.Background(), resName))
+		pending, err := (&DevicesReconciler{kubeletPods: kubeletUnavailable}).kubeletPending(context.Background(), resName)
+		require.Error(t, err)
+		assert.Nil(t, pending)
 	})
 }
 

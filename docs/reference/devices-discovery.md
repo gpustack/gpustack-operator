@@ -863,6 +863,31 @@ enforces the final room check. See
 [Preferred accelerator placement](../modules/devices/requests.md#preferred-accelerator-placement) for
 the operator example.
 
+### Required card annotations
+
+Two strict `Pod`-level counterparts confine a `Pod` to named accelerators on its scheduled `Node`
+with no fallback:
+
+- `device.gpustack.ai/accelerator.required-id`: comma-separated
+  `Devices.spec.groups[].accelerators[].id` values. Presence of this key — even with an empty or
+  malformed value — overrides `required-index`.
+- `device.gpustack.ai/accelerator.required-index`: comma-separated non-negative integer
+  `Devices.spec.groups[].accelerators[].index` values resolved within the resource server's
+  manufacturer when `required-id` is absent.
+
+In `GetPreferredAllocation` (`Exclusive`, `Shared`, `Sliced`), disallowed cards are removed before
+`preferred-*` ranking runs. In `Allocate` (`Exclusive`, `Shared`, `Sliced`, `Partitioned`), any card
+outside the required set (unless replaying the same container's prior claim) fails with gRPC `FailedPrecondition`,
+and malformed, empty, or unmatched values fail closed.
+
+When eligible pending `Pod`s disagree on their required-card verdict and kubelet's pending record
+cannot disambiguate them, `Allocate` returns `FailedPrecondition` to prevent cross-`Pod` misassignment.
+The advisory path returns an empty hint on ambiguity or kubelet lookup failure.
+
+Indices must be ASCII decimal integers without signs or leading zeros (except `0`).
+For queued `Pod`s, `PodWebhook` also rejects malformed or empty values at `CREATE` time. See
+[Required accelerator placement](../modules/devices/requests.md#required-accelerator-placement).
+
 ### Fungible partition tokens
 
 The `Partitioned` family is the one exception to accelerator-bound tokens. Its allocation treats the

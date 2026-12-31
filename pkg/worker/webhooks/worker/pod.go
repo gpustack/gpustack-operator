@@ -19,6 +19,7 @@ import (
 	kueuectrlconst "sigs.k8s.io/kueue/pkg/controller/constants"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
 	"gpustack.ai/gpustack/pkg/utils/quantityx"
@@ -936,6 +937,13 @@ func (r *PodWebhook) partitionContainerUnits(
 func (r *PodWebhook) ValidateCreate(ctx context.Context, obj runtime.Object) (ctrladmission.Warnings, error) {
 	pod := obj.(*core.Pod)
 
+	// Only the device plugin may seed replay state, after admission.
+	if _, supplied := pod.Annotations[deviceplugin.AllocatedAcceleratorAnnoKey]; supplied {
+		return nil, kerrors.NewInvalid(core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name,
+			field.ErrorList{field.Forbidden(field.NewPath("metadata", "annotations").Key(deviceplugin.AllocatedAcceleratorAnnoKey),
+				"allocation records are written by the device plugin after admission")})
+	}
+
 	if errs := validatePodAcceleratorRequest(pod); len(errs) > 0 {
 		return nil, kerrors.NewInvalid(core.SchemeGroupVersion.WithKind("Pod").GroupKind(), pod.Name, errs)
 	}
@@ -1125,6 +1133,14 @@ func validatePodAcceleratorRequest(pod *core.Pod) field.ErrorList {
 		for _, base := range claim[nodefeature.ResourceFamilyPartitioned] {
 			errs = append(errs, validatePartitionRequest(pc.ctr, base, limPath)...)
 		}
+	}
+
+	if key, detail := deviceplugin.ValidateRequiredAcceleratorAnnotations(pod.Annotations); key != "" {
+		errs = append(errs, field.Invalid(
+			field.NewPath("metadata", "annotations").Key(key),
+			pod.Annotations[key],
+			detail,
+		))
 	}
 
 	return errs

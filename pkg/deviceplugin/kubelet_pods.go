@@ -10,7 +10,6 @@ import (
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	podresources "k8s.io/kubelet/pkg/apis/podresources/v1"
-	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"gpustack.ai/gpustack/pkg/utils/osx"
 )
@@ -73,21 +72,17 @@ type _KubeletPending struct {
 	pods map[types.NamespacedName]map[string]bool
 }
 
-// kubeletPending asks kubelet which of its containers still wait for a device of resName, or returns
-// nil when the lookup is switched off or kubelet cannot answer, in which case the caller identifies
-// by the heuristic alone.
-func (r *DevicesReconciler) kubeletPending(ctx context.Context, resName core.ResourceName) *_KubeletPending {
+// kubeletPending returns nil without an error only when lookup is disabled.
+// A failed lookup must suppress the hint instead of guessing the caller.
+func (r *DevicesReconciler) kubeletPending(ctx context.Context, resName core.ResourceName) (*_KubeletPending, error) {
 	if r.kubeletPods == nil {
-		return nil
+		return nil, nil
 	}
 	listed, err := r.kubeletPods(ctx)
 	if err != nil {
-		ctrllog.FromContext(ctx).Info("kubelet pod resources unavailable; identifying the allocating container "+
-			"by the pending-Pod heuristic", "resource", resName, "reason", err.Error())
-		return nil
+		return nil, err
 	}
-
-	return kubeletPendingFrom(listed, resName)
+	return kubeletPendingFrom(listed, resName), nil
 }
 
 func kubeletPendingFrom(listed []*podresources.PodResources, resName core.ResourceName) *_KubeletPending {

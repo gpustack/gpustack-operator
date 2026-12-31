@@ -1383,19 +1383,10 @@ type _AllocationMatch struct {
 	// the resource. It outranks every tier below: a candidate kubelet does not report as waiting
 	// is not the one being admitted. Nil when kubelet could not be asked.
 	Kubelet *_KubeletPending
-}
-
-func (r *DevicesReconciler) getAllocatingPodWithRetry(
-	ctx context.Context, match _AllocationMatch,
-) (pod *core.Pod, ctr *core.Container, err error) {
-	for i := 0; i < 5; i++ {
-		pod, ctr, err = r.getAllocatingPod(ctx, match)
-		if err == nil {
-			return pod, ctr, nil
-		}
-		time.Sleep(3 * time.Second)
-	}
-	return nil, nil, fmt.Errorf("get allocating pod with retry: %w", err)
+	// ClaimVerdict, when set, returns what a candidate Pod's required-accelerator constraint makes
+	// of this call. Eligible candidates that disagree cannot stand in for one another, so the call
+	// is refused rather than answered for whichever ranks first.
+	ClaimVerdict func(pod *core.Pod, ctr *core.Container) string
 }
 
 // _AllocatingCandidate pairs a pending container with its pod, for the classify/rank search
@@ -1439,8 +1430,43 @@ func (r *DevicesReconciler) getAllocatingPod(
 	logger := ctrllog.FromContext(ctx)
 	feasible, infeasible, claimed := r.classifyAllocatingCandidates(podList.Items, match)
 	feasible, infeasible, claimed = narrowToKubeletPending(logger, match, feasible, infeasible, claimed)
+	candidates := slices.Concat(feasible, infeasible)
+	if len(candidates) == 0 {
+		// Replay is also ambiguous when several claimed containers remain.
+		candidates = claimed
+	}
+	if err = rejectMixedClaims(match, candidates); err != nil {
+		return nil, nil, err
+	}
 
 	return rankAllocatingCandidate(logger, match, feasible, infeasible, claimed)
+}
+
+var errMixedClaims = errors.New("ambiguous allocation")
+
+// rejectMixedClaims refuses a call whose eligible candidates disagree on what their
+// required-accelerator constraints make of it. The heuristic may pick any of them, and picking
+// wrong would give one Pod an accelerator only the other may take. With kubelet's own record at
+// hand one Pod is left, so this fires only where that record is switched off or names several.
+//
+// Infeasible candidates count although a feasible one outranks them. Feasible tells which Pod could
+// be served, not which one kubelet is admitting: the call may well be the infeasible Pod's own, and
+// answering it for the feasible one would start the infeasible Pod on an accelerator its constraint
+// rules out. The refusal does not last: kubelet asks once per Pod and fails the one refused, which
+// takes it out of the candidates.
+func rejectMixedClaims(match _AllocationMatch, candidates []_AllocatingCandidate) error {
+	if match.ClaimVerdict == nil || len(candidates) < 2 {
+		return nil
+	}
+	first := match.ClaimVerdict(candidates[0].pod, candidates[0].ctr)
+	for _, c := range candidates[1:] {
+		if match.ClaimVerdict(c.pod, c.ctr) != first {
+			return fmt.Errorf("%w: pods %s and %s both wait for %s with different required accelerator constraints, "+
+				"and which one this call serves cannot be told",
+				errMixedClaims, kubemeta.GetNamespacedNameKey(candidates[0].pod), kubemeta.GetNamespacedNameKey(c.pod), match.ResourceName)
+		}
+	}
+	return nil
 }
 
 // narrowToKubeletPending keeps, in every tier, only the candidates kubelet reports as waiting for a
