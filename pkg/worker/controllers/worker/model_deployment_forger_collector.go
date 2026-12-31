@@ -152,7 +152,7 @@ func NewModelDeploymentForgerCollector(
 		),
 		activeArtifact: prometheus.NewDesc(
 			forgerMetricPrefix+"active_artifact",
-			"Whether a verified ModelKernelArtifact is currently promoted or active for a ModelDeploymentForger role (0 or 1).",
+			"Whether a ModelKernelArtifact is currently promoted or staged for a ModelDeploymentForger role (0 or 1).",
 			roleLabels, nil,
 		),
 		cumulativeTokens: prometheus.NewDesc(
