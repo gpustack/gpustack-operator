@@ -1505,3 +1505,156 @@ def test_forge_baseline_emits_contract_metadata_calibration_anchor_and_hot_l2(
         assert bucket["latencyUs"] == 40.0
         assert bucket["hotL2LatencyUs"] == 2.0
         assert bucket["effectiveRegime"] == "dual_cold_hot_l2"
+
+
+def test_forge_baseline_hot_l2_failure_preserves_cold_l2_entry_and_reuses_hot_lead_buf(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import contextlib
+
+    in_dir, keys = _setup_multi_key_input_dir(
+        tmp_path,
+        [
+            ("rmsnorm", 2048, [1, 4]),
+            ("rmsnorm", 1024, [1, 4]),
+        ],
+    )
+    out_file = tmp_path / "baseline" / "hot-fallback.json"
+    scratch = (
+        str(tmp_path / "fb-hf-triton"),
+        str(tmp_path / "fb-hf-inductor"),
+        str(tmp_path / "fb-hf-cache"),
+    )
+
+    class _MiniTensor:
+        _NEXT_PTR = 0x300000
+
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self._ptr = _MiniTensor._NEXT_PTR
+            _MiniTensor._NEXT_PTR += 0x10000
+            self.shape = shape
+            self.dtype = "bfloat16"
+
+        def numel(self) -> int:
+            n = 1
+            for d in self.shape:
+                n *= d
+            return n
+
+        def element_size(self) -> int:
+            return 2
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self) -> tuple[int, ...]:
+            return tuple([1] * len(self.shape))
+
+        def clone(self) -> _MiniTensor:
+            return _MiniTensor(self.shape)
+
+        def copy_(self, _src: Any) -> None:
+            return None
+
+    class _FakeGraph:
+        def replay(self) -> None:
+            return None
+
+    @contextlib.contextmanager
+    def _graph_ctx(_g: Any) -> Any:
+        yield
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self, _stream: Any = None) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.015
+
+    def _stock_op(x: Any) -> Any:
+        return x
+
+    _stock_op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+
+    class _FakePlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            return _stock_op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [_MiniTensor((int(axes.get("num_tokens", 1)), 2048))]
+
+    hot_lead_allocs = [0]
+    orig_alloc_hot = fb.fv._allocate_hot_l2_lead_buffer
+
+    def _spy_alloc_hot(tmod: Any, dev: str) -> Any:
+        hot_lead_allocs[0] += 1
+        return orig_alloc_hot(tmod, dev)
+
+    monkeypatch.setattr(fb.fv, "_allocate_hot_l2_lead_buffer", _spy_alloc_hot)
+
+    fake_torch = types.SimpleNamespace(
+        int32="int32",
+        int64="int64",
+        randint=lambda _lo, _hi, shape, dtype=None, device=None: _MiniTensor(shape),
+        sum=lambda buf, dtype=None: 1,
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: types.SimpleNamespace(
+                L2_cache_size=64 * 1024 * 1024
+            ),
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+            CUDAGraph=_FakeGraph,
+            graph=_graph_ctx,
+        ),
+    )
+
+    # 1. Session-shared hot_lead_buf is allocated strictly ONCE across 2 keys * 2 buckets = 4 buckets.
+    rep_ok = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_file,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_FakePlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep_ok["status"] == "ok"
+    assert [e["localKernelKey"] for e in rep_ok["entries"]] == keys
+    assert hot_lead_allocs[0] == 1
+
+    # 2. Failure during Hot-L2 enrichment falls back to cold_l2 without discarding cold latencyUs.
+    orig_make_timer = fb.fv._make_call_timer
+
+    def _fail_hot_timer(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("mode") == fb.fv.TIMING_MODE_HOT_L2_GRAPH:
+            raise RuntimeError("EMPTY_OR_DEGENERATE_GRAPH: hot graph empty")
+        return orig_make_timer(*args, **kwargs)
+
+    monkeypatch.setattr(fb.fv, "_make_call_timer", _fail_hot_timer)
+    rep_fb = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=tmp_path / "baseline" / "hot-fail-preserved.json",
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_FakePlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep_fb["status"] == "ok"
+    for entry in rep_fb["entries"]:
+        assert entry["status"] == "ok"
+        for b in entry["buckets"]:
+            assert b["latencyUs"] == 15.0
+            assert b["effectiveRegime"] == "cold_l2"
+            assert "hotL2LatencyUs" not in b
+            assert "error" not in b

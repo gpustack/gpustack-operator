@@ -3104,24 +3104,31 @@ def _parse_linux_cpulist(raw: str) -> set[int]:
 
 def _resolve_visible_gpu_index(
     device_index: int = 0, env: Mapping[str, str] | None = None
-) -> int:
-    """Resolve logical GPU index through HIP/ROCR/CUDA visible-device masks when integer-indexed."""
+) -> int | None:
+    """Resolve logical GPU index through HIP/ROCR/CUDA visible-device masks.
+
+    Returns ``None`` when a visible-device mask is set with non-integer entries
+    (e.g. PCI bus IDs or GPU UUIDs) or out-of-range index so callers skip NUMA
+    pinning instead of pinning to the wrong GPU's NUMA node.
+    """
     eff_env = os.environ if env is None else env
     idx = max(0, int(device_index))
+    saw_mask = False
     for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
         raw = (eff_env.get(key) or "").strip()
         if not raw:
             continue
+        saw_mask = True
         tokens = [t.strip() for t in raw.split(",") if t.strip()]
-        if idx < len(tokens):
-            try:
-                parsed = int(tokens[idx])
-                if parsed >= 0:
-                    return parsed
-            except ValueError:
-                return idx
-        break
-    return idx
+        if idx >= len(tokens):
+            continue
+        try:
+            parsed = int(tokens[idx])
+        except ValueError:
+            continue
+        if parsed >= 0:
+            return parsed
+    return None if saw_mask else idx
 
 
 def plan_gpu_local_cpu_affinity(
@@ -3140,6 +3147,10 @@ def plan_gpu_local_cpu_affinity(
         except OSError:
             return None
     if not allowed_cpus:
+        return None
+
+    phys_idx = _resolve_visible_gpu_index(device_index, env=env)
+    if phys_idx is None:
         return None
 
     root = sysfs_root if sysfs_root is not None else Path("/sys")
@@ -3170,13 +3181,10 @@ def plan_gpu_local_cpu_affinity(
     except OSError:
         return None
 
-    if not gpu_cards:
+    if not gpu_cards or phys_idx >= len(gpu_cards):
         return None
     gpu_cards.sort(key=lambda item: item[0])
-    phys_idx = _resolve_visible_gpu_index(device_index, env=env)
-    target_dev_dir = (
-        gpu_cards[phys_idx][1] if phys_idx < len(gpu_cards) else gpu_cards[0][1]
-    )
+    target_dev_dir = gpu_cards[phys_idx][1]
 
     candidate_cpus: set[int] = set()
     local_cpulist_path = target_dev_dir / "local_cpulist"
@@ -3235,10 +3243,49 @@ def apply_gpu_local_cpu_affinity(
         return {"applied": False, "reason": "already_pinned", "cpus": sorted(planned)}
     try:
         os.sched_setaffinity(0, planned)
-        return {"applied": True, "cpus": sorted(planned)}
+        return {
+            "applied": True,
+            "cpus": sorted(planned),
+            "previous_cpus": sorted(allowed),
+        }
     except (OSError, ValueError) as exc:
         LOGGER.debug("Best-effort GPU NUMA CPU affinity skipped: %s", exc)
         return {"applied": False, "reason": f"setaffinity_failed:{exc}"}
+
+
+def _resolve_active_cuda_device_index(torch_mod: Any) -> int:
+    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    cur_dev_fn = (
+        getattr(cuda_mod, "current_device", None) if cuda_mod is not None else None
+    )
+    if callable(cur_dev_fn):
+        with contextlib.suppress(Exception):
+            idx = int(cur_dev_fn())
+            if idx >= 0:
+                return idx
+    return 0
+
+
+@contextlib.contextmanager
+def gpu_local_cpu_affinity_scope(torch_mod: Any, device: str) -> Any:
+    """Pin to the active GPU's local NUMA CPUs for the scope and restore prior mask on exit."""
+    if device != "cuda":
+        yield {"applied": False, "reason": "non_cuda"}
+        return
+    dev_idx = _resolve_active_cuda_device_index(torch_mod)
+    res = apply_gpu_local_cpu_affinity(device_index=dev_idx)
+    try:
+        yield res
+    finally:
+        prev = res.get("previous_cpus")
+        if (
+            res.get("applied")
+            and isinstance(prev, list)
+            and prev
+            and hasattr(os, "sched_setaffinity")
+        ):
+            with contextlib.suppress(OSError, ValueError):
+                os.sched_setaffinity(0, set(prev))
 
 
 def _is_writable_dir(path_str: str | None) -> bool:
@@ -8169,8 +8216,6 @@ def _evaluate_entry_with_isolated_candidate(
     )
 
     device = resolve_verifier_device(torch)
-    if device == "cuda":
-        apply_gpu_local_cpu_affinity()
     cuda_mod = getattr(torch, "cuda", None)
     cuda_sync = getattr(cuda_mod, "synchronize", None) if device == "cuda" else None
     has_cuda_graph = (
@@ -8298,7 +8343,10 @@ def _evaluate_entry_with_isolated_candidate(
     )
     del det_inputs
 
-    with tempfile.TemporaryDirectory(prefix="gpustack-verify-") as tmp_dir_str:
+    with (
+        gpu_local_cpu_affinity_scope(torch, device),
+        tempfile.TemporaryDirectory(prefix="gpustack-verify-") as tmp_dir_str,
+    ):
         tmp_root = Path(tmp_dir_str)
         in_dir = tmp_root / "in"
         io_dir = tmp_root / "io"
@@ -11145,7 +11193,9 @@ def _run_candidate_child_fd(cmd_fd: int, ack_fd: int) -> int:
         del raw_fds
 
         # Apply best-effort GPU-local NUMA CPU affinity strictly BEFORE installing seccomp.
-        apply_gpu_local_cpu_affinity()
+        apply_gpu_local_cpu_affinity(
+            device_index=_resolve_active_cuda_device_index(torch_mod)
+        )
 
         artifact_format = str(
             init_spec.get("artifact_format") or ARTIFACT_FORMAT_PYTHON_SOURCE
@@ -11669,9 +11719,33 @@ def run_preflight_seed_bundle(
 
     # N2: Cross-container latency agreement <= max_latency_drift_ratio (default 5%).
     seed_lat_path = bundle_root / "seed_eval_latencies.json"
-    if seed_lat_path.is_file():
-        expected_latencies = _parse_seed_eval_latencies(seed_lat_path)
+    if seed_lat_path.exists() or seed_lat_path.is_symlink():
+        try:
+            verified_lat_path = _verify_regular_file(
+                bundle_root,
+                "seed_eval_latencies.json",
+                max_bytes=DEFAULT_MAX_DISPATCH_FILE_BYTES,
+            )
+            seed_lat_digest = _sha256_file(verified_lat_path)
+            report["seedEvalLatenciesSha256"] = seed_lat_digest
+            expected_lat_digest = manifest.get("seedEvalLatenciesSha256")
+            if expected_lat_digest is not None:
+                _verify_checksum(
+                    verified_lat_path,
+                    expected_lat_digest,
+                    rel_path="seed_eval_latencies.json",
+                    require_digest=True,
+                )
+            expected_latencies = _parse_seed_eval_latencies(verified_lat_path)
+        except Exception as exc:
+            report["status"] = "FAILED"
+            report["error"] = (
+                f"PREFLIGHT_RULER_DRIFT: invalid seed_eval_latencies.json: {exc}"
+            )
+            return _emit(report)
+
         drift_failures: list[str] = []
+        checked_count = 0
         for entry_rep in verdict.entries:
             key = str(entry_rep.get("localKernelKey") or "").strip()
             if not key or key not in expected_latencies:
@@ -11705,6 +11779,7 @@ def run_preflight_seed_bundle(
                     verifier_us = actual_by_bucket.get(bkey)
                     if verifier_us is None:
                         continue
+                    checked_count += 1
                     drift_ratio = abs(verifier_us - eval_us) / max(verifier_us, 1.0)
                     ok_drift = drift_ratio <= max_latency_drift_ratio
                     report["latencyParityChecks"].append(
@@ -11731,6 +11806,7 @@ def run_preflight_seed_bundle(
                     and math.isfinite(float(lat_ms))
                     and float(lat_ms) > 0.0
                 ):
+                    checked_count += 1
                     verifier_us = float(lat_ms) * 1000.0
                     eval_us = float(expected)
                     drift_ratio = abs(verifier_us - eval_us) / max(verifier_us, 1.0)
@@ -11751,10 +11827,18 @@ def run_preflight_seed_bundle(
                             f"{key} drift={drift_ratio:.2%} > {max_latency_drift_ratio:.2%} "
                             f"(verifier={verifier_us:.3f}us, eval={eval_us:.3f}us)"
                         )
+        if checked_count == 0:
+            report["status"] = "FAILED"
+            report["error"] = (
+                "PREFLIGHT_RULER_DRIFT: seed_eval_latencies.json matched 0 verified keys/buckets"
+            )
+            return _emit(report)
         if drift_failures:
             report["status"] = "FAILED"
             report["error"] = "PREFLIGHT_RULER_DRIFT: " + "; ".join(drift_failures)
             return _emit(report)
+    else:
+        report["latencyParitySkipped"] = True
 
     return _emit(report)
 

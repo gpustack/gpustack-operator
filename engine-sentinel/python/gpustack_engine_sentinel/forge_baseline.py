@@ -196,7 +196,7 @@ def _measure_single_key(
     remaining_keys: int = 1,
     is_first_key: bool = False,
     shared_l2_flush_buf: Any | None = None,
-    shared_hot_lead_buf: Any | None = None,
+    shared_hot_lead_holder: list[Any] | None = None,
     llc_capacity_bytes: int | None = None,
 ) -> tuple[dict[str, Any], str]:
     parsed_key = parse_local_kernel_key(key, allow_capture_units=True)
@@ -276,7 +276,9 @@ def _measure_single_key(
         if llc_capacity_bytes is not None and int(llc_capacity_bytes) > 0
         else fv._resolve_device_llc_and_flush_bytes(torch_mod, device)[0]
     )
-    hot_lead_buf = shared_hot_lead_buf
+    hot_lead_holder = (
+        shared_hot_lead_holder if shared_hot_lead_holder is not None else [None]
+    )
 
     bucket_results: list[dict[str, Any]] = []
     entry_degraded = False
@@ -372,55 +374,64 @@ def _measure_single_key(
                 )
 
             # Dual-regime Hot-L2 measurement on eligible buckets per contract v1.
+            # Best-effort enrichment: any failure must preserve the measured cold-L2 entry.
             if (
                 device == "cuda"
                 and has_cuda_graph
                 and timing_mode == fv.TIMING_MODE_COLD_L2_GRAPH
                 and not is_mutable
             ):
-                w_bytes, w_static = fv._estimate_tensor_working_set_and_static_bytes(
-                    args, output=last_out, capture_unit=capture_unit
-                )
-                if (
-                    w_bytes > 0
-                    and is_hot_l2_eligible(
-                        working_set_bytes=w_bytes,
-                        static_weight_bytes=w_static,
-                        llc_capacity_bytes=eff_llc_bytes,
-                        has_mutable_inputs=False,
-                    )
-                    and time.monotonic() < bucket_deadline
-                ):
-                    if hot_lead_buf is None:
-                        hot_lead_buf = fv._allocate_hot_l2_lead_buffer(
-                            torch_mod, device
+                bucket_entry["effectiveRegime"] = "cold_l2"
+                try:
+                    w_bytes, w_static = (
+                        fv._estimate_tensor_working_set_and_static_bytes(
+                            args, output=last_out, capture_unit=capture_unit
                         )
-                    hot_timer = fv._make_call_timer(
-                        torch_mod,
-                        device,
-                        mode=fv.TIMING_MODE_HOT_L2_GRAPH,
-                        graph_reps=AMORTIZED_HOT_GRAPH_REPS,
-                        mutable=False,
-                        hot_lead_buf=hot_lead_buf,
-                        fail_closed_graph=False,
-                        check_empty_graph=False,
                     )
-                    hot_samples_ms: list[float] = []
-                    for _ in range(max(1, bench_iters)):
-                        if time.monotonic() >= bucket_deadline:
-                            break
-                        hms, _ = hot_timer(ref_fn, args)
-                        hot_samples_ms.append(float(hms))
-                    if hasattr(hot_timer, "clear_cache"):
-                        hot_timer.clear_cache()
+                    if (
+                        w_bytes > 0
+                        and is_hot_l2_eligible(
+                            working_set_bytes=w_bytes,
+                            static_weight_bytes=w_static,
+                            llc_capacity_bytes=eff_llc_bytes,
+                            has_mutable_inputs=False,
+                        )
+                        and time.monotonic() < bucket_deadline
+                    ):
+                        if hot_lead_holder[0] is None:
+                            hot_lead_holder[0] = fv._allocate_hot_l2_lead_buffer(
+                                torch_mod, device
+                            )
+                        hot_timer = fv._make_call_timer(
+                            torch_mod,
+                            device,
+                            mode=fv.TIMING_MODE_HOT_L2_GRAPH,
+                            graph_reps=AMORTIZED_HOT_GRAPH_REPS,
+                            mutable=False,
+                            hot_lead_buf=hot_lead_holder[0],
+                            fail_closed_graph=False,
+                            check_empty_graph=False,
+                        )
+                        hot_samples_ms: list[float] = []
+                        for _ in range(max(1, bench_iters)):
+                            if time.monotonic() >= bucket_deadline:
+                                break
+                            hms, _ = hot_timer(ref_fn, args)
+                            hot_samples_ms.append(float(hms))
+                        if hasattr(hot_timer, "clear_cache"):
+                            hot_timer.clear_cache()
+                        hot_timer = None
+                        if hot_samples_ms:
+                            hot_med_ms = float(statistics.median(hot_samples_ms))
+                            bucket_entry["hotL2LatencyUs"] = round(
+                                hot_med_ms * 1000.0, 4
+                            )
+                            bucket_entry["effectiveRegime"] = "dual_cold_hot_l2"
+                except Exception:
+                    if hot_timer is not None and hasattr(hot_timer, "clear_cache"):
+                        with contextlib.suppress(Exception):
+                            hot_timer.clear_cache()
                     hot_timer = None
-                    if hot_samples_ms:
-                        hot_med_ms = float(statistics.median(hot_samples_ms))
-                        bucket_entry["hotL2LatencyUs"] = round(hot_med_ms * 1000.0, 4)
-                        bucket_entry["effectiveRegime"] = "dual_cold_hot_l2"
-                    else:
-                        bucket_entry["effectiveRegime"] = "cold_l2"
-                else:
                     bucket_entry["effectiveRegime"] = "cold_l2"
 
             bucket_results.append(bucket_entry)
@@ -512,6 +523,7 @@ def run_forge_baseline(
         "wallClockSeconds": 0.0,
         "entries": [],
     }
+    affinity_res: dict[str, Any] = {"applied": False}
     try:
         forge_request = fv._load_forge_request(in_root)
         target_keys = [
@@ -538,9 +550,12 @@ def run_forge_baseline(
         device = resolve_verifier_device(tmod)
 
         session_l2_flush_buf: Any | None = None
+        session_hot_lead_holder: list[Any] = [None]
         llc_capacity_bytes: int | None = None
         if device == "cuda":
-            fv.apply_gpu_local_cpu_affinity()
+            affinity_res = fv.apply_gpu_local_cpu_affinity(
+                device_index=fv._resolve_active_cuda_device_index(tmod)
+            )
             llc_capacity_bytes, l2_flush_bytes = fv._resolve_device_llc_and_flush_bytes(
                 tmod, device
             )
@@ -619,6 +634,7 @@ def run_forge_baseline(
                     remaining_keys=remaining_keys,
                     is_first_key=(idx == 0),
                     shared_l2_flush_buf=session_l2_flush_buf,
+                    shared_hot_lead_holder=session_hot_lead_holder,
                     llc_capacity_bytes=llc_capacity_bytes,
                 )
                 if not observed_mode:
@@ -646,6 +662,15 @@ def run_forge_baseline(
         report["status"] = "degraded"
         report["error"] = str(exc)[:256]
     finally:
+        prev_cpus = affinity_res.get("previous_cpus")
+        if (
+            affinity_res.get("applied")
+            and isinstance(prev_cpus, list)
+            and prev_cpus
+            and hasattr(os, "sched_setaffinity")
+        ):
+            with contextlib.suppress(OSError, ValueError):
+                os.sched_setaffinity(0, set(prev_cpus))
         report["wallClockSeconds"] = round(max(0.0, time.monotonic() - started), 4)
         with contextlib.suppress(OSError):
             _write_baseline_atomic(dest, report)

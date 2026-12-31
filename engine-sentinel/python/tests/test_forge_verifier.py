@@ -6510,6 +6510,34 @@ def test_numa_affinity_planning_and_child_env_passthrough(
     assert planned == set(range(20, 28))
     assert planned.issubset(allowed)
 
+    # Non-integer visible device masks (PCI bus ID / GPU UUID) MUST NOT fall back to
+    # logical index 0 and pin the wrong NUMA node -> return None to skip pinning.
+    assert (
+        fv.plan_gpu_local_cpu_affinity(
+            device_index=0,
+            allowed_cpus=allowed,
+            sysfs_root=tmp_path / "sys",
+            env={"ROCR_VISIBLE_DEVICES": "0x68:00.0,0x6b:00.0"},
+        )
+        is None
+    )
+    assert (
+        fv.plan_gpu_local_cpu_affinity(
+            device_index=0,
+            allowed_cpus=allowed,
+            sysfs_root=tmp_path / "sys",
+            env={"CUDA_VISIBLE_DEVICES": "GPU-12345678-aaaa-bbbb"},
+        )
+        is None
+    )
+    # Out-of-range integer mask falls through to next valid mask cleanly.
+    assert fv.plan_gpu_local_cpu_affinity(
+        device_index=1,
+        allowed_cpus=allowed,
+        sysfs_root=tmp_path / "sys",
+        env={"HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "0,0"},
+    ) == set(range(20, 28))
+
 
 def test_preflight_seed_bundle_cli_and_gates_n0_n1_n2(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -6578,7 +6606,47 @@ def test_preflight_seed_bundle_cli_and_gates_n0_n1_n2(
     assert rep_ok["dispatchChecks"][0]["shape_mismatches"] == 0
     assert rep_ok["dispatchChecks"][0]["runtime_fallbacks"] == 0
     assert rep_ok["latencyParityChecks"][0]["passed"] is True
+    assert rep_ok["seedEvalLatenciesSha256"].startswith("sha256:")
     assert json.loads(report_path.read_text(encoding="utf-8"))["status"] == "PASSED"
+
+    # 1b. Present seed_eval_latencies.json with zero matched keys/buckets MUST fail closed (no vacuous pass).
+    (seed_dir / "seed_eval_latencies.json").write_text(
+        json.dumps(
+            {"vllm/0.8/nvidia/sm_90/rmsnorm/deadbeefdeadbeef": {"num_tokens=99": 100.0}}
+        ),
+        encoding="utf-8",
+    )
+    rep_vacuous = fv.run_preflight_seed_bundle(
+        seed_bundle_dir=seed_dir,
+        input_dir=in_dir,
+        executor=_seed_executor,
+        dispatch_predicate_checker=lambda *_a: {
+            "applicable_invocations": 1,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 0,
+        },
+    )
+    assert rep_vacuous["status"] == "FAILED"
+    assert "matched 0 verified keys/buckets" in rep_vacuous["error"]
+
+    # 1c. Absent seed_eval_latencies.json marks latencyParitySkipped=True explicitly.
+    (seed_dir / "seed_eval_latencies.json").unlink()
+    rep_skipped = fv.run_preflight_seed_bundle(
+        seed_bundle_dir=seed_dir,
+        input_dir=in_dir,
+        executor=_seed_executor,
+        dispatch_predicate_checker=lambda *_a: {
+            "applicable_invocations": 1,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 0,
+        },
+    )
+    assert rep_skipped["status"] == "PASSED"
+    assert rep_skipped["latencyParitySkipped"] is True
+    (seed_dir / "seed_eval_latencies.json").write_text(
+        json.dumps({key: {"num_tokens=16": 103.0}}),
+        encoding="utf-8",
+    )
 
     # 2. Dispatch predicate mismatch fails closed with PREFLIGHT_DISPATCH_PREDICATE_MISMATCH.
     rep_bad_pred = fv.run_preflight_seed_bundle(
