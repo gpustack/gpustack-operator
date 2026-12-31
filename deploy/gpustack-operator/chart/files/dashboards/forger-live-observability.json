@@ -871,7 +871,7 @@
       "id": 304,
       "type": "stat",
       "title": "Evolution",
-      "description": "Outer Gen (cumulative generation count) and within-range totals of Inner Gens, GPU Candidates Evaluated, and Sandbox Winners (>1.05x) computed via PromQL increase().",
+      "description": "Current Outer Gen, active sandbox Inner Gen, GPU Candidates Evaluated, Sandbox Passed (>=1.05x in active sandbox), and Promoted roles with a verified active ModelKernelArtifact.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -901,7 +901,31 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Winners"
+              "options": "Sandbox Passed"
+            },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "dark-blue",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Promoted"
             },
             "properties": [
               {
@@ -974,7 +998,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "round(sum((label_join((increase(gpustack_forger_sandbox_generation{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}[$__range]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))) or vector(0)",
+          "expr": "max((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_sandbox_generation{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or vector(0)",
           "instant": true,
           "legendFormat": "Inner Gen",
           "refId": "Inner"
@@ -984,7 +1008,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "round(sum((label_join((increase(gpustack_forger_candidates_evaluated{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}[$__range]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))) or vector(0)",
+          "expr": "sum((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_candidates_evaluated{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or vector(0)",
           "instant": true,
           "legendFormat": "Evaluated",
           "refId": "Eval"
@@ -994,10 +1018,20 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "round(sum((label_join((increase(gpustack_forger_candidates_passed{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}[$__range]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))) or vector(0)",
+          "expr": "sum((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_candidates_passed{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or vector(0)",
           "instant": true,
-          "legendFormat": "Winners",
+          "legendFormat": "Sandbox Passed",
           "refId": "Passed"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum((label_join((max by (forger_namespace, forger, target, role) (gpustack_forger_active_artifact{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or vector(0)",
+          "instant": true,
+          "legendFormat": "Promoted",
+          "refId": "Promoted"
         }
       ]
     },

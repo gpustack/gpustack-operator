@@ -70,6 +70,7 @@ type ModelDeploymentForgerCollector struct {
 	activeGeneration         *prometheus.Desc
 	sandboxGeneration        *prometheus.Desc
 	sandboxMaxGenerations    *prometheus.Desc
+	activeArtifact           *prometheus.Desc
 	cumulativeTokens         *prometheus.Desc
 	cumulativeCostMicrousd   *prometheus.Desc
 	liveTokens               *prometheus.Desc
@@ -147,6 +148,11 @@ func NewModelDeploymentForgerCollector(
 		sandboxMaxGenerations: prometheus.NewDesc(
 			forgerMetricPrefix+"sandbox_max_generations",
 			"Configured maximum internal evolution generations for an active ForgeSandbox.",
+			roleLabels, nil,
+		),
+		activeArtifact: prometheus.NewDesc(
+			forgerMetricPrefix+"active_artifact",
+			"Whether a ModelKernelArtifact is currently promoted or staged for a ModelDeploymentForger role (0 or 1).",
 			roleLabels, nil,
 		),
 		cumulativeTokens: prometheus.NewDesc(
@@ -271,6 +277,7 @@ func (c *ModelDeploymentForgerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.activeGeneration
 	ch <- c.sandboxGeneration
 	ch <- c.sandboxMaxGenerations
+	ch <- c.activeArtifact
 	ch <- c.cumulativeTokens
 	ch <- c.cumulativeCostMicrousd
 	ch <- c.liveTokens
@@ -433,8 +440,10 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 				}
 			}
 
-			// Generations.
+			// Generations & active artifact.
 			ch <- forgerGauge(c.activeGeneration, float64(rs.ActiveGeneration), ns, forgerName, target, rs.Name)
+			hasActiveArtifact := strings.TrimSpace(rs.ActiveKernelArtifact) != ""
+			ch <- forgerGauge(c.activeArtifact, forgerBoolFloat(hasActiveArtifact), ns, forgerName, target, rs.Name)
 			if sandboxActive {
 				ch <- forgerGauge(c.sandboxGeneration, float64(live.Generation), ns, forgerName, target, rs.Name)
 				ch <- forgerGauge(c.sandboxMaxGenerations, float64(live.MaxGenerations), ns, forgerName, target, rs.Name)

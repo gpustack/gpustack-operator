@@ -254,6 +254,10 @@ func TestModelDeploymentForgerCollector_PedanticRegistryAndLabelHygiene(t *testi
 	}
 	assertMetricValue(t, byName, "gpustack_forger_cumulative_cost_microusd", map[string]string{"forger": "qwen-forger"}, 169000)
 
+	// Verify active_artifact defaults to 0 when ActiveKernelArtifact is empty.
+	assertMetricValue(t, byName, "gpustack_forger_active_artifact", map[string]string{"role": "Prefill"}, 0)
+	assertMetricValue(t, byName, "gpustack_forger_active_artifact", map[string]string{"role": "Decode"}, 0)
+
 	// Verify attention alerts triggered for Prefill.
 	assertMetricValue(t, byName, "gpustack_forger_attention", map[string]string{"role": "Prefill", "severity": "warning", "code": "BudgetNearLimit"}, 1)
 	assertMetricValue(t, byName, "gpustack_forger_attention", map[string]string{"role": "Prefill", "severity": "warning", "code": "SLOGapUnreachableByKernel"}, 1)
@@ -1550,6 +1554,241 @@ func TestForgerLiveObservabilityDashboard_GatesLiveRoleInfo(t *testing.T) {
 			}
 		}
 		assert.True(t, hasPromotedBaseline, "panel %q must include PromotedBaseline series", title)
+	}
+}
+
+func TestForgerLiveObservabilityDashboard_EvolutionUsesInstantGauges(t *testing.T) {
+	t.Parallel()
+
+	dashboardPath := filepath.Join(
+		"..", "..", "..", "..",
+		"deploy", "gpustack-operator", "chart", "files", "dashboards", "forger-live-observability.json",
+	)
+	raw, err := os.ReadFile(dashboardPath)
+	require.NoError(t, err)
+
+	type targetDef struct {
+		RefID        string `json:"refId"`
+		Expr         string `json:"expr"`
+		Instant      bool   `json:"instant"`
+		LegendFormat string `json:"legendFormat"`
+	}
+	type overrideDef struct {
+		Matcher struct {
+			ID      string `json:"id"`
+			Options string `json:"options"`
+		} `json:"matcher"`
+		Properties []struct {
+			ID    string          `json:"id"`
+			Value json.RawMessage `json:"value"`
+		} `json:"properties"`
+	}
+	type panelDef struct {
+		ID          int         `json:"id"`
+		Title       string      `json:"title"`
+		Type        string      `json:"type"`
+		Targets     []targetDef `json:"targets"`
+		Panels      []panelDef  `json:"panels"`
+		FieldConfig struct {
+			Overrides []overrideDef `json:"overrides"`
+		} `json:"fieldConfig"`
+	}
+	var doc struct {
+		UID    string     `json:"uid"`
+		Panels []panelDef `json:"panels"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	resettingGauges := []string{
+		"gpustack_forger_sandbox_generation",
+		"gpustack_forger_candidates_evaluated",
+		"gpustack_forger_candidates_passed",
+		"gpustack_forger_active_artifact",
+	}
+
+	var evolutionPanel *panelDef
+	var checkPanel func(p *panelDef)
+	checkPanel = func(p *panelDef) {
+		if p.Type == "row" {
+			for i := range p.Panels {
+				checkPanel(&p.Panels[i])
+			}
+			return
+		}
+		if p.ID == 304 && p.Title == "Evolution" {
+			evolutionPanel = p
+		}
+		for _, tgt := range p.Targets {
+			for _, gauge := range resettingGauges {
+				assert.NotContains(t, tgt.Expr, "increase("+gauge,
+					"panel %q (%s) must never wrap Gauge %s in increase()", p.Title, tgt.RefID, gauge)
+			}
+		}
+	}
+	for i := range doc.Panels {
+		checkPanel(&doc.Panels[i])
+	}
+
+	require.NotNil(t, evolutionPanel, "expected Panel 304 (Evolution) in dashboard")
+	targetsByRef := make(map[string]targetDef, len(evolutionPanel.Targets))
+	for _, tgt := range evolutionPanel.Targets {
+		assert.True(t, tgt.Instant, "Evolution target %q must use instant query", tgt.RefID)
+		targetsByRef[tgt.RefID] = tgt
+	}
+	wantLegendAndMetric := map[string]struct {
+		legend string
+		metric string
+	}{
+		"Outer":    {legend: "Outer Gen", metric: "gpustack_forger_active_generation"},
+		"Inner":    {legend: "Inner Gen", metric: "gpustack_forger_sandbox_generation"},
+		"Eval":     {legend: "Evaluated", metric: "gpustack_forger_candidates_evaluated"},
+		"Passed":   {legend: "Sandbox Passed", metric: "gpustack_forger_candidates_passed"},
+		"Promoted": {legend: "Promoted", metric: "gpustack_forger_active_artifact"},
+	}
+	for refID, want := range wantLegendAndMetric {
+		tgt, ok := targetsByRef[refID]
+		require.True(t, ok, "expected Evolution target %q", refID)
+		assert.Equal(t, want.legend, tgt.LegendFormat)
+		assert.Contains(t, tgt.Expr, want.metric)
+	}
+
+	thresholdByName := make(map[string]map[float64]string)
+	for _, ov := range evolutionPanel.FieldConfig.Overrides {
+		if ov.Matcher.ID != "byName" {
+			continue
+		}
+		for _, prop := range ov.Properties {
+			if prop.ID != "thresholds" {
+				continue
+			}
+			var thr struct {
+				Mode  string `json:"mode"`
+				Steps []struct {
+					Color string   `json:"color"`
+					Value *float64 `json:"value"`
+				} `json:"steps"`
+			}
+			require.NoError(t, json.Unmarshal(prop.Value, &thr))
+			steps := make(map[float64]string)
+			for _, st := range thr.Steps {
+				if st.Value != nil {
+					steps[*st.Value] = st.Color
+				}
+			}
+			thresholdByName[ov.Matcher.Options] = steps
+		}
+	}
+	assert.Equal(t, "yellow", thresholdByName["Sandbox Passed"][1])
+	assert.Equal(t, "green", thresholdByName["Promoted"][1])
+}
+
+func TestModelDeploymentForgerCollector_ActiveArtifactGauge(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name                 string
+		phase                workercore.ModelDeploymentForgerRolePhase
+		sandboxActive        bool
+		activeKernelArtifact string
+		wantValue            float64
+	}{
+		{
+			name:                 "idle role with empty artifact emits 0",
+			phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+			sandboxActive:        false,
+			activeKernelArtifact: "",
+			wantValue:            0,
+		},
+		{
+			name:                 "active sandbox with whitespace artifact emits 0",
+			phase:                workercore.ModelDeploymentForgerRolePhaseForging,
+			sandboxActive:        true,
+			activeKernelArtifact: "   ",
+			wantValue:            0,
+		},
+		{
+			name:                 "idle role with promoted artifact emits 1 regardless of sandboxActive",
+			phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+			sandboxActive:        false,
+			activeKernelArtifact: "qwen-forger-server-gen-1",
+			wantValue:            1,
+		},
+		{
+			name:                 "active sandbox role with promoted artifact emits 1",
+			phase:                workercore.ModelDeploymentForgerRolePhaseForging,
+			sandboxActive:        true,
+			activeKernelArtifact: "qwen-forger-server-gen-2",
+			wantValue:            1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			roleStatus := workercore.ModelDeploymentForgerRoleStatus{
+				Name:                 "Server",
+				Phase:                tc.phase,
+				ActiveGeneration:     2,
+				ActiveKernelArtifact: tc.activeKernelArtifact,
+			}
+			round := &ForgerLiveRound{CollectedAt: now}
+			if tc.sandboxActive {
+				roleStatus.ActiveSandbox = &workercore.ModelDeploymentForgerSandboxStatus{
+					PodName: "qwen-sb-2",
+					PodUID:  "pod-sb-2",
+				}
+				key := ForgerHistoryKey{Namespace: "team-a", Forger: "qwen-forger", Role: "Server"}
+				round.Sandboxes = map[ForgerHistoryKey]*ForgerLiveSandboxEntry{
+					key: {
+						PodUID:      "pod-sb-2",
+						CollectedAt: now,
+						Metrics: &worker.ModelDeploymentForgerLiveSandboxMetrics{
+							PodName: "qwen-sb-2",
+							Active:  true,
+						},
+					},
+				}
+			}
+
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Name: "qwen-forger", Namespace: "team-a", UID: "uid-art"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "qwen-md"},
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Server"}},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{roleStatus},
+				},
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf).Build()
+			poller := NewModelDeploymentForgerPoller(cli)
+			poller.round.Store(round)
+
+			collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+			collector.now = func() time.Time { return now }
+
+			reg := prometheus.NewPedanticRegistry()
+			require.NoError(t, reg.Register(collector))
+			families, err := reg.Gather()
+			require.NoError(t, err)
+			problems, err := testutil.CollectAndLint(collector)
+			require.NoError(t, err)
+			assert.Empty(t, problems)
+
+			byName := make(map[string]*dto.MetricFamily, len(families))
+			for _, mf := range families {
+				byName[mf.GetName()] = mf
+			}
+			assertMetricValue(t, byName, "gpustack_forger_active_artifact", map[string]string{
+				"forger_namespace": "team-a",
+				"forger":           "qwen-forger",
+				"target":           "qwen-md",
+				"role":             "Server",
+			}, tc.wantValue)
+		})
 	}
 }
 
