@@ -427,12 +427,18 @@ def _measure_single_key(
                                 hot_med_ms * 1000.0, 4
                             )
                             bucket_entry["effectiveRegime"] = "dual_cold_hot_l2"
-                except Exception:
+                except Exception as exc:
                     if hot_timer is not None and hasattr(hot_timer, "clear_cache"):
                         with contextlib.suppress(Exception):
                             hot_timer.clear_cache()
                     hot_timer = None
                     bucket_entry["effectiveRegime"] = "cold_l2"
+                    bucket_entry["hotL2Error"] = str(exc)[:128]
+                    fv.LOGGER.debug(
+                        "Hot-L2 enrichment failed for bucket %s: %s",
+                        bucket_entry["bucketKey"],
+                        exc,
+                    )
 
             bucket_results.append(bucket_entry)
             # Recompute the remaining-bucket slice after a successful bucket 0 so

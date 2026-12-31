@@ -3105,30 +3105,27 @@ def _parse_linux_cpulist(raw: str) -> set[int]:
 def _resolve_visible_gpu_index(
     device_index: int = 0, env: Mapping[str, str] | None = None
 ) -> int | None:
-    """Resolve logical GPU index through HIP/ROCR/CUDA visible-device masks.
+    """Resolve logical GPU index through the active HIP/ROCR/CUDA visible-device mask.
 
-    Returns ``None`` when a visible-device mask is set with non-integer entries
-    (e.g. PCI bus IDs or GPU UUIDs) or out-of-range index so callers skip NUMA
-    pinning instead of pinning to the wrong GPU's NUMA node.
+    Returns ``None`` when the highest-priority set mask contains non-integer entries
+    (e.g. PCI bus IDs or GPU UUIDs), a negative index, or fewer entries than
+    ``device_index`` — never falling through to a different runtime's mask.
     """
     eff_env = os.environ if env is None else env
     idx = max(0, int(device_index))
-    saw_mask = False
     for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
         raw = (eff_env.get(key) or "").strip()
         if not raw:
             continue
-        saw_mask = True
         tokens = [t.strip() for t in raw.split(",") if t.strip()]
         if idx >= len(tokens):
-            continue
+            return None
         try:
             parsed = int(tokens[idx])
         except ValueError:
-            continue
-        if parsed >= 0:
-            return parsed
-    return None if saw_mask else idx
+            return None
+        return parsed if parsed >= 0 else None
+    return idx
 
 
 def plan_gpu_local_cpu_affinity(
@@ -11838,6 +11835,13 @@ def run_preflight_seed_bundle(
             report["error"] = "PREFLIGHT_RULER_DRIFT: " + "; ".join(drift_failures)
             return _emit(report)
     else:
+        if manifest.get("seedEvalLatenciesSha256") is not None:
+            report["status"] = "FAILED"
+            report["error"] = (
+                "PREFLIGHT_RULER_DRIFT: manifest declares seedEvalLatenciesSha256 "
+                "but seed_eval_latencies.json is missing"
+            )
+            return _emit(report)
         report["latencyParitySkipped"] = True
 
     return _emit(report)

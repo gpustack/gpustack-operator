@@ -6511,13 +6511,16 @@ def test_numa_affinity_planning_and_child_env_passthrough(
     assert planned.issubset(allowed)
 
     # Non-integer visible device masks (PCI bus ID / GPU UUID) MUST NOT fall back to
-    # logical index 0 and pin the wrong NUMA node -> return None to skip pinning.
+    # logical index 0 or a lower-priority runtime's mask -> return None to skip pinning.
     assert (
         fv.plan_gpu_local_cpu_affinity(
             device_index=0,
             allowed_cpus=allowed,
             sysfs_root=tmp_path / "sys",
-            env={"ROCR_VISIBLE_DEVICES": "0x68:00.0,0x6b:00.0"},
+            env={
+                "ROCR_VISIBLE_DEVICES": "0x68:00.0,0x6b:00.0",
+                "CUDA_VISIBLE_DEVICES": "0",
+            },
         )
         is None
     )
@@ -6530,13 +6533,16 @@ def test_numa_affinity_planning_and_child_env_passthrough(
         )
         is None
     )
-    # Out-of-range integer mask falls through to next valid mask cleanly.
-    assert fv.plan_gpu_local_cpu_affinity(
-        device_index=1,
-        allowed_cpus=allowed,
-        sysfs_root=tmp_path / "sys",
-        env={"HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "0,0"},
-    ) == set(range(20, 28))
+    # Out-of-range active mask returns None instead of falling through to a different runtime's mask.
+    assert (
+        fv.plan_gpu_local_cpu_affinity(
+            device_index=1,
+            allowed_cpus=allowed,
+            sysfs_root=tmp_path / "sys",
+            env={"HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "0,0"},
+        )
+        is None
+    )
 
 
 def test_preflight_seed_bundle_cli_and_gates_n0_n1_n2(
@@ -6643,6 +6649,27 @@ def test_preflight_seed_bundle_cli_and_gates_n0_n1_n2(
     )
     assert rep_skipped["status"] == "PASSED"
     assert rep_skipped["latencyParitySkipped"] is True
+
+    # 1d. Manifest declaring seedEvalLatenciesSha256 when file is deleted MUST fail closed!
+    manifest_p = seed_dir / "dispatch-manifest.json"
+    orig_manifest_txt = manifest_p.read_text(encoding="utf-8")
+    m_with_digest = json.loads(orig_manifest_txt)
+    m_with_digest["seedEvalLatenciesSha256"] = "sha256:" + ("a" * 64)
+    manifest_p.write_text(json.dumps(m_with_digest), encoding="utf-8")
+    rep_missing_bound = fv.run_preflight_seed_bundle(
+        seed_bundle_dir=seed_dir,
+        input_dir=in_dir,
+        executor=_seed_executor,
+        dispatch_predicate_checker=lambda *_a: {
+            "applicable_invocations": 1,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 0,
+        },
+    )
+    assert rep_missing_bound["status"] == "FAILED"
+    assert "seed_eval_latencies.json is missing" in rep_missing_bound["error"]
+    manifest_p.write_text(orig_manifest_txt, encoding="utf-8")
+
     (seed_dir / "seed_eval_latencies.json").write_text(
         json.dumps({key: {"num_tokens=16": 103.0}}),
         encoding="utf-8",

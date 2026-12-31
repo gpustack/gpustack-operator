@@ -1657,4 +1657,5 @@ def test_forge_baseline_hot_l2_failure_preserves_cold_l2_entry_and_reuses_hot_le
             assert b["latencyUs"] == 15.0
             assert b["effectiveRegime"] == "cold_l2"
             assert "hotL2LatencyUs" not in b
+            assert "EMPTY_OR_DEGENERATE_GRAPH" in b["hotL2Error"]
             assert "error" not in b
