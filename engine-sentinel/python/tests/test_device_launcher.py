@@ -40,6 +40,7 @@ from gpustack_engine_sentinel.device_launcher import (
     SpecializationPredicate,
     TensorBinding,
     TmaDescriptorSpec,
+    _load_hip_runtime_library,
     canonical_dlpack_dtype,
     eval_bounded_int_expr,
     get_current_raw_stream,
@@ -2521,3 +2522,109 @@ def test_fast_positional_launcher_lock_free_thread_local_and_compiled_exprs(
     assert res_opt_none.ok is False
     assert res_opt_none.reason == "shape_mismatches"
     assert "LAUNCH_PACK_ERROR" in (res_opt_none.detail or "")
+
+
+def test_load_hip_runtime_library_noload_reuse_soname_fallback_and_errors(
+    monkeypatch: Any,
+) -> None:
+    def _make_fake_hip_lib(tag: str) -> Any:
+        return types.SimpleNamespace(
+            tag=tag,
+            hipModuleLoadData=lambda *a: 0,
+            hipModuleGetFunction=lambda *a: 0,
+            hipModuleLaunchKernel=lambda *a: 0,
+        )
+
+    def _patch_cdll(fn: Any) -> None:
+        # Keep ctypes.CDLL as a type so isinstance(..., ctypes.CDLL) in __init__ stays valid.
+        class _FakeCDLL:
+            def __new__(cls, name: str, **kwargs: Any) -> Any:
+                return fn(name, **kwargs)
+
+        monkeypatch.setattr(ctypes, "CDLL", _FakeCDLL)
+
+    # 1. RTLD_NOLOAD reuses already-loaded libamdhip64.so.7 without loading a second handle.
+    monkeypatch.setattr(os, "RTLD_NOLOAD", 4, raising=False)
+    calls: list[tuple[str, int | None]] = []
+    lib_so7 = _make_fake_hip_lib("so.7-noload")
+
+    def _cdll_noload_so7(name: str, **kwargs: Any) -> Any:
+        mode = kwargs.get("mode")
+        calls.append((name, mode))
+        if name == "libamdhip64.so.7" and mode == 4:
+            return lib_so7
+        raise OSError(f"not found: {name}")
+
+    _patch_cdll(_cdll_noload_so7)
+    assert _load_hip_runtime_library() is lib_so7
+    assert calls == [("libamdhip64.so.7", 4)]
+    backend = HipRuntimeBackend()
+    assert backend._lib is lib_so7
+
+    # 2. RTLD_NOLOAD falls back across versioned SONAMEs (.so.7 -> .so.6 -> .so).
+    calls.clear()
+    lib_so6 = _make_fake_hip_lib("so.6-noload")
+
+    def _cdll_noload_so6(name: str, **kwargs: Any) -> Any:
+        mode = kwargs.get("mode")
+        calls.append((name, mode))
+        if name == "libamdhip64.so.6" and mode == 4:
+            return lib_so6
+        raise OSError(f"not loaded: {name}")
+
+    _patch_cdll(_cdll_noload_so6)
+    assert _load_hip_runtime_library() is lib_so6
+    assert calls == [("libamdhip64.so.7", 4), ("libamdhip64.so.6", 4)]
+
+    # 3. When nothing is loaded under RTLD_NOLOAD, falls back to regular CDLL in order.
+    calls.clear()
+    lib_regular_so = _make_fake_hip_lib("so-regular")
+
+    def _cdll_regular_fallback(name: str, **kwargs: Any) -> Any:
+        mode = kwargs.get("mode")
+        calls.append((name, mode))
+        if mode is None and name == "libamdhip64.so":
+            return lib_regular_so
+        raise OSError(f"cannot open: {name}")
+
+    _patch_cdll(_cdll_regular_fallback)
+    assert _load_hip_runtime_library() is lib_regular_so
+    assert calls == [
+        ("libamdhip64.so.7", 4),
+        ("libamdhip64.so.6", 4),
+        ("libamdhip64.so", 4),
+        ("libamdhip64.so.7", None),
+        ("libamdhip64.so.6", None),
+        ("libamdhip64.so", None),
+    ]
+
+    # 4. When os.RTLD_NOLOAD is unavailable, skips Pass 1 and loads versioned-first.
+    monkeypatch.delattr(os, "RTLD_NOLOAD", raising=False)
+    calls.clear()
+    lib_direct_so7 = _make_fake_hip_lib("so.7-direct")
+
+    def _cdll_no_rtld_noload(name: str, **kwargs: Any) -> Any:
+        assert "mode" not in kwargs
+        calls.append((name, None))
+        if name == "libamdhip64.so.7":
+            return lib_direct_so7
+        raise OSError(f"cannot open: {name}")
+
+    _patch_cdll(_cdll_no_rtld_noload)
+    assert _load_hip_runtime_library() is lib_direct_so7
+    assert calls == [("libamdhip64.so.7", None)]
+
+    # 5. Raises OSError listing all attempted SONAMEs when every attempt fails.
+    monkeypatch.setattr(os, "RTLD_NOLOAD", 4, raising=False)
+
+    def _cdll_all_fail(name: str, **kwargs: Any) -> Any:
+        del kwargs
+        raise OSError(f"missing {name}")
+
+    _patch_cdll(_cdll_all_fail)
+    with pytest.raises(OSError) as exc_info:
+        _load_hip_runtime_library()
+    msg = str(exc_info.value)
+    assert "libamdhip64.so.7" in msg
+    assert "libamdhip64.so.6" in msg
+    assert "libamdhip64.so" in msg

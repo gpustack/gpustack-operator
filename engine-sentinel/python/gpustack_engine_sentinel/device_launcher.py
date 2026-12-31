@@ -2259,13 +2259,48 @@ class CudaDriverBackend:
         )
 
 
+_HIP_RUNTIME_LIBRARY_SONAMES: tuple[str, ...] = (
+    "libamdhip64.so.7",
+    "libamdhip64.so.6",
+    "libamdhip64.so",
+)
+
+
+def _try_load_cdll(
+    soname: str, *, mode: int | None = None
+) -> tuple[ctypes.CDLL | None, OSError | None]:
+    try:
+        lib = ctypes.CDLL(soname) if mode is None else ctypes.CDLL(soname, mode=mode)
+        return lib, None
+    except OSError as exc:
+        return None, exc
+
+
+def _load_hip_runtime_library() -> ctypes.CDLL:
+    """Load ``libamdhip64``, preferring an already-loaded RTLD_NOLOAD handle."""
+    last_exc: OSError | None = None
+    if hasattr(os, "RTLD_NOLOAD"):
+        for soname in _HIP_RUNTIME_LIBRARY_SONAMES:
+            lib, exc = _try_load_cdll(soname, mode=os.RTLD_NOLOAD)
+            if lib is not None:
+                return lib
+            last_exc = exc
+    for soname in _HIP_RUNTIME_LIBRARY_SONAMES:
+        lib, exc = _try_load_cdll(soname)
+        if lib is not None:
+            return lib
+        last_exc = exc
+    tried = ", ".join(_HIP_RUNTIME_LIBRARY_SONAMES)
+    raise OSError(f"Unable to load HIP runtime library ({tried})") from last_exc
+
+
 class HipRuntimeBackend:
     """Thin ctypes wrapper around ``libamdhip64.so`` without ``hipGetLastError`` calls."""
 
     platform = "rocm"
 
     def __init__(self, *, lib: Any | None = None) -> None:
-        self._lib = lib if lib is not None else ctypes.CDLL("libamdhip64.so")
+        self._lib = lib if lib is not None else _load_hip_runtime_library()
         is_real_cdll = isinstance(self._lib, ctypes.CDLL)
 
         self._hipModuleLoadData = self._lib.hipModuleLoadData

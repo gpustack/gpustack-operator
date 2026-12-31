@@ -851,3 +851,258 @@ def test_forge_baseline_per_key_fair_slicing_prevents_starvation(
         "num_tokens=8",
     ]
     assert all("latencyUs" in b and "error" not in b for b in entry_fast["buckets"])
+
+
+def test_forge_baseline_amortizes_cold_import_before_key_deadline(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    key_specs: list[tuple[str, int, list[int]]] = [
+        ("moe_fused_block", 2048, [1, 2, 4, 8, 16, 32]),
+        *[("moe_grouped_gemm", 1024 + i, [1, 8]) for i in range(7)],
+    ]
+    in_dir, keys = _setup_multi_key_input_dir(tmp_path, key_specs)
+    out_file = tmp_path / "baseline" / "cold-import.json"
+    scratch = (
+        str(tmp_path / "fb-ci-triton"),
+        str(tmp_path / "fb-ci-inductor"),
+        str(tmp_path / "fb-ci-cache"),
+    )
+
+    clock = [1000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        fb.fv,
+        "run_gpu_clock_wakeup",
+        lambda *a, **kw: {"ran": True, "iterations": 1, "elapsed_ms": 1.0},
+    )
+
+    key0 = keys[0]
+    imported = [False]
+
+    class _ColdImportPlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            if cu["localKernelKey"] == key0 and not imported[0]:
+                imported[0] = True
+                # Simulate >25s one-time cold engine import (exceeds 25s per-key floor).
+                clock[0] += 26.0
+
+            def _op(x: Any) -> Any:
+                clock[0] += 0.5
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.02
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+        )
+    )
+
+    rep = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_file,
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_ColdImportPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep["status"] == "ok"
+    assert len(rep["entries"]) == 8
+    entry0 = rep["entries"][0]
+    assert entry0["localKernelKey"] == key0
+    assert entry0["status"] == "ok"
+    assert len(entry0["buckets"]) == 6
+    assert all("latencyUs" in b and "error" not in b for b in entry0["buckets"])
+    assert all(e["status"] == "ok" for e in rep["entries"][1:])
+
+
+def test_forge_baseline_first_bucket_and_hard_session_deadline(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    key_specs: list[tuple[str, int, list[int]]] = [
+        ("moe_fused_block", 2048, [1, 8, 64]),
+        *[("moe_grouped_gemm", 1024 + i, [1, 8]) for i in range(7)],
+    ]
+    in_dir, keys = _setup_multi_key_input_dir(tmp_path, key_specs)
+    scratch = (
+        str(tmp_path / "fb-sd-triton"),
+        str(tmp_path / "fb-sd-inductor"),
+        str(tmp_path / "fb-sd-cache"),
+    )
+
+    monkeypatch.setattr(
+        fb.fv,
+        "run_gpu_clock_wakeup",
+        lambda *a, **kw: {"ran": True, "iterations": 1, "elapsed_ms": 1.0},
+    )
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.02
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+        )
+    )
+
+    # 1. Bucket 0 cold JIT (>25s slice, <180s session) completes, while buckets 1-2 respect
+    #    post-import key_deadline and keys 1-7 retain budget.
+    clock_jit = [2000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock_jit[0])
+    key0 = keys[0]
+    jit_done = [False]
+
+    class _SlowFirstBucketPlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            is_key0 = cu["localKernelKey"] == key0
+            if is_key0:
+                clock_jit[0] += 26.0
+
+            def _op(x: Any) -> Any:
+                if is_key0 and not jit_done[0]:
+                    jit_done[0] = True
+                    # Exceeds 25s key_deadline (2026+25=2051) while still < session_deadline (2180).
+                    clock_jit[0] += 28.0
+                else:
+                    clock_jit[0] += 0.1
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    rep_jit = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=tmp_path / "jit-first-bucket.json",
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_SlowFirstBucketPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep_jit["status"] == "degraded"
+    entry0 = rep_jit["entries"][0]
+    assert entry0["status"] == "degraded"
+    assert "latencyUs" in entry0["buckets"][0]
+    assert entry0["buckets"][1]["error"] == "baseline_timeout"
+    assert entry0["buckets"][2]["error"] == "baseline_timeout"
+    assert all(e["status"] == "ok" for e in rep_jit["entries"][1:])
+
+    # 2. Hard session_deadline is never exceeded even for bucket 0 when import exhausts session.
+    clock_hard = [3000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock_hard[0])
+
+    class _ExhaustSessionPlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            clock_hard[0] += 185.0
+
+            def _op(x: Any) -> Any:
+                raise AssertionError("ref_fn must not run past hard session_deadline")
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    rep_hard = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=tmp_path / "hard-deadline.json",
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_ExhaustSessionPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep_hard["status"] == "degraded"
+    assert all(
+        b.get("error") == "baseline_timeout" for b in rep_hard["entries"][0]["buckets"]
+    )
+    assert all(e["status"] == "failed" for e in rep_hard["entries"][1:])
+
+    # 3. Non-first key's bucket 0 must obey its per-key slice so a slow middle key
+    #    cannot consume the remaining session budget and starve later keys.
+    clock_mid = [4000.0]
+    monkeypatch.setattr(fb.time, "monotonic", lambda: clock_mid[0])
+    slow_mid_key = keys[2]
+
+    class _SlowMiddleKeyPlugin:
+        def build_stock_callable(self, cu: dict[str, Any]) -> Any:
+            is_slow_mid = cu["localKernelKey"] == slow_mid_key
+
+            def _op(x: Any) -> Any:
+                # Exceeds slow_mid_key's per-key slice (~30s) during warmup so bucket 0
+                # times out on key_deadline instead of eating the rest of the 180s session.
+                clock_mid[0] += 35.0 if is_slow_mid else 0.1
+                return x
+
+            _op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    rep_mid = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=tmp_path / "slow-middle-key.json",
+        timeout_seconds=180.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_SlowMiddleKeyPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep_mid["status"] == "degraded"
+    assert rep_mid["entries"][0]["status"] == "ok"
+    assert rep_mid["entries"][1]["status"] == "ok"
+    assert rep_mid["entries"][2]["status"] == "degraded"
+    assert all(
+        b.get("error") == "baseline_timeout" for b in rep_mid["entries"][2]["buckets"]
+    )
+    # Keys 3..7 must still have budget and measure cleanly without starvation.
+    assert all(e["status"] == "ok" for e in rep_mid["entries"][3:])
