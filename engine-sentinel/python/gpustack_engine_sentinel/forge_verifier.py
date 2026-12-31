@@ -5086,6 +5086,9 @@ def _capture_cuda_graph_entry(
         if has_mutable_inputs
         else None
     )
+    # Drain caller/default stream after async D2D clones before launching
+    # warmup on timing_stream so the non-default stream never reads in-flight clones.
+    cuda_sync()
     with stream_ctx():
         _ = fn(*static_args)
     cuda_sync()
@@ -5365,14 +5368,16 @@ def _make_call_timer(
                             eager_host_bound_ratio,
                             bound_tokens,
                         ) = cached
-                        with _stream_ctx():
-                            _sync_static_args_for_replay(
-                                static_args,
-                                args,
-                                bound_tokens,
-                                has_mutable_inputs=has_mutable_inputs,
-                                explicit_mutable_indices=explicit_mutable_indices,
-                            )
+                        # Copy on the caller's stream so src writes on stream 0 are ordered
+                        # before dst.copy_(src); _prepare_stream_before_bracket() then calls
+                        # cuda_sync() before timing_stream runs L2 flush or graph replay.
+                        _sync_static_args_for_replay(
+                            static_args,
+                            args,
+                            bound_tokens,
+                            has_mutable_inputs=has_mutable_inputs,
+                            explicit_mutable_indices=explicit_mutable_indices,
+                        )
                         _prepare_stream_before_bracket()
                         t_host0 = perf_counter()
                         with _stream_ctx():

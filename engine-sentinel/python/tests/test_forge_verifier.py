@@ -6277,6 +6277,249 @@ def test_stream_pipelined_timer_no_sync_after_flush_skips_readonly_copy_and_one_
     assert copy_counts["in1"] == 0
 
 
+@pytest.mark.parametrize(
+    ("mode", "mutable", "check_empty_graph"),
+    [
+        ("cold_l2_graph", False, False),
+        ("cold_l2_graph", True, True),
+        ("hot_l2_graph", False, False),
+        ("eager", False, False),
+    ],
+)
+def test_cross_stream_handoff_syncs_before_timing_stream_capture_and_replay(
+    mode: str,
+    mutable: bool,
+    check_empty_graph: bool,
+) -> None:
+    import contextlib
+    import math
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    events: list[str] = []
+    current_stream: list[Any] = [None]
+    all_tensors: list[_HazardTensor] = []
+    next_ptr = [0x600000]
+
+    def _active_stream_name() -> str:
+        return str(getattr(current_stream[0], "name", "default"))
+
+    class _HazardTensor:
+        def __init__(self, tag: str, val: float = 1.0) -> None:
+            self._ptr = next_ptr[0]
+            next_ptr[0] += 0x10000
+            self.tag = tag
+            self._val = val
+            self.shape = (4, 64)
+            self.dtype = "bfloat16"
+            self.dirty_stream: str | None = _active_stream_name()
+            all_tensors.append(self)
+
+        def assert_readable(self, op_label: str) -> None:
+            active = _active_stream_name()
+            assert self.dirty_stream in (None, active), (
+                f"Cross-stream RAW race in {op_label}: tensor {self.tag!r} "
+                f"written on {self.dirty_stream!r} read on {active!r} without sync"
+            )
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numel(self) -> int:
+            return 256
+
+        def element_size(self) -> int:
+            return 2
+
+        def stride(self) -> tuple[int, int]:
+            return (64, 1)
+
+        def clone(self) -> _HazardTensor:
+            self.assert_readable("clone")
+            stream_name = _active_stream_name()
+            events.append(f"clone:{self.tag}:{stream_name}")
+            return _HazardTensor(self.tag, self._val)
+
+        def copy_(self, src: _HazardTensor) -> None:
+            self.assert_readable("copy_dst")
+            src.assert_readable("copy_src")
+            stream_name = _active_stream_name()
+            events.append(f"copy:{self.tag}:{stream_name}")
+            self._val = src._val
+            self.dirty_stream = stream_name
+
+        def fill_(self, v: float) -> None:
+            self.assert_readable("fill_")
+            stream_name = _active_stream_name()
+            self._val = float(v)
+            self.dirty_stream = stream_name
+
+    class _FakeBool:
+        def __init__(self, v: bool) -> None:
+            self._v = v
+
+        def all(self) -> _FakeBool:
+            return self
+
+        def item(self) -> bool:
+            return self._v
+
+    class _FakeStream:
+        def __init__(self, device: Any = None) -> None:
+            self.device = device
+            self.name = "timing_stream"
+
+    @contextlib.contextmanager
+    def _stream_ctx(s: Any) -> Any:
+        prev = current_stream[0]
+        current_stream[0] = s
+        try:
+            yield
+        finally:
+            current_stream[0] = prev
+
+    captured_inputs_holder: list[list[_HazardTensor]] = []
+    captured_out_holder: list[_HazardTensor] = []
+
+    class _FakeGraph:
+        def replay(self) -> None:
+            stream_name = _active_stream_name()
+            for inp in captured_inputs_holder[-1]:
+                inp.assert_readable("graph.replay")
+            events.append(f"replay:{stream_name}")
+            if captured_out_holder:
+                captured_out_holder[-1]._val = 3.0
+                captured_out_holder[-1].dirty_stream = stream_name
+
+    @contextlib.contextmanager
+    def _graph_ctx(_g: Any) -> Any:
+        yield
+
+    ev_idx = [0]
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+            self._role = "start" if ev_idx[0] % 2 == 0 else "end"
+            ev_idx[0] += 1
+
+        def record(self, stream: Any = None) -> None:
+            events.append(f"rec_{self._role}:{getattr(stream, 'name', 'default')}")
+
+        def synchronize(self) -> None:
+            events.append(f"sync_{self._role}")
+            for t in all_tensors:
+                if t.dirty_stream == "timing_stream":
+                    t.dirty_stream = None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.05
+
+    def _cuda_sync() -> None:
+        events.append("cuda_sync")
+        for t in all_tensors:
+            t.dirty_stream = None
+
+    def _sum_flush(buf: _HazardTensor, dtype: Any = None) -> _HazardTensor:
+        del dtype
+        buf.assert_readable("flush_async")
+        events.append(f"flush_async:{_active_stream_name()}")
+        return buf
+
+    def _isnan(t: _HazardTensor) -> _FakeBool:
+        t.assert_readable("isnan")
+        return _FakeBool(math.isnan(t._val))
+
+    fake_torch = SimpleNamespace(
+        int64="int64",
+        sum=_sum_flush,
+        isnan=_isnan,
+        cuda=SimpleNamespace(
+            synchronize=_cuda_sync,
+            Event=_FakeEvent,
+            Stream=_FakeStream,
+            stream=_stream_ctx,
+            CUDAGraph=_FakeGraph,
+            graph=_graph_ctx,
+            cudart=lambda: SimpleNamespace(
+                cudaCtxResetPersistingL2Cache=lambda: events.append("reset_l2") or 0
+            ),
+        ),
+    )
+
+    def _op(a: _HazardTensor, b: _HazardTensor) -> _HazardTensor:
+        a.assert_readable("fn")
+        b.assert_readable("fn")
+        events.append(f"fn:{_active_stream_name()}")
+        captured_inputs_holder.append([a, b])
+        out = _HazardTensor("out", a._val + b._val)
+        captured_out_holder.append(out)
+        return out
+
+    # Allocate flush/lead buffers on default stream (dirty on default stream).
+    flush_buf = _HazardTensor("flush", 1.0) if mode == "cold_l2_graph" else None
+    lead_buf = _HazardTensor("hot_lead", 1.0) if mode == "hot_l2_graph" else None
+
+    timer = fv._make_call_timer(
+        fake_torch,
+        "cuda",
+        mode=mode,
+        graph_reps=1,
+        mutable=mutable,
+        l2_flush_buf=flush_buf,
+        hot_lead_buf=lead_buf,
+        fail_closed_graph=(mode != "eager"),
+        check_empty_graph=check_empty_graph,
+    )
+
+    # First call: freshly allocated caller inputs on default stream trigger capture (or eager).
+    init_args = [_HazardTensor("in0", 1.0), _HazardTensor("in1", 2.0)]
+    ms0, _ = timer(_op, init_args)
+    assert ms0 == pytest.approx(0.05)
+
+    if mode != "eager":
+        # Prove cuda_sync runs AFTER all static_args/clean_args clones and BEFORE first fn:timing_stream.
+        first_fn_idx = events.index("fn:timing_stream")
+        clone_indices = [
+            i
+            for i, e in enumerate(events[:first_fn_idx])
+            if e.startswith("clone:") and e.endswith(":default")
+        ]
+        assert len(clone_indices) == (4 if mutable else 2)
+        assert "cuda_sync" in events[clone_indices[-1] + 1 : first_fn_idx]
+
+    # Subsequent calls with newly cloned/allocated caller tensors on default stream:
+    # exercises _sync_static_args_for_replay on both mutable and changed-binding immutable paths.
+    events.clear()
+    for step in range(3):
+        fresh_args = [
+            _HazardTensor("in0", float(step + 2)),
+            _HazardTensor("in1", float(step + 3)),
+        ]
+        ms, _ = timer(_op, fresh_args)
+        assert ms == pytest.approx(0.05)
+
+    if mode != "eager":
+        # Every replay copy must run on caller/default stream, never on timing_stream.
+        copy_events = [e for e in events if e.startswith("copy:")]
+        assert len(copy_events) == 6
+        assert all(e.endswith(":default") for e in copy_events)
+
+        # Stream-pipelined invariant: ZERO cuda_sync between flush_async and rec_start!
+        if mode in ("cold_l2_graph", "hot_l2_graph"):
+            flush_positions = [
+                i for i, e in enumerate(events) if e == "flush_async:timing_stream"
+            ]
+            assert len(flush_positions) == 3
+            for pos in flush_positions:
+                assert events[pos - 1] == "cuda_sync"
+                assert events[pos + 1] == "rec_start:timing_stream"
+                assert events[pos + 2] == "replay:timing_stream"
+                assert events[pos + 3] == "rec_end:timing_stream"
+                assert events[pos + 4] == "sync_end"
+
+
 def test_child_timers_evicted_per_workload_bucket_across_wl_indices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
