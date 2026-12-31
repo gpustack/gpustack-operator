@@ -5363,9 +5363,9 @@ def test_covered_token_ranges_parsing_filtering_and_call_count_weighting(
     with pytest.raises(RuntimeError, match="TOKEN_RANGE_NO_BUCKET"):
         _filter_workloads_for_covered_token_ranges(workloads, [(128, 256)])
 
-    # 3. Traffic-weighted aggregate speedup when call_count is present
-    # t1 has call_count=320 with 1.376x speedup; t4/t8 are synthetic (no call_count) at ~1.01x.
-    perf_weighted = _build_performance_payload(
+    # 3. Contract v1 weighting: sparse call_count [320, None, None] MUST NOT zero out synthetic
+    # buckets (uniform fallback), whereas complete weights [320, 100, 50] compute min(S_step, S_grid).
+    perf_sparse = _build_performance_payload(
         ref_samples_by_wl=[
             [0.040256, 0.040256, 0.040256],
             [0.060, 0.060, 0.060],
@@ -5383,9 +5383,48 @@ def test_covered_token_ranges_parsing_filtering_and_call_count_weighting(
         timing_mode="cuda_events",
         device="cuda",
     )
-    assert perf_weighted["speedup_factor"] == pytest.approx(40.256 / 29.248, rel=1e-4)
-    ok_nr, _ = _check_per_bucket_non_regression(perf_weighted)
+    assert perf_sparse["weight_policy"] == "uniform_fallback"
+    assert perf_sparse["speedup_factor"] == pytest.approx(
+        (0.040256 + 0.060 + 0.090) / (0.029248 + 0.0594 + 0.0891), rel=1e-6
+    )
+    ok_nr, _ = _check_per_bucket_non_regression(perf_sparse)
     assert ok_nr is True
+
+    complete_weighted_wls = [
+        {"axes": {"num_tokens": 1}, "call_count": 320},
+        {"axes": {"num_tokens": 4}, "call_count": 100},
+        {"axes": {"num_tokens": 8}, "call_count": 50},
+    ]
+    perf_complete = _build_performance_payload(
+        ref_samples_by_wl=[
+            [0.040256, 0.040256, 0.040256],
+            [0.060, 0.060, 0.060],
+            [0.090, 0.090, 0.090],
+        ],
+        cand_samples_by_wl=[
+            [0.029248, 0.029248, 0.029248],
+            [0.0594, 0.0594, 0.0594],
+            [0.0891, 0.0891, 0.0891],
+        ],
+        effective_workloads=complete_weighted_wls,
+        baseline_source="engine_native",
+        baseline_detail="sglang",
+        telemetry_out={},
+        timing_mode="cuda_events",
+        device="cuda",
+    )
+    assert perf_complete["weight_policy"] == "all_buckets_weighted"
+    expected_step = (320 * 0.040256 + 100 * 0.060 + 50 * 0.090) / (
+        320 * 0.029248 + 100 * 0.0594 + 50 * 0.0891
+    )
+    expected_grid = (0.040256 + 0.060 + 0.090) / (0.029248 + 0.0594 + 0.0891)
+    assert perf_complete["step_time_speedup"] == pytest.approx(expected_step, rel=1e-6)
+    assert perf_complete["unweighted_grid_speedup"] == pytest.approx(
+        expected_grid, rel=1e-6
+    )
+    assert perf_complete["speedup_factor"] == pytest.approx(
+        min(expected_step, expected_grid), rel=1e-6
+    )
 
     # A covered synthetic bucket that genuinely regresses MUST still fail per-bucket non-regression!
     perf_regressed_synth = _build_performance_payload(
@@ -5404,7 +5443,9 @@ def test_covered_token_ranges_parsing_filtering_and_call_count_weighting(
         timing_mode="cuda_events",
         device="cuda",
     )
-    assert perf_regressed_synth["speedup_factor"] > 1.4
+    assert perf_regressed_synth["speedup_factor"] == pytest.approx(
+        (0.040 + 0.060) / (0.028 + 0.075), rel=1e-6
+    )
     ok_nr_bad, reason_bad = _check_per_bucket_non_regression(perf_regressed_synth)
     assert ok_nr_bad is False
     assert "EVAL_BUCKET_REGRESSION" in reason_bad
@@ -6046,3 +6087,563 @@ def test_verify_regular_file_distinguishes_missing_and_unreadable(
         match=r"Unreadable required path 'dispatch-manifest\.json': .*\[Errno 5\]",
     ):
         _verify_regular_file(tmp_path, "dispatch-manifest.json")
+
+
+def test_stream_pipelined_timer_no_sync_after_flush_skips_readonly_copy_and_one_time_poison_audit() -> (
+    None
+):
+    import contextlib
+    import math
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    events: list[str] = []
+    copy_counts: dict[str, int] = {"in0": 0, "in1": 0}
+    fill_nan_calls = [0]
+    isnan_checks = [0]
+    current_stream: list[Any] = [None]
+    next_ptr = [0x400000]
+
+    class _TrackedTensor:
+        def __init__(self, tag: str, val: float = 1.0) -> None:
+            self._ptr = next_ptr[0]
+            next_ptr[0] += 0x10000
+            self.tag = tag
+            self._val = val
+            self.shape = (4, 64)
+            self.dtype = "bfloat16"
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numel(self) -> int:
+            return 256
+
+        def element_size(self) -> int:
+            return 2
+
+        def stride(self) -> tuple[int, int]:
+            return (64, 1)
+
+        def clone(self) -> _TrackedTensor:
+            return _TrackedTensor(self.tag, self._val)
+
+        def copy_(self, _src: _TrackedTensor) -> None:
+            copy_counts[self.tag] = copy_counts.get(self.tag, 0) + 1
+            events.append(f"copy:{self.tag}")
+
+        def fill_(self, v: float) -> None:
+            if math.isnan(v):
+                fill_nan_calls[0] += 1
+            self._val = float(v)
+
+    class _FakeBool:
+        def __init__(self, v: bool) -> None:
+            self._v = v
+
+        def all(self) -> _FakeBool:
+            return self
+
+        def item(self) -> bool:
+            isnan_checks[0] += 1
+            return self._v
+
+    class _FakeStream:
+        def __init__(self, device: Any = None) -> None:
+            self.device = device
+            self.name = "timing_stream"
+
+    @contextlib.contextmanager
+    def _stream_ctx(s: Any) -> Any:
+        prev = current_stream[0]
+        current_stream[0] = s
+        try:
+            yield
+        finally:
+            current_stream[0] = prev
+
+    captured_out_holder: list[_TrackedTensor] = []
+
+    class _FakeGraph:
+        def replay(self) -> None:
+            events.append(f"replay:{getattr(current_stream[0], 'name', 'default')}")
+            if captured_out_holder:
+                captured_out_holder[-1]._val = 2.0
+
+    @contextlib.contextmanager
+    def _graph_ctx(_g: Any) -> Any:
+        yield
+
+    ev_idx = [0]
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+            self._role = "start" if ev_idx[0] % 2 == 0 else "end"
+            ev_idx[0] += 1
+
+        def record(self, stream: Any = None) -> None:
+            events.append(f"rec_{self._role}:{getattr(stream, 'name', 'default')}")
+
+        def synchronize(self) -> None:
+            events.append(f"sync_{self._role}")
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.025
+
+    fake_torch = SimpleNamespace(
+        int64="int64",
+        sum=lambda buf, dtype=None: (
+            events.append(
+                f"flush_async:{getattr(current_stream[0], 'name', 'default')}"
+            ),
+            buf,
+        )[1],
+        isnan=lambda t: _FakeBool(math.isnan(t._val)),
+        cuda=SimpleNamespace(
+            synchronize=lambda: events.append("cuda_sync"),
+            Event=_FakeEvent,
+            Stream=_FakeStream,
+            stream=_stream_ctx,
+            CUDAGraph=_FakeGraph,
+            graph=_graph_ctx,
+            cudart=lambda: SimpleNamespace(
+                cudaCtxResetPersistingL2Cache=lambda: events.append("reset_l2") or 0
+            ),
+        ),
+    )
+
+    def _op(a: _TrackedTensor, b: _TrackedTensor) -> _TrackedTensor:
+        out = _TrackedTensor("out", a._val + b._val)
+        captured_out_holder.append(out)
+        return out
+
+    args = [_TrackedTensor("in0", 1.0), _TrackedTensor("in1", 2.0)]
+    flush_buf = _TrackedTensor("flush", 1.0)
+
+    # 1. Read-only cold_l2_graph: stream-pipelined ordering, 0 dst.copy_, 1x post-capture poison audit.
+    timer = fv._make_call_timer(
+        fake_torch,
+        "cuda",
+        mode=fv.TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        mutable=False,
+        l2_flush_buf=flush_buf,
+        fail_closed_graph=True,
+        check_empty_graph=False,
+    )
+    events.clear()
+    for _ in range(5):
+        ms, _ = timer(_op, args)
+        assert ms == pytest.approx(0.025)
+
+    # Poison audit ran strictly once during capture, never on subsequent timed replays!
+    assert fill_nan_calls[0] == 1
+    assert isnan_checks[0] == 1
+    # Zero dst.copy_ on read-only static inputs!
+    assert copy_counts["in0"] == 0 and copy_counts["in1"] == 0
+
+    # Verify exact stream-pipelined sequence on timed replays: NO cuda_sync between flush_async and rec_start!
+    flush_positions = [
+        i for i, e in enumerate(events) if e == "flush_async:timing_stream"
+    ]
+    assert len(flush_positions) == 5
+    for pos in flush_positions:
+        assert events[pos - 1] == "cuda_sync"
+        assert events[pos + 1] == "rec_start:timing_stream"
+        assert events[pos + 2] == "replay:timing_stream"
+        assert events[pos + 3] == "rec_end:timing_stream"
+        assert events[pos + 4] == "sync_end"
+
+    # 2. Selective mutable_input_indices copies ONLY mutable index 0, skipping read-only index 1.
+    copy_counts["in0"] = 0
+    copy_counts["in1"] = 0
+    mut_timer = fv._make_call_timer(
+        fake_torch,
+        "cuda",
+        mode=fv.TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        mutable=False,
+        mutable_input_indices=(0,),
+        l2_flush_buf=flush_buf,
+        fail_closed_graph=True,
+        check_empty_graph=False,
+    )
+    for _ in range(4):
+        mut_timer(_op, args)
+    # Index 0 (mutable) is restored on every replay; index 1 (read-only) gets 0 copies!
+    assert copy_counts["in0"] >= 4
+    assert copy_counts["in1"] == 0
+
+
+def test_child_timers_evicted_per_workload_bucket_across_wl_indices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import threading
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    live_graphs: set[int] = set()
+    max_live_graphs = [0]
+    next_gid = [1]
+
+    class _TrackedGraph:
+        def __init__(self) -> None:
+            self._gid = next_gid[0]
+            next_gid[0] += 1
+            live_graphs.add(self._gid)
+            max_live_graphs[0] = max(max_live_graphs[0], len(live_graphs))
+
+        def __del__(self) -> None:
+            live_graphs.discard(self._gid)
+
+        def replay(self) -> None:
+            return None
+
+    @contextlib.contextmanager
+    def _graph_ctx(_g: Any) -> Any:
+        yield
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self, _stream: Any = None) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.03
+
+    class _MiniTensor:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+            self.dtype = "float32"
+
+        def stride(self) -> tuple[int, ...]:
+            return (1,)
+
+        def clone(self) -> _MiniTensor:
+            return _MiniTensor(self.shape)
+
+        def copy_(self, _src: Any) -> None:
+            return None
+
+        def detach(self) -> _MiniTensor:
+            return self
+
+        def cpu(self) -> _MiniTensor:
+            return self
+
+    fake_torch = SimpleNamespace(
+        version=SimpleNamespace(hip="10.1.0", cuda=None),
+        int32="int32",
+        int64="int64",
+        randint=lambda _lo, _hi, shape, dtype=None, device=None: _MiniTensor(shape),
+        sum=lambda buf, dtype=None: buf,
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: SimpleNamespace(
+                L2_cache_size=4 * 1024 * 1024, gcnArchName="gfx942"
+            ),
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+            CUDAGraph=_TrackedGraph,
+            graph=_graph_ctx,
+        ),
+    )
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(
+        fv,
+        "_load_tensor_payload",
+        lambda _t, p, **_kw: [_MiniTensor((int(Path(p).stem.split("_")[1]) + 1,))],
+    )
+    monkeypatch.setattr(fv, "_save_tensor_payload", lambda *_a, **_kw: None)
+
+    cmd_r, cmd_w = os.pipe()
+    ack_r, ack_w = os.pipe()
+    exc_box: list[BaseException] = []
+
+    def _worker() -> None:
+        close_pipes = None
+        try:
+            _spec, _tmod, run_loop, close_pipes = fv._prepare_child_rpc_session(
+                (cmd_r, ack_w)
+            )
+            run_loop(lambda x: x)
+        except BaseException as exc:
+            exc_box.append(exc)
+        finally:
+            if close_pipes is not None:
+                close_pipes()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    reader = fv._PipeLineReader(ack_r)
+
+    def _rpc(msg: dict[str, Any]) -> dict[str, Any]:
+        req_id = f"r-{msg.get('op', 'init')}-{msg.get('workload', '')}"
+        fv._write_json_line(cmd_w, dict(msg, req_id=req_id))
+        resp = json.loads(reader.read_line())
+        assert resp["ok"] is True and resp["req_id"] == req_id
+        return resp
+
+    try:
+        _rpc(
+            {
+                "artifact_format": "python_source",
+                "library_path": str(tmp_path / "c.py"),
+                "entrypoint": "run",
+                "op_family": "rmsnorm",
+                "timing_mode": fv.TIMING_MODE_COLD_L2_GRAPH,
+                "graph_reps": 1,
+                "mutable": False,
+            }
+        )
+        for wl_idx in range(3):
+            in_p = str(tmp_path / f"wl_{wl_idx}.bin")
+            out_p = str(tmp_path / f"out_{wl_idx}.bin")
+            _rpc({"op": "prepare_bench", "workload": wl_idx, "input_paths": [in_p]})
+            _rpc(
+                {
+                    "op": "bench",
+                    "workload": wl_idx,
+                    "iters": 1,
+                    "capture_iter": 0,
+                    "mode": fv.TIMING_MODE_COLD_L2_GRAPH,
+                    "graph_reps": 1,
+                    "mutable": False,
+                }
+            )
+            _rpc({"op": "save_captured", "workload": wl_idx, "output_path": out_p})
+        fv._write_json_line(cmd_w, {"op": "quit", "req_id": "q"})
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(cmd_w)
+        with contextlib.suppress(OSError):
+            os.close(ack_r)
+        t.join(timeout=5.0)
+
+    assert not exc_box, f"child failed: {exc_box[0]!r}"
+    # At most 1 CUDAGraph / hipGraphExec_t was ever live across all 3 workload buckets!
+    assert max_live_graphs[0] == 1
+
+
+def test_build_performance_payload_gen3_sparse_weights_and_dual_hot_l2() -> None:
+    from gpustack_engine_sentinel.forge_verifier import _build_performance_payload
+
+    # 1. Exact Gen-3 MI300X vector: sparse [384, None, None] -> uniform 1.2194x (NOT 1.0174x!).
+    gen3_perf = _build_performance_payload(
+        ref_samples_by_wl=[[0.100929] * 5, [0.184855] * 5, [0.311314] * 5],
+        cand_samples_by_wl=[[0.099205] * 5, [0.137410] * 5, [0.253052] * 5],
+        effective_workloads=[
+            {"axes": {"num_tokens": 4}, "call_count": 384},
+            {"axes": {"num_tokens": 8}},
+            {"axes": {"num_tokens": 16}},
+        ],
+        baseline_source="engine_native",
+        baseline_detail="vllm",
+        telemetry_out={},
+        timing_mode="cold_l2_graph",
+        device="cuda",
+    )
+    assert gen3_perf["weight_policy"] == "uniform_fallback"
+    assert gen3_perf["speedup_factor"] == pytest.approx(1.219396, rel=1e-5)
+
+    # 2. Dual-regime Hot-L2 clamps S_eff = min(S_cold, S_hot).
+    dual_perf = _build_performance_payload(
+        ref_samples_by_wl=[[0.010] * 5],
+        cand_samples_by_wl=[[0.008] * 5],  # cold = 1.25x
+        ref_hot_samples_by_wl=[[0.0025] * 5],
+        cand_hot_samples_by_wl=[[0.0026] * 5],  # hot = 0.9615x < 0.98!
+        effective_workloads=[{"axes": {"num_tokens": 4}}],
+        baseline_source="engine_native",
+        baseline_detail="vllm",
+        telemetry_out={},
+        timing_mode="cold_l2_graph",
+        device="cuda",
+    )
+    assert dual_perf["speedup_factor"] == pytest.approx(0.0025 / 0.0026, rel=1e-6)
+    bm0 = dual_perf["bucket_medians"][0]
+    assert bm0["effective_regime"] == "dual_cold_hot_l2"
+    assert bm0["ref_hot_us"] == pytest.approx(2.5)
+    assert bm0["cand_hot_us"] == pytest.approx(2.6)
+    assert bm0["speedup_median"] == pytest.approx(0.0025 / 0.0026, rel=1e-5)
+
+
+def test_numa_affinity_planning_and_child_env_passthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    assert "CUDA_MODULE_LOADING" in fv._CHILD_ENV_PASSTHROUGH_KEYS
+    assert "HSA_ENABLE_SDMA" in fv._CHILD_ENV_PASSTHROUGH_KEYS
+    monkeypatch.setenv("CUDA_MODULE_LOADING", "LAZY")
+    monkeypatch.setenv("HSA_ENABLE_SDMA", "0")
+    child_env = fv._build_isolated_child_env(cache_root=tmp_path)
+    assert child_env["CUDA_MODULE_LOADING"] == "LAZY"
+    assert child_env["HSA_ENABLE_SDMA"] == "0"
+
+    # Mock sysfs with card0 -> numa_node 1 -> CPUs 16-31, strictly intersected with allowed {20..27, 40..47}.
+    dev_dir = tmp_path / "sys" / "class" / "drm" / "card0" / "device"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (dev_dir / "numa_node").write_text("1\n", encoding="utf-8")
+    node_dir = tmp_path / "sys" / "devices" / "system" / "node" / "node1"
+    node_dir.mkdir(parents=True)
+    (node_dir / "cpulist").write_text("16-31\n", encoding="utf-8")
+
+    allowed = set(range(20, 28)) | set(range(40, 48))
+    planned = fv.plan_gpu_local_cpu_affinity(
+        device_index=0,
+        allowed_cpus=allowed,
+        sysfs_root=tmp_path / "sys",
+        env={},
+    )
+    assert planned == set(range(20, 28))
+    assert planned.issubset(allowed)
+
+
+def test_preflight_seed_bundle_cli_and_gates_n0_n1_n2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_engine_sentinel import forge_verifier as fv
+    from gpustack_engine_sentinel.protocol import (
+        FORGE_PREFLIGHT_SCHEMA_VERSION,
+        MEASUREMENT_CONTRACT_V1_SHA256,
+        MEASUREMENT_CONTRACT_VERSION,
+    )
+
+    in_dir, seed_dir, _rep_unused, key = _build_forge_dirs(
+        tmp_path / "preflight_ok", min_speedup_ratio=1.05
+    )
+    report_path = tmp_path / "preflight-report.json"
+
+    # Seed latency = 100.0 us in verifier (speedup=1.00x < 1.05x -> MUST PASS preflight!)
+    # and 103.0 us in eval_worker (3.0% <= 5.0% drift -> PASS!).
+    (seed_dir / "seed_eval_latencies.json").write_text(
+        json.dumps({key: {"num_tokens=16": 103.0}}),
+        encoding="utf-8",
+    )
+
+    def _seed_executor(
+        _entry: dict[str, Any],
+        _defn: dict[str, Any],
+        _wls: list[dict[str, Any]],
+        _sol: dict[str, Any],
+        _out: Path,
+    ) -> dict[str, Any]:
+        return {
+            "status": "PASSED",
+            "correctness": {
+                "allclose_passed": True,
+                "max_abs_error": 1e-4,
+                "max_relative_error": 1e-4,
+            },
+            "performance": {
+                "speedup_factor": 1.00,
+                "latency_ms": 0.100,
+                "reference_latency_ms": 0.100,
+                "engine_baseline_source": "engine_native",
+                "bucket_medians": [
+                    {"bucket": "num_tokens=16", "ref_us": 100.0, "cand_us": 100.0}
+                ],
+            },
+        }
+
+    # 1. Passing Layer-3 Gate 3C preflight (speedup=1.0x allowed, predicate match OK, drift 3% <= 5%).
+    rep_ok = fv.run_preflight_seed_bundle(
+        seed_bundle_dir=seed_dir,
+        input_dir=in_dir,
+        report_path=report_path,
+        executor=_seed_executor,
+        dispatch_predicate_checker=lambda *_a: {
+            "applicable_invocations": 1,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 0,
+        },
+    )
+    assert rep_ok["schemaVersion"] == FORGE_PREFLIGHT_SCHEMA_VERSION
+    assert rep_ok["measurementContractVersion"] == MEASUREMENT_CONTRACT_VERSION
+    assert rep_ok["measurementContractSha256"] == MEASUREMENT_CONTRACT_V1_SHA256
+    assert rep_ok["status"] == "PASSED"
+    assert rep_ok["dispatchChecks"][0]["applicable_invocations"] == 1
+    assert rep_ok["dispatchChecks"][0]["shape_mismatches"] == 0
+    assert rep_ok["dispatchChecks"][0]["runtime_fallbacks"] == 0
+    assert rep_ok["latencyParityChecks"][0]["passed"] is True
+    assert json.loads(report_path.read_text(encoding="utf-8"))["status"] == "PASSED"
+
+    # 2. Dispatch predicate mismatch fails closed with PREFLIGHT_DISPATCH_PREDICATE_MISMATCH.
+    rep_bad_pred = fv.run_preflight_seed_bundle(
+        seed_bundle_dir=seed_dir,
+        input_dir=in_dir,
+        executor=_seed_executor,
+        dispatch_predicate_checker=lambda *_a: {
+            "applicable_invocations": 0,
+            "shape_mismatches": 2,
+            "runtime_fallbacks": 0,
+        },
+    )
+    assert rep_bad_pred["status"] == "FAILED"
+    assert "PREFLIGHT_DISPATCH_PREDICATE_MISMATCH" in rep_bad_pred["error"]
+
+    # 3. Cross-container latency drift > 5% fails closed with PREFLIGHT_RULER_DRIFT.
+    (seed_dir / "seed_eval_latencies.json").write_text(
+        json.dumps({key: {"num_tokens=16": 112.0}}),  # 12% > 5%
+        encoding="utf-8",
+    )
+    rep_bad_drift = fv.run_preflight_seed_bundle(
+        seed_bundle_dir=seed_dir,
+        input_dir=in_dir,
+        executor=_seed_executor,
+        dispatch_predicate_checker=lambda *_a: {
+            "applicable_invocations": 1,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 0,
+        },
+    )
+    assert rep_bad_drift["status"] == "FAILED"
+    assert "PREFLIGHT_RULER_DRIFT" in rep_bad_drift["error"]
+
+    # 4. CLI --preflight-seed-bundle routes cleanly and exits 0 on PASSED / 1 on FAILED.
+    monkeypatch.setattr(
+        fv,
+        "run_preflight_seed_bundle",
+        lambda **_kw: {"status": "PASSED"},
+    )
+    assert (
+        fv.main(
+            [
+                "--input-dir",
+                str(in_dir),
+                "--preflight-seed-bundle",
+                str(seed_dir),
+                "--report-path",
+                str(report_path),
+            ]
+        )
+        == 0
+    )
+    monkeypatch.setattr(
+        fv,
+        "run_preflight_seed_bundle",
+        lambda **_kw: {"status": "FAILED", "error": "PREFLIGHT_RULER_DRIFT"},
+    )
+    assert (
+        fv.main(
+            [
+                "--input-dir",
+                str(in_dir),
+                "--preflight-seed-bundle",
+                str(seed_dir),
+            ]
+        )
+        == 1
+    )

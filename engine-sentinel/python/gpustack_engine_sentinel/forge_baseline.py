@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import json
 import math
 import os
@@ -25,11 +26,14 @@ from gpustack_engine_sentinel import forge_verifier as fv
 from gpustack_engine_sentinel.plugin_host import LoadedEnginePlugin, load_engine_plugin
 from gpustack_engine_sentinel.probe import parse_local_kernel_key
 from gpustack_engine_sentinel.protocol import (
+    AMORTIZED_HOT_GRAPH_REPS,
     DEFAULT_FORGE_BASELINE_FILE,
     DEFAULT_FORGE_BASELINE_TIMEOUT_SECONDS,
     ENV_FORGE_BASELINE_FILE,
     ENV_FORGE_BASELINE_TIMEOUT_SECONDS,
     FORGE_BASELINE_SCHEMA_VERSION,
+    MEASUREMENT_CONTRACT_VERSION,
+    is_hot_l2_eligible,
 )
 from gpustack_engine_sentinel.tensor_compare import resolve_verifier_device
 
@@ -191,6 +195,9 @@ def _measure_single_key(
     session_deadline_monotonic: float | None = None,
     remaining_keys: int = 1,
     is_first_key: bool = False,
+    shared_l2_flush_buf: Any | None = None,
+    shared_hot_lead_buf: Any | None = None,
+    llc_capacity_bytes: int | None = None,
 ) -> tuple[dict[str, Any], str]:
     parsed_key = parse_local_kernel_key(key, allow_capture_units=True)
     op_family = parsed_key["op_family"]
@@ -256,10 +263,20 @@ def _measure_single_key(
         graph_reps = 1
 
     l2_flush_buf = (
-        fv._allocate_l2_flush_buffer(torch_mod, device)
-        if timing_mode == fv.TIMING_MODE_COLD_L2_GRAPH
-        else None
+        shared_l2_flush_buf
+        if shared_l2_flush_buf is not None
+        else (
+            fv._allocate_l2_flush_buffer(torch_mod, device)
+            if timing_mode == fv.TIMING_MODE_COLD_L2_GRAPH
+            else None
+        )
     )
+    eff_llc_bytes = (
+        int(llc_capacity_bytes)
+        if llc_capacity_bytes is not None and int(llc_capacity_bytes) > 0
+        else fv._resolve_device_llc_and_flush_bytes(torch_mod, device)[0]
+    )
+    hot_lead_buf = shared_hot_lead_buf
 
     bucket_results: list[dict[str, Any]] = []
     entry_degraded = False
@@ -280,6 +297,7 @@ def _measure_single_key(
             continue
         # Construct timer per bucket so CUDA/HIP graph_cache does not hoard N_buckets input clones in VRAM.
         time_call: Any = None
+        hot_timer: Any = None
         raw_inputs: Any = None
         args: Any = None
         try:
@@ -314,6 +332,7 @@ def _measure_single_key(
                     ref_fn(*args)
             samples_ms: list[float] = []
             host_samples_ms: list[float] = []
+            last_out: Any = None
             if not timed_out:
                 for _ in range(max(1, bench_iters)):
                     if time.monotonic() >= bucket_deadline:
@@ -322,11 +341,14 @@ def _measure_single_key(
                     call_args = (
                         fv._clone_tensors(torch_mod, args) if is_mutable else args
                     )
-                    ms, _ = time_call(ref_fn, call_args)
+                    ms, last_out = time_call(ref_fn, call_args)
                     samples_ms.append(float(ms))
                     host_samples_ms.append(
                         float(getattr(time_call, "last_host_enqueue_ms", 0.0))
                     )
+            if hasattr(time_call, "clear_cache"):
+                time_call.clear_cache()
+            time_call = None
             if timed_out or not samples_ms:
                 entry_degraded = True
                 bucket_results.append(
@@ -348,6 +370,59 @@ def _measure_single_key(
                 bucket_entry["hostBoundRatio"] = round(
                     med_host_ms / max(med_ms, 1e-9), 4
                 )
+
+            # Dual-regime Hot-L2 measurement on eligible buckets per contract v1.
+            if (
+                device == "cuda"
+                and has_cuda_graph
+                and timing_mode == fv.TIMING_MODE_COLD_L2_GRAPH
+                and not is_mutable
+            ):
+                w_bytes, w_static = fv._estimate_tensor_working_set_and_static_bytes(
+                    args, output=last_out, capture_unit=capture_unit
+                )
+                if (
+                    w_bytes > 0
+                    and is_hot_l2_eligible(
+                        working_set_bytes=w_bytes,
+                        static_weight_bytes=w_static,
+                        llc_capacity_bytes=eff_llc_bytes,
+                        has_mutable_inputs=False,
+                    )
+                    and time.monotonic() < bucket_deadline
+                ):
+                    if hot_lead_buf is None:
+                        hot_lead_buf = fv._allocate_hot_l2_lead_buffer(
+                            torch_mod, device
+                        )
+                    hot_timer = fv._make_call_timer(
+                        torch_mod,
+                        device,
+                        mode=fv.TIMING_MODE_HOT_L2_GRAPH,
+                        graph_reps=AMORTIZED_HOT_GRAPH_REPS,
+                        mutable=False,
+                        hot_lead_buf=hot_lead_buf,
+                        fail_closed_graph=False,
+                        check_empty_graph=False,
+                    )
+                    hot_samples_ms: list[float] = []
+                    for _ in range(max(1, bench_iters)):
+                        if time.monotonic() >= bucket_deadline:
+                            break
+                        hms, _ = hot_timer(ref_fn, args)
+                        hot_samples_ms.append(float(hms))
+                    if hasattr(hot_timer, "clear_cache"):
+                        hot_timer.clear_cache()
+                    hot_timer = None
+                    if hot_samples_ms:
+                        hot_med_ms = float(statistics.median(hot_samples_ms))
+                        bucket_entry["hotL2LatencyUs"] = round(hot_med_ms * 1000.0, 4)
+                        bucket_entry["effectiveRegime"] = "dual_cold_hot_l2"
+                    else:
+                        bucket_entry["effectiveRegime"] = "cold_l2"
+                else:
+                    bucket_entry["effectiveRegime"] = "cold_l2"
+
             bucket_results.append(bucket_entry)
             # Recompute the remaining-bucket slice after a successful bucket 0 so
             # one-time cold JIT compilation does not snap buckets 1..N-1 back to an
@@ -377,7 +452,12 @@ def _measure_single_key(
                 }
             )
         finally:
-            del time_call, args, raw_inputs
+            for t in (time_call, hot_timer):
+                if t is not None and hasattr(t, "clear_cache"):
+                    with contextlib.suppress(Exception):
+                        t.clear_cache()
+            del time_call, hot_timer, args, raw_inputs
+            gc.collect()
 
     entry: dict[str, Any] = {
         "localKernelKey": key,
@@ -426,6 +506,7 @@ def run_forge_baseline(
 
     report: dict[str, Any] = {
         "schemaVersion": FORGE_BASELINE_SCHEMA_VERSION,
+        "measurementContractVersion": MEASUREMENT_CONTRACT_VERSION,
         "status": "ok",
         "timingMode": "unknown",
         "wallClockSeconds": 0.0,
@@ -456,12 +537,40 @@ def run_forge_baseline(
             tmod = torch_mod
         device = resolve_verifier_device(tmod)
 
+        session_l2_flush_buf: Any | None = None
+        llc_capacity_bytes: int | None = None
+        if device == "cuda":
+            fv.apply_gpu_local_cpu_affinity()
+            llc_capacity_bytes, l2_flush_bytes = fv._resolve_device_llc_and_flush_bytes(
+                tmod, device
+            )
+            report["llcCapacityBytes"] = llc_capacity_bytes
+            report["l2FlushBytes"] = l2_flush_bytes
+
         if target_keys and any(key in capture_units for key in target_keys):
             fv.run_gpu_clock_wakeup(
                 tmod,
                 device=device,
                 deadline_monotonic=deadline,
             )
+            cuda_mod = getattr(tmod, "cuda", None)
+            has_cuda_graph = (
+                device == "cuda"
+                and cuda_mod is not None
+                and callable(getattr(cuda_mod, "CUDAGraph", None))
+                and callable(getattr(cuda_mod, "graph", None))
+            )
+            if has_cuda_graph:
+                session_l2_flush_buf = fv._allocate_l2_flush_buffer(tmod, device)
+            if device == "cuda":
+                anchor = fv.measure_calibration_anchor(
+                    tmod,
+                    device=device,
+                    l2_flush_buf=session_l2_flush_buf,
+                    deadline_monotonic=deadline,
+                )
+                if anchor.get("status") == "ok":
+                    report["calibrationAnchor"] = anchor
 
         any_failed = False
         entries: list[dict[str, Any]] = []
@@ -509,6 +618,8 @@ def run_forge_baseline(
                     session_deadline_monotonic=deadline,
                     remaining_keys=remaining_keys,
                     is_first_key=(idx == 0),
+                    shared_l2_flush_buf=session_l2_flush_buf,
+                    llc_capacity_bytes=llc_capacity_bytes,
                 )
                 if not observed_mode:
                     observed_mode = tmode

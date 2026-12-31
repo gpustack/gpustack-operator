@@ -1501,14 +1501,14 @@ def test_cuda_wall_clock_anti_cheat_100_percent_unchanged() -> None:
 
 
 def test_rocm_calibrate_overhead_includes_poison_and_verify_d2h_sync() -> None:
-    import math
-
     from gpustack_engine_sentinel.forge_verifier import (
         _execute_child_calibrate_overhead,
     )
 
+    copy_calls = [0]
     fill_calls: list[float] = []
     isnan_item_calls = [0]
+    flush_calls = [0]
     next_ptr = [0x100000]
 
     class _SpyTensor:
@@ -1532,58 +1532,52 @@ def test_rocm_calibrate_overhead_includes_poison_and_verify_d2h_sync() -> None:
             return _SpyTensor(self._val)
 
         def copy_(self, src: _SpyTensor) -> None:
+            copy_calls[0] += 1
             self._val = src._val
 
         def fill_(self, val: float) -> None:
             fill_calls.append(float(val))
             self._val = float(val)
 
-    class _SpyBool:
-        def __init__(self, is_nan: bool) -> None:
-            self._is_nan = is_nan
-
-        def all(self) -> _SpyBool:
-            return self
-
-        def item(self) -> bool:
-            isnan_item_calls[0] += 1
-            return self._is_nan
-
     spy_torch = SimpleNamespace(
-        isnan=lambda t: _SpyBool(math.isnan(t._val)),
-        empty_like=lambda t: _SpyTensor(t._val),
+        int64="int64",
+        sum=lambda buf, dtype=None: (
+            flush_calls.__setitem__(0, flush_calls[0] + 1),
+            buf,
+        ),
+        isnan=lambda _t: isnan_item_calls.__setitem__(0, isnan_item_calls[0] + 1),
     )
     batches = [[_SpyTensor(1.0)] for _ in range(4)]
 
-    # 1. ROCm calibration runs iters rounds of NaN poison + refill + isnan().all().item() D2H sync.
+    # Under contract v1, output write audit moved to one-time post-capture and read-only
+    # inputs skip dst.copy_(src): calibrate_overhead runs only L2 flush + sync (0 poison/copy).
     _execute_child_calibrate_overhead(
         spy_torch,
         batches,
         iters=4,
         mode=TIMING_MODE_COLD_L2_GRAPH,
         mutable=False,
-        l2_flush_buf=None,
+        l2_flush_buf=_SpyTensor(1.0),
         cuda_sync=lambda: None,
         is_rocm=True,
     )
-    assert isnan_item_calls[0] == 4
-    assert len(fill_calls) == 8
-    assert sum(1 for v in fill_calls if math.isnan(v)) == 4
-    assert sum(1 for v in fill_calls if v == 1.0) == 4
+    assert flush_calls[0] == 4
+    assert copy_calls[0] == 0
+    assert isnan_item_calls[0] == 0
+    assert fill_calls == []
 
-    # 2. Negative / CUDA regression: is_rocm=False executes zero isnan and zero fill_ calls.
-    fill_calls.clear()
-    isnan_item_calls[0] = 0
+    # Mutable ops still include per-iter input snapshot restore during calibration.
     _execute_child_calibrate_overhead(
         spy_torch,
         batches,
         iters=4,
         mode=TIMING_MODE_COLD_L2_GRAPH,
-        mutable=False,
-        l2_flush_buf=None,
+        mutable=True,
+        l2_flush_buf=_SpyTensor(1.0),
         cuda_sync=lambda: None,
         is_rocm=False,
     )
+    assert copy_calls[0] == 4
     assert isnan_item_calls[0] == 0
     assert fill_calls == []
 
@@ -1620,7 +1614,7 @@ def test_rocm_mall_l2_flush_sizing_vs_cuda_unchanged() -> None:
             ),
         )
 
-    # ROCm CDNA3 (MI300X gfx942) reports 4 MiB single-XCD L2 -> floored to 256 MiB MALL flush (67,108,864 int32s).
+    # ROCm CDNA3 (MI300X gfx942) reports 4 MiB single-XCD L2 -> 256 MiB MALL -> 512 MiB flush (2.0x).
     rocm_mi300x = _make_torch(
         hip_ver="10.1.0",
         cuda_ver=None,
@@ -1629,9 +1623,9 @@ def test_rocm_mall_l2_flush_sizing_vs_cuda_unchanged() -> None:
     )
     buf_rocm = _allocate_l2_flush_buffer(rocm_mi300x, "cuda")
     assert buf_rocm is not None
-    assert alloc_counts[-1] == DEFAULT_L2_FLUSH_MAX_BYTES // 4 == 67_108_864
+    assert alloc_counts[-1] == DEFAULT_L2_FLUSH_MAX_BYTES // 4 == 134_217_728
 
-    # ROCm CDNA4 (MI350 gfx950) also gets 256 MiB MALL flush.
+    # ROCm CDNA4 (MI350 gfx950) also gets 512 MiB MALL flush (2.0x 256 MiB).
     rocm_mi350 = _make_torch(
         hip_ver="10.1.0",
         cuda_ver=None,
@@ -1641,7 +1635,7 @@ def test_rocm_mall_l2_flush_sizing_vs_cuda_unchanged() -> None:
     assert _allocate_l2_flush_buffer(rocm_mi350, "cuda") is not None
     assert alloc_counts[-1] == DEFAULT_L2_FLUSH_MAX_BYTES // 4
 
-    # Negative / CUDA regression: NVIDIA CUDA with 4 MiB L2 stays at 64 MiB (DEFAULT_L2_FLUSH_MIN_BYTES).
+    # NVIDIA CUDA with 4..128 MiB L2 gets 256 MiB contract floor (DEFAULT_L2_FLUSH_MIN_BYTES).
     cuda_torch = _make_torch(
         hip_ver=None,
         cuda_ver="12.9",
@@ -1649,7 +1643,7 @@ def test_rocm_mall_l2_flush_sizing_vs_cuda_unchanged() -> None:
     )
     buf_cuda = _allocate_l2_flush_buffer(cuda_torch, "cuda")
     assert buf_cuda is not None
-    assert alloc_counts[-1] == DEFAULT_L2_FLUSH_MIN_BYTES // 4
+    assert alloc_counts[-1] == DEFAULT_L2_FLUSH_MIN_BYTES // 4 == 67_108_864
 
 
 def test_rocm_pre_bench_clock_wakeup_called_twice_vs_cuda_once(
@@ -1736,7 +1730,7 @@ def test_rocm_pre_bench_clock_wakeup_called_twice_vs_cuda_once(
         fv._run_isolated_candidate_subprocess(
             lib_path=tmp_path / "cand.py",
             entrypoint="run",
-            num_workloads=1,
+            num_workloads=2,
             child_cwd=tmp_path,
             warmup_iters=0,
             bench_iters=2,
@@ -1756,18 +1750,25 @@ def test_rocm_pre_bench_clock_wakeup_called_twice_vs_cuda_once(
         )
         return events
 
-    rocm_events = _run_with_is_rocm(True)
-    wakeup_indices = [i for i, e in enumerate(rocm_events) if e == "wakeup"]
-    assert len(wakeup_indices) == 2
-    assert wakeup_indices[0] < rocm_events.index("ref_bench")
-    assert rocm_events.index("rpc:calibrate_overhead") < wakeup_indices[1]
-    assert wakeup_indices[1] < rocm_events.index("rpc:bench")
-
-    # Negative / CUDA regression: pre_ref_wakeup is called strictly once (before wl_ref).
-    cuda_events = _run_with_is_rocm(False)
-    cuda_wakeup_indices = [i for i, e in enumerate(cuda_events) if e == "wakeup"]
-    assert len(cuda_wakeup_indices) == 1
-    assert cuda_wakeup_indices[0] < cuda_events.index("ref_bench")
+    # Contract v1: Parent wakeup runs strictly ONCE before workload loop (NEVER between
+    # calibrate_overhead and rpc:bench!), and Child receives rpc:warmup_clock once up front.
+    for is_rocm_flag in (True, False):
+        events = _run_with_is_rocm(is_rocm_flag)
+        wakeup_indices = [i for i, e in enumerate(events) if e == "wakeup"]
+        child_wakeup_indices = [
+            i for i, e in enumerate(events) if e == "rpc:warmup_clock"
+        ]
+        assert len(wakeup_indices) == 1
+        assert len(child_wakeup_indices) == 1
+        assert wakeup_indices[0] < events.index("ref_bench")
+        assert child_wakeup_indices[0] < events.index("ref_bench")
+        # Must NOT interleave Parent wakeup immediately before Child bench.
+        assert all(
+            not (
+                events.index("rpc:calibrate_overhead") < wi < events.index("rpc:bench")
+            )
+            for wi in wakeup_indices
+        )
 
 
 def test_rocm_prepare_bench_prewarms_graph_timer_vs_cuda_unchanged(
