@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import ctypes
 import errno
+import gc
 import hashlib
 import importlib.util
 import inspect
@@ -89,6 +90,11 @@ from gpustack_engine_sentinel.probe import (
     validate_capture_unit,
 )
 from gpustack_engine_sentinel.protocol import (
+    AMORTIZED_HOT_GRAPH_REPS,
+    ANCHOR_BANDWIDTH_BYTES,
+    ANCHOR_BANDWIDTH_SHAPE,
+    ANCHOR_LAUNCH_BYTES,
+    ANCHOR_LAUNCH_SHAPE,
     ARTIFACT_FORMAT_DEVICE_AOT,
     ARTIFACT_FORMAT_PYTHON_SOURCE,
     BASELINE_SOURCE_ENGINE_NATIVE,
@@ -99,8 +105,17 @@ from gpustack_engine_sentinel.protocol import (
     DISPATCH_MANIFEST_SCHEMA_VERSION,
     DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
     ENV_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE,
+    FORGE_PREFLIGHT_SCHEMA_VERSION,
+    LLC_FLUSH_MAX_BYTES,
+    LLC_FLUSH_MIN_BYTES,
     MAX_KERNELS_PER_GENERATION_LIMIT,
+    MEASUREMENT_CONTRACT_V1_SHA256,
+    MEASUREMENT_CONTRACT_VERSION,
     EnginePluginLoadError,
+    compute_contract_aggregate_speedup,
+    compute_contract_l2_flush_bytes,
+    is_hot_l2_eligible,
+    resolve_llc_capacity_bytes,
 )
 from gpustack_engine_sentinel.tensor_compare import (
     CORE_STRESS_PROFILE_NAMES,
@@ -161,21 +176,30 @@ _SHA256_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 _IR_HASH16_RE = re.compile(r"^[a-f0-9]{16}$")
 
 TIMING_MODE_COLD_L2_GRAPH = "cold_l2_graph"
+TIMING_MODE_HOT_L2_GRAPH = "hot_l2_graph"
 TIMING_MODE_GRAPH = "graph"
 TIMING_MODE_EAGER = "eager"
 ALLOWED_TIMING_MODES: frozenset[str] = frozenset(
-    {TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH, TIMING_MODE_EAGER}
+    {
+        TIMING_MODE_COLD_L2_GRAPH,
+        TIMING_MODE_HOT_L2_GRAPH,
+        TIMING_MODE_GRAPH,
+        TIMING_MODE_EAGER,
+    }
 )
 DEFAULT_GRAPH_REPS = 50
 DEFAULT_GPU_CLOCK_WAKEUP_MS = 50.0
-DEFAULT_GPU_CLOCK_WAKEUP_DIM = 1024
+DEFAULT_GPU_CLOCK_WAKEUP_DIM = 2048
+DEFAULT_GPU_CLOCK_WAKEUP_MIN_LAUNCHES = 24
 DEFAULT_GPU_CLOCK_WAKEUP_MAX_ITERS = 5000
 MAX_DIAGNOSTIC_BUCKETS = 8
 MUTABLE_OP_FAMILIES: frozenset[str] = frozenset(
     {"fused_add_rmsnorm", "rope_kv_append", "linear_attention_recurrent"}
 )
-DEFAULT_L2_FLUSH_MIN_BYTES = 64 * 1024 * 1024
-DEFAULT_L2_FLUSH_MAX_BYTES = 256 * 1024 * 1024
+DEFAULT_L2_FLUSH_MIN_BYTES = LLC_FLUSH_MIN_BYTES
+DEFAULT_L2_FLUSH_MAX_BYTES = LLC_FLUSH_MAX_BYTES
+HOT_L2_STREAM_LEAD_BYTES = 2 * 1024 * 1024
+DEFAULT_PREFLIGHT_MAX_LATENCY_DRIFT_RATIO = 0.05
 ROCM_PER_ITER_SYNC_ALLOWANCE_MS = 0.5
 DEFAULT_GUARD_CANARY_ROWS = 64
 MAX_GUARD_CANARY_BYTES = 16 * 1024 * 1024
@@ -400,9 +424,11 @@ CHILD_ENV_ALLOWLIST_EXACT: frozenset[str] = frozenset(
         "LD_LIBRARY_PATH",
         "PYTHONPATH",
         "CUDA_VISIBLE_DEVICES",
+        "CUDA_MODULE_LOADING",
         "HIP_VISIBLE_DEVICES",
         "ROCR_VISIBLE_DEVICES",
         "HSA_OVERRIDE_GFX_VERSION",
+        "HSA_ENABLE_SDMA",
         "ROCM_PATH",
         "ROCM_HOME",
         "HIP_PATH",
@@ -418,6 +444,7 @@ CHILD_ENV_ALLOWLIST_EXACT: frozenset[str] = frozenset(
         "XDG_CACHE_HOME",
     }
 )
+_CHILD_ENV_PASSTHROUGH_KEYS: frozenset[str] = CHILD_ENV_ALLOWLIST_EXACT
 
 # Keep in sync with rocmBenchmarkNoInterceptEnvVars in pkg/modelforger/sandbox.go.
 _ROCM_NO_INTERCEPT_DEFAULTS: tuple[tuple[str, str], ...] = (
@@ -712,6 +739,7 @@ def _verify_output_tree(
     is_v2: bool,
     max_file_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES,
     output_size_limit_bytes: int = DEFAULT_OUTPUT_SIZE_LIMIT_BYTES,
+    allowed_unlisted_files: frozenset[str] = frozenset(),
 ) -> int:
     """Walk the entire output tree fail-closed, enforcing checksums, file hygiene, and size caps."""
     raw_checksums = manifest.get("checksums")
@@ -784,7 +812,7 @@ def _verify_output_tree(
             if enforce_checksums:
                 expected = checksums.get(rel)
                 if expected is None:
-                    if rel == "usage-summary.json":
+                    if rel == "usage-summary.json" or rel in allowed_unlisted_files:
                         continue
                     raise ValueError(
                         f"Unlisted file in forge output not present in checksums: {rel!r}"
@@ -3045,6 +3073,218 @@ def configure_rocm_no_intercept_env() -> bool:
     return True
 
 
+def _parse_linux_cpulist(raw: str) -> set[int]:
+    """Parse Linux sysfs cpulist syntax (e.g. '0-31,64-95') into a set of CPU IDs."""
+    cpus: set[int] = set()
+    text = (raw or "").strip()
+    if not text:
+        return cpus
+    for token in text.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            try:
+                lo = int(bounds[0].strip())
+                hi = int(bounds[1].strip())
+            except ValueError:
+                continue
+            if 0 <= lo <= hi and (hi - lo) <= 4096:
+                cpus.update(range(lo, hi + 1))
+        else:
+            try:
+                cpu = int(part)
+            except ValueError:
+                continue
+            if cpu >= 0:
+                cpus.add(cpu)
+    return cpus
+
+
+def _resolve_visible_gpu_index(
+    device_index: int = 0, env: Mapping[str, str] | None = None
+) -> int | None:
+    """Resolve logical GPU index through the active HIP/ROCR/CUDA visible-device mask.
+
+    Returns ``None`` when the highest-priority set mask contains non-integer entries
+    (e.g. PCI bus IDs or GPU UUIDs), a negative index, or fewer entries than
+    ``device_index`` — never falling through to a different runtime's mask.
+    """
+    eff_env = os.environ if env is None else env
+    idx = max(0, int(device_index))
+    for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        raw = (eff_env.get(key) or "").strip()
+        if not raw:
+            continue
+        tokens = [t.strip() for t in raw.split(",") if t.strip()]
+        if idx >= len(tokens):
+            return None
+        try:
+            parsed = int(tokens[idx])
+        except ValueError:
+            return None
+        return parsed if parsed >= 0 else None
+    return idx
+
+
+def plan_gpu_local_cpu_affinity(
+    device_index: int = 0,
+    *,
+    allowed_cpus: set[int] | None = None,
+    sysfs_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> set[int] | None:
+    """Resolve GPU-local NUMA CPUs intersected with the process's current allowed CPU mask."""
+    if allowed_cpus is None:
+        if not hasattr(os, "sched_getaffinity"):
+            return None
+        try:
+            allowed_cpus = set(os.sched_getaffinity(0))
+        except OSError:
+            return None
+    if not allowed_cpus:
+        return None
+
+    phys_idx = _resolve_visible_gpu_index(device_index, env=env)
+    if phys_idx is None:
+        return None
+
+    root = sysfs_root if sysfs_root is not None else Path("/sys")
+    drm_dir = root / "class" / "drm"
+    if not drm_dir.is_dir():
+        return None
+
+    gpu_cards: list[tuple[int, Path]] = []
+    try:
+        for entry in drm_dir.iterdir():
+            name = entry.name
+            if not name.startswith("card"):
+                continue
+            suffix = name[4:]
+            if not suffix.isdigit():
+                continue
+            dev_dir = entry / "device"
+            if not dev_dir.is_dir():
+                continue
+            # Filter to real PCI accelerators (vendor file present when backed by PCI device).
+            vendor_file = dev_dir / "vendor"
+            if vendor_file.exists():
+                with contextlib.suppress(OSError):
+                    vendor_txt = vendor_file.read_text(encoding="utf-8").strip().lower()
+                    if vendor_txt not in ("0x10de", "0x1002", "0x1022", "0x8086"):
+                        continue
+            gpu_cards.append((int(suffix), dev_dir))
+    except OSError:
+        return None
+
+    if not gpu_cards or phys_idx >= len(gpu_cards):
+        return None
+    gpu_cards.sort(key=lambda item: item[0])
+    target_dev_dir = gpu_cards[phys_idx][1]
+
+    candidate_cpus: set[int] = set()
+    local_cpulist_path = target_dev_dir / "local_cpulist"
+    if local_cpulist_path.is_file():
+        with contextlib.suppress(OSError):
+            candidate_cpus = _parse_linux_cpulist(
+                local_cpulist_path.read_text(encoding="utf-8")
+            )
+    if not candidate_cpus:
+        numa_node_path = target_dev_dir / "numa_node"
+        if numa_node_path.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                numa_id = int(numa_node_path.read_text(encoding="utf-8").strip())
+                if numa_id >= 0:
+                    node_cpulist = (
+                        root
+                        / "devices"
+                        / "system"
+                        / "node"
+                        / f"node{numa_id}"
+                        / "cpulist"
+                    )
+                    if node_cpulist.is_file():
+                        candidate_cpus = _parse_linux_cpulist(
+                            node_cpulist.read_text(encoding="utf-8")
+                        )
+
+    if not candidate_cpus:
+        return None
+    bounded = candidate_cpus & allowed_cpus
+    return bounded or None
+
+
+def apply_gpu_local_cpu_affinity(
+    device_index: int = 0,
+    *,
+    sysfs_root: Path | None = None,
+) -> dict[str, Any]:
+    """Best-effort pin to GPU-local NUMA CPUs strictly bounded by current sched_getaffinity(0)."""
+    if not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
+        return {"applied": False, "reason": "unsupported_platform"}
+    try:
+        allowed = set(os.sched_getaffinity(0))
+    except OSError as exc:
+        return {"applied": False, "reason": f"getaffinity_failed:{exc}"}
+    planned = plan_gpu_local_cpu_affinity(
+        device_index=device_index,
+        allowed_cpus=allowed,
+        sysfs_root=sysfs_root,
+    )
+    if not planned:
+        return {"applied": False, "reason": "no_local_numa_cpulist"}
+    if not planned.issubset(allowed):
+        return {"applied": False, "reason": "affinity_not_subset"}
+    if planned == allowed:
+        return {"applied": False, "reason": "already_pinned", "cpus": sorted(planned)}
+    try:
+        os.sched_setaffinity(0, planned)
+        return {
+            "applied": True,
+            "cpus": sorted(planned),
+            "previous_cpus": sorted(allowed),
+        }
+    except (OSError, ValueError) as exc:
+        LOGGER.debug("Best-effort GPU NUMA CPU affinity skipped: %s", exc)
+        return {"applied": False, "reason": f"setaffinity_failed:{exc}"}
+
+
+def _resolve_active_cuda_device_index(torch_mod: Any) -> int:
+    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    cur_dev_fn = (
+        getattr(cuda_mod, "current_device", None) if cuda_mod is not None else None
+    )
+    if callable(cur_dev_fn):
+        with contextlib.suppress(Exception):
+            idx = int(cur_dev_fn())
+            if idx >= 0:
+                return idx
+    return 0
+
+
+@contextlib.contextmanager
+def gpu_local_cpu_affinity_scope(torch_mod: Any, device: str) -> Any:
+    """Pin to the active GPU's local NUMA CPUs for the scope and restore prior mask on exit."""
+    if device != "cuda":
+        yield {"applied": False, "reason": "non_cuda"}
+        return
+    dev_idx = _resolve_active_cuda_device_index(torch_mod)
+    res = apply_gpu_local_cpu_affinity(device_index=dev_idx)
+    try:
+        yield res
+    finally:
+        prev = res.get("previous_cpus")
+        if (
+            res.get("applied")
+            and isinstance(prev, list)
+            and prev
+            and hasattr(os, "sched_setaffinity")
+        ):
+            with contextlib.suppress(OSError, ValueError):
+                os.sched_setaffinity(0, set(prev))
+
+
 def _is_writable_dir(path_str: str | None) -> bool:
     if not path_str:
         return False
@@ -4199,34 +4439,69 @@ def _reset_persisting_l2_cache(torch_mod: Any | None) -> bool:
         return False
 
 
-def _allocate_l2_flush_buffer(torch_mod: Any, device: str) -> Any | None:
-    """Allocate one reusable non-zero random int32 L2-flush buffer sized ``[64 MiB, 256 MiB]``."""
+def _probe_device_arch_and_l2(torch_mod: Any, device: str) -> tuple[str, int]:
+    """Probe accelerator arch string and reported L2 cache bytes safely."""
+    if device != "cuda" or torch_mod is None:
+        return "", 0
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    if cuda_mod is None:
+        return "", 0
+    get_props = getattr(cuda_mod, "get_device_properties", None)
+    cur_dev_fn = getattr(cuda_mod, "current_device", None)
+    if not callable(get_props):
+        return "", 0
+    arch = ""
+    raw_l2 = 0
+    with contextlib.suppress(Exception):
+        dev_idx = int(cur_dev_fn()) if callable(cur_dev_fn) else 0
+        props = get_props(dev_idx)
+        probed_l2 = getattr(props, "L2_cache_size", 0)
+        if (
+            isinstance(probed_l2, int)
+            and not isinstance(probed_l2, bool)
+            and probed_l2 > 0
+        ):
+            raw_l2 = probed_l2
+        gcn_arch = str(getattr(props, "gcnArchName", "") or "").strip()
+        if gcn_arch:
+            arch = gcn_arch
+        else:
+            major = getattr(props, "major", None)
+            minor = getattr(props, "minor", None)
+            if (
+                isinstance(major, int)
+                and not isinstance(major, bool)
+                and isinstance(minor, int)
+                and not isinstance(minor, bool)
+            ):
+                arch = f"sm_{major}{minor}"
+    return arch, raw_l2
+
+
+def _resolve_device_llc_and_flush_bytes(torch_mod: Any, device: str) -> tuple[int, int]:
+    """Resolve effective device LLC capacity and contract L2 flush buffer size in bytes."""
+    arch, raw_l2 = _probe_device_arch_and_l2(torch_mod, device)
+    return (
+        resolve_llc_capacity_bytes(arch, raw_l2),
+        compute_contract_l2_flush_bytes(arch, raw_l2),
+    )
+
+
+def _allocate_l2_flush_buffer(
+    torch_mod: Any,
+    device: str,
+    *,
+    target_bytes: int | None = None,
+) -> Any | None:
+    """Allocate one reusable non-zero read-only LLC flush buffer sized per contract v1 [256, 512] MiB."""
     if device != "cuda":
         return None
-    l2_bytes = 32 * 1024 * 1024
-    cuda_mod = getattr(torch_mod, "cuda", None)
-    if cuda_mod is not None:
-        get_props = getattr(cuda_mod, "get_device_properties", None)
-        cur_dev_fn = getattr(cuda_mod, "current_device", None)
-        if callable(get_props):
-            with contextlib.suppress(Exception):
-                dev_idx = int(cur_dev_fn()) if callable(cur_dev_fn) else 0
-                props = get_props(dev_idx)
-                raw_l2 = getattr(props, "L2_cache_size", 0)
-                if isinstance(raw_l2, int) and raw_l2 > 0:
-                    l2_bytes = raw_l2
-                if _is_rocm_torch(torch_mod):
-                    gcn_arch = (
-                        str(getattr(props, "gcnArchName", "") or "").strip().lower()
-                    )
-                    if gcn_arch.startswith(("gfx94", "gfx95")):
-                        l2_bytes = max(l2_bytes, 128 * 1024 * 1024)
-    target_bytes = min(
-        max(2 * l2_bytes, DEFAULT_L2_FLUSH_MIN_BYTES),
-        DEFAULT_L2_FLUSH_MAX_BYTES,
-    )
+    if target_bytes is None:
+        _, eff_bytes = _resolve_device_llc_and_flush_bytes(torch_mod, device)
+    else:
+        eff_bytes = max(1, int(target_bytes))
     dtype_i32 = getattr(torch_mod, "int32", None)
-    count = max(1, target_bytes // 4)
+    count = max(1, eff_bytes // 4)
     randint_fn = getattr(torch_mod, "randint", None)
     if callable(randint_fn) and dtype_i32 is not None:
         try:
@@ -4235,14 +4510,19 @@ def _allocate_l2_flush_buffer(torch_mod: Any, device: str) -> Any | None:
             )
         except Exception:
             return None
+    ones_fn = getattr(torch_mod, "ones", None)
+    dtype_u8 = getattr(torch_mod, "uint8", None)
+    if callable(ones_fn) and dtype_u8 is not None:
+        try:
+            return ones_fn((eff_bytes,), dtype=dtype_u8, device=device)
+        except Exception:
+            pass
     empty_fn = getattr(torch_mod, "empty", None)
     if not callable(empty_fn):
         return None
-    fallback_dtype = (
-        dtype_i32 if dtype_i32 is not None else getattr(torch_mod, "uint8", None)
-    )
+    fallback_dtype = dtype_i32 if dtype_i32 is not None else dtype_u8
     elem_bytes = 4 if fallback_dtype is dtype_i32 and dtype_i32 is not None else 1
-    fallback_count = max(1, target_bytes // elem_bytes)
+    fallback_count = max(1, eff_bytes // elem_bytes)
     try:
         buf = empty_fn((fallback_count,), device=device, dtype=fallback_dtype)
     except Exception:
@@ -4254,26 +4534,329 @@ def _allocate_l2_flush_buffer(torch_mod: Any, device: str) -> Any | None:
     return buf
 
 
+def _allocate_hot_l2_lead_buffer(torch_mod: Any, device: str) -> Any | None:
+    """Allocate a lightweight 2 MiB stream-lead buffer for pipelined hot_l2_graph timing."""
+    if device != "cuda":
+        return None
+    return _allocate_l2_flush_buffer(
+        torch_mod, device, target_bytes=HOT_L2_STREAM_LEAD_BYTES
+    )
+
+
+def _flush_l2_cache_async(
+    flush_buf: Any | None,
+    torch_mod: Any | None = None,
+    *,
+    stream: Any | None = None,
+) -> Any:
+    """Enqueue an asynchronous read-only reduction on ``stream`` without host synchronization."""
+    if flush_buf is None:
+        return None
+    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    stream_ctx_fn = (
+        getattr(cuda_mod, "stream", None)
+        if cuda_mod is not None and stream is not None
+        else None
+    )
+    ctx = stream_ctx_fn(stream) if callable(stream_ctx_fn) else contextlib.nullcontext()
+    int64_dtype = getattr(torch_mod, "int64", None) if torch_mod is not None else None
+    sum_fn = getattr(torch_mod, "sum", None) if torch_mod is not None else None
+    with ctx:
+        if callable(sum_fn):
+            if int64_dtype is not None:
+                return sum_fn(flush_buf, dtype=int64_dtype)
+            return sum_fn(flush_buf)
+        buf_sum = getattr(flush_buf, "sum", None)
+        if callable(buf_sum):
+            if int64_dtype is not None:
+                try:
+                    return buf_sum(dtype=int64_dtype)
+                except TypeError:
+                    return buf_sum()
+            return buf_sum()
+    return None
+
+
 def _flush_l2_cache(flush_buf: Any | None, torch_mod: Any | None = None) -> Any:
-    """Evict GPU L2/MALL cache lines via clean read-only reduction plus persisting-L2 reset."""
+    """Evict GPU L2/MALL cache lines via persisting-L2 reset plus read-only reduction."""
     if flush_buf is None:
         return None
     _reset_persisting_l2_cache(torch_mod)
-    int64_dtype = getattr(torch_mod, "int64", None) if torch_mod is not None else None
-    sum_fn = getattr(torch_mod, "sum", None) if torch_mod is not None else None
-    if callable(sum_fn):
-        if int64_dtype is not None:
-            return sum_fn(flush_buf, dtype=int64_dtype)
-        return sum_fn(flush_buf)
-    buf_sum = getattr(flush_buf, "sum", None)
-    if callable(buf_sum):
-        if int64_dtype is not None:
-            try:
-                return buf_sum(dtype=int64_dtype)
-            except TypeError:
-                return buf_sum()
-        return buf_sum()
-    return None
+    return _flush_l2_cache_async(flush_buf, torch_mod)
+
+
+_STATIC_WEIGHT_NAME_HINTS: tuple[str, ...] = (
+    "weight",
+    "w1",
+    "w2",
+    "w3",
+    "w13",
+    "scale",
+    "bias",
+    "gamma",
+    "beta",
+)
+_DYNAMIC_TOKEN_AXIS_NAMES: frozenset[str] = frozenset(
+    {"num_tokens", "batch_size", "seq_len", "m", "tokens", "bs", "b"}
+)
+
+
+def _estimate_tensor_working_set_and_static_bytes(
+    args: Sequence[Any],
+    output: Any | None = None,
+    capture_unit: Mapping[str, Any] | None = None,
+) -> tuple[int, int]:
+    """Estimate unique tensor working-set bytes and static weight bytes for Hot-L2 eligibility."""
+    seen_ptrs: set[int] = set()
+    working_set_bytes = 0
+    static_weight_bytes = 0
+
+    cu_inputs = (
+        capture_unit.get("inputs")
+        if isinstance(capture_unit, Mapping)
+        and isinstance(capture_unit.get("inputs"), list)
+        else []
+    )
+
+    def _tensor_nbytes(obj: Any) -> tuple[int, int | None]:
+        numel_fn = getattr(obj, "numel", None)
+        esize_fn = getattr(obj, "element_size", None)
+        if not (callable(numel_fn) and callable(esize_fn)):
+            return 0, None
+        try:
+            nbytes = int(numel_fn()) * int(esize_fn())
+        except Exception:
+            return 0, None
+        if nbytes <= 0:
+            return 0, None
+        ptr: int | None = None
+        dp_fn = getattr(obj, "data_ptr", None)
+        if callable(dp_fn):
+            with contextlib.suppress(Exception):
+                p = int(dp_fn())
+                if p > 0:
+                    ptr = p
+        return nbytes, ptr
+
+    def _is_static_input(idx: int) -> bool:
+        if idx >= len(cu_inputs) or not isinstance(cu_inputs[idx], Mapping):
+            return False
+        meta = cu_inputs[idx]
+        name = str(meta.get("name") or "").strip().lower()
+        role = str(meta.get("role") or "").strip().lower()
+        if role in ("weight", "parameter", "scale", "bias"):
+            return True
+        if any(hint in name for hint in _STATIC_WEIGHT_NAME_HINTS):
+            return True
+        raw_shape = meta.get("shape")
+        if isinstance(raw_shape, list) and raw_shape:
+            has_dynamic = any(
+                isinstance(dim, str)
+                and dim.strip().lower() in _DYNAMIC_TOKEN_AXIS_NAMES
+                for dim in raw_shape
+            )
+            if not has_dynamic:
+                return True
+        return False
+
+    for idx, arg in enumerate(args):
+        nbytes, ptr = _tensor_nbytes(arg)
+        if nbytes <= 0:
+            continue
+        if ptr is not None:
+            if ptr in seen_ptrs:
+                continue
+            seen_ptrs.add(ptr)
+        working_set_bytes += nbytes
+        if _is_static_input(idx):
+            static_weight_bytes += nbytes
+
+    if output is not None:
+        for leaf in _collect_tensor_leaves(output):
+            nbytes, ptr = _tensor_nbytes(leaf)
+            if nbytes <= 0:
+                continue
+            if ptr is not None:
+                if ptr in seen_ptrs:
+                    continue
+                seen_ptrs.add(ptr)
+            working_set_bytes += nbytes
+
+    return working_set_bytes, static_weight_bytes
+
+
+def measure_calibration_anchor(
+    torch_mod: Any,
+    *,
+    device: str,
+    l2_flush_buf: Any | None = None,
+    deadline_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Measure pure-PyTorch dual micro-anchors (launchMicroAnchor + bandwidthAnchor) per contract v1."""
+    if device != "cuda" or torch_mod is None or hasattr(torch_mod, "_FakeTensor"):
+        return {"status": "skipped", "reason": "non_gpu_or_synthetic_torch"}
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    is_avail = getattr(cuda_mod, "is_available", None)
+    if cuda_mod is None or not callable(is_avail) or not bool(is_avail()):
+        return {"status": "skipped", "reason": "cuda_unavailable"}
+
+    ones_fn = getattr(torch_mod, "ones", None)
+    mul_fn = getattr(torch_mod, "mul", None)
+    add_fn = getattr(torch_mod, "add", None)
+    if not (callable(ones_fn) and callable(mul_fn) and callable(add_fn)):
+        return {"status": "skipped", "reason": "missing_torch_ops"}
+
+    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+        return {"status": "skipped", "reason": "deadline_exceeded"}
+
+    bf16 = getattr(torch_mod, "bfloat16", None)
+    fp16 = getattr(torch_mod, "float16", None)
+    anchor_dtype = bf16 if bf16 is not None else fp16
+    dtype_name = "bfloat16" if anchor_dtype is bf16 and bf16 is not None else "float16"
+    if anchor_dtype is None:
+        return {"status": "skipped", "reason": "missing_half_dtype"}
+
+    has_cuda_graph = callable(getattr(cuda_mod, "CUDAGraph", None)) and callable(
+        getattr(cuda_mod, "graph", None)
+    )
+    cold_mode = TIMING_MODE_COLD_L2_GRAPH if has_cuda_graph else TIMING_MODE_EAGER
+    hot_mode = TIMING_MODE_HOT_L2_GRAPH if has_cuda_graph else TIMING_MODE_EAGER
+
+    owned_flush = False
+    flush_buf = l2_flush_buf
+    hot_lead_buf: Any | None = None
+    cold_timer: Any = None
+    hot_timer: Any = None
+    bw_timer: Any = None
+    x: Any = None
+    w: Any = None
+    a: Any = None
+    b: Any = None
+    try:
+        if flush_buf is None and cold_mode == TIMING_MODE_COLD_L2_GRAPH:
+            flush_buf = _allocate_l2_flush_buffer(torch_mod, device)
+            owned_flush = True
+        if hot_mode == TIMING_MODE_HOT_L2_GRAPH:
+            hot_lead_buf = _allocate_hot_l2_lead_buffer(torch_mod, device)
+
+        try:
+            x = ones_fn(ANCHOR_LAUNCH_SHAPE, dtype=anchor_dtype, device=device)
+            w = ones_fn((ANCHOR_LAUNCH_SHAPE[1],), dtype=anchor_dtype, device=device)
+        except Exception:
+            if fp16 is not None and anchor_dtype is not fp16:
+                anchor_dtype = fp16
+                dtype_name = "float16"
+                x = ones_fn(ANCHOR_LAUNCH_SHAPE, dtype=anchor_dtype, device=device)
+                w = ones_fn(
+                    (ANCHOR_LAUNCH_SHAPE[1],), dtype=anchor_dtype, device=device
+                )
+            else:
+                raise
+
+        def _fn_launch(t_x: Any, t_w: Any) -> Any:
+            return mul_fn(t_x, t_w)
+
+        _ = _fn_launch(x, w)
+        cold_timer = _make_call_timer(
+            torch_mod,
+            device,
+            mode=cold_mode,
+            graph_reps=1,
+            mutable=False,
+            l2_flush_buf=flush_buf,
+            fail_closed_graph=False,
+            check_empty_graph=False,
+        )
+        launch_cold_samples: list[float] = []
+        for _ in range(9):
+            ms, _ = cold_timer(_fn_launch, [x, w])
+            launch_cold_samples.append(float(ms) * 1000.0)
+        if hasattr(cold_timer, "clear_cache"):
+            cold_timer.clear_cache()
+        cold_timer = None
+
+        hot_timer = _make_call_timer(
+            torch_mod,
+            device,
+            mode=hot_mode,
+            graph_reps=AMORTIZED_HOT_GRAPH_REPS,
+            mutable=False,
+            hot_lead_buf=hot_lead_buf,
+            fail_closed_graph=False,
+            check_empty_graph=False,
+        )
+        launch_hot_samples: list[float] = []
+        for _ in range(9):
+            ms, _ = hot_timer(_fn_launch, [x, w])
+            launch_hot_samples.append(float(ms) * 1000.0)
+        if hasattr(hot_timer, "clear_cache"):
+            hot_timer.clear_cache()
+        hot_timer = None
+        del x, w
+        x = None
+        w = None
+
+        a = ones_fn(ANCHOR_BANDWIDTH_SHAPE, dtype=anchor_dtype, device=device)
+        b = ones_fn(ANCHOR_BANDWIDTH_SHAPE, dtype=anchor_dtype, device=device)
+
+        def _fn_bw(t_a: Any, t_b: Any) -> Any:
+            return add_fn(t_a, t_b)
+
+        _ = _fn_bw(a, b)
+        bw_timer = _make_call_timer(
+            torch_mod,
+            device,
+            mode=cold_mode,
+            graph_reps=1,
+            mutable=False,
+            l2_flush_buf=flush_buf,
+            fail_closed_graph=False,
+            check_empty_graph=False,
+        )
+        bw_cold_samples: list[float] = []
+        for _ in range(7):
+            ms, _ = bw_timer(_fn_bw, [a, b])
+            bw_cold_samples.append(float(ms) * 1000.0)
+        if hasattr(bw_timer, "clear_cache"):
+            bw_timer.clear_cache()
+        bw_timer = None
+
+        launch_cold_us = float(statistics.median(launch_cold_samples))
+        launch_hot_us = float(statistics.median(launch_hot_samples))
+        bw_cold_us = float(statistics.median(bw_cold_samples))
+        achieved_gbps = (
+            (ANCHOR_BANDWIDTH_BYTES / (bw_cold_us * 1e-6)) / 1e9
+            if bw_cold_us > 0.0
+            else 0.0
+        )
+        return {
+            "status": "ok",
+            "dtype": dtype_name,
+            "launchMicroAnchor": {
+                "shape": list(ANCHOR_LAUNCH_SHAPE),
+                "bytes": ANCHOR_LAUNCH_BYTES,
+                "coldLatencyUs": round(launch_cold_us, 4),
+                "hotLatencyUs": round(launch_hot_us, 4),
+            },
+            "bandwidthAnchor": {
+                "shape": list(ANCHOR_BANDWIDTH_SHAPE),
+                "bytes": ANCHOR_BANDWIDTH_BYTES,
+                "coldLatencyUs": round(bw_cold_us, 4),
+                "achievedGbps": round(achieved_gbps, 4),
+            },
+        }
+    except Exception as exc:
+        LOGGER.debug("Calibration anchor measurement skipped: %s", exc)
+        return {"status": "skipped", "reason": str(exc)[:160]}
+    finally:
+        for t in (cold_timer, hot_timer, bw_timer):
+            if t is not None and hasattr(t, "clear_cache"):
+                with contextlib.suppress(Exception):
+                    t.clear_cache()
+        del cold_timer, hot_timer, bw_timer, x, w, a, b, hot_lead_buf
+        if owned_flush:
+            del flush_buf
+        gc.collect()
 
 
 def _select_parent_timing_policy(
@@ -4301,6 +4884,8 @@ def _select_parent_timing_policy(
 
     if eff_mode in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_EAGER) or is_mutable:
         return eff_mode, 1, is_mutable
+    if eff_mode == TIMING_MODE_HOT_L2_GRAPH:
+        return TIMING_MODE_HOT_L2_GRAPH, AMORTIZED_HOT_GRAPH_REPS, is_mutable
     return TIMING_MODE_GRAPH, DEFAULT_GRAPH_REPS, is_mutable
 
 
@@ -4311,9 +4896,10 @@ def run_gpu_clock_wakeup(
     target_duration_ms: float = DEFAULT_GPU_CLOCK_WAKEUP_MS,
     deadline_monotonic: float | None = None,
     max_iterations: int = DEFAULT_GPU_CLOCK_WAKEUP_MAX_ITERS,
+    min_launches: int = DEFAULT_GPU_CLOCK_WAKEUP_MIN_LAUNCHES,
     clock_fn: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
-    """Run a brief bounded compute loop on CUDA/ROCm so clocks reach steady-state boost.
+    """Run a brief bounded 2048x2048 GEMM loop on CUDA/ROCm so clocks reach steady-state boost.
 
     Returns a no-op result immediately on CPU or synthetic/mock torch objects.
     """
@@ -4357,6 +4943,8 @@ def run_gpu_clock_wakeup(
     )
     sync_fn = getattr(cuda_mod, "synchronize", None)
     eff_clock = clock_fn or time.perf_counter
+    enforce_min_launches = clock_fn is None and _is_real_torch_module(torch_mod)
+    eff_min_launches = max(1, int(min_launches)) if enforce_min_launches else 1
     a: Any = None
     b: Any = None
     out: Any = None
@@ -4377,7 +4965,7 @@ def run_gpu_clock_wakeup(
             iters += 1
             if callable(sync_fn):
                 sync_fn()
-            if (float(eff_clock()) - t_start) >= target_s:
+            if iters >= eff_min_launches and (float(eff_clock()) - t_start) >= target_s:
                 break
             if (
                 deadline_monotonic is not None
@@ -4397,6 +4985,180 @@ def run_gpu_clock_wakeup(
         del out, a, b
 
 
+def _timer_input_identity_token(val: Any) -> tuple[int, int | None]:
+    ptr: int | None = None
+    dp_fn = getattr(val, "data_ptr", None)
+    if callable(dp_fn):
+        with contextlib.suppress(Exception):
+            ptr = int(dp_fn())
+    return (id(val), ptr)
+
+
+def _sync_static_args_for_replay(
+    static_args: list[Any],
+    args: Sequence[Any],
+    bound_tokens: list[tuple[int, int | None]],
+    *,
+    has_mutable_inputs: bool,
+    explicit_mutable_indices: frozenset[int],
+) -> None:
+    """Copy only mutable inputs (or changed input bindings) into captured static_args."""
+    for idx, (dst, src) in enumerate(zip(static_args, args, strict=True)):
+        tok = _timer_input_identity_token(src)
+        should_copy = (
+            (idx in explicit_mutable_indices or tok != bound_tokens[idx])
+            if (has_mutable_inputs and explicit_mutable_indices)
+            else (True if has_mutable_inputs else tok != bound_tokens[idx])
+        )
+        if should_copy:
+            copy_fn = getattr(dst, "copy_", None)
+            if callable(copy_fn) and src is not dst:
+                copy_fn(src)
+        bound_tokens[idx] = tok
+
+
+def _check_empty_graph_replay_plausibility(
+    *,
+    elapsed_ms: float,
+    eager_probe_ms: float,
+    eager_host_bound_ratio: float,
+) -> None:
+    """Fail closed when a captured graph replay is empty or implausibly degenerate."""
+    if eager_probe_ms < EMPTY_GRAPH_MIN_EAGER_PROBE_MS:
+        return
+    graph_us = elapsed_ms * 1000.0
+    if graph_us < EMPTY_GRAPH_TRUE_EMPTY_FLOOR_US:
+        raise RuntimeError(
+            f"EMPTY_OR_DEGENERATE_GRAPH: graph replay {elapsed_ms:.6f}ms "
+            f"({graph_us:.3f}us) < empty-graph floor "
+            f"{EMPTY_GRAPH_TRUE_EMPTY_FLOOR_US:.2f}us"
+        )
+    if elapsed_ms < eager_probe_ms * EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO and not (
+        graph_us >= EMPTY_GRAPH_HOST_BOUND_REAL_KERNEL_MIN_US
+        and eager_host_bound_ratio >= EMPTY_GRAPH_HOST_BOUND_RATIO_THRESHOLD
+    ):
+        raise RuntimeError(
+            f"EMPTY_OR_DEGENERATE_GRAPH: graph replay {elapsed_ms:.6f}ms "
+            f"< {EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO:.0%} of non-graph median "
+            f"{eager_probe_ms:.6f}ms"
+        )
+
+
+def _capture_cuda_graph_entry(
+    *,
+    torch_mod: Any,
+    fn: Callable[..., Any],
+    args: Sequence[Any],
+    eff_mode: str,
+    eff_reps: int,
+    has_mutable_inputs: bool,
+    explicit_mutable_indices: frozenset[int] = frozenset(),
+    check_empty_graph: bool,
+    graph_cls: Any,
+    graph_ctx: Any,
+    cuda_sync: Callable[[], Any],
+    stream_ctx: Callable[[], Any],
+    record_event: Callable[[Callable[..., Any]], None],
+    rec_start: Callable[..., Any],
+    rec_end: Callable[..., Any],
+    sync_end: Callable[[], Any],
+    elapsed_fn: Callable[[Any], float],
+    end_ev: Any,
+    perf_counter: Callable[[], float],
+) -> tuple[
+    Any, list[Any], Any, Callable[..., Any], float, float, list[tuple[int, int | None]]
+]:
+    """Capture one CUDA/HIP graph entry and execute its one-time untimed write audit."""
+    static_args = [
+        a.clone() if callable(getattr(a, "clone", None)) else a for a in args
+    ]
+    bound_tokens = [_timer_input_identity_token(a) for a in args]
+    clean_args = (
+        [
+            a.clone()
+            if (
+                callable(getattr(a, "clone", None))
+                and (not explicit_mutable_indices or idx in explicit_mutable_indices)
+            )
+            else a
+            for idx, a in enumerate(static_args)
+        ]
+        if has_mutable_inputs
+        else None
+    )
+    with stream_ctx():
+        _ = fn(*static_args)
+    cuda_sync()
+
+    def _restore_clean() -> None:
+        if clean_args is None:
+            return
+        for idx, (dst, src) in enumerate(zip(static_args, clean_args, strict=True)):
+            if explicit_mutable_indices and idx not in explicit_mutable_indices:
+                continue
+            if callable(getattr(dst, "copy_", None)) and src is not dst:
+                dst.copy_(src)
+
+    eager_probe_ms = 0.0
+    eager_host_bound_ratio = 0.0
+    if check_empty_graph:
+        _restore_clean()
+        cuda_sync()
+        t_eager0 = perf_counter()
+        with stream_ctx():
+            record_event(rec_start)
+            _ = fn(*static_args)
+            record_event(rec_end)
+        eager_host_ms = (perf_counter() - t_eager0) * 1000.0
+        sync_end()
+        eager_probe_ms = float(elapsed_fn(end_ev))
+        if eager_probe_ms > 0.0:
+            eager_host_bound_ratio = eager_host_ms / eager_probe_ms
+
+    if clean_args is not None:
+        _restore_clean()
+        cuda_sync()
+
+    g = graph_cls()
+    static_out: Any = None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with stream_ctx(), graph_ctx(g):
+            for _ in range(eff_reps):
+                static_out = fn(*static_args)
+    cuda_sync()
+    for w in caught:
+        if "graph is empty" in str(w.message).lower():
+            raise RuntimeError(
+                "EMPTY_OR_DEGENERATE_GRAPH: CUDA/HIP graph capture emitted 'graph is empty'"
+            )
+
+    poisoned_audit = _poison_non_aliased_outputs(static_out, static_args, torch_mod)
+    if poisoned_audit:
+        cuda_sync()
+        with stream_ctx():
+            g.replay()
+        cuda_sync()
+        _verify_outputs_not_poisoned(poisoned_audit, torch_mod)
+        if clean_args is not None:
+            _restore_clean()
+            cuda_sync()
+    elif eff_mode == TIMING_MODE_HOT_L2_GRAPH:
+        with stream_ctx():
+            g.replay()
+        cuda_sync()
+
+    return (
+        g,
+        static_args,
+        static_out,
+        fn,
+        eager_probe_ms,
+        eager_host_bound_ratio,
+        bound_tokens,
+    )
+
+
 def _make_call_timer(
     torch_mod: Any,
     device: str,
@@ -4404,15 +5166,18 @@ def _make_call_timer(
     mode: str | None = None,
     graph_reps: int | None = None,
     mutable: bool = False,
+    mutable_input_indices: Sequence[int] | None = None,
     l2_flush_buf: Any | None = None,
+    hot_lead_buf: Any | None = None,
     fail_closed_graph: bool = False,
     check_empty_graph: bool = True,
 ) -> Callable[[Callable[..., Any], list[Any]], tuple[float, Any]]:
     """Capture timing primitives before any untrusted code executes.
 
-    Supports parent-dictated ``cold_l2_graph``, ``graph``, and ``eager`` modes with
-    empty-graph warning/plausibility guards, storage-overlap-safe output poisoning,
-    cold-L2 flushing outside event brackets, and amortized host enqueue tracking.
+    Implements gpustack-measurement-contract/v1 stream-pipelined event bracketing on a
+    dedicated non-default in-order GPU stream (zero cuda_sync between async LLC flush and
+    start_ev.record), read-only static input binding (skipping redundant dst.copy_), and
+    one-time untimed post-capture graph output-write verification.
     """
     perf_counter = time.perf_counter
     cuda_mod = getattr(torch_mod, "cuda", None)
@@ -4430,23 +5195,75 @@ def _make_call_timer(
         graph_ctx = getattr(cuda_mod, "graph", None)
         has_graph = callable(graph_cls) and callable(graph_ctx)
 
-        if mode is None:
-            eff_mode = TIMING_MODE_GRAPH if has_graph else TIMING_MODE_EAGER
-        else:
-            eff_mode = mode.strip().lower()
-            if eff_mode not in ALLOWED_TIMING_MODES:
-                raise ValueError(f"Unsupported timing mode: {mode!r}")
+        stream_cls = getattr(cuda_mod, "Stream", None)
+        stream_ctx_fn = getattr(cuda_mod, "stream", None)
+        timing_stream: Any = None
+        if callable(stream_cls) and callable(stream_ctx_fn):
+            try:
+                timing_stream = stream_cls(device=device)
+            except TypeError:
+                with contextlib.suppress(Exception):
+                    timing_stream = stream_cls()
+            except Exception:
+                timing_stream = None
 
-        if eff_mode in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_EAGER) or mutable:
+        def _stream_ctx() -> Any:
+            if timing_stream is not None and callable(stream_ctx_fn):
+                return stream_ctx_fn(timing_stream)
+            return contextlib.nullcontext()
+
+        def _record_event(record_fn: Callable[..., Any]) -> None:
+            if timing_stream is not None:
+                try:
+                    record_fn(timing_stream)
+                    return
+                except TypeError:
+                    pass
+            record_fn()
+
+        eff_mode = (
+            (TIMING_MODE_GRAPH if has_graph else TIMING_MODE_EAGER)
+            if mode is None
+            else mode.strip().lower()
+        )
+        if eff_mode not in ALLOWED_TIMING_MODES:
+            raise ValueError(f"Unsupported timing mode: {mode!r}")
+
+        explicit_mutable_indices: frozenset[int] = frozenset(
+            int(i) for i in (mutable_input_indices or ()) if int(i) >= 0
+        )
+        has_mutable_inputs = bool(mutable) or bool(explicit_mutable_indices)
+
+        if (
+            eff_mode in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_EAGER)
+            or has_mutable_inputs
+        ):
             eff_reps = 1
-        elif graph_reps is not None:
-            eff_reps = max(1, int(graph_reps))
+        elif eff_mode == TIMING_MODE_HOT_L2_GRAPH:
+            eff_reps = (
+                max(1, int(graph_reps))
+                if graph_reps is not None
+                else AMORTIZED_HOT_GRAPH_REPS
+            )
         else:
-            eff_reps = DEFAULT_GRAPH_REPS
+            eff_reps = (
+                max(1, int(graph_reps))
+                if graph_reps is not None
+                else DEFAULT_GRAPH_REPS
+            )
 
         graph_cache: dict[
             tuple[Any, ...],
-            tuple[Any, list[Any], Any, Callable[..., Any], float] | None,
+            tuple[
+                Any,
+                list[Any],
+                Any,
+                Callable[..., Any],
+                float,
+                float,
+                list[tuple[int, int | None]],
+            ]
+            | None,
         ] = {}
 
         def _non_tensor_cache_key(val: Any) -> tuple[str, Any]:
@@ -4457,8 +5274,24 @@ def _make_call_timer(
                 return (type_key, tuple(_non_tensor_cache_key(item) for item in val))
             return (type_key, repr(val))
 
+        def _prepare_stream_before_bracket() -> None:
+            if eff_mode == TIMING_MODE_COLD_L2_GRAPH:
+                _reset_persisting_l2_cache(torch_mod)
+                cuda_sync()
+                _flush_l2_cache_async(l2_flush_buf, torch_mod, stream=timing_stream)
+            elif eff_mode == TIMING_MODE_HOT_L2_GRAPH:
+                cuda_sync()
+                if hot_lead_buf is not None:
+                    _flush_l2_cache_async(hot_lead_buf, torch_mod, stream=timing_stream)
+            else:
+                cuda_sync()
+
         def _time_cuda(fn: Callable[..., Any], args: list[Any]) -> tuple[float, Any]:
-            if eff_mode in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH):
+            if eff_mode in (
+                TIMING_MODE_COLD_L2_GRAPH,
+                TIMING_MODE_HOT_L2_GRAPH,
+                TIMING_MODE_GRAPH,
+            ):
                 if not has_graph:
                     if fail_closed_graph:
                         raise RuntimeError(
@@ -4485,72 +5318,26 @@ def _make_call_timer(
                     )
                     if sig not in graph_cache:
                         try:
-                            static_args = [
-                                a.clone() if callable(getattr(a, "clone", None)) else a
-                                for a in args
-                            ]
-                            clean_args = (
-                                [
-                                    a.clone()
-                                    if callable(getattr(a, "clone", None))
-                                    else a
-                                    for a in static_args
-                                ]
-                                if mutable
-                                else None
-                            )
-                            _ = fn(*static_args)
-                            cuda_sync()
-
-                            eager_probe_ms = 0.0
-                            eager_host_bound_ratio = 0.0
-                            if check_empty_graph:
-                                if clean_args is not None:
-                                    for dst, src in zip(
-                                        static_args, clean_args, strict=True
-                                    ):
-                                        if callable(getattr(dst, "copy_", None)):
-                                            dst.copy_(src)
-                                cuda_sync()
-                                t_eager0 = perf_counter()
-                                rec_start()
-                                _ = fn(*static_args)
-                                rec_end()
-                                eager_host_ms = (perf_counter() - t_eager0) * 1000.0
-                                sync_end()
-                                eager_probe_ms = float(elapsed_fn(end_ev))
-                                if eager_probe_ms > 0.0:
-                                    eager_host_bound_ratio = (
-                                        eager_host_ms / eager_probe_ms
-                                    )
-
-                            if clean_args is not None:
-                                for dst, src in zip(
-                                    static_args, clean_args, strict=True
-                                ):
-                                    if callable(getattr(dst, "copy_", None)):
-                                        dst.copy_(src)
-
-                            g = graph_cls()
-                            static_out: Any = None
-                            with warnings.catch_warnings(record=True) as caught:
-                                warnings.simplefilter("always")
-                                with graph_ctx(g):
-                                    for _ in range(eff_reps):
-                                        static_out = fn(*static_args)
-                            cuda_sync()
-                            for w in caught:
-                                if "graph is empty" in str(w.message).lower():
-                                    raise RuntimeError(
-                                        "EMPTY_OR_DEGENERATE_GRAPH: CUDA/HIP graph capture emitted 'graph is empty'"
-                                    )
-                            graph_cache[sig] = (
-                                g,
-                                static_args,
-                                static_out,
-                                fn,
-                                eager_probe_ms,
-                                eager_host_bound_ratio,
+                            graph_cache[sig] = _capture_cuda_graph_entry(
+                                torch_mod=torch_mod,
+                                fn=fn,
+                                args=args,
+                                eff_mode=eff_mode,
+                                eff_reps=eff_reps,
+                                has_mutable_inputs=has_mutable_inputs,
+                                explicit_mutable_indices=explicit_mutable_indices,
+                                check_empty_graph=check_empty_graph,
+                                graph_cls=graph_cls,
+                                graph_ctx=graph_ctx,
+                                cuda_sync=cuda_sync,
+                                stream_ctx=_stream_ctx,
+                                record_event=_record_event,
+                                rec_start=rec_start,
+                                rec_end=rec_end,
+                                sync_end=sync_end,
+                                elapsed_fn=elapsed_fn,
+                                end_ev=end_ev,
+                                perf_counter=perf_counter,
                             )
                         except RuntimeError as exc:
                             if "EMPTY_OR_DEGENERATE_GRAPH" in str(exc):
@@ -4576,68 +5363,51 @@ def _make_call_timer(
                             _retained_fn,
                             eager_probe_ms,
                             eager_host_bound_ratio,
+                            bound_tokens,
                         ) = cached
-                        for dst, src in zip(static_args, args, strict=True):
-                            if callable(getattr(dst, "copy_", None)) and src is not dst:
-                                dst.copy_(src)
-                        poisoned = _poison_non_aliased_outputs(
-                            static_out, static_args, torch_mod
-                        )
-                        if eff_mode == TIMING_MODE_COLD_L2_GRAPH:
-                            _flush_l2_cache(l2_flush_buf, torch_mod)
-                        cuda_sync()
+                        with _stream_ctx():
+                            _sync_static_args_for_replay(
+                                static_args,
+                                args,
+                                bound_tokens,
+                                has_mutable_inputs=has_mutable_inputs,
+                                explicit_mutable_indices=explicit_mutable_indices,
+                            )
+                        _prepare_stream_before_bracket()
                         t_host0 = perf_counter()
-                        rec_start()
-                        g.replay()
-                        rec_end()
+                        with _stream_ctx():
+                            _record_event(rec_start)
+                            g.replay()
+                            _record_event(rec_end)
                         host_enqueue_ms = (perf_counter() - t_host0) * 1000.0
                         sync_end()
                         elapsed_ms = float(elapsed_fn(end_ev)) / float(eff_reps)
-                        _verify_outputs_not_poisoned(poisoned, torch_mod)
-                        if (
-                            check_empty_graph
-                            and eager_probe_ms >= EMPTY_GRAPH_MIN_EAGER_PROBE_MS
-                        ):
-                            graph_us = elapsed_ms * 1000.0
-                            if graph_us < EMPTY_GRAPH_TRUE_EMPTY_FLOOR_US:
-                                raise RuntimeError(
-                                    f"EMPTY_OR_DEGENERATE_GRAPH: graph replay {elapsed_ms:.6f}ms "
-                                    f"({graph_us:.3f}us) < empty-graph floor "
-                                    f"{EMPTY_GRAPH_TRUE_EMPTY_FLOOR_US:.2f}us"
-                                )
-                            if (
-                                elapsed_ms
-                                < eager_probe_ms * EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO
-                                and not (
-                                    graph_us
-                                    >= EMPTY_GRAPH_HOST_BOUND_REAL_KERNEL_MIN_US
-                                    and eager_host_bound_ratio
-                                    >= EMPTY_GRAPH_HOST_BOUND_RATIO_THRESHOLD
-                                )
-                            ):
-                                raise RuntimeError(
-                                    f"EMPTY_OR_DEGENERATE_GRAPH: graph replay {elapsed_ms:.6f}ms "
-                                    f"< {EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO:.0%} of non-graph median "
-                                    f"{eager_probe_ms:.6f}ms"
-                                )
+                        if check_empty_graph:
+                            _check_empty_graph_replay_plausibility(
+                                elapsed_ms=elapsed_ms,
+                                eager_probe_ms=eager_probe_ms,
+                                eager_host_bound_ratio=eager_host_bound_ratio,
+                            )
                         _time_cuda.last_host_enqueue_ms = host_enqueue_ms / float(  # type: ignore[attr-defined]
                             eff_reps
                         )
                         return elapsed_ms, static_out
 
-            if eff_mode == TIMING_MODE_COLD_L2_GRAPH:
-                _flush_l2_cache(l2_flush_buf, torch_mod)
-            cuda_sync()
+            _prepare_stream_before_bracket()
             t_host0 = perf_counter()
-            rec_start()
-            out = fn(*args)
-            rec_end()
+            with _stream_ctx():
+                _record_event(rec_start)
+                out = fn(*args)
+                _record_event(rec_end)
             host_enqueue_ms = (perf_counter() - t_host0) * 1000.0
             sync_end()
             _time_cuda.last_host_enqueue_ms = host_enqueue_ms  # type: ignore[attr-defined]
             return float(elapsed_fn(end_ev)), out
 
         _time_cuda.last_host_enqueue_ms = 0.0  # type: ignore[attr-defined]
+        _time_cuda.clear_cache = graph_cache.clear  # type: ignore[attr-defined]
+        _time_cuda._graph_cache = graph_cache  # type: ignore[attr-defined]
+        _time_cuda._timing_stream = timing_stream  # type: ignore[attr-defined]
         return _time_cuda
 
     def _time_cpu(fn: Callable[..., Any], args: list[Any]) -> tuple[float, Any]:
@@ -4652,6 +5422,7 @@ def _make_call_timer(
         return elapsed, out
 
     _time_cpu.last_host_enqueue_ms = 0.0  # type: ignore[attr-defined]
+    _time_cpu.clear_cache = lambda: None  # type: ignore[attr-defined]
     return _time_cpu
 
 
@@ -5424,6 +6195,106 @@ def _validate_child_bench_response(
     return parsed_samples, host_samples, False
 
 
+def _run_dual_hot_l2_bench_for_workload(
+    *,
+    wl_idx: int,
+    bench_in_paths: Sequence[Path],
+    bench_iters: int,
+    ping_ms: float,
+    is_rocm: bool,
+    cuda_sync: Callable[[], Any] | None,
+    perf_counter: Callable[[], float],
+    rpc: Callable[[dict[str, Any]], dict[str, Any]],
+    prepare_hot_ref_bench: Callable[[int], list[float]],
+) -> tuple[list[float], list[float]]:
+    """Run paired Parent + Child hot_l2_graph timing on an eligible workload bucket."""
+    wl_hot_ref = [float(x) for x in prepare_hot_ref_bench(wl_idx)]
+    rpc(
+        {
+            "op": "prepare_bench",
+            "workload": wl_idx,
+            "input_paths": [str(p) for p in bench_in_paths],
+            "capture_iter": 0,
+            "mode": TIMING_MODE_HOT_L2_GRAPH,
+        }
+    )
+    if callable(cuda_sync):
+        cuda_sync()
+    t_hot0 = perf_counter()
+    hot_resp = rpc(
+        {
+            "op": "bench",
+            "workload": wl_idx,
+            "iters": bench_iters,
+            "capture_iter": -1,
+            "mode": TIMING_MODE_HOT_L2_GRAPH,
+            "graph_reps": AMORTIZED_HOT_GRAPH_REPS,
+            "mutable": False,
+        }
+    )
+    if callable(cuda_sync):
+        cuda_sync()
+    hot_wall_ms = (perf_counter() - t_hot0) * 1000.0
+    parsed_hot_cand, _hot_host, _hot_retry = _validate_child_bench_response(
+        hot_resp,
+        bench_iters=bench_iters,
+        expected_mode=TIMING_MODE_HOT_L2_GRAPH,
+        expected_graph_reps=AMORTIZED_HOT_GRAPH_REPS,
+        parent_wall_ms=hot_wall_ms,
+        overhead_ms=0.0,
+        ping_ms=ping_ms,
+        attempt=1,
+        is_rocm=is_rocm,
+    )
+    return wl_hot_ref, parsed_hot_cand
+
+
+def _run_child_warmup_and_clock_phase(
+    *,
+    num_workloads: int,
+    warmup_iters: int,
+    artifact_format: str,
+    deadline: float,
+    pre_ref_wakeup: Callable[[float], Any] | None,
+    cuda_sync: Callable[[], Any] | None,
+    prepare_warmup_step: Callable[[int, int], tuple[Path, Callable[[], None]]],
+    rpc: Callable[[dict[str, Any]], dict[str, Any]],
+) -> bool:
+    """Run once-per-session Parent/Child clock wakeup and python_source pre-seccomp warmup."""
+    if callable(pre_ref_wakeup):
+        pre_ref_wakeup(deadline)
+        if callable(cuda_sync):
+            cuda_sync()
+    rpc(
+        {
+            "op": "warmup_clock",
+            "target_duration_ms": DEFAULT_GPU_CLOCK_WAKEUP_MS,
+            "min_launches": DEFAULT_GPU_CLOCK_WAKEUP_MIN_LAUNCHES,
+        }
+    )
+    if callable(cuda_sync):
+        cuda_sync()
+
+    prewarmed_python_workloads = (
+        artifact_format == ARTIFACT_FORMAT_PYTHON_SOURCE
+        and num_workloads > 1
+        and warmup_iters > 0
+    )
+    if prewarmed_python_workloads:
+        for pre_wl_idx in range(num_workloads):
+            warm_in_path, run_ref_warm = prepare_warmup_step(pre_wl_idx, 0)
+            run_ref_warm()
+            rpc(
+                {
+                    "op": "warmup",
+                    "workload": pre_wl_idx,
+                    "input_path": str(warm_in_path),
+                    "defer_seccomp_tighten": pre_wl_idx < num_workloads - 1,
+                }
+            )
+    return prewarmed_python_workloads
+
+
 def _run_isolated_candidate_subprocess(
     *,
     lib_path: Path,
@@ -5464,6 +6335,8 @@ def _run_isolated_candidate_subprocess(
     max_workspace_bytes: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
     graph_gate_spec: dict[str, Any] | None = None,
     is_rocm: bool = False,
+    hot_l2_eligible_workloads: set[int] | None = None,
+    prepare_hot_ref_bench: Callable[[int], list[float]] | None = None,
 ) -> tuple[list[list[float]], list[list[float]]]:
     """Run candidate callable in an isolated, seccomp-confined child with tree SIGKILL cleanup."""
     child_env = _build_isolated_child_env(cache_root=child_cache_dir)
@@ -5570,28 +6443,22 @@ def _run_isolated_candidate_subprocess(
 
         ref_samples_by_wl: list[list[float]] = []
         cand_samples_by_wl: list[list[float]] = []
+        ref_hot_samples_by_wl: list[list[float] | None] = []
+        cand_hot_samples_by_wl: list[list[float] | None] = []
         host_samples_all: list[float] = []
 
-        prewarmed_python_workloads = (
-            artifact_format == ARTIFACT_FORMAT_PYTHON_SOURCE
-            and num_workloads > 1
-            and warmup_iters > 0
+        # Run GPU clock wakeup strictly once in Parent and once in Child before the
+        # workload loop so Parent Context #1 never preempts Child Context #2 right before bench.
+        prewarmed_python_workloads = _run_child_warmup_and_clock_phase(
+            num_workloads=num_workloads,
+            warmup_iters=warmup_iters,
+            artifact_format=artifact_format,
+            deadline=deadline,
+            pre_ref_wakeup=pre_ref_wakeup,
+            cuda_sync=cuda_sync,
+            prepare_warmup_step=prepare_warmup_step,
+            rpc=_rpc,
         )
-        if prewarmed_python_workloads:
-            # Warm every workload bucket once before tightening python_source seccomp so
-            # shape/stride-specialized Triton JIT kernels compile ptxas across all buckets
-            # before execve is monotonically denied prior to timing and unseen verification.
-            for pre_wl_idx in range(num_workloads):
-                warm_in_path, run_ref_warm = prepare_warmup_step(pre_wl_idx, 0)
-                run_ref_warm()
-                _rpc(
-                    {
-                        "op": "warmup",
-                        "workload": pre_wl_idx,
-                        "input_path": str(warm_in_path),
-                        "defer_seccomp_tighten": pre_wl_idx < num_workloads - 1,
-                    }
-                )
 
         for wl_idx in range(num_workloads):
             start_w_iter = 1 if prewarmed_python_workloads else 0
@@ -5619,15 +6486,17 @@ def _run_isolated_candidate_subprocess(
             wl_ref: list[float] = []
             wl_cand: list[float] = []
             wl_host: list[float] = []
+            wl_hot_ref: list[float] | None = None
+            wl_hot_cand: list[float] | None = None
             bench_out_path: Path | None = None
+            last_bench_in_paths: list[Path] = []
             for attempt in range(2):
                 capture_iter = secrets.randbelow(bench_iters)
                 bench_in_paths, cur_bench_out_path, run_ref_bench_iter = (
                     prepare_bench_attempt(wl_idx, attempt, capture_iter)
                 )
+                last_bench_in_paths = list(bench_in_paths)
                 if attempt == 0:
-                    if callable(pre_ref_wakeup):
-                        pre_ref_wakeup(deadline)
                     wl_ref = [
                         float(run_ref_bench_iter(b_iter))
                         for b_iter in range(bench_iters)
@@ -5663,11 +6532,6 @@ def _run_isolated_candidate_subprocess(
                     if callable(cuda_sync):
                         cuda_sync()
                     overhead_ms = max(0.0, (perf_counter() - t_cal0) * 1000.0)
-
-                if is_rocm and callable(pre_ref_wakeup):
-                    pre_ref_wakeup(deadline)
-                    if callable(cuda_sync):
-                        cuda_sync()
 
                 if callable(cuda_sync):
                     cuda_sync()
@@ -5716,6 +6580,27 @@ def _run_isolated_candidate_subprocess(
                     "output_path": str(bench_out_path),
                 }
             )
+
+            # Dual-regime Hot-L2 (eff_reps=20) timing for eligible buckets (S_eff = min(S_cold, S_hot)).
+            if (
+                hot_l2_eligible_workloads
+                and wl_idx in hot_l2_eligible_workloads
+                and not is_mutable
+                and eff_mode == TIMING_MODE_COLD_L2_GRAPH
+                and last_bench_in_paths
+                and callable(prepare_hot_ref_bench)
+            ):
+                wl_hot_ref, wl_hot_cand = _run_dual_hot_l2_bench_for_workload(
+                    wl_idx=wl_idx,
+                    bench_in_paths=last_bench_in_paths,
+                    bench_iters=bench_iters,
+                    ping_ms=ping_ms,
+                    is_rocm=is_rocm,
+                    cuda_sync=cuda_sync,
+                    perf_counter=perf_counter,
+                    rpc=_rpc,
+                    prepare_hot_ref_bench=prepare_hot_ref_bench,
+                )
 
             # Deliver fresh unseen random inputs only after timed benchmarking completes.
             unseen_in_path, unseen_out_path = prepare_post_bench_verify(wl_idx)
@@ -5772,6 +6657,8 @@ def _run_isolated_candidate_subprocess(
 
             ref_samples_by_wl.append(wl_ref)
             cand_samples_by_wl.append(wl_cand)
+            ref_hot_samples_by_wl.append(wl_hot_ref)
+            cand_hot_samples_by_wl.append(wl_hot_cand)
             host_samples_all.extend(wl_host)
 
             if on_workload_complete is not None:
@@ -5783,6 +6670,11 @@ def _run_isolated_candidate_subprocess(
         if telemetry_out is not None:
             telemetry_out["host_enqueue_ms"] = host_samples_all
             telemetry_out["measurement_mode"] = eff_mode
+            if any(x is not None for x in ref_hot_samples_by_wl) and any(
+                x is not None for x in cand_hot_samples_by_wl
+            ):
+                telemetry_out["ref_hot_samples_by_wl"] = ref_hot_samples_by_wl
+                telemetry_out["cand_hot_samples_by_wl"] = cand_hot_samples_by_wl
 
         quit_req_id = secrets.token_hex(16)
         _write_json_line(cmd_w, {"op": "quit", "req_id": quit_req_id})
@@ -6895,8 +7787,10 @@ def _build_performance_payload(
     telemetry_out: Mapping[str, Any],
     timing_mode: str,
     device: str,
+    ref_hot_samples_by_wl: Sequence[Sequence[float] | None] | None = None,
+    cand_hot_samples_by_wl: Sequence[Sequence[float] | None] | None = None,
 ) -> dict[str, Any]:
-    """Assemble aggregate performance metrics and per-bucket median latencies."""
+    """Assemble contract v1 min(S_step, S_grid) performance metrics and per-bucket medians."""
     ref_medians = [float(statistics.median(s)) for s in ref_samples_by_wl]
     cand_medians = [float(statistics.median(s)) for s in cand_samples_by_wl]
     parsed_weights = [
@@ -6905,22 +7799,60 @@ def _build_performance_payload(
         else None
         for idx in range(len(cand_medians))
     ]
-    if any(w is not None for w in parsed_weights):
-        weights = [w if w is not None else 0.0 for w in parsed_weights]
-        total_weight = sum(weights)
-        avg_ref_ms = (
-            sum(w * r for w, r in zip(weights, ref_medians, strict=False))
-            / total_weight
+    raw_ref_hot = (
+        ref_hot_samples_by_wl
+        if ref_hot_samples_by_wl is not None
+        else telemetry_out.get("ref_hot_samples_by_wl")
+    )
+    raw_cand_hot = (
+        cand_hot_samples_by_wl
+        if cand_hot_samples_by_wl is not None
+        else telemetry_out.get("cand_hot_samples_by_wl")
+    )
+    ref_hot_medians: list[float | None] | None = None
+    cand_hot_medians: list[float | None] | None = None
+    if (
+        isinstance(raw_ref_hot, Sequence)
+        and isinstance(raw_cand_hot, Sequence)
+        and len(raw_ref_hot) == len(cand_medians)
+        and len(raw_cand_hot) == len(cand_medians)
+    ):
+        ref_hot_medians = [
+            float(statistics.median(s))
+            if isinstance(s, Sequence) and len(s) > 0
+            else None
+            for s in raw_ref_hot
+        ]
+        cand_hot_medians = [
+            float(statistics.median(s))
+            if isinstance(s, Sequence) and len(s) > 0
+            else None
+            for s in raw_cand_hot
+        ]
+
+    if cand_medians:
+        agg = compute_contract_aggregate_speedup(
+            ref_medians,
+            cand_medians,
+            raw_weights=parsed_weights,
+            ref_hot_latencies=ref_hot_medians,
+            cand_hot_latencies=cand_hot_medians,
         )
-        avg_cand_ms = (
-            sum(w * c for w, c in zip(weights, cand_medians, strict=False))
-            / total_weight
-        )
+        speedup = float(agg["speedup_factor"])
+        avg_ref_ms = float(agg["avg_ref"])
+        avg_cand_ms = float(agg["avg_cand"])
+        step_time_speedup = float(agg["step_time_speedup"])
+        unweighted_grid_speedup = float(agg["unweighted_grid_speedup"])
+        weight_policy = str(agg["weight_policy"])
+        eff_bucket_speedups: list[float] = list(agg["bucket_speedups"])
     else:
-        n_wl = max(1, len(cand_medians))
-        avg_ref_ms = sum(ref_medians) / n_wl
-        avg_cand_ms = sum(cand_medians) / n_wl
-    speedup = (avg_ref_ms / avg_cand_ms) if avg_cand_ms > 0.0 else 0.0
+        speedup = 0.0
+        avg_ref_ms = 0.0
+        avg_cand_ms = 0.0
+        step_time_speedup = 0.0
+        unweighted_grid_speedup = 0.0
+        weight_policy = "uniform_fallback"
+        eff_bucket_speedups = []
 
     bucket_medians: list[dict[str, Any]] = []
     for wl_idx, (ref_ms, cand_ms) in enumerate(
@@ -6952,10 +7884,66 @@ def _build_performance_payload(
             bucket_entry["speedup_median"] = sp_med
             bucket_entry["speedup_ci_high"] = sp_ci_hi
             bucket_entry["delta_floor"] = df
+        if (
+            ref_hot_medians is not None
+            and cand_hot_medians is not None
+            and ref_hot_medians[wl_idx] is not None
+            and cand_hot_medians[wl_idx] is not None
+        ):
+            rh_ms = float(ref_hot_medians[wl_idx])  # type: ignore[arg-type]
+            ch_ms = float(cand_hot_medians[wl_idx])  # type: ignore[arg-type]
+            bucket_entry["ref_hot_us"] = round(rh_ms * 1000.0, 3)
+            bucket_entry["cand_hot_us"] = round(ch_ms * 1000.0, 3)
+            bucket_entry["effective_regime"] = "dual_cold_hot_l2"
+            if wl_idx < len(eff_bucket_speedups):
+                s_eff = float(eff_bucket_speedups[wl_idx])
+                if "speedup_median" in bucket_entry:
+                    bucket_entry["speedup_median"] = round(
+                        min(float(bucket_entry["speedup_median"]), s_eff), 6
+                    )
+                    if "speedup_ci_high" in bucket_entry and s_eff < (
+                        (ref_ms / cand_ms) if cand_ms > 0.0 else 0.0
+                    ):
+                        # Propagate Hot-L2 regression into CI upper bound as well.
+                        hot_ref_s = (
+                            raw_ref_hot[wl_idx]
+                            if isinstance(raw_ref_hot, Sequence)
+                            and wl_idx < len(raw_ref_hot)
+                            and isinstance(raw_ref_hot[wl_idx], Sequence)
+                            else ()
+                        )
+                        hot_cand_s = (
+                            raw_cand_hot[wl_idx]
+                            if isinstance(raw_cand_hot, Sequence)
+                            and wl_idx < len(raw_cand_hot)
+                            and isinstance(raw_cand_hot[wl_idx], Sequence)
+                            else ()
+                        )
+                        hot_boot = _compute_bucket_bootstrap_stats(
+                            hot_ref_s,
+                            hot_cand_s,
+                            rh_ms,
+                            ch_ms,
+                            max_jitter_cap=MAX_PER_BUCKET_JITTER_CAP,
+                        )
+                        if hot_boot is not None:
+                            bucket_entry["speedup_ci_high"] = min(
+                                float(bucket_entry["speedup_ci_high"]), hot_boot[1]
+                            )
+                        else:
+                            bucket_entry["speedup_ci_high"] = min(
+                                float(bucket_entry["speedup_ci_high"]), round(s_eff, 6)
+                            )
+                else:
+                    bucket_entry["speedup_median"] = round(s_eff, 6)
         bucket_medians.append(bucket_entry)
 
     perf_payload: dict[str, Any] = {
         "speedup_factor": speedup,
+        "step_time_speedup": step_time_speedup,
+        "unweighted_grid_speedup": unweighted_grid_speedup,
+        "weight_policy": weight_policy,
+        "measurement_contract_version": MEASUREMENT_CONTRACT_VERSION,
         "latency_ms": avg_cand_ms,
         "reference_latency_ms": avg_ref_ms,
         "engine_baseline_source": baseline_source,
@@ -6975,6 +7963,205 @@ def _build_performance_payload(
         med_host_ms = float(statistics.median(raw_host_samples))
         perf_payload["host_bound_ratio"] = med_host_ms / max(avg_cand_ms, 1e-9)
     return perf_payload
+
+
+def _run_parent_hot_ref_bench(
+    *,
+    torch_mod: Any,
+    device: str,
+    ref_fn: Callable[..., Any],
+    hot_in: list[Any],
+    bench_iters: int,
+    hot_lead_buf: Any | None,
+) -> list[float]:
+    """Run bucket-scoped parent hot_l2_graph reference timing and destroy its graph cache."""
+    hot_timer = _make_call_timer(
+        torch_mod,
+        device,
+        mode=TIMING_MODE_HOT_L2_GRAPH,
+        graph_reps=AMORTIZED_HOT_GRAPH_REPS,
+        mutable=False,
+        hot_lead_buf=hot_lead_buf,
+        fail_closed_graph=False,
+        check_empty_graph=False,
+    )
+    try:
+        return [float(hot_timer(ref_fn, hot_in)[0]) for _ in range(bench_iters)]
+    finally:
+        if hasattr(hot_timer, "clear_cache"):
+            hot_timer.clear_cache()
+        del hot_timer
+        gc.collect()
+
+
+class _ParentBucketTimerManager:
+    """Bucket-scoped Parent timer and dual-regime Hot-L2 coordinator (<= 1 live graph)."""
+
+    def __init__(
+        self,
+        *,
+        torch_mod: Any,
+        device: str,
+        timing_mode: str,
+        parent_graph_reps: int,
+        is_mutable: bool,
+        has_cuda_graph: bool,
+        capture_unit: Mapping[str, Any],
+    ) -> None:
+        self._torch = torch_mod
+        self._device = device
+        self._timing_mode = timing_mode
+        self._graph_reps = parent_graph_reps
+        self._is_mutable = is_mutable
+        self._has_cuda_graph = has_cuda_graph
+        self._capture_unit = capture_unit
+        self._l2_flush_buf = (
+            _allocate_l2_flush_buffer(torch_mod, device)
+            if timing_mode == TIMING_MODE_COLD_L2_GRAPH
+            else None
+        )
+        self._hot_lead_buf = (
+            _allocate_hot_l2_lead_buffer(torch_mod, device)
+            if device == "cuda"
+            and has_cuda_graph
+            and timing_mode == TIMING_MODE_COLD_L2_GRAPH
+            and not is_mutable
+            else None
+        )
+        self._llc_capacity_bytes, _ = _resolve_device_llc_and_flush_bytes(
+            torch_mod, device
+        )
+        self._timers: dict[
+            int, Callable[[Callable[..., Any], list[Any]], tuple[float, Any]]
+        ] = {}
+        self._hot_inputs_by_wl: dict[int, list[Any] | SeededInputRecipe] = {}
+        self.hot_l2_eligible_workloads: set[int] = set()
+
+    def clear_workload(self, wl_idx: int) -> None:
+        timer = self._timers.pop(wl_idx, None)
+        if timer is not None and hasattr(timer, "clear_cache"):
+            timer.clear_cache()
+        del timer
+        gc.collect()
+
+    def drop_workload_state(self, wl_idx: int) -> None:
+        self.clear_workload(wl_idx)
+        self._hot_inputs_by_wl.pop(wl_idx, None)
+
+    def get_timer(
+        self, wl_idx: int
+    ) -> Callable[[Callable[..., Any], list[Any]], tuple[float, Any]]:
+        if wl_idx not in self._timers:
+            for old_idx in list(self._timers):
+                if old_idx != wl_idx:
+                    self.clear_workload(old_idx)
+            self._timers[wl_idx] = _make_call_timer(
+                self._torch,
+                self._device,
+                mode=self._timing_mode,
+                graph_reps=self._graph_reps,
+                mutable=self._is_mutable,
+                l2_flush_buf=self._l2_flush_buf,
+                fail_closed_graph=False,
+                check_empty_graph=False,
+            )
+        return self._timers[wl_idx]
+
+    def register_hot_l2_candidate(
+        self,
+        wl_idx: int,
+        sample_ref: list[Any] | SeededInputRecipe,
+        materialize_fn: Callable[[list[Any] | SeededInputRecipe], list[Any]],
+    ) -> None:
+        if not (
+            self._device == "cuda"
+            and self._has_cuda_graph
+            and self._timing_mode == TIMING_MODE_COLD_L2_GRAPH
+            and not self._is_mutable
+        ):
+            return
+        self._hot_inputs_by_wl[wl_idx] = sample_ref
+        sample_in = materialize_fn(sample_ref)
+        w_bytes, w_static = _estimate_tensor_working_set_and_static_bytes(
+            sample_in, capture_unit=self._capture_unit
+        )
+        del sample_in
+        if w_bytes > 0 and is_hot_l2_eligible(
+            working_set_bytes=w_bytes,
+            static_weight_bytes=w_static,
+            llc_capacity_bytes=self._llc_capacity_bytes,
+            has_mutable_inputs=False,
+        ):
+            self.hot_l2_eligible_workloads.add(wl_idx)
+
+    def make_ref_bench_iter_fn(
+        self,
+        *,
+        wl_idx: int,
+        bench_refs: list[list[Any] | SeededInputRecipe],
+        bench_iters: int,
+        ref_fn: Callable[..., Any],
+        materialize_fn: Callable[[list[Any] | SeededInputRecipe], list[Any]],
+    ) -> Callable[[int], float]:
+        is_large_recipe = (
+            bool(bench_refs)
+            and isinstance(bench_refs[0], SeededInputRecipe)
+            and bench_refs[0].estimated_bytes > LARGE_BENCH_BUFFER_THRESHOLD_BYTES
+        )
+        use_static_ref = not self._is_mutable and self._timing_mode in (
+            TIMING_MODE_COLD_L2_GRAPH,
+            TIMING_MODE_HOT_L2_GRAPH,
+            TIMING_MODE_GRAPH,
+        )
+        cached_ref: list[Any] | None = None
+
+        def _run_ref_bench_iter(b_iter: int) -> float:
+            nonlocal cached_ref
+            wl_timer = self.get_timer(wl_idx)
+            if use_static_ref or is_large_recipe:
+                if cached_ref is None:
+                    cached_ref = materialize_fn(bench_refs[0])
+                call_args = (
+                    _clone_tensors(self._torch, cached_ref)
+                    if self._is_mutable
+                    else cached_ref
+                )
+                ms, _ = wl_timer(ref_fn, call_args)
+                if b_iter == bench_iters - 1:
+                    cached_ref = None
+                return ms
+            b_in = materialize_fn(bench_refs[b_iter])
+            cloned = _clone_tensors(self._torch, b_in)
+            ms, _ = wl_timer(ref_fn, cloned)
+            del b_in, cloned
+            return ms
+
+        return _run_ref_bench_iter
+
+    def run_hot_ref_bench(
+        self,
+        wl_idx: int,
+        *,
+        ref_fn: Callable[..., Any],
+        bench_iters: int,
+        materialize_fn: Callable[[list[Any] | SeededInputRecipe], list[Any]],
+    ) -> list[float]:
+        self.clear_workload(wl_idx)
+        hot_ref = self._hot_inputs_by_wl.get(wl_idx)
+        if hot_ref is None:
+            return []
+        hot_in = materialize_fn(hot_ref)
+        try:
+            return _run_parent_hot_ref_bench(
+                torch_mod=self._torch,
+                device=self._device,
+                ref_fn=ref_fn,
+                hot_in=hot_in,
+                bench_iters=bench_iters,
+                hot_lead_buf=self._hot_lead_buf,
+            )
+        finally:
+            del hot_in
 
 
 def _evaluate_entry_with_isolated_candidate(
@@ -7132,20 +8319,14 @@ def _evaluate_entry_with_isolated_candidate(
             with contextlib.suppress(OSError):
                 os.chmod(dest.parent, 0o500)
 
-    l2_flush_buf = (
-        _allocate_l2_flush_buffer(torch, device)
-        if timing_mode == TIMING_MODE_COLD_L2_GRAPH
-        else None
-    )
-    time_call = _make_call_timer(
-        torch,
-        device,
-        mode=timing_mode,
-        graph_reps=parent_graph_reps,
-        mutable=is_mutable,
-        l2_flush_buf=l2_flush_buf,
-        fail_closed_graph=False,
-        check_empty_graph=False,
+    parent_timer_mgr = _ParentBucketTimerManager(
+        torch_mod=torch,
+        device=device,
+        timing_mode=timing_mode,
+        parent_graph_reps=parent_graph_reps,
+        is_mutable=is_mutable,
+        has_cuda_graph=has_cuda_graph,
+        capture_unit=capture_unit,
     )
 
     # 3x reference self-reproducibility check (fail closed on non-deterministic references).
@@ -7159,7 +8340,10 @@ def _evaluate_entry_with_isolated_candidate(
     )
     del det_inputs
 
-    with tempfile.TemporaryDirectory(prefix="gpustack-verify-") as tmp_dir_str:
+    with (
+        gpu_local_cpu_affinity_scope(torch, device),
+        tempfile.TemporaryDirectory(prefix="gpustack-verify-") as tmp_dir_str,
+    ):
         tmp_root = Path(tmp_dir_str)
         in_dir = tmp_root / "in"
         io_dir = tmp_root / "io"
@@ -7258,36 +8442,27 @@ def _evaluate_entry_with_isolated_candidate(
                 _track_wl_path(wl_idx, out_path)
                 captured_bench_checks[wl_idx] = (out_path, bench_refs[capture_iter])
 
-                # For large seeded recipes, reuse one materialized GPU input set across parent
-                # timing iterations to bound parent VRAM without affecting kernel timing.
-                is_large_recipe = (
-                    bool(bench_refs)
-                    and isinstance(bench_refs[0], SeededInputRecipe)
-                    and bench_refs[0].estimated_bytes
-                    > LARGE_BENCH_BUFFER_THRESHOLD_BYTES
+                if attempt == 0 and bench_refs:
+                    parent_timer_mgr.register_hot_l2_candidate(
+                        wl_idx, bench_refs[0], _materialize_ref
+                    )
+
+                run_ref_bench_iter = parent_timer_mgr.make_ref_bench_iter_fn(
+                    wl_idx=wl_idx,
+                    bench_refs=bench_refs,
+                    bench_iters=bench_iters,
+                    ref_fn=ref_fn,
+                    materialize_fn=_materialize_ref,
                 )
-                cached_large_ref: list[Any] | None = None
+                return bench_paths, out_path, run_ref_bench_iter
 
-                def _run_ref_bench_iter(b_iter: int) -> float:
-                    nonlocal cached_large_ref
-                    if is_large_recipe:
-                        if cached_large_ref is None:
-                            cached_large_ref = _materialize_ref(bench_refs[0])
-                        if is_mutable:
-                            call_args = _clone_tensors(torch, cached_large_ref)
-                        else:
-                            call_args = cached_large_ref
-                        ms, _ = time_call(ref_fn, call_args)
-                        if b_iter == bench_iters - 1:
-                            cached_large_ref = None
-                        return ms
-                    b_in = _materialize_ref(bench_refs[b_iter])
-                    cloned = _clone_tensors(torch, b_in)
-                    ms, _ = time_call(ref_fn, cloned)
-                    del b_in, cloned
-                    return ms
-
-                return bench_paths, out_path, _run_ref_bench_iter
+            def _prepare_hot_ref_bench(wl_idx: int) -> list[float]:
+                return parent_timer_mgr.run_hot_ref_bench(
+                    wl_idx,
+                    ref_fn=ref_fn,
+                    bench_iters=bench_iters,
+                    materialize_fn=_materialize_ref,
+                )
 
             def _prepare_post_bench_verify(wl_idx: int) -> tuple[Path, Path]:
                 in_path = in_dir / f"workload_{wl_idx}_unseen_in.bin"
@@ -7354,6 +8529,7 @@ def _evaluate_entry_with_isolated_candidate(
                     return
                 verified_workloads.add(wl_idx)
                 try:
+                    parent_timer_mgr.drop_workload_state(wl_idx)
                     if wl_idx in captured_bench_checks:
                         _verify_pair(*captured_bench_checks.pop(wl_idx))
                     if wl_idx in unseen_verify_checks:
@@ -7508,6 +8684,8 @@ def _evaluate_entry_with_isolated_candidate(
                 max_workspace_bytes=max_workspace_bytes,
                 graph_gate_spec=graph_gate_spec,
                 is_rocm=_is_rocm_torch(torch),
+                hot_l2_eligible_workloads=parent_timer_mgr.hot_l2_eligible_workloads,
+                prepare_hot_ref_bench=_prepare_hot_ref_bench,
             )
 
             # Fallback verification loop for tests that monkeypatch _run_isolated_candidate_subprocess.
@@ -8627,6 +9805,7 @@ def verify_forge_output(
     output_size_limit_bytes: int | None = None,
     tool_output_provider: Callable[[Path, str], str | None] | None = None,
     require_engine_native_baseline: bool | None = None,
+    allowed_unlisted_files: frozenset[str] = frozenset(),
 ) -> VerificationResult:
     """Validate dispatch-manifest.json (v1/v2), audit device ELFs & tree, execute candidates, and write report."""
     in_root = Path(input_dir)
@@ -9082,6 +10261,7 @@ def verify_forge_output(
                     is_v2=is_v2,
                     max_file_bytes=max_file_bytes,
                     output_size_limit_bytes=eff_output_size_limit,
+                    allowed_unlisted_files=allowed_unlisted_files,
                 )
             except Exception as exc:
                 final_entries = [r for r in entry_reports if r is not None]
@@ -9220,6 +10400,8 @@ def _execute_timed_batches(
     torch_mod: Any,
     *,
     graph_reps: int = 1,
+    mutable: bool = False,
+    timing_mode: str = TIMING_MODE_EAGER,
     cuda_sync: Callable[[], Any] | None = None,
 ) -> tuple[list[float], list[float], Any]:
     samples: list[float] = []
@@ -9229,8 +10411,29 @@ def _execute_timed_batches(
     if graph_reps > 1 and 0 <= capture_iter < len(batches):
         capture_snapshot = _clone_tensors(torch_mod, batches[capture_iter])
 
+    # For read-only ops in CUDA/HIP graph modes, bind one static input set across all
+    # timed replays so static_args stay resident without per-iteration dst.copy_(src)
+    # MALL pollution. Keep distinct per-iteration inputs in eager mode so Python-source
+    # candidates cannot cheat via value memoization.
+    is_graph_mode = (
+        timing_mode
+        in (
+            TIMING_MODE_COLD_L2_GRAPH,
+            TIMING_MODE_HOT_L2_GRAPH,
+            TIMING_MODE_GRAPH,
+        )
+        and getattr(timer, "_graph_cache", None) is not None
+    )
+    static_readonly_args: list[Any] | None = None
+    if not mutable and is_graph_mode and batches:
+        ref_idx = capture_iter if 0 <= capture_iter < len(batches) else 0
+        static_readonly_args = batches[ref_idx]
+
     for b_iter, batch_args in enumerate(batches):
-        ms, out = timer(cand_fn, batch_args)
+        call_args = (
+            static_readonly_args if static_readonly_args is not None else batch_args
+        )
+        ms, out = timer(cand_fn, call_args)
         if out is None:
             raise RuntimeError(
                 "RUNTIME_ERROR: candidate returned None during benchmark"
@@ -9473,54 +10676,21 @@ def _execute_child_calibrate_overhead(
     cuda_sync: Callable[[], Any] | None,
     is_rocm: bool = False,
 ) -> None:
-    """Measure pure L2-flush + input-snapshot-restore overhead without calling candidate."""
+    """Measure pure L2-flush + mutable-input-restore overhead without calling candidate."""
+    del is_rocm
     if not batches:
         return
-    scratch = _clone_tensors(torch_mod, batches[0])
-    scratch_out: Any | None = None
-    if is_rocm:
-        ref_tensor: Any | None = None
-        for item in _collect_tensor_leaves(batches[0]):
-            dtype_name = str(getattr(item, "dtype", "")).lower()
-            if "float" in dtype_name or "bfloat" in dtype_name or "half" in dtype_name:
-                ref_tensor = item
-                break
-        if ref_tensor is not None:
-            empty_like_fn = getattr(torch_mod, "empty_like", None)
-            clone_fn = getattr(ref_tensor, "clone", None)
-            if callable(empty_like_fn):
-                with contextlib.suppress(Exception):
-                    scratch_out = empty_like_fn(ref_tensor)
-            if scratch_out is None and callable(clone_fn):
-                with contextlib.suppress(Exception):
-                    scratch_out = clone_fn()
+    scratch = _clone_tensors(torch_mod, batches[0]) if mutable else []
     for b_idx in range(min(iters, len(batches))):
-        if mutable or mode in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH):
+        if mutable:
             for dst, src in zip(scratch, batches[b_idx], strict=True):
                 copy_fn = getattr(dst, "copy_", None)
                 if callable(copy_fn) and src is not dst:
                     copy_fn(src)
-        poisoned_cal: list[Any] = []
-        if is_rocm and scratch_out is not None:
-            poisoned_cal = _poison_non_aliased_outputs(
-                [scratch_out], scratch, torch_mod
-            )
         if mode == TIMING_MODE_COLD_L2_GRAPH:
             _flush_l2_cache(l2_flush_buf, torch_mod)
         if callable(cuda_sync):
             cuda_sync()
-        if is_rocm and poisoned_cal:
-            refilled: list[Any] = []
-            for p_out in poisoned_cal:
-                fill_fn = getattr(p_out, "fill_", None)
-                if callable(fill_fn):
-                    try:
-                        fill_fn(1.0)
-                        refilled.append(p_out)
-                    except Exception:
-                        continue
-            if refilled:
-                _verify_outputs_not_poisoned(refilled, torch_mod)
 
 
 def _execute_child_rotating_ptrs(
@@ -9642,10 +10812,23 @@ def _prepare_child_rpc_session(
             if default_mode == TIMING_MODE_COLD_L2_GRAPH
             else None
         )
+        hot_lead_buf: Any | None = None
         timers_by_cfg: dict[
             tuple[str, int, bool],
             Callable[[Callable[..., Any], list[Any]], tuple[float, Any]],
         ] = {}
+        active_timer_wl_idx: int | None = None
+
+        def _clear_child_timers() -> None:
+            nonlocal active_timer_wl_idx
+            for timer_fn in timers_by_cfg.values():
+                clear_fn = getattr(timer_fn, "clear_cache", None)
+                if callable(clear_fn):
+                    with contextlib.suppress(Exception):
+                        clear_fn()
+            timers_by_cfg.clear()
+            active_timer_wl_idx = None
+            gc.collect()
 
         def _ensure_l2_flush_buf(req_mode: str) -> Any | None:
             nonlocal l2_flush_buf
@@ -9653,11 +10836,30 @@ def _prepare_child_rpc_session(
                 l2_flush_buf = _allocate_l2_flush_buffer(torch, device)
             return l2_flush_buf
 
+        def _ensure_hot_lead_buf(req_mode: str) -> Any | None:
+            nonlocal hot_lead_buf
+            if req_mode == TIMING_MODE_HOT_L2_GRAPH and hot_lead_buf is None:
+                hot_lead_buf = _allocate_hot_l2_lead_buffer(torch, device)
+            return hot_lead_buf
+
         def _get_timer(
-            req_mode: str, req_reps: int, req_mutable: bool
+            req_mode: str,
+            req_reps: int,
+            req_mutable: bool,
+            *,
+            wl_idx: int | None = None,
         ) -> Callable[[Callable[..., Any], list[Any]], tuple[float, Any]]:
-            buf = _ensure_l2_flush_buf(req_mode)
+            nonlocal active_timer_wl_idx
             cfg = (req_mode, req_reps, req_mutable)
+            if (
+                wl_idx is not None
+                and active_timer_wl_idx is not None
+                and wl_idx != active_timer_wl_idx
+            ) or (timers_by_cfg and cfg not in timers_by_cfg):
+                # Enforce at most 1 live CUDAGraph / hipGraphExec_t across buckets and modes.
+                _clear_child_timers()
+            buf = _ensure_l2_flush_buf(req_mode)
+            lead_buf = _ensure_hot_lead_buf(req_mode)
             if cfg not in timers_by_cfg:
                 timers_by_cfg[cfg] = _make_call_timer(
                     torch,
@@ -9666,10 +10868,17 @@ def _prepare_child_rpc_session(
                     graph_reps=req_reps,
                     mutable=req_mutable,
                     l2_flush_buf=buf,
+                    hot_lead_buf=lead_buf,
                     fail_closed_graph=req_mode
-                    in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH),
+                    in (
+                        TIMING_MODE_COLD_L2_GRAPH,
+                        TIMING_MODE_HOT_L2_GRAPH,
+                        TIMING_MODE_GRAPH,
+                    ),
                     check_empty_graph=True,
                 )
+            if wl_idx is not None:
+                active_timer_wl_idx = wl_idx
             return timers_by_cfg[cfg]
     except BaseException:
         _close_pipes()
@@ -9704,7 +10913,27 @@ def _prepare_child_rpc_session(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
                     continue
+                if op == "warmup_clock":
+                    wakeup_res = run_gpu_clock_wakeup(
+                        torch,
+                        device=device,
+                        target_duration_ms=float(
+                            cmd.get("target_duration_ms", DEFAULT_GPU_CLOCK_WAKEUP_MS)
+                        ),
+                        min_launches=int(
+                            cmd.get(
+                                "min_launches", DEFAULT_GPU_CLOCK_WAKEUP_MIN_LAUNCHES
+                            )
+                        ),
+                    )
+                    _write_json_line(
+                        out_fd,
+                        {"ok": True, "req_id": req_id, "wakeup": wakeup_res},
+                        write_fn=os_write,
+                    )
+                    continue
                 if op == "graph_gate":
+                    _clear_child_timers()
                     if on_post_warmup is not None:
                         on_post_warmup()
                     _execute_child_graph_gate(
@@ -9795,14 +11024,29 @@ def _prepare_child_rpc_session(
                             for p in raw_paths
                         ]
                     precloned_by_wl[wl_idx] = batches
+                    prep_mode = str(cmd.get("mode") or default_mode).strip().lower()
+                    prep_reps = (
+                        AMORTIZED_HOT_GRAPH_REPS
+                        if prep_mode == TIMING_MODE_HOT_L2_GRAPH
+                        else default_graph_reps
+                    )
+                    prep_mutable = (
+                        False
+                        if prep_mode == TIMING_MODE_HOT_L2_GRAPH
+                        else default_mutable
+                    )
                     if (
                         is_rocm_child
                         and batches
-                        and default_mode
-                        in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH)
+                        and prep_mode
+                        in (
+                            TIMING_MODE_COLD_L2_GRAPH,
+                            TIMING_MODE_HOT_L2_GRAPH,
+                            TIMING_MODE_GRAPH,
+                        )
                     ):
                         _ = _get_timer(
-                            default_mode, default_graph_reps, default_mutable
+                            prep_mode, prep_reps, prep_mutable, wl_idx=wl_idx
                         )(cand_fn, _clone_tensors(torch, batches[0]))
                     if callable(cuda_sync):
                         cuda_sync()
@@ -9842,7 +11086,9 @@ def _prepare_child_rpc_session(
                     if batches is None or len(batches) != iters:
                         raise RuntimeError("Missing prepared benchmark inputs")
                     stashed_bench.pop(wl_idx, None)
-                    active_timer = _get_timer(req_mode, req_reps, req_mutable)
+                    active_timer = _get_timer(
+                        req_mode, req_reps, req_mutable, wl_idx=wl_idx
+                    )
                     samples, host_samples, captured_out = _execute_timed_batches(
                         active_timer,
                         cand_fn,
@@ -9850,11 +11096,15 @@ def _prepare_child_rpc_session(
                         capture_iter,
                         torch,
                         graph_reps=req_reps,
+                        mutable=req_mutable,
+                        timing_mode=req_mode,
                         cuda_sync=cuda_sync,
                     )
                     del batches
                     if captured_out is not None:
                         stashed_bench[wl_idx] = captured_out
+                    if req_mode == TIMING_MODE_HOT_L2_GRAPH:
+                        _clear_child_timers()
                     _write_json_line(
                         out_fd,
                         {
@@ -9872,6 +11122,9 @@ def _prepare_child_rpc_session(
                     if wl_idx not in stashed_bench:
                         raise RuntimeError("Missing captured benchmark output")
                     _save_tensor_payload(torch, stashed_bench.pop(wl_idx), out_path)
+                    # Destroy per-bucket graph_cache immediately after capturing output
+                    # so Child never hoards hipGraphExec_t handles across wl_idx = 0..N-1.
+                    _clear_child_timers()
                     _write_json_line(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
@@ -9935,6 +11188,11 @@ def _run_candidate_child_fd(cmd_fd: int, ack_fd: int) -> int:
             raw_fds
         )
         del raw_fds
+
+        # Apply best-effort GPU-local NUMA CPU affinity strictly BEFORE installing seccomp.
+        apply_gpu_local_cpu_affinity(
+            device_index=_resolve_active_cuda_device_index(torch_mod)
+        )
 
         artifact_format = str(
             init_spec.get("artifact_format") or ARTIFACT_FORMAT_PYTHON_SOURCE
@@ -10080,6 +11338,515 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             os.close(res_fd)
 
 
+def _parse_seed_eval_latencies(
+    path: Path,
+) -> dict[str, dict[str, float] | float]:
+    """Parse optional seed_eval_latencies.json into {key: {bucket: us} | scalar_us}."""
+    raw = _load_json_file(path)
+    out: dict[str, dict[str, float] | float] = {}
+    if isinstance(raw.get("entries"), list):
+        for item in raw["entries"]:
+            if not isinstance(item, Mapping):
+                continue
+            key = str(item.get("localKernelKey") or item.get("key") or "").strip()
+            if not key:
+                continue
+            buckets = item.get("buckets")
+            if isinstance(buckets, list):
+                bmap: dict[str, float] = {}
+                for b in buckets:
+                    if not isinstance(b, Mapping):
+                        continue
+                    bkey = str(b.get("bucketKey") or b.get("bucket") or "").strip()
+                    lat = b.get("latencyUs", b.get("cand_us"))
+                    if (
+                        bkey
+                        and not isinstance(lat, bool)
+                        and isinstance(lat, (int, float))
+                        and math.isfinite(float(lat))
+                        and float(lat) > 0.0
+                    ):
+                        bmap[bkey] = float(lat)
+                if bmap:
+                    out[key] = bmap
+                    continue
+            scalar = item.get("latencyUs", item.get("cand_us"))
+            if (
+                not isinstance(scalar, bool)
+                and isinstance(scalar, (int, float))
+                and math.isfinite(float(scalar))
+                and float(scalar) > 0.0
+            ):
+                out[key] = float(scalar)
+        return out
+
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key or key in ("schemaVersion", "measurementContractVersion"):
+            continue
+        if isinstance(v, Mapping):
+            bmap = {}
+            for bk, bv in v.items():
+                if (
+                    not isinstance(bv, bool)
+                    and isinstance(bv, (int, float))
+                    and math.isfinite(float(bv))
+                    and float(bv) > 0.0
+                ):
+                    bmap[str(bk).strip()] = float(bv)
+            if bmap:
+                out[key] = bmap
+        elif (
+            not isinstance(v, bool)
+            and isinstance(v, (int, float))
+            and math.isfinite(float(v))
+            and float(v) > 0.0
+        ):
+            out[key] = float(v)
+    return out
+
+
+def _run_default_seed_dispatch_predicate_check(
+    bundle_root: Path,
+    entry: Mapping[str, Any],
+    capture_unit: Mapping[str, Any] | None,
+    workloads: Sequence[Mapping[str, Any]],
+    active_plugin: LoadedEnginePlugin | None,
+    *,
+    manifest_compat: Mapping[str, Any],
+    max_workspace_bytes: int,
+) -> dict[str, int]:
+    """Verify seed bundle dispatch predicates via KernelDispatchRegistry + OpDispatchAdapter."""
+    from gpustack_engine_sentinel.kernel_loader import (
+        KernelDispatchRegistry,
+        PluginDeviceLauncherAdapter,
+        load_kernel_dispatch_manifest,
+    )
+
+    raw_key = str(entry.get("localKernelKey") or "").strip()
+    loaded = load_kernel_dispatch_manifest(
+        str(bundle_root),
+        engine=str(manifest_compat.get("engine") or "") or None,
+        engine_version=str(manifest_compat.get("engineVersion") or "") or None,
+        manufacturer=str(manifest_compat.get("manufacturer") or "") or None,
+        architecture=str(manifest_compat.get("architecture") or "") or None,
+    )
+    if loaded.kernel_load_error or raw_key not in loaded.overrides:
+        return {
+            "applicable_invocations": 0,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 1,
+        }
+
+    registry = KernelDispatchRegistry()
+    registry._status = loaded
+    for k in loaded.loaded_kernel_keys:
+        registry._stats_for_unlocked(k)
+
+    applicable = 0
+    shape_mismatches = 0
+    runtime_fallbacks = 0
+
+    if active_plugin is not None:
+        adapter = PluginDeviceLauncherAdapter(registry, loaded)
+        manifest_copy = json.loads(
+            (bundle_root / "dispatch-manifest.json").read_text(encoding="utf-8")
+        )
+        try:
+            handle = active_plugin.install_dispatch(None, manifest_copy, adapter)
+            if isinstance(handle, Mapping):
+                applicable = max(
+                    applicable,
+                    int(
+                        handle.get(
+                            "applicable_invocations",
+                            handle.get("applicableInvocations", 0),
+                        )
+                        or 0
+                    ),
+                )
+                shape_mismatches = max(
+                    shape_mismatches,
+                    int(
+                        handle.get(
+                            "shape_mismatches",
+                            handle.get("shapeMismatches", 0),
+                        )
+                        or 0
+                    ),
+                )
+                runtime_fallbacks = max(
+                    runtime_fallbacks,
+                    int(
+                        handle.get(
+                            "runtime_fallbacks",
+                            handle.get("runtimeFallbacks", 0),
+                        )
+                        or 0
+                    ),
+                )
+            elif hasattr(handle, "dry_run_dispatch") and callable(
+                handle.dry_run_dispatch
+            ):
+                dry_res = handle.dry_run_dispatch(capture_unit, list(workloads))
+                if isinstance(dry_res, Mapping):
+                    applicable = max(
+                        applicable, int(dry_res.get("applicable_invocations", 0) or 0)
+                    )
+                    shape_mismatches = max(
+                        shape_mismatches, int(dry_res.get("shape_mismatches", 0) or 0)
+                    )
+                    runtime_fallbacks = max(
+                        runtime_fallbacks,
+                        int(dry_res.get("runtime_fallbacks", 0) or 0),
+                    )
+        except Exception:
+            runtime_fallbacks += 1
+
+    st = registry.status.dispatch_stats.get(raw_key)
+    if st is not None:
+        applicable = max(applicable, int(st.applicable_invocations))
+        shape_mismatches = max(shape_mismatches, int(st.shape_mismatches))
+        runtime_fallbacks = max(runtime_fallbacks, int(st.runtime_fallbacks))
+
+    # When install_dispatch only registers passive hooks (0 live forward steps executed),
+    # dry-run the entry's launch-table / covered-token-range predicates over all workloads.
+    if applicable == 0 and shape_mismatches == 0 and runtime_fallbacks == 0:
+        eff_wls = list(workloads) if workloads else [{"axes": {}}]
+        raw_fmt = str(
+            entry.get("artifactFormat") or ARTIFACT_FORMAT_PYTHON_SOURCE
+        ).strip()
+        covered_ranges = _extract_entry_covered_token_ranges(dict(entry))
+        if raw_fmt == ARTIFACT_FORMAT_DEVICE_AOT:
+            dev_art = entry.get("deviceArtifact")
+            lt_rel = (
+                str(dev_art.get("launchTablePath") or "").strip()
+                if isinstance(dev_art, Mapping)
+                else ""
+            )
+            if not lt_rel:
+                shape_mismatches += len(eff_wls)
+            else:
+                lt_obj = LaunchTable.from_json(
+                    (bundle_root / lt_rel).read_text(encoding="utf-8"),
+                    max_workspace_cap=max_workspace_bytes,
+                )
+                for wl in eff_wls:
+                    axes = wl.get("axes") if isinstance(wl.get("axes"), Mapping) else {}
+                    matched = False
+                    if hasattr(lt_obj, "select_bucket") and callable(
+                        lt_obj.select_bucket
+                    ):
+                        try:
+                            matched = lt_obj.select_bucket(dict(axes)) is not None
+                        except Exception:
+                            matched = False
+                    else:
+                        matched = bool(
+                            _filter_device_aot_workloads_for_launch_table(
+                                [dict(wl)], lt_obj
+                            )
+                        )
+                    if matched:
+                        applicable += 1
+                    else:
+                        shape_mismatches += 1
+        else:
+            for wl in eff_wls:
+                if covered_ranges:
+                    try:
+                        matched = bool(
+                            _filter_workloads_for_covered_token_ranges(
+                                [dict(wl)], covered_ranges
+                            )
+                        )
+                    except Exception:
+                        matched = False
+                else:
+                    matched = True
+                if matched:
+                    applicable += 1
+                else:
+                    shape_mismatches += 1
+
+    return {
+        "applicable_invocations": applicable,
+        "shape_mismatches": shape_mismatches,
+        "runtime_fallbacks": runtime_fallbacks,
+    }
+
+
+def run_preflight_seed_bundle(
+    *,
+    seed_bundle_dir: Path | str,
+    input_dir: Path | str = DEFAULT_INPUT_DIR,
+    report_path: Path | str | None = None,
+    max_latency_drift_ratio: float = DEFAULT_PREFLIGHT_MAX_LATENCY_DRIFT_RATIO,
+    warmup_iters: int | None = None,
+    bench_iters: int | None = None,
+    atol: float | None = None,
+    rtol: float | None = None,
+    enable_device_aot: bool | None = None,
+    max_workspace_bytes: int | None = None,
+    require_engine_native_baseline: bool | None = None,
+    executor: CandidateExecutor | None = None,
+    engine_plugin: LoadedEnginePlugin | None = None,
+    dispatch_predicate_checker: Callable[
+        [
+            Path,
+            dict[str, Any],
+            dict[str, Any] | None,
+            list[dict[str, Any]],
+            LoadedEnginePlugin | None,
+        ],
+        dict[str, int],
+    ]
+    | None = None,
+) -> dict[str, Any]:
+    """Execute Layer-3 Gate 3C zero-LLM seed bundle preflight (N0/N1/N2 without 1.05x gate)."""
+    bundle_root = Path(seed_bundle_dir)
+    in_root = Path(input_dir)
+    eff_max_ws = _resolve_max_workspace_bytes(max_workspace_bytes)
+
+    def _emit(payload: dict[str, Any]) -> dict[str, Any]:
+        if report_path is not None:
+            _write_report_atomic(Path(report_path), payload)
+        return payload
+
+    verdict = verify_forge_output(
+        input_dir=in_root,
+        output_dir=bundle_root,
+        report_path=None,
+        min_speedup_ratio=0.0,
+        atol=atol,
+        rtol=rtol,
+        warmup_iters=warmup_iters,
+        bench_iters=bench_iters,
+        executor=executor,
+        enable_device_aot=enable_device_aot,
+        max_workspace_bytes=eff_max_ws,
+        require_engine_native_baseline=require_engine_native_baseline,
+        allowed_unlisted_files=frozenset({"seed_eval_latencies.json"}),
+    )
+
+    report: dict[str, Any] = {
+        "schemaVersion": FORGE_PREFLIGHT_SCHEMA_VERSION,
+        "measurementContractVersion": MEASUREMENT_CONTRACT_VERSION,
+        "measurementContractSha256": MEASUREMENT_CONTRACT_V1_SHA256,
+        "status": "PASSED",
+        "dispatchManifestDigest": verdict.dispatch_manifest_digest,
+        "entries": list(verdict.entries),
+        "dispatchChecks": [],
+        "latencyParityChecks": [],
+    }
+    if verdict.overall_status != "PASSED":
+        report["status"] = "FAILED"
+        failed_reasons = [
+            f"{e.get('localKernelKey')}: {e.get('reason')}"
+            for e in verdict.entries
+            if not e.get("passed")
+        ]
+        report["error"] = verdict.error or (
+            "; ".join(failed_reasons) if failed_reasons else "seed verification failed"
+        )
+        return _emit(report)
+
+    # N1b: Live OpDispatchAdapter / KernelDispatchRegistry predicate check.
+    manifest = _load_json_file(bundle_root / "dispatch-manifest.json")
+    manifest_compat = (
+        manifest.get("compatibility")
+        if isinstance(manifest.get("compatibility"), Mapping)
+        else {}
+    )
+    forge_request = _load_forge_request(in_root)
+    workloads_by_def = _load_workloads(in_root)
+    capture_units = _load_capture_units(in_root, forge_request)
+    active_plugin = engine_plugin
+    if active_plugin is None:
+        with contextlib.suppress(EnginePluginLoadError):
+            active_plugin = load_engine_plugin()
+
+    dispatch_failures: list[str] = []
+    for entry in manifest.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_key = str(entry.get("localKernelKey") or "").strip()
+        def_name = str(entry.get("definition") or "").strip()
+        cu = capture_units.get(raw_key)
+        entry_wls = list(
+            workloads_by_def.get(def_name) or workloads_by_def.get(raw_key) or []
+        )
+        if dispatch_predicate_checker is not None:
+            stats = dispatch_predicate_checker(
+                bundle_root, entry, cu, entry_wls, active_plugin
+            )
+        else:
+            stats = _run_default_seed_dispatch_predicate_check(
+                bundle_root,
+                entry,
+                cu,
+                entry_wls,
+                active_plugin,
+                manifest_compat=manifest_compat,
+                max_workspace_bytes=eff_max_ws,
+            )
+        applicable = int(stats.get("applicable_invocations", 0) or 0)
+        mismatches = int(stats.get("shape_mismatches", 0) or 0)
+        fallbacks = int(stats.get("runtime_fallbacks", 0) or 0)
+        pred_ok = applicable > 0 and mismatches == 0 and fallbacks == 0
+        check_rec = {
+            "localKernelKey": raw_key,
+            "applicable_invocations": applicable,
+            "shape_mismatches": mismatches,
+            "runtime_fallbacks": fallbacks,
+            "passed": pred_ok,
+        }
+        report["dispatchChecks"].append(check_rec)
+        if not pred_ok:
+            dispatch_failures.append(
+                f"{raw_key} (applicable={applicable}, shape_mismatches={mismatches}, runtime_fallbacks={fallbacks})"
+            )
+
+    if dispatch_failures:
+        report["status"] = "FAILED"
+        report["error"] = "PREFLIGHT_DISPATCH_PREDICATE_MISMATCH: " + "; ".join(
+            dispatch_failures
+        )
+        return _emit(report)
+
+    # N2: Cross-container latency agreement <= max_latency_drift_ratio (default 5%).
+    seed_lat_path = bundle_root / "seed_eval_latencies.json"
+    if seed_lat_path.exists() or seed_lat_path.is_symlink():
+        try:
+            verified_lat_path = _verify_regular_file(
+                bundle_root,
+                "seed_eval_latencies.json",
+                max_bytes=DEFAULT_MAX_DISPATCH_FILE_BYTES,
+            )
+            seed_lat_digest = _sha256_file(verified_lat_path)
+            report["seedEvalLatenciesSha256"] = seed_lat_digest
+            expected_lat_digest = manifest.get("seedEvalLatenciesSha256")
+            if expected_lat_digest is not None:
+                _verify_checksum(
+                    verified_lat_path,
+                    expected_lat_digest,
+                    rel_path="seed_eval_latencies.json",
+                    require_digest=True,
+                )
+            expected_latencies = _parse_seed_eval_latencies(verified_lat_path)
+        except Exception as exc:
+            report["status"] = "FAILED"
+            report["error"] = (
+                f"PREFLIGHT_RULER_DRIFT: invalid seed_eval_latencies.json: {exc}"
+            )
+            return _emit(report)
+
+        drift_failures: list[str] = []
+        checked_count = 0
+        for entry_rep in verdict.entries:
+            key = str(entry_rep.get("localKernelKey") or "").strip()
+            if not key or key not in expected_latencies:
+                continue
+            eval_obj = entry_rep.get("evaluation")
+            perf = (
+                eval_obj.get("performance")
+                if isinstance(eval_obj, Mapping)
+                and isinstance(eval_obj.get("performance"), Mapping)
+                else {}
+            )
+            expected = expected_latencies[key]
+            if isinstance(expected, Mapping):
+                bucket_medians = perf.get("bucket_medians")
+                actual_by_bucket: dict[str, float] = {}
+                if isinstance(bucket_medians, list):
+                    for bm in bucket_medians:
+                        if not isinstance(bm, Mapping):
+                            continue
+                        bname = str(bm.get("bucket") or "").strip()
+                        cand_us = bm.get("cand_us")
+                        if (
+                            bname
+                            and not isinstance(cand_us, bool)
+                            and isinstance(cand_us, (int, float))
+                            and math.isfinite(float(cand_us))
+                            and float(cand_us) > 0.0
+                        ):
+                            actual_by_bucket[bname] = float(cand_us)
+                for bkey, eval_us in expected.items():
+                    verifier_us = actual_by_bucket.get(bkey)
+                    if verifier_us is None:
+                        continue
+                    checked_count += 1
+                    drift_ratio = abs(verifier_us - eval_us) / max(verifier_us, 1.0)
+                    ok_drift = drift_ratio <= max_latency_drift_ratio
+                    report["latencyParityChecks"].append(
+                        {
+                            "localKernelKey": key,
+                            "bucket": bkey,
+                            "verifier_us": round(verifier_us, 4),
+                            "eval_worker_us": round(eval_us, 4),
+                            "drift_ratio": round(drift_ratio, 6),
+                            "max_drift_ratio": max_latency_drift_ratio,
+                            "passed": ok_drift,
+                        }
+                    )
+                    if not ok_drift:
+                        drift_failures.append(
+                            f"{key}[{bkey}] drift={drift_ratio:.2%} > {max_latency_drift_ratio:.2%} "
+                            f"(verifier={verifier_us:.3f}us, eval={eval_us:.3f}us)"
+                        )
+            else:
+                lat_ms = perf.get("latency_ms")
+                if (
+                    not isinstance(lat_ms, bool)
+                    and isinstance(lat_ms, (int, float))
+                    and math.isfinite(float(lat_ms))
+                    and float(lat_ms) > 0.0
+                ):
+                    checked_count += 1
+                    verifier_us = float(lat_ms) * 1000.0
+                    eval_us = float(expected)
+                    drift_ratio = abs(verifier_us - eval_us) / max(verifier_us, 1.0)
+                    ok_drift = drift_ratio <= max_latency_drift_ratio
+                    report["latencyParityChecks"].append(
+                        {
+                            "localKernelKey": key,
+                            "bucket": "aggregate",
+                            "verifier_us": round(verifier_us, 4),
+                            "eval_worker_us": round(eval_us, 4),
+                            "drift_ratio": round(drift_ratio, 6),
+                            "max_drift_ratio": max_latency_drift_ratio,
+                            "passed": ok_drift,
+                        }
+                    )
+                    if not ok_drift:
+                        drift_failures.append(
+                            f"{key} drift={drift_ratio:.2%} > {max_latency_drift_ratio:.2%} "
+                            f"(verifier={verifier_us:.3f}us, eval={eval_us:.3f}us)"
+                        )
+        if checked_count == 0:
+            report["status"] = "FAILED"
+            report["error"] = (
+                "PREFLIGHT_RULER_DRIFT: seed_eval_latencies.json matched 0 verified keys/buckets"
+            )
+            return _emit(report)
+        if drift_failures:
+            report["status"] = "FAILED"
+            report["error"] = "PREFLIGHT_RULER_DRIFT: " + "; ".join(drift_failures)
+            return _emit(report)
+    else:
+        if manifest.get("seedEvalLatenciesSha256") is not None:
+            report["status"] = "FAILED"
+            report["error"] = (
+                "PREFLIGHT_RULER_DRIFT: manifest declares seedEvalLatenciesSha256 "
+                "but seed_eval_latencies.json is missing"
+            )
+            return _emit(report)
+        report["latencyParitySkipped"] = True
+
+    return _emit(report)
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_rocm_no_intercept_env()
     parser = argparse.ArgumentParser(
@@ -10150,6 +11917,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Fail closed unless plugin.build_stock_callable attests __gpustack_baseline_source__='engine_native'.",
     )
+    parser.add_argument(
+        "--preflight-seed-bundle",
+        default=None,
+        help="Run Layer-3 Gate 3C zero-LLM preflight validation on a compiled seed bundle directory.",
+    )
+    parser.add_argument(
+        "--max-latency-drift-ratio",
+        type=float,
+        default=DEFAULT_PREFLIGHT_MAX_LATENCY_DRIFT_RATIO,
+        help="Maximum allowed cross-container latency drift ratio for --preflight-seed-bundle (default: 0.05).",
+    )
     args = parser.parse_args(argv)
     if args._eval_candidate_fd is not None:
         return _run_candidate_child_fd(
@@ -10159,6 +11937,27 @@ def main(argv: list[str] | None = None) -> int:
         return _run_trusted_driver_fd(
             args._eval_trusted_fd[0], args._eval_trusted_fd[1]
         )
+    if args.preflight_seed_bundle:
+        preflight_rep = run_preflight_seed_bundle(
+            seed_bundle_dir=args.preflight_seed_bundle,
+            input_dir=args.input_dir,
+            report_path=args.report_path,
+            max_latency_drift_ratio=args.max_latency_drift_ratio,
+            warmup_iters=args.warmup_iters,
+            bench_iters=args.bench_iters,
+            atol=args.atol,
+            rtol=args.rtol,
+            require_engine_native_baseline=True
+            if args.require_engine_native_baseline
+            else None,
+        )
+        if preflight_rep.get("status") != "PASSED":
+            sys.stderr.write(
+                f"forge-verifier PREFLIGHT FAILED: {json.dumps({'error': preflight_rep.get('error')})}\n"
+            )
+            sys.stderr.flush()
+            return 1
+        return 0
     result = verify_forge_output(
         input_dir=args.input_dir,
         output_dir=args.output_dir,

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,6 +61,68 @@ FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION = "gpustack-forge-engine-plugin/v1"
 DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION = "gpustack-launch-contract/v1"
 CAPTURE_UNIT_SCHEMA_VERSION = "gpustack-forge-capture/v1"
 FORGE_BASELINE_SCHEMA_VERSION = "gpustack-forge-baseline/v1"
+FORGE_PREFLIGHT_SCHEMA_VERSION = "gpustack-forge-preflight/v1"
+MEASUREMENT_CONTRACT_VERSION = "gpustack-measurement-contract/v1"
+
+ARCH_LLC_FLOOR_BYTES: dict[str, int] = {
+    "gfx90a": 16 * 1024 * 1024,
+    "gfx940": 256 * 1024 * 1024,
+    "gfx941": 256 * 1024 * 1024,
+    "gfx942": 256 * 1024 * 1024,
+    "gfx950": 256 * 1024 * 1024,
+    "gfx1100": 96 * 1024 * 1024,
+    "gfx1101": 64 * 1024 * 1024,
+    "gfx1201": 64 * 1024 * 1024,
+}
+DEFAULT_LLC_FALLBACK_BYTES = 64 * 1024 * 1024
+LLC_FLUSH_MULTIPLIER = 2
+LLC_FLUSH_MIN_BYTES = 256 * 1024 * 1024
+LLC_FLUSH_MAX_BYTES = 512 * 1024 * 1024
+HOT_L2_WORKING_SET_FRACTION = 0.25
+HOT_L2_STATIC_WEIGHT_FRACTION = 0.10
+COLD_GRAPH_REPS = 1
+AMORTIZED_HOT_GRAPH_REPS = 20
+PER_BUCKET_MIN_SPEEDUP_RATIO = 0.98
+DEFAULT_CONTRACT_MIN_SPEEDUP_RATIO = 1.05
+ANCHOR_LAUNCH_SHAPE: tuple[int, int] = (4, 2048)
+ANCHOR_LAUNCH_BYTES = 34816
+ANCHOR_BANDWIDTH_SHAPE: tuple[int, int] = (8192, 4096)
+ANCHOR_BANDWIDTH_BYTES = 201326592
+ANCHOR_BANDWIDTH_DEADBAND = 0.015
+ANCHOR_BANDWIDTH_MAX_RATIO = 1.25
+ANCHOR_COLD_DEADBAND_US = 0.25
+ANCHOR_HOT_DEADBAND_US = 0.15
+
+MEASUREMENT_CONTRACT_V1_MANIFEST: dict[str, Any] = {
+    "contractVersion": MEASUREMENT_CONTRACT_VERSION,
+    "archLlcFloorBytes": dict(ARCH_LLC_FLOOR_BYTES),
+    "defaultLlcFallbackBytes": DEFAULT_LLC_FALLBACK_BYTES,
+    "llcFlushMultiplier": LLC_FLUSH_MULTIPLIER,
+    "llcFlushMinBytes": LLC_FLUSH_MIN_BYTES,
+    "llcFlushMaxBytes": LLC_FLUSH_MAX_BYTES,
+    "hotL2WorkingSetFraction": HOT_L2_WORKING_SET_FRACTION,
+    "hotL2StaticWeightFraction": HOT_L2_STATIC_WEIGHT_FRACTION,
+    "coldGraphReps": COLD_GRAPH_REPS,
+    "amortizedHotGraphReps": AMORTIZED_HOT_GRAPH_REPS,
+    "perBucketMinSpeedupRatio": PER_BUCKET_MIN_SPEEDUP_RATIO,
+    "defaultMinSpeedupRatio": DEFAULT_CONTRACT_MIN_SPEEDUP_RATIO,
+    "anchorLaunchShape": list(ANCHOR_LAUNCH_SHAPE),
+    "anchorBandwidthShape": list(ANCHOR_BANDWIDTH_SHAPE),
+    "anchorBandwidthDeadband": ANCHOR_BANDWIDTH_DEADBAND,
+    "anchorBandwidthMaxRatio": ANCHOR_BANDWIDTH_MAX_RATIO,
+    "anchorColdDeadbandUs": ANCHOR_COLD_DEADBAND_US,
+    "anchorHotDeadbandUs": ANCHOR_HOT_DEADBAND_US,
+    "partialWeightPolicy": "uniform_when_incomplete",
+    "primarySpeedupFormula": "min_of_step_time_ratio_and_unweighted_grid_ratio",
+}
+
+MEASUREMENT_CONTRACT_V1_SHA256 = hashlib.sha256(
+    json.dumps(
+        MEASUREMENT_CONTRACT_V1_MANIFEST,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+).hexdigest()
 BASELINE_SOURCE_ENGINE_NATIVE = "engine_native"
 BASELINE_SOURCE_PYTORCH_FALLBACK = "pytorch_fallback"
 BASELINE_SOURCE_PLUGIN_STOCK_REPLAY = "plugin_stock_replay"
@@ -777,3 +842,246 @@ class ProbeRequest:
             architecture=architecture,
             metadata=metadata,
         )
+
+
+def normalize_arch_prefix(arch: str) -> str:
+    """Normalize an accelerator arch string (e.g. 'gfx942:sramecc+:xnack-') to its prefix."""
+    token = (arch or "").strip().lower().split(":", 1)[0]
+    for prefix in sorted(ARCH_LLC_FLOOR_BYTES, key=len, reverse=True):
+        if token.startswith(prefix):
+            return prefix
+    return token
+
+
+def resolve_llc_capacity_bytes(arch: str, reported_l2_bytes: int) -> int:
+    """Return effective last-level device cache capacity in bytes under contract v1."""
+    floor_bytes = ARCH_LLC_FLOOR_BYTES.get(normalize_arch_prefix(arch), 0)
+    probed = (
+        int(reported_l2_bytes)
+        if not isinstance(reported_l2_bytes, bool)
+        and isinstance(reported_l2_bytes, (int, float))
+        and math.isfinite(float(reported_l2_bytes))
+        and int(reported_l2_bytes) > 0
+        else 0
+    )
+    eff = max(probed, floor_bytes)
+    return eff if eff > 0 else DEFAULT_LLC_FALLBACK_BYTES
+
+
+def compute_contract_l2_flush_bytes(arch: str, reported_l2_bytes: int) -> int:
+    """Return LLC eviction buffer size bounded to [256 MiB, 512 MiB] under contract v1."""
+    c_llc = resolve_llc_capacity_bytes(arch, reported_l2_bytes)
+    return min(
+        LLC_FLUSH_MAX_BYTES,
+        max(LLC_FLUSH_MIN_BYTES, LLC_FLUSH_MULTIPLIER * c_llc),
+    )
+
+
+def is_hot_l2_eligible(
+    *,
+    working_set_bytes: int,
+    static_weight_bytes: int,
+    llc_capacity_bytes: int,
+    has_mutable_inputs: bool = False,
+) -> bool:
+    """Return True when a workload bucket qualifies for dual Hot-L2 residency evaluation."""
+    if has_mutable_inputs:
+        return False
+    if llc_capacity_bytes <= 0 or working_set_bytes < 0 or static_weight_bytes < 0:
+        return False
+    return (
+        working_set_bytes <= HOT_L2_WORKING_SET_FRACTION * llc_capacity_bytes
+        and static_weight_bytes <= HOT_L2_STATIC_WEIGHT_FRACTION * llc_capacity_bytes
+    )
+
+
+def resolve_contract_bucket_weights(
+    raw_weights: Sequence[float | int | None],
+) -> tuple[list[float], str]:
+    """Resolve multi-bucket weights, falling back to uniform [1.0, ...] whenever incomplete."""
+    n = len(raw_weights)
+    if n == 0:
+        return [], "uniform_fallback"
+    parsed: list[float] = []
+    for raw in raw_weights:
+        if raw is None or isinstance(raw, bool):
+            return [1.0] * n, "uniform_fallback"
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return [1.0] * n, "uniform_fallback"
+        if not math.isfinite(val) or val <= 0.0:
+            return [1.0] * n, "uniform_fallback"
+        parsed.append(val)
+    return parsed, "all_buckets_weighted"
+
+
+def compute_contract_aggregate_speedup(
+    ref_latencies: Sequence[float],
+    cand_latencies: Sequence[float],
+    *,
+    raw_weights: Sequence[float | int | None] | None = None,
+    ref_hot_latencies: Sequence[float | None] | None = None,
+    cand_hot_latencies: Sequence[float | None] | None = None,
+    per_bucket_min_speedup_ratio: float = PER_BUCKET_MIN_SPEEDUP_RATIO,
+    min_speedup_ratio: float = DEFAULT_CONTRACT_MIN_SPEEDUP_RATIO,
+) -> dict[str, Any]:
+    """Compute canonical min(S_step, S_grid) speedup and per-bucket gate under contract v1."""
+    n = len(ref_latencies)
+    if n == 0 or len(cand_latencies) != n:
+        raise ValueError(
+            "ref_latencies and cand_latencies must be non-empty sequences of equal length"
+        )
+    if raw_weights is not None and len(raw_weights) != n:
+        raise ValueError("raw_weights length must match ref_latencies length")
+    if ref_hot_latencies is not None and len(ref_hot_latencies) != n:
+        raise ValueError("ref_hot_latencies length must match ref_latencies length")
+    if cand_hot_latencies is not None and len(cand_hot_latencies) != n:
+        raise ValueError("cand_hot_latencies length must match cand_latencies length")
+
+    eff_ref: list[float] = []
+    eff_cand: list[float] = []
+    bucket_speedups: list[float] = []
+    cold_speedups: list[float] = []
+    hot_speedups: list[float | None] = []
+
+    for idx in range(n):
+        t_ref = float(ref_latencies[idx])
+        t_cand = float(cand_latencies[idx])
+        if not (math.isfinite(t_ref) and math.isfinite(t_cand)):
+            raise ValueError(f"non-finite latency at bucket {idx}")
+        s_cold = 0.0 if t_ref < 0.0 or t_cand <= 0.0 else t_ref / t_cand
+
+        s_hot: float | None = None
+        if ref_hot_latencies is not None and cand_hot_latencies is not None:
+            rh = ref_hot_latencies[idx]
+            ch = cand_hot_latencies[idx]
+            if (
+                rh is not None
+                and ch is not None
+                and not isinstance(rh, bool)
+                and not isinstance(ch, bool)
+            ):
+                rh_f = float(rh)
+                ch_f = float(ch)
+                if (
+                    math.isfinite(rh_f)
+                    and math.isfinite(ch_f)
+                    and rh_f > 0.0
+                    and ch_f > 0.0
+                ):
+                    s_hot = rh_f / ch_f
+
+        s_eff = min(s_cold, s_hot) if s_hot is not None else s_cold
+        t_ref_eff = t_ref
+        t_cand_eff = (t_ref / s_eff) if (s_eff > 0.0 and t_ref > 0.0) else t_cand
+
+        eff_ref.append(t_ref_eff)
+        eff_cand.append(t_cand_eff)
+        cold_speedups.append(s_cold)
+        hot_speedups.append(s_hot)
+        bucket_speedups.append(s_eff)
+
+    weights, weight_policy = resolve_contract_bucket_weights(
+        raw_weights if raw_weights is not None else [None] * n
+    )
+    total_weight = sum(weights)
+    weighted_ref = sum(w * r for w, r in zip(weights, eff_ref, strict=True))
+    weighted_cand = sum(w * c for w, c in zip(weights, eff_cand, strict=True))
+    step_time_speedup = (weighted_ref / weighted_cand) if weighted_cand > 0.0 else 0.0
+
+    sum_ref = sum(eff_ref)
+    sum_cand = sum(eff_cand)
+    unweighted_grid_speedup = (sum_ref / sum_cand) if sum_cand > 0.0 else 0.0
+
+    primary_speedup = min(step_time_speedup, unweighted_grid_speedup)
+    per_bucket_ok = all(s >= per_bucket_min_speedup_ratio for s in bucket_speedups)
+    passed = primary_speedup >= min_speedup_ratio and per_bucket_ok
+
+    return {
+        "speedup_factor": primary_speedup,
+        "step_time_speedup": step_time_speedup,
+        "unweighted_grid_speedup": unweighted_grid_speedup,
+        "avg_ref": weighted_ref / total_weight if total_weight > 0.0 else 0.0,
+        "avg_cand": weighted_cand / total_weight if total_weight > 0.0 else 0.0,
+        "weights": weights,
+        "weight_policy": weight_policy,
+        "bucket_speedups": bucket_speedups,
+        "cold_speedups": cold_speedups,
+        "hot_speedups": hot_speedups,
+        "per_bucket_ok": per_bucket_ok,
+        "passed": passed,
+    }
+
+
+def compute_conservative_anchor_adjustment(
+    *,
+    base_launch_cold_us: float,
+    eval_launch_cold_us: float,
+    base_bw_us: float | None = None,
+    eval_bw_us: float | None = None,
+    base_launch_hot_us: float | None = None,
+    eval_launch_hot_us: float | None = None,
+) -> dict[str, float]:
+    """Compute one-sided conservative cross-container drift adjustment (rho_bw >= 1, delta >= 0)."""
+    rho_bw = 1.0
+    if (
+        base_bw_us is not None
+        and eval_bw_us is not None
+        and not isinstance(base_bw_us, bool)
+        and not isinstance(eval_bw_us, bool)
+    ):
+        bw_base = float(base_bw_us)
+        bw_eval = float(eval_bw_us)
+        if (
+            math.isfinite(bw_base)
+            and math.isfinite(bw_eval)
+            and bw_base > 0.0
+            and bw_eval > 0.0
+        ):
+            raw_ratio = bw_base / bw_eval
+            if abs(raw_ratio - 1.0) <= ANCHOR_BANDWIDTH_DEADBAND:
+                rho_bw = 1.0
+            else:
+                rho_bw = min(ANCHOR_BANDWIDTH_MAX_RATIO, max(1.0, raw_ratio))
+
+    delta_tau_cold_us = 0.0
+    if not isinstance(base_launch_cold_us, bool) and not isinstance(
+        eval_launch_cold_us, bool
+    ):
+        lc_base = float(base_launch_cold_us)
+        lc_eval = float(eval_launch_cold_us)
+        if (
+            math.isfinite(lc_base)
+            and math.isfinite(lc_eval)
+            and lc_base > 0.0
+            and lc_eval > 0.0
+        ):
+            delta_tau_cold_us = max(
+                0.0, lc_base - rho_bw * lc_eval - ANCHOR_COLD_DEADBAND_US
+            )
+
+    delta_tau_hot_us = 0.0
+    if (
+        base_launch_hot_us is not None
+        and eval_launch_hot_us is not None
+        and not isinstance(base_launch_hot_us, bool)
+        and not isinstance(eval_launch_hot_us, bool)
+    ):
+        lh_base = float(base_launch_hot_us)
+        lh_eval = float(eval_launch_hot_us)
+        if (
+            math.isfinite(lh_base)
+            and math.isfinite(lh_eval)
+            and lh_base > 0.0
+            and lh_eval > 0.0
+        ):
+            delta_tau_hot_us = max(
+                0.0, lh_base - rho_bw * lh_eval - ANCHOR_HOT_DEADBAND_US
+            )
+
+    return {
+        "rho_bw": rho_bw,
+        "delta_tau_cold_us": delta_tau_cold_us,
+        "delta_tau_hot_us": delta_tau_hot_us,
+    }
