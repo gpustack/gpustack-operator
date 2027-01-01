@@ -1630,29 +1630,66 @@ async def _invoke_plugin_mutation(
 ) -> Any:
     """Serialize sync/async plugin mutations with single-flight protection.
 
-    If a previous timed-out sync call is still running on a worker thread, the
-    non-blocking lock acquisition fails fast with _PluginMutationBusyError so two
-    mutations can never concurrently mutate engine dispatch state.
+    Acquires _PLUGIN_MUTATION_LOCK before invoking fn and keeps it held
+    continuously across any returned awaitable. If a previous timed-out sync
+    call is still running on a worker thread, non-blocking acquisition fails
+    fast with _PluginMutationBusyError so mutations never interleave.
     """
+    if not _PLUGIN_MUTATION_LOCK.acquire(blocking=False):
+        raise _PluginMutationBusyError
+
     if inspect.iscoroutinefunction(fn):
-        if not _PLUGIN_MUTATION_LOCK.acquire(blocking=False):
-            raise _PluginMutationBusyError
         try:
             return await asyncio.wait_for(fn(*args), timeout=timeout)
         finally:
             _PLUGIN_MUTATION_LOCK.release()
 
-    def _guarded_sync() -> Any:
-        if not _PLUGIN_MUTATION_LOCK.acquire(blocking=False):
-            raise _PluginMutationBusyError
+    handoff_lock = threading.Lock()
+    timed_out = False
+    handed_off_awaitable = False
+    handed_off_obj: Any = None
+
+    def _run_sync() -> Any:
+        nonlocal handed_off_awaitable, handed_off_obj
+        release_in_thread = True
         try:
-            return fn(*args)
+            res = fn(*args)
+            if inspect.isawaitable(res):
+                with handoff_lock:
+                    if timed_out:
+                        close_fn = getattr(res, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                        return None
+                    handed_off_awaitable = True
+                    handed_off_obj = res
+                    release_in_thread = False
+            return res
+        finally:
+            if release_in_thread:
+                _PLUGIN_MUTATION_LOCK.release()
+
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(_run_sync), timeout=timeout)
+    except BaseException:
+        with handoff_lock:
+            timed_out = True
+            must_release = handed_off_awaitable
+            abandoned = handed_off_obj
+            handed_off_awaitable = False
+            handed_off_obj = None
+        if must_release:
+            close_fn = getattr(abandoned, "close", None)
+            if callable(close_fn):
+                close_fn()
+            _PLUGIN_MUTATION_LOCK.release()
+        raise
+
+    if handed_off_awaitable:
+        try:
+            return await asyncio.wait_for(res, timeout=timeout)
         finally:
             _PLUGIN_MUTATION_LOCK.release()
-
-    res = await asyncio.wait_for(asyncio.to_thread(_guarded_sync), timeout=timeout)
-    if inspect.isawaitable(res):
-        return await asyncio.wait_for(res, timeout=timeout)
     return res
 
 

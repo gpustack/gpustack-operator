@@ -914,5 +914,41 @@ def test_plugin_delegation_handles_exceptions_partial_revert_and_timeouts(
         code_d, body_d = asyncio.run(delegate_diagnostics(engine="vllm", backend=None))
         assert code_d == 500
         assert body_d["error"] == "plugin_diagnostics_failed"
+
+        # 5. Sync callable returning a coroutine holds the single-flight lock across the await.
+        async_wrapper_code = (
+            _SAMPLE_PLUGIN_CODE
+            + "\nimport asyncio\n"
+            + "\ndef apply_artifact(engine_ctx, payload):\n"
+            + "    async def _coro():\n"
+            + "        await asyncio.sleep(0.1)\n"
+            + "        return {'applied': True}\n"
+            + "    return _coro()\n"
+        )
+        async_root = _stage_plugin_bundle(
+            tmp_path / "sync_returning_coro_bundle",
+            pkg_name="sync_returning_coro_pkg",
+            module_code=async_wrapper_code,
+            optional_methods=["apply_artifact"],
+        )
+
+        async def _concurrent_sync_coro() -> tuple[
+            tuple[int, dict[str, object]], tuple[int, dict[str, object]]
+        ]:
+            t1 = asyncio.create_task(
+                delegate_apply_artifact(
+                    {}, engine="vllm", backend=None, plugin_dir=async_root
+                )
+            )
+            await asyncio.sleep(0.02)
+            second = await delegate_apply_artifact(
+                {}, engine="vllm", backend=None, plugin_dir=async_root
+            )
+            first = await t1
+            return first, second
+
+        (c1, b1), (c2, b2) = asyncio.run(_concurrent_sync_coro())
+        assert c1 == 200 and b1["applied"] is True
+        assert c2 == 409 and b2["error"] == "plugin_mutation_in_progress"
     finally:
         reset_process_plugin_state()
