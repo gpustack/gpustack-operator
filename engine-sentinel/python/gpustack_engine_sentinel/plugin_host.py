@@ -87,6 +87,8 @@ class LoadedEnginePlugin:
     introspect_execution_topology: Callable[..., Mapping[str, Any]] | None = None
     resolve_dispatch_policy: Callable[..., Mapping[str, Any]] | None = None
     verify_dispatch_admissibility: Callable[..., Mapping[str, Any]] | None = None
+    worker_probe_rpc: Callable[..., Any] | None = None
+    on_model_loaded: Callable[..., Any] | None = None
 
 
 def _fail(code: str, message: str, plugin_dir: Path | str | None = None) -> None:
@@ -1256,6 +1258,8 @@ def load_engine_plugin(
         verify_dispatch_admissibility=optional_callables[
             "verify_dispatch_admissibility"
         ],
+        worker_probe_rpc=optional_callables["worker_probe_rpc"],
+        on_model_loaded=optional_callables["on_model_loaded"],
     )
 
 
@@ -1486,6 +1490,73 @@ def _read_artifact_manifest_dict(
         return None
 
 
+def delegate_worker_probe_rpc(
+    worker: Any,
+    *,
+    engine: str,
+    op: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Delegate a rank-0 worker probe RPC to an override handler or the staged ForgeEnginePlugin/v1."""
+    rpc_payload = dict(payload) if isinstance(payload, Mapping) else {}
+    handler = getattr(worker, "_gpustack_plugin_probe_rpc", None)
+    if callable(handler):
+        try:
+            res = handler(op, rpc_payload)
+        except Exception as exc:
+            LOGGER.warning(
+                "Worker _gpustack_plugin_probe_rpc failed for %s op=%s",
+                engine,
+                op,
+                exc_info=True,
+            )
+            return {
+                "ok": False,
+                "error_code": "probe_worker_error",
+                "message": str(exc),
+            }
+        return dict(res) if isinstance(res, Mapping) else {"ok": True, "result": res}
+
+    try:
+        active_plugin = load_engine_plugin()
+    except EnginePluginLoadError as exc:
+        return {
+            "ok": False,
+            "error_code": "engine_plugin_load_error",
+            "message": str(exc),
+        }
+
+    if active_plugin is None:
+        return {
+            "ok": False,
+            "error_code": "engine_plugin_required",
+            "message": "ENGINE_PLUGIN_REQUIRED: ForgeEnginePlugin/v1 bundle not staged in worker",
+        }
+
+    if callable(active_plugin.worker_probe_rpc):
+        try:
+            res = active_plugin.worker_probe_rpc(worker, engine, op, rpc_payload)
+        except Exception as exc:
+            LOGGER.warning(
+                "ForgeEnginePlugin/v1 worker_probe_rpc failed for %s op=%s",
+                engine,
+                op,
+                exc_info=True,
+            )
+            return {
+                "ok": False,
+                "error_code": "probe_worker_error",
+                "message": str(exc),
+            }
+        return dict(res) if isinstance(res, Mapping) else {"ok": True, "result": res}
+
+    return {
+        "ok": False,
+        "error_code": "unsupported_engine_version",
+        "message": f"Loaded ForgeEnginePlugin/v1 does not expose worker_probe_rpc for {engine}",
+    }
+
+
 def attach_plugin_model_runner_hook(
     mod: Any,
     *,
@@ -1530,52 +1601,68 @@ def attach_plugin_model_runner_hook(
             active_plugin: LoadedEnginePlugin,
         ) -> Callable[..., Any]:
             def _wrapped_load_model(self: Any, *args: Any, **kwargs: Any) -> Any:
-                manifest = _read_artifact_manifest_dict() or {}
-                try:
-                    active_plugin.install_dispatch(
-                        {
-                            "engine": eng,
-                            "target": tgt,
-                            "model_runner": self,
-                            "model": None,
-                            "phase": "pre_load",
-                            "artifact_dir": os.environ.get(
-                                ENV_KERNEL_ARTIFACT_DIR, ""
-                            ).strip(),
-                        },
-                        manifest,
-                        None,
-                    )
-                except Exception:
-                    LOGGER.warning(
-                        "ForgeEnginePlugin/v1 pre_load install_dispatch failed on %s",
-                        tgt,
-                        exc_info=True,
-                    )
+                manifest = _read_artifact_manifest_dict()
+                artifact_dir = os.environ.get(ENV_KERNEL_ARTIFACT_DIR, "").strip()
+                if isinstance(manifest, dict) and manifest:
+                    try:
+                        active_plugin.install_dispatch(
+                            {
+                                "engine": eng,
+                                "target": tgt,
+                                "model_runner": self,
+                                "model": None,
+                                "phase": "pre_load",
+                                "artifact_dir": artifact_dir,
+                            },
+                            manifest,
+                            None,
+                        )
+                    except Exception:
+                        LOGGER.warning(
+                            "ForgeEnginePlugin/v1 pre_load install_dispatch failed on %s",
+                            tgt,
+                            exc_info=True,
+                        )
                 result = orig_fn(self, *args, **kwargs)
-                try:
-                    post_res = active_plugin.install_dispatch(
-                        {
-                            "engine": eng,
-                            "target": tgt,
-                            "model_runner": self,
-                            "model": getattr(self, "model", None),
-                            "phase": "post_load",
-                            "artifact_dir": os.environ.get(
-                                ENV_KERNEL_ARTIFACT_DIR, ""
-                            ).strip(),
-                        },
-                        manifest,
-                        None,
-                    )
-                    if isinstance(post_res, Mapping):
-                        record_process_kernel_report(post_res)
-                except Exception:
-                    LOGGER.warning(
-                        "ForgeEnginePlugin/v1 post_load install_dispatch failed on %s",
-                        tgt,
-                        exc_info=True,
-                    )
+                if isinstance(manifest, dict) and manifest:
+                    try:
+                        post_res = active_plugin.install_dispatch(
+                            {
+                                "engine": eng,
+                                "target": tgt,
+                                "model_runner": self,
+                                "model": getattr(self, "model", None),
+                                "phase": "post_load",
+                                "artifact_dir": artifact_dir,
+                            },
+                            manifest,
+                            None,
+                        )
+                        if isinstance(post_res, Mapping):
+                            record_process_kernel_report(post_res)
+                    except Exception:
+                        LOGGER.warning(
+                            "ForgeEnginePlugin/v1 post_load install_dispatch failed on %s",
+                            tgt,
+                            exc_info=True,
+                        )
+                elif manifest is None and callable(active_plugin.on_model_loaded):
+                    try:
+                        active_plugin.on_model_loaded(
+                            {
+                                "engine": eng,
+                                "target": tgt,
+                                "model_runner": self,
+                                "model": getattr(self, "model", None),
+                                "phase": "post_load",
+                            }
+                        )
+                    except Exception:
+                        LOGGER.debug(
+                            "ForgeEnginePlugin/v1 post_load on_model_loaded failed on %s",
+                            tgt,
+                            exc_info=True,
+                        )
                 return result
 
             _wrapped_load_model._gpustack_plugin_wrapped = True  # type: ignore[attr-defined]

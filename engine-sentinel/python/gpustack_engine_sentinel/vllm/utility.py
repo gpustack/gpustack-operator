@@ -9,6 +9,7 @@ from typing import Any
 
 from gpustack_engine_sentinel.plugin_host import (
     aggregate_kernel_reports,
+    delegate_worker_probe_rpc,
     get_process_kernel_report,
     get_process_worker_boot_id,
     set_process_worker_identity,
@@ -376,18 +377,10 @@ def _worker_tp_rank(worker: Any) -> int:
 def _vllm_worker_plugin_probe_rpc(
     worker: Any, op: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    """Delegate probe RPC on rank-0 worker to a plugin-installed handler when present."""
+    """Delegate probe RPC on rank-0 worker to the active ForgeEnginePlugin/v1 bundle."""
     if _worker_tp_rank(worker) != 0:
         return {"ok": True, "skipped": True}
-    handler = getattr(worker, "_gpustack_plugin_probe_rpc", None)
-    if callable(handler):
-        res = handler(op, payload)
-        return res if isinstance(res, dict) else {"ok": True, "result": res}
-    return {
-        "ok": False,
-        "error_code": "unsupported_engine_version",
-        "message": "No ForgeEnginePlugin/v1 worker probe handler installed on vLLM rank-0 worker",
-    }
+    return delegate_worker_probe_rpc(worker, engine="vllm", op=op, payload=payload)
 
 
 def _enrich_worker_report(worker: Any, raw: dict[str, Any]) -> dict[str, Any]:
@@ -479,7 +472,14 @@ def _dispatch_rank0_worker(engine_core: Any, fn: Any, *args: Any) -> dict[str, A
                     "error_code": "unsupported_engine_version",
                     "message": "vLLM collective_rpc returned empty worker list",
                 }
-            res = res[0]
+            res = next(
+                (
+                    item
+                    for item in res
+                    if isinstance(item, dict) and not item.get("skipped")
+                ),
+                res[0],
+            )
         if isinstance(res, dict):
             return res
         return {"ok": True, "result": res}

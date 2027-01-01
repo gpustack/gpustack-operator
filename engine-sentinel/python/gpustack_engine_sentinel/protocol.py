@@ -75,6 +75,8 @@ OPTIONAL_ENGINE_PLUGIN_METHODS: tuple[str, ...] = (
     "introspect_execution_topology",
     "resolve_dispatch_policy",
     "verify_dispatch_admissibility",
+    "worker_probe_rpc",
+    "on_model_loaded",
 )
 
 ENGINE_VLLM = "vllm"
