@@ -51,6 +51,19 @@ versions before reasoning about behavior; site docs or a merged PR may describe 
   inputs. Ordinary wording edits
   need no index change if routing remains accurate. Run `make lint docs`.
 
+## Golden rules
+
+- **History-first & anti-oscillation**: Before modifying any guard, threshold, controller state
+  machine, or sentinel/verifier contract, run `git log -n 10 --oneline -- <file>` and
+  `git log -S <symbol>` (and check owning `specs/`). Never revert or weaken a prior fix for one
+  scenario to satisfy another — solve the shared invariant or explicit policy enum so both scenarios
+  hold, and preserve existing regression tests.
+- **Cross-boundary symmetry in one pass**: When updating mirrored contracts (`engine-sentinel` ↔
+  `forgevo`, `CUDA` ↔ `ROCm`, Go schema ↔ Python runtime), verify and align both sides together
+  rather than splitting across reactive follow-up patches.
+- **First-principles bounds over magic constants**: Tie thresholds and timing/scheduling limits to
+  physical, protocol, or measured hardware boundaries rather than empirical one-trace tweaks.
+
 ## Development
 
 See `docs/contribute/development.md` for build/lint/test commands, code generation, and vendored dependencies.
