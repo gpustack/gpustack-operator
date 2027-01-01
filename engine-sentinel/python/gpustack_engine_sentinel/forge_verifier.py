@@ -7596,22 +7596,41 @@ def _enforce_probed_traffic_mass_coverage(
             "covered_time_mass_ratio": 1.0,
         }
 
-    total_call_w = sum(r["w_call"] for r in obs_rows)
-    total_time_w = sum(r["w_time"] for r in obs_rows)
-    covered_call_w = sum(r["w_call"] for r in obs_rows if r["covered"])
-    covered_time_w = sum(r["w_time"] for r in obs_rows if r["covered"])
+    # Aggregate probed call/time mass per token-coordinate bucket before Clause C1
+    # dominance checks so a single bucket represented by multiple workload rows is
+    # never undercounted or split across duplicate rows.
+    bucket_totals: dict[tuple[int | None, bool], dict[str, Any]] = {}
+    for row in obs_rows:
+        bkey = (row["axis_val"], bool(row["covered"]))
+        agg = bucket_totals.get(bkey)
+        if agg is None:
+            bucket_totals[bkey] = {
+                "axis_val": row["axis_val"],
+                "covered": bool(row["covered"]),
+                "w_call": float(row["w_call"]),
+                "w_time": float(row["w_time"]),
+            }
+        else:
+            agg["w_call"] += float(row["w_call"])
+            agg["w_time"] += float(row["w_time"])
+    obs_buckets = list(bucket_totals.values())
+
+    total_call_w = sum(r["w_call"] for r in obs_buckets)
+    total_time_w = sum(r["w_time"] for r in obs_buckets)
+    covered_call_w = sum(r["w_call"] for r in obs_buckets if r["covered"])
+    covered_time_w = sum(r["w_time"] for r in obs_buckets if r["covered"])
     rho_call = covered_call_w / total_call_w if total_call_w > 0.0 else 0.0
     rho_time = covered_time_w / total_time_w if total_time_w > 0.0 else 0.0
 
     max_cov_call_share = max(
-        (r["w_call"] / total_call_w for r in obs_rows if r["covered"]),
+        (r["w_call"] / total_call_w for r in obs_buckets if r["covered"]),
         default=0.0,
     )
     max_uncov_call_share = max(
-        (r["w_call"] / total_call_w for r in obs_rows if not r["covered"]),
+        (r["w_call"] / total_call_w for r in obs_buckets if not r["covered"]),
         default=0.0,
     )
-    has_uncovered_obs = any(not r["covered"] for r in obs_rows)
+    has_uncovered_obs = any(not r["covered"] for r in obs_buckets)
 
     if max_uncov_call_share > max_cov_call_share + 1e-9:
         raise RuntimeError(
@@ -7621,7 +7640,7 @@ def _enforce_probed_traffic_mass_coverage(
         )
 
     if has_uncovered_obs and (
-        rho_call < 0.5 - 1e-9 or (len(obs_rows) == 1 and rho_call < 1.0 - 1e-9)
+        rho_call < 0.5 - 1e-9 or (len(obs_buckets) == 1 and rho_call < 1.0 - 1e-9)
     ):
         raise RuntimeError(
             "TRAFFIC_MASS_BLINDSPOT: BELOW_TRAFFIC_MASS_FLOOR "
@@ -10060,6 +10079,8 @@ def _enforce_entry_pre_exec_admissibility(
     all_capture_units: Sequence[Mapping[str, Any]],
     unique_definitions: Sequence[Mapping[str, Any]],
     request_model_profile: Mapping[str, Any] | None,
+    preloaded_manifest: Mapping[str, Any] | None = None,
+    preloaded_status: Any = None,
 ) -> None:
     """Enforce probed traffic-mass coverage and optional plugin admissibility dry-run before execution."""
     if entry_launch_table is not None or entry_covered_ranges:
@@ -10086,6 +10107,8 @@ def _enforce_entry_pre_exec_admissibility(
             capture_units=all_capture_units,
             definitions=unique_definitions,
             model_profile=request_model_profile,
+            preloaded_manifest=preloaded_manifest,
+            preloaded_status=preloaded_status,
         )
         if not dry_res.get("passed"):
             raise RuntimeError(
@@ -10598,6 +10621,20 @@ def verify_forge_output(
                     )
                 )
 
+        preloaded_dispatch_status: Any = None
+        if (
+            validated_entries
+            and active_plugin is not None
+            and active_plugin.verify_dispatch_admissibility is not None
+        ):
+            preloaded_dispatch_status = _preload_dispatch_status(
+                out_root,
+                manifest_compat=manifest_compat,
+                enable_device_aot=eff_enable_device_aot,
+                max_workspace_bytes=eff_max_ws,
+                active_plugin=active_plugin,
+            )
+
         def _run_one_validated_entry(
             idx: int,
             entry: dict[str, Any],
@@ -10628,6 +10665,8 @@ def verify_forge_output(
                     all_capture_units=all_capture_units,
                     unique_definitions=unique_definitions,
                     request_model_profile=request_model_profile,
+                    preloaded_manifest=manifest,
+                    preloaded_status=preloaded_dispatch_status,
                 )
                 if executor is not None:
                     evaluation = executor(
@@ -11787,6 +11826,30 @@ def _extract_admissibility_entry_payload(
     return raw_res
 
 
+def _preload_dispatch_status(
+    bundle_root: Path,
+    *,
+    manifest_compat: Mapping[str, Any],
+    enable_device_aot: bool | None,
+    max_workspace_bytes: int,
+    active_plugin: LoadedEnginePlugin | None,
+) -> Any:
+    """Load KernelLoadStatus once per bundle for reuse across multi-entry admissibility dry-runs."""
+    from gpustack_engine_sentinel.kernel_loader import load_kernel_dispatch_manifest
+
+    return load_kernel_dispatch_manifest(
+        str(bundle_root),
+        engine=str(manifest_compat.get("engine") or "") or None,
+        engine_version=str(manifest_compat.get("engineVersion") or "") or None,
+        manufacturer=str(manifest_compat.get("manufacturer") or "") or None,
+        architecture=str(manifest_compat.get("architecture") or "") or None,
+        enable_device_aot=enable_device_aot,
+        max_workspace_bytes=max_workspace_bytes,
+        allow_capture_units=True,
+        engine_plugin=active_plugin,
+    )
+
+
 def _verify_plugin_dispatch_dry_run(
     bundle_root: Path,
     entry: Mapping[str, Any],
@@ -11800,12 +11863,13 @@ def _verify_plugin_dispatch_dry_run(
     capture_units: Sequence[Mapping[str, Any]] = (),
     definitions: Sequence[Mapping[str, Any]] = (),
     model_profile: Mapping[str, Any] | None = None,
+    preloaded_manifest: Mapping[str, Any] | None = None,
+    preloaded_status: Any = None,
 ) -> dict[str, Any]:
     """Verify bundle dispatch admissibility via plugin dry-run with legacy fallback."""
     from gpustack_engine_sentinel.kernel_loader import (
         KernelDispatchRegistry,
         PluginDeviceLauncherAdapter,
-        load_kernel_dispatch_manifest,
     )
 
     raw_key = str(entry.get("localKernelKey") or "").strip()
@@ -11815,16 +11879,16 @@ def _verify_plugin_dispatch_dry_run(
             "op_family"
         ]
 
-    loaded = load_kernel_dispatch_manifest(
-        str(bundle_root),
-        engine=str(manifest_compat.get("engine") or "") or None,
-        engine_version=str(manifest_compat.get("engineVersion") or "") or None,
-        manufacturer=str(manifest_compat.get("manufacturer") or "") or None,
-        architecture=str(manifest_compat.get("architecture") or "") or None,
-        enable_device_aot=enable_device_aot,
-        max_workspace_bytes=max_workspace_bytes,
-        allow_capture_units=True,
-        engine_plugin=active_plugin,
+    loaded = (
+        preloaded_status
+        if preloaded_status is not None
+        else _preload_dispatch_status(
+            bundle_root,
+            manifest_compat=manifest_compat,
+            enable_device_aot=enable_device_aot,
+            max_workspace_bytes=max_workspace_bytes,
+            active_plugin=active_plugin,
+        )
     )
     if loaded.kernel_load_error or raw_key not in loaded.overrides:
         return {
@@ -11846,8 +11910,12 @@ def _verify_plugin_dispatch_dry_run(
         registry._stats_for_unlocked(k)
 
     adapter = PluginDeviceLauncherAdapter(registry, loaded)
-    manifest_copy = json.loads(
-        (bundle_root / "dispatch-manifest.json").read_text(encoding="utf-8")
+    manifest_copy = (
+        dict(preloaded_manifest)
+        if preloaded_manifest is not None
+        else json.loads(
+            (bundle_root / "dispatch-manifest.json").read_text(encoding="utf-8")
+        )
     )
     single_entry_manifest = dict(manifest_copy)
     single_entry_manifest["entries"] = [dict(entry)]
@@ -12046,6 +12114,7 @@ def _verify_plugin_dispatch_dry_run(
             "applicable_invocations": 0,
             "shape_mismatches": 0,
             "runtime_fallbacks": 0,
+            "traffic_mass_blindspot": True,
             "admissible": False,
             "traffic_mass_ok": False,
             "passed": False,
@@ -12194,6 +12263,8 @@ def _run_default_seed_dispatch_predicate_check(
     capture_units: Sequence[Mapping[str, Any]] = (),
     definitions: Sequence[Mapping[str, Any]] = (),
     model_profile: Mapping[str, Any] | None = None,
+    preloaded_manifest: Mapping[str, Any] | None = None,
+    preloaded_status: Any = None,
 ) -> dict[str, Any]:
     """Verify seed bundle dispatch predicates via plugin admissibility dry-run or legacy fallback."""
     return _verify_plugin_dispatch_dry_run(
@@ -12208,6 +12279,8 @@ def _run_default_seed_dispatch_predicate_check(
         capture_units=capture_units,
         definitions=definitions,
         model_profile=model_profile,
+        preloaded_manifest=preloaded_manifest,
+        preloaded_status=preloaded_status,
     )
 
 
@@ -12305,6 +12378,18 @@ def run_preflight_seed_bundle(
         with contextlib.suppress(EnginePluginLoadError):
             active_plugin = load_engine_plugin()
 
+    preloaded_preflight_status = (
+        _preload_dispatch_status(
+            bundle_root,
+            manifest_compat=manifest_compat,
+            enable_device_aot=enable_device_aot,
+            max_workspace_bytes=eff_max_ws,
+            active_plugin=active_plugin,
+        )
+        if dispatch_predicate_checker is None
+        else None
+    )
+
     dispatch_failures: list[str] = []
     for entry in manifest.get("entries") or []:
         if not isinstance(entry, dict):
@@ -12332,6 +12417,8 @@ def run_preflight_seed_bundle(
                 capture_units=all_capture_units,
                 definitions=unique_definitions,
                 model_profile=request_model_profile,
+                preloaded_manifest=manifest,
+                preloaded_status=preloaded_preflight_status,
             )
         applicable = int(stats.get("applicable_invocations", 0) or 0)
         mismatches = int(stats.get("shape_mismatches", 0) or 0)

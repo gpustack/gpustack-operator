@@ -541,11 +541,19 @@ def _extract_moe_runtime_hints(
     named_modules = getattr(model, "named_modules", None)
     if callable(named_modules):
         visited = 0
-        with contextlib.suppress(Exception):
-            for _mname, mod in named_modules():
-                visited += 1
-                if visited > 512:
-                    break
+        try:
+            mod_iter = iter(named_modules())
+        except Exception:
+            mod_iter = iter(())
+        while visited < 512:
+            try:
+                _mname, mod = next(mod_iter)
+            except StopIteration:
+                break
+            except Exception:
+                break
+            visited += 1
+            try:
                 cls_lower = type(mod).__name__.lower()
                 if "moe" not in cls_lower:
                     continue
@@ -555,6 +563,8 @@ def _extract_moe_runtime_hints(
                 if qm is not None:
                     _inspect_obj(qm)
                     _inspect_obj(getattr(qm, "moe_config", None))
+            except Exception:
+                continue
 
     return sorted(block_sizes), rocm_aiter
 

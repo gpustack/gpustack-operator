@@ -1543,6 +1543,8 @@ def _extract_enum_or_str(val: Any, *, max_len: int = 64) -> str | None:
 
 
 def _extract_sorted_pos_ints(val: Any, *, max_len: int) -> list[int]:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return [int(val)] if max_len > 0 else []
     if not isinstance(val, (list, tuple, set)):
         return []
     seen = sorted(

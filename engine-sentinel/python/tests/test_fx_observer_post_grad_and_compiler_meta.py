@@ -277,11 +277,17 @@ def test_vllm_worker_extracts_bounded_compilation_config_and_moe_hints() -> None
                 block_size_m=bsm, rocm_aiter_moe_enabled=False
             )
 
+    class _RaisingMoE:
+        @property
+        def block_size_m(self) -> int:
+            raise RuntimeError("lazy moe property unavailable")
+
     class _FakeModel:
         def named_modules(self) -> list[tuple[str, Any]]:
             return [
-                ("layers.0.mlp", _FusedMoE(16)),
-                ("layers.1.mlp", _FusedMoE(32)),
+                ("layers.0.broken_moe", _RaisingMoE()),
+                ("layers.1.mlp", _FusedMoE(16)),
+                ("layers.2.mlp", _FusedMoE(32)),
             ]
 
     comp_cfg = types.SimpleNamespace(
@@ -418,6 +424,18 @@ def test_sglang_extracts_and_merges_bounded_compilation_config() -> None:
     )
     assert merged["compilation_config"]["cudagraph_capture_sizes"] == [1, 2, 4, 8, 16]
     assert merged["compilation_config"]["use_inductor"] is True
+
+    # Scalar int piecewise_cuda_graph_tokens / cuda_graph_bs survive sanitization.
+    scalar_args = types.SimpleNamespace(
+        enable_torch_compile=True,
+        cuda_graph_bs=16,
+        piecewise_cuda_graph_tokens=32,
+    )
+    scalar_meta = sglang_hooks.SGLangSentinelBackend._extract_sglang_raw_metadata(
+        types.SimpleNamespace(model_config=None, server_args=scalar_args)
+    )
+    assert scalar_meta["compilation_config"]["cudagraph_capture_sizes"] == [16]
+    assert scalar_meta["compilation_config"]["compile_sizes"] == [32]
 
     # Minimal mock without compiler attributes omits compilation_config cleanly.
     empty_meta = sglang_hooks.SGLangSentinelBackend._extract_sglang_raw_metadata(

@@ -7542,6 +7542,29 @@ def test_probed_traffic_mass_coverage_blocks_round8a_gen3_blindspot(
     assert tie_res["passed"] is True
     assert tie_res["covered_call_mass_ratio"] == pytest.approx(0.5)
 
+    # 3b. Duplicate rows mapping to the same token bucket aggregate before C1 dominance check
+    # (60% covered at t=4 split 30+30 vs 40% uncovered at t=16 -> passes!), while a genuine
+    # 3-bucket C1 violation (t=1:30, t=4:30 covered vs t=16:40 uncovered) still fails closed.
+    split_bucket_res = fv._enforce_probed_traffic_mass_coverage(
+        [
+            {"axes": {"num_tokens": 4}, "call_count": 30},
+            {"axes": {"num_tokens": 4}, "call_count": 30},
+            {"axes": {"num_tokens": 16}, "call_count": 40},
+        ],
+        covered_token_ranges=[(1, 8)],
+    )
+    assert split_bucket_res["passed"] is True
+    assert split_bucket_res["covered_call_mass_ratio"] == pytest.approx(0.6)
+    with pytest.raises(RuntimeError, match="DOMINANT_BUCKET_UNCOVERED"):
+        fv._enforce_probed_traffic_mass_coverage(
+            [
+                {"axes": {"num_tokens": 1}, "call_count": 30},
+                {"axes": {"num_tokens": 4}, "call_count": 30},
+                {"axes": {"num_tokens": 16}, "call_count": 40},
+            ],
+            covered_token_ranges=[(1, 8)],
+        )
+
     # 4. dense_gemv scopes D_op to rooflineMaxSearchTokens so prefill M=1024 does not block [1, 16].
     gemv_res = fv._enforce_probed_traffic_mass_coverage(
         [
@@ -7844,4 +7867,5 @@ def test_verify_plugin_dispatch_dry_run_admissibility_and_legacy_fallback(
     )
     assert dry_legacy_blocked["passed"] is False
     assert dry_legacy_blocked["traffic_mass_ok"] is False
+    assert dry_legacy_blocked["traffic_mass_blindspot"] is True
     assert "TRAFFIC_MASS_BLINDSPOT" in dry_legacy_blocked["reason"]
