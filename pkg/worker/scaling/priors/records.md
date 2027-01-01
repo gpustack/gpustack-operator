@@ -34,7 +34,57 @@ The 2026-11-14 InferenceX sync was qualified under these rules:
 
 ## Active Sources
 
-### 2026-12-24 — Refresh InferenceX snapshot digests without profile changes
+### 2027-01-01 — Refresh InferenceX snapshot digests without profile changes
+
+This digest-only refresh supersedes the 2026-12-24 record, which is archived under the
+`## Historical sources` section below. The staged preflight re-merged the refreshed snapshots
+into the catalog and the merge changed no profile, so `pkg/worker/scaling/priors/priors.yaml`
+is untouched and still holds all 385 profiles: 205 aggregated and 180 disaggregated. No shape
+was retired and no new shape qualified, so the retirement log gained no entry on this date.
+Eleven of the twelve benchmark snapshots changed their SHA-256, while
+`Llama-3.3-70B-Instruct-FP8` kept its digest
+(`fa8adf10066cc73ffc9fd111259ab31d8ba2c05336aa3878dc520cb07c98a093`); every row count and
+every per-dataset profile count is unchanged. Counts below were read from the staged preflight
+report captured on 2027-01-01, which pins the upstream InferenceX repository at commit
+`0b0222eb6accfaf7e370995d40d515cd5e4dc43b`.
+The benchmark URLs use `https://inferencex.semianalysis.com/api/v1/benchmarks?model=<query ID>`.
+The downloaded availability file from https://inferencex.semianalysis.com/api/v1/availability has
+SHA-256 `95defe850c4df93dc793ebeb0b6cb9c43b88c83764a869091326c69611dabe01`, replacing the digest
+recorded in the archived 2026-12-24 entry.
+
+The refreshed availability snapshot also lists the slugs `dsv41flash`, `ergo`, `glm5.3flash`,
+`glm5.4`, `kimik3.1`, `minimaxm31flash`, `minimaxm4` and `musespark`; `glm5.4` and `minimaxm4`
+are newly listed since the archived 2026-12-24 entry. None of them carries a verified canonical
+Hugging Face repository, so none was imported and no mapping was guessed; see the refusal table
+below.
+
+| Query ID | Rows | Aggregated | Disaggregated | SHA-256 |
+|---|---:|---:|---:|---|
+| `DeepSeek-R1-0528` | 1333 | 16 | 50 | `bdd0b00e0333a15dba040cc2456889f475115ae6eeb0d6fbd95ec9baee706d2f` |
+| `DeepSeek-V4-Pro` | 935 | 18 | 11 | `4f94344d425079479ac46ed62407855de7958bdb83717c48d34e60c4dbb84182` |
+| `GLM-5` | 512 | 10 | 12 | `1c0f947bd045e79e6529ce9d71a6bfc8cdac97975e0c7db48caa40c56dfbc5b6` |
+| `GLM-5.2` | 200 | 0 | 0 | `ee0762ffd43712518c2e25a10fea52274edd13645d0cfef216f17754178fdebd` |
+| `gpt-oss-120b` | 439 | 22 | 0 | `b0d4bcdeaedd62a563199dfe3c39d9110a12fdfe50b8215ff618def33110a314` |
+| `Kimi-K2.5` | 381 | 18 | 10 | `a0b824398a8bf4d5cd87abecb452abfcb88409f1966b03f72111727da29a1bb8` |
+| `Kimi-K3` | 114 | 1 | 0 | `8e6bdfae39f3ff581ba236266ec5f8fd45d0d188a3f3bcddc1a92c58e8a47b6d` |
+| `Llama-3.3-70B-Instruct-FP8` | 681 | 31 | 0 | `fa8adf10066cc73ffc9fd111259ab31d8ba2c05336aa3878dc520cb07c98a093` |
+| `MiniMax-M2.5` | 704 | 35 | 65 | `89919d393460d2409fac3ea323fcb976b2fc5130933eebd51d4ca71cdb01a033` |
+| `MiniMax-M3` | 1247 | 32 | 22 | `951558a6207d72211a456cb5b456071f998f9f30a7240f9e76b5a6a72c40628b` |
+| `Qwen-3.5-397B-A17B` | 1060 | 22 | 10 | `ae3df63baa00f25239cdfecc3cfadcfcf5b6b8093f64cb1e65dbb693313f8304` |
+| `Qwen3.8-Flash-Next` | 156 | 0 | 0 | `4311c66f0aa9c61d7e82be1c9f32db8ad4cd682cbd62cc1a2542188d69276c68` |
+
+As in the archived captures, the two zero-profile datasets (`GLM-5.2` and `Qwen3.8-Flash-Next`)
+again qualified no shape in either mode.
+Checksums were computed from the downloaded JSON files with `shasum -a 256`.
+
+## Historical sources
+
+### InferenceX, captured 2026-12-24 (superseded by the 2027-01-01 digest refresh)
+
+This record was the active source table until the 2027-01-01 digest refresh above replaced its
+snapshot digests without changing any profile. The text and table are archived as recorded.
+
+#### 2026-12-24 — Refresh InferenceX snapshot digests without profile changes
 
 This digest-only refresh supersedes the 2026-11-22 record, which is archived under the
 `## Historical sources` section below. The staged preflight re-merged the refreshed snapshots
@@ -74,8 +124,6 @@ Face repository, so none was imported and no mapping was guessed; see the refusa
 As in the archived captures, the two zero-profile datasets (`GLM-5.2` and `Qwen3.8-Flash-Next`)
 again qualified no shape in either mode.
 Checksums were computed from the downloaded JSON files with `shasum -a 256`.
-
-## Historical sources
 
 ### InferenceX, captured 2026-11-22 (superseded by the 2026-12-24 digest refresh)
 
@@ -236,7 +284,7 @@ Source URLs and capture dates, per row:
 | MLPerf Inference v6.1 single-QPS Server runs (inspected NVIDIA B300x8 DeepSeek-R1 run) | Publishes TTFT and TPOT P95, no direct ITL, no same-config multi-load boundary | Offline Server throughput has no equivalent interactive SLO; TPOT constraints do not establish an ITL quantile. No eligible capacity profile. |
 | NVIDIA `nv_inference_benchmark.json` (519 rows, snapshot SHA-256 `af85101e389e5b7b479c10ed2d1b3660d268dc31d031895b2bceaf5e89219351`) | No P95/P99 TTFT or ITL, no image, revision, source URL or cache-missed count fields | Missing required latency quantiles and provenance; summaries must not be converted into fabricated P95 observations. |
 | ROCm ATOM dashboard (inspected Qwen3.5-397B FP8, 4x MI355X, TP4 run) | `measurement_valid: false`, precision `null`, inter-token metric measured over collector chunk gaps, engine unsupported by this operator, artifacts expire in 15 days | Unsupported engine and unverifiable measurement validity; vendor results cannot seed another vendor's capacity without lineage. |
-| InferenceX availability slugs `dsv41flash`, `ergo`, `glm5.3flash`, `kimik3.1`, `minimaxm31flash`, `musespark` (2026-12-24 availability snapshot) | Slugs listed by the availability endpoint with no canonical mapping among the staged benchmark queries or catalog models | No verified Hugging Face repository; identity is never guessed, so these entries stay unimported. |
+| InferenceX availability slugs `dsv41flash`, `ergo`, `glm5.3flash`, `glm5.4`, `kimik3.1`, `minimaxm31flash`, `minimaxm4`, `musespark` (2027-01-01 availability snapshot) | Slugs listed by the availability endpoint with no canonical mapping among the staged benchmark queries or catalog models | No verified Hugging Face repository; identity is never guessed, so these entries stay unimported. |
 
 Refusals are evidence about the inspected snapshot or run, not blanket exclusions of the
 source; any future import must pin the actual data snapshot and pass the same qualification.
