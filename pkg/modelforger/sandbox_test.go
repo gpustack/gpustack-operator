@@ -2016,13 +2016,16 @@ func TestBuildSandboxPod_EnginePluginStagingAndKillSwitch(t *testing.T) {
 	require.True(t, verifierPluginMount.ReadOnly, "forge-verifier must mount forge-engine-plugin readOnly=true")
 	require.Equal(t, EnginePluginMountPath, verifierPluginMount.MountPath)
 
-	// External mode disabled (EnableEnginePlugin = false): omits plugin & baseline volumes, initContainers, and verifier env/mount.
+	// External mode disabled (EnableEnginePlugin = false): omits plugin & baseline volumes, initContainers, and verifier env/mount,
+	// and fails closed explicitly with ENGINE_PLUGIN_REQUIRED rather than importing forgevo_verifier.
 	podDisabled, err := BuildSandboxPod(baseSpec(workercore.ModelDeploymentForgerRunnerModeExternal, ptr.To(false)))
 	require.NoError(t, err)
 	require.Len(t, podDisabled.Spec.InitContainers, 2)
 	require.NotContains(t, volumeByName(podDisabled), EnginePluginVolumeName)
 	require.NotContains(t, volumeByName(podDisabled), BaselineVolumeName)
 	require.NotContains(t, envValues(podDisabled.Spec.InitContainers[1]), EnvForgeEnginePluginDir)
+	require.Equal(t, "python3", podDisabled.Spec.InitContainers[1].Command[0])
+	require.Contains(t, strings.Join(podDisabled.Spec.InitContainers[1].Command, " "), "ENGINE_PLUGIN_REQUIRED")
 
 	// Mock mode: never stages engine plugin or forge-baseline even when enabled.
 	podMock, err := BuildSandboxPod(baseSpec(workercore.ModelDeploymentForgerRunnerModeMock, ptr.To(true)))

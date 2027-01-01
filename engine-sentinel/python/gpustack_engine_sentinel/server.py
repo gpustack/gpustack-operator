@@ -268,7 +268,9 @@ class SentinelControlPlane:
         return local_report
 
     async def _resolve_ready_kernel_summary(self) -> dict[str, Any]:
-        local_report = get_process_kernel_report(engine=self.backend.engine)
+        local_report = await asyncio.to_thread(
+            get_process_kernel_report, engine=self.backend.engine
+        )
         get_summary_fn = getattr(self.backend, "get_kernel_summary", None)
         if callable(get_summary_fn):
             try:
@@ -598,8 +600,11 @@ class SentinelControlPlane:
         self,
         body: Any,
         headers: dict[str, str] | list[tuple[bytes, bytes]] | None = None,
+        *,
+        auth_checked: bool = False,
     ) -> tuple[int, dict[str, Any]]:
-        self.probe_manager.check_auth(headers)
+        if not auth_checked:
+            self.probe_manager.check_auth(headers)
         return await delegate_apply_artifact(
             body, engine=self.backend.engine, backend=self.backend
         )
@@ -608,8 +613,11 @@ class SentinelControlPlane:
         self,
         body: Any,
         headers: dict[str, str] | list[tuple[bytes, bytes]] | None = None,
+        *,
+        auth_checked: bool = False,
     ) -> tuple[int, dict[str, Any]]:
-        self.probe_manager.check_auth(headers)
+        if not auth_checked:
+            self.probe_manager.check_auth(headers)
         return await delegate_revert_artifact(
             body, engine=self.backend.engine, backend=self.backend
         )
@@ -807,7 +815,7 @@ class SentinelControlPlane:
                 self.probe_manager.check_auth(raw_headers)
                 body = await _read_json_body(receive)
                 status, payload = await self.handle_post_apply_artifact(
-                    body, raw_headers
+                    body, raw_headers, auth_checked=True
                 )
                 await send_json_response(send, status, payload)
                 return
@@ -820,7 +828,7 @@ class SentinelControlPlane:
                 self.probe_manager.check_auth(raw_headers)
                 body = await _read_json_body(receive)
                 status, payload = await self.handle_post_revert_artifact(
-                    body, raw_headers
+                    body, raw_headers, auth_checked=True
                 )
                 await send_json_response(send, status, payload)
                 return
@@ -1044,7 +1052,7 @@ class SentinelControlPlane:
                     hdrs = dict(request.headers)
                     self.probe_manager.check_auth(hdrs)
                     code, data = await self.handle_post_apply_artifact(
-                        await _read_bounded_json(request), hdrs
+                        await _read_bounded_json(request), hdrs, auth_checked=True
                     )
                 except SentinelError as exc:
                     return JSONResponse(
@@ -1057,7 +1065,7 @@ class SentinelControlPlane:
                     hdrs = dict(request.headers)
                     self.probe_manager.check_auth(hdrs)
                     code, data = await self.handle_post_revert_artifact(
-                        await _read_bounded_json(request), hdrs
+                        await _read_bounded_json(request), hdrs, auth_checked=True
                     )
                 except SentinelError as exc:
                     return JSONResponse(

@@ -821,3 +821,86 @@ def test_control_plane_delegates_forger_endpoints_to_plugin_and_noop_without_plu
         ]
     finally:
         reset_process_plugin_state()
+
+
+def test_plugin_delegation_handles_exceptions_partial_revert_and_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from gpustack_engine_sentinel.plugin_host import (
+        delegate_apply_artifact,
+        delegate_diagnostics,
+        delegate_revert_artifact,
+        get_process_kernel_report,
+        record_process_kernel_report,
+        reset_process_plugin_state,
+    )
+
+    failing_code = (
+        _SAMPLE_PLUGIN_CODE
+        + "\nimport time\n"
+        + "\ndef apply_artifact(engine_ctx, payload):\n"
+        + "    if payload.get('slow'):\n"
+        + "        time.sleep(0.2)\n"
+        + "        return {'applied': True}\n"
+        + "    raise RuntimeError('checksum mismatch mid-apply')\n"
+        + "\ndef revert_artifact(engine_ctx, payload):\n"
+        + "    if payload.get('partial'):\n"
+        + "        return {'reverted': False, 'error': 'partial_revert_failed'}\n"
+        + "    raise RuntimeError('revert boom')\n"
+        + "\ndef collect_post_deploy_diagnostics(*args):\n"
+        + "    raise RuntimeError('diag boom')\n"
+    )
+    plugin_root = _stage_plugin_bundle(
+        tmp_path / "failing_plugin_bundle",
+        pkg_name="failing_plugin_pkg",
+        module_code=failing_code,
+        optional_methods=[
+            "apply_artifact",
+            "revert_artifact",
+            "collect_post_deploy_diagnostics",
+        ],
+    )
+    reset_process_plugin_state()
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_root))
+    try:
+        # 1. Plugin exception on apply_artifact returns structured 500 and records kernel_load_error.
+        code, body = asyncio.run(
+            delegate_apply_artifact({}, engine="vllm", backend=None)
+        )
+        assert code == 500
+        assert body["applied"] is False
+        assert body["error"] == "plugin_apply_failed"
+        assert get_process_kernel_report().get("kernel_load_error") == (
+            "plugin_apply_failed"
+        )
+
+        # 2. Timeout on apply_artifact returns structured 504 without blocking indefinitely.
+        code_t, body_t = asyncio.run(
+            delegate_apply_artifact(
+                {"slow": True}, engine="vllm", backend=None, timeout_seconds=0.05
+            )
+        )
+        assert code_t == 504
+        assert body_t["error"] == "plugin_apply_timeout"
+
+        # 3. Partial revert (reverted: False) returns 500 and does NOT clear kernel report to healthy.
+        record_process_kernel_report(
+            {"loaded_kernel_keys": ["vllm/0.11/nvidia/sm_90/rmsnorm/0123456789abcdef"]}
+        )
+        code_r, body_r = asyncio.run(
+            delegate_revert_artifact({"partial": True}, engine="vllm", backend=None)
+        )
+        assert code_r == 500
+        assert body_r["reverted"] is False
+        assert get_process_kernel_report().get("kernel_load_error") == (
+            "partial_revert_failed"
+        )
+
+        # 4. Plugin exception on diagnostics returns structured 500.
+        code_d, body_d = asyncio.run(delegate_diagnostics(engine="vllm", backend=None))
+        assert code_d == 500
+        assert body_d["error"] == "plugin_diagnostics_failed"
+    finally:
+        reset_process_plugin_state()

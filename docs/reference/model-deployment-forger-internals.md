@@ -163,7 +163,7 @@ three in `Mock` mode):
 3. **`initContainer: forge-baseline`** (`External` mode, plugin enabled): Mounts
    `forge-engine-plugin` read-only and runs `python3 -m forgevo_verifier baseline` inside
    `spec.EngineImage` to write `engine-baselines.json` (`gpustack-forge-baseline/v1`, `16 MiB`
-   `emptyDir`). Caps runtime at `min(60, max(15, activeDeadlineSeconds/20))`, cleans
+   `emptyDir`). Caps runtime at `min(180, max(30, activeDeadlineSeconds/10))`, cleans
    `/tmp/forge-baseline-*`, and exits `0` fail-open on partial calibration.
 4. **`initContainer: forge-runner`**: Mounts `forge-engine-plugin` read-only and reads
    `forge-request.json`, `definitions/*.json`, `workloads/*.jsonl`, optional

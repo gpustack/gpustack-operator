@@ -1016,9 +1016,24 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			}
 		}
 
-		extVerifierCommand := []string{"python3", "-m", "forgevo_verifier", "verify"}
-		extVerifierArgs := verifierArgs(reportPath, spec.Thresholds)
+		var extVerifierCommand, extVerifierArgs []string
+		if enableEnginePlugin {
+			extVerifierCommand = []string{"python3", "-m", "forgevo_verifier", "verify"}
+			extVerifierArgs = verifierArgs(reportPath, spec.Thresholds)
+		} else {
+			// When forger-enable-engine-plugin is disabled in External mode, stage-engine-plugin
+			// is omitted; fail closed explicitly with ENGINE_PLUGIN_REQUIRED instead of failing
+			// with an opaque ModuleNotFoundError on forgevo_verifier.
+			extVerifierCommand = []string{
+				"python3",
+				"-c",
+				`import sys; sys.stderr.write("ENGINE_PLUGIN_REQUIRED: forger-enable-engine-plugin is disabled; stage-engine-plugin omitted\n"); sys.exit(1)`,
+			}
+		}
 		if stateEnabled {
+			wrappedArgs := make([]string, 0, len(extVerifierCommand)+len(extVerifierArgs))
+			wrappedArgs = append(wrappedArgs, extVerifierCommand...)
+			wrappedArgs = append(wrappedArgs, extVerifierArgs...)
 			extVerifierCommand = []string{
 				forgeStepPath,
 				"--role", StepRoleVerifier,
@@ -1027,9 +1042,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				"--skip-if-missing", path.Join(OutputMountPath, DispatchManifestFileName),
 				"--",
 			}
-			extVerifierArgs = append([]string{
-				"python3", "-m", "forgevo_verifier", "verify",
-			}, extVerifierArgs...)
+			extVerifierArgs = wrappedArgs
 		}
 
 		enableDeviceAotEnv := "1"

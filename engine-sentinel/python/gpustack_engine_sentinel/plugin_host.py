@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import hmac
@@ -14,6 +15,7 @@ import re
 import stat
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -1262,15 +1264,23 @@ _PROCESS_WORKER_BOOT_ID = str(uuid.uuid4())
 _PROCESS_WORKER_RANK = 0
 _PROCESS_KERNEL_REPORT: dict[str, Any] = {}
 _PROCESS_ACTIVE_PLUGIN: LoadedEnginePlugin | None = None
+_DIAGNOSTICS_CACHE_TTL_SECONDS = 5.0
+_DIAGNOSTICS_CACHE_MONO: float = 0.0
+_DIAGNOSTICS_CACHE_VALUE: dict[str, Any] | None = None
+_PLUGIN_RPC_TIMEOUT_SECONDS = 30.0
+_PLUGIN_DIAGNOSTICS_TIMEOUT_SECONDS = 5.0
 
 
 def reset_process_plugin_state() -> None:
     """Clear in-process plugin dispatch report cache (used by tests)."""
     global _PROCESS_WORKER_RANK, _PROCESS_ACTIVE_PLUGIN
+    global _DIAGNOSTICS_CACHE_MONO, _DIAGNOSTICS_CACHE_VALUE
     with _PROCESS_STATE_LOCK:
         _PROCESS_WORKER_RANK = 0
         _PROCESS_KERNEL_REPORT.clear()
         _PROCESS_ACTIVE_PLUGIN = None
+        _DIAGNOSTICS_CACHE_MONO = 0.0
+        _DIAGNOSTICS_CACHE_VALUE = None
 
 
 def set_process_worker_identity(
@@ -1293,18 +1303,29 @@ def get_process_worker_boot_id() -> str:
 
 def record_process_kernel_report(report: Mapping[str, Any] | None) -> None:
     """Store the latest plugin-reported kernel status for /ready and /runtime_config."""
+    global _DIAGNOSTICS_CACHE_MONO, _DIAGNOSTICS_CACHE_VALUE
     with _PROCESS_STATE_LOCK:
         _PROCESS_KERNEL_REPORT.clear()
         if isinstance(report, Mapping):
             _PROCESS_KERNEL_REPORT.update(dict(report))
+        _DIAGNOSTICS_CACHE_MONO = 0.0
+        _DIAGNOSTICS_CACHE_VALUE = None
 
 
 def get_process_kernel_report(*, engine: str | None = None) -> dict[str, Any]:
     """Return the latest plugin-reported kernel status for this process, or {} when inactive."""
+    global _DIAGNOSTICS_CACHE_MONO, _DIAGNOSTICS_CACHE_VALUE
     del engine
+    now = time.monotonic()
     with _PROCESS_STATE_LOCK:
         report = dict(_PROCESS_KERNEL_REPORT)
         plugin = _PROCESS_ACTIVE_PLUGIN
+        cached_diag = (
+            dict(_DIAGNOSTICS_CACHE_VALUE)
+            if _DIAGNOSTICS_CACHE_VALUE is not None
+            and (now - _DIAGNOSTICS_CACHE_MONO) < _DIAGNOSTICS_CACHE_TTL_SECONDS
+            else None
+        )
     if not report:
         raw_dir = os.environ.get(ENV_KERNEL_ARTIFACT_DIR, "").strip()
         if raw_dir and _read_artifact_manifest_dict(raw_dir) is None:
@@ -1312,11 +1333,20 @@ def get_process_kernel_report(*, engine: str | None = None) -> dict[str, Any]:
                 "loaded_kernel_keys": [],
                 "kernel_load_error": UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
             }
+    if cached_diag is not None:
+        if cached_diag:
+            report["plugin_post_deploy_diagnostics"] = cached_diag
+        return report
     if plugin is not None and callable(plugin.collect_post_deploy_diagnostics):
         try:
             diag = plugin.collect_post_deploy_diagnostics()
-            if isinstance(diag, Mapping) and diag:
-                report["plugin_post_deploy_diagnostics"] = dict(diag)
+            diag_dict = dict(diag) if isinstance(diag, Mapping) else {}
+            with _PROCESS_STATE_LOCK:
+                if _PROCESS_ACTIVE_PLUGIN is plugin:
+                    _DIAGNOSTICS_CACHE_VALUE = dict(diag_dict)
+                    _DIAGNOSTICS_CACHE_MONO = time.monotonic()
+            if diag_dict:
+                report["plugin_post_deploy_diagnostics"] = diag_dict
         except Exception:
             LOGGER.debug("Plugin collect_post_deploy_diagnostics failed", exc_info=True)
     return report
@@ -1546,17 +1576,44 @@ def attach_plugin_model_runner_hook(
             )
 
 
+async def _invoke_plugin_callable(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout: float,
+) -> Any:
+    """Execute a sync or async plugin callable without stalling the ASGI event loop."""
+    if inspect.iscoroutinefunction(fn):
+        return await asyncio.wait_for(fn(*args), timeout=timeout)
+    res = await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=timeout)
+    if inspect.isawaitable(res):
+        return await asyncio.wait_for(res, timeout=timeout)
+    return res
+
+
+def _has_report_fields(mapping: Mapping[str, Any]) -> bool:
+    return any(
+        k in mapping
+        for k in (
+            "loaded_kernel_keys",
+            "dispatch_manifest_digest",
+            "kernel_load_error",
+            "kernel_dispatch_stats",
+        )
+    )
+
+
 async def delegate_apply_artifact(
     body: Any,
     *,
     engine: str,
     backend: Any,
     plugin_dir: str | Path | None = None,
+    timeout_seconds: float = _PLUGIN_RPC_TIMEOUT_SECONDS,
 ) -> tuple[int, dict[str, Any]]:
     """Delegate POST /gpustack/v1/apply-artifact to the :ro-mounted ForgeEnginePlugin/v1."""
     global _PROCESS_ACTIVE_PLUGIN
     try:
-        plugin = load_engine_plugin(plugin_dir=plugin_dir)
+        plugin = await asyncio.to_thread(load_engine_plugin, plugin_dir)
     except EnginePluginLoadError as exc:
         return (
             500,
@@ -1580,36 +1637,75 @@ async def delegate_apply_artifact(
             },
         )
 
-    with _PROCESS_STATE_LOCK:
-        _PROCESS_ACTIVE_PLUGIN = plugin
-
     ctx = {"engine": engine, "backend": backend}
     payload = body if isinstance(body, dict) else {}
     handler = plugin.apply_artifact
-    if handler is not None:
-        res = handler(ctx, payload)
-    else:
-        manifest = (
-            payload.get("manifest")
-            if isinstance(payload.get("manifest"), dict)
-            else payload
+    try:
+        if handler is not None:
+            res = await _invoke_plugin_callable(
+                handler, ctx, payload, timeout=timeout_seconds
+            )
+        else:
+            manifest = (
+                payload.get("manifest")
+                if isinstance(payload.get("manifest"), dict)
+                else payload
+            )
+            res = await _invoke_plugin_callable(
+                plugin.install_dispatch, ctx, manifest, None, timeout=timeout_seconds
+            )
+    except TimeoutError:
+        LOGGER.warning(
+            "ForgeEnginePlugin/v1 apply_artifact timed out after %.1fs", timeout_seconds
         )
-        res = plugin.install_dispatch(ctx, manifest, None)
-    if inspect.isawaitable(res):
-        res = await res
+        record_process_kernel_report(
+            {"loaded_kernel_keys": [], "kernel_load_error": "plugin_apply_timeout"}
+        )
+        return (
+            504,
+            {
+                "applied": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_apply_timeout",
+                "message": f"Plugin apply_artifact exceeded {timeout_seconds}s timeout",
+            },
+        )
+    except Exception as exc:
+        LOGGER.warning("ForgeEnginePlugin/v1 apply_artifact failed", exc_info=True)
+        record_process_kernel_report(
+            {"loaded_kernel_keys": [], "kernel_load_error": "plugin_apply_failed"}
+        )
+        return (
+            500,
+            {
+                "applied": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_apply_failed",
+                "message": str(exc),
+            },
+        )
+
     out = dict(res) if isinstance(res, Mapping) else {"result": res}
     out.setdefault("applied", True)
     out.setdefault("supported", True)
     out.setdefault("plugin_active", True)
-    if any(
-        k in out
-        for k in (
-            "loaded_kernel_keys",
-            "dispatch_manifest_digest",
-            "kernel_load_error",
-            "kernel_dispatch_stats",
+    if out.get("applied") is False:
+        err_report = (
+            dict(out)
+            if _has_report_fields(out)
+            else {
+                "loaded_kernel_keys": [],
+                "kernel_load_error": str(out.get("error") or "plugin_apply_failed"),
+            }
         )
-    ):
+        record_process_kernel_report(err_report)
+        return 500, out
+
+    with _PROCESS_STATE_LOCK:
+        _PROCESS_ACTIVE_PLUGIN = plugin
+    if _has_report_fields(out):
         record_process_kernel_report(out)
     return 200, out
 
@@ -1620,10 +1716,11 @@ async def delegate_revert_artifact(
     engine: str,
     backend: Any,
     plugin_dir: str | Path | None = None,
+    timeout_seconds: float = _PLUGIN_RPC_TIMEOUT_SECONDS,
 ) -> tuple[int, dict[str, Any]]:
     """Delegate POST /gpustack/v1/revert-artifact to the :ro-mounted ForgeEnginePlugin/v1."""
     try:
-        plugin = load_engine_plugin(plugin_dir=plugin_dir)
+        plugin = await asyncio.to_thread(load_engine_plugin, plugin_dir)
     except EnginePluginLoadError as exc:
         return (
             500,
@@ -1659,15 +1756,62 @@ async def delegate_revert_artifact(
         )
     ctx = {"engine": engine, "backend": backend}
     payload = body if isinstance(body, dict) else {}
-    res = plugin.revert_artifact(ctx, payload)
-    if inspect.isawaitable(res):
-        res = await res
+    try:
+        res = await _invoke_plugin_callable(
+            plugin.revert_artifact, ctx, payload, timeout=timeout_seconds
+        )
+    except TimeoutError:
+        LOGGER.warning(
+            "ForgeEnginePlugin/v1 revert_artifact timed out after %.1fs",
+            timeout_seconds,
+        )
+        record_process_kernel_report(
+            {"loaded_kernel_keys": [], "kernel_load_error": "plugin_revert_timeout"}
+        )
+        return (
+            504,
+            {
+                "reverted": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_revert_timeout",
+                "message": f"Plugin revert_artifact exceeded {timeout_seconds}s timeout",
+            },
+        )
+    except Exception as exc:
+        LOGGER.warning("ForgeEnginePlugin/v1 revert_artifact failed", exc_info=True)
+        record_process_kernel_report(
+            {"loaded_kernel_keys": [], "kernel_load_error": "plugin_revert_failed"}
+        )
+        return (
+            500,
+            {
+                "reverted": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_revert_failed",
+                "message": str(exc),
+            },
+        )
+
     out = dict(res) if isinstance(res, Mapping) else {"result": res}
     out.setdefault("reverted", True)
     out.setdefault("supported", True)
     out.setdefault("plugin_active", True)
-    record_process_kernel_report({})
-    return 200, out
+    if out.get("reverted") is True:
+        record_process_kernel_report({})
+        return 200, out
+
+    if _has_report_fields(out):
+        record_process_kernel_report(out)
+    else:
+        record_process_kernel_report(
+            {
+                "loaded_kernel_keys": [],
+                "kernel_load_error": str(out.get("error") or "plugin_revert_failed"),
+            }
+        )
+    return 500, out
 
 
 async def delegate_diagnostics(
@@ -1675,10 +1819,11 @@ async def delegate_diagnostics(
     engine: str,
     backend: Any,
     plugin_dir: str | Path | None = None,
+    timeout_seconds: float = _PLUGIN_DIAGNOSTICS_TIMEOUT_SECONDS,
 ) -> tuple[int, dict[str, Any]]:
     """Delegate GET /gpustack/v1/diagnostics to the :ro-mounted ForgeEnginePlugin/v1."""
     try:
-        plugin = load_engine_plugin(plugin_dir=plugin_dir)
+        plugin = await asyncio.to_thread(load_engine_plugin, plugin_dir)
     except EnginePluginLoadError as exc:
         return (
             500,
@@ -1710,16 +1855,48 @@ async def delegate_diagnostics(
             },
         )
     fn = plugin.collect_post_deploy_diagnostics
+    pass_ctx = False
     try:
         sig = inspect.signature(fn)
-        if len(sig.parameters) == 0:
-            res = fn()
-        else:
-            res = fn({"engine": engine, "backend": backend})
+        pass_ctx = len(sig.parameters) > 0
     except (TypeError, ValueError):
-        res = fn()
-    if inspect.isawaitable(res):
-        res = await res
+        pass_ctx = False
+    try:
+        if pass_ctx:
+            res = await _invoke_plugin_callable(
+                fn, {"engine": engine, "backend": backend}, timeout=timeout_seconds
+            )
+        else:
+            res = await _invoke_plugin_callable(fn, timeout=timeout_seconds)
+    except TimeoutError:
+        LOGGER.warning(
+            "ForgeEnginePlugin/v1 collect_post_deploy_diagnostics timed out after %.1fs",
+            timeout_seconds,
+        )
+        return (
+            504,
+            {
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_diagnostics_timeout",
+                "message": f"Plugin diagnostics exceeded {timeout_seconds}s timeout",
+                "diagnostics": {},
+            },
+        )
+    except Exception as exc:
+        LOGGER.warning(
+            "ForgeEnginePlugin/v1 collect_post_deploy_diagnostics failed", exc_info=True
+        )
+        return (
+            500,
+            {
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_diagnostics_failed",
+                "message": str(exc),
+                "diagnostics": {},
+            },
+        )
     diag = dict(res) if isinstance(res, Mapping) else {}
     return (
         200,

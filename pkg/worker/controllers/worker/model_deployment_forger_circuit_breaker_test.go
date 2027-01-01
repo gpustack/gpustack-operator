@@ -229,45 +229,82 @@ func TestForgerVerificationFailedCircuitBreaker(t *testing.T) {
 		assert.Empty(t, rs.ConsecutiveOpFailures)
 	})
 
-	t.Run("bounded at maxItems=32 entries", func(t *testing.T) {
+	t.Run("bounded at maxItems=32 entries with deterministic oldest-LastFailureAt eviction", func(t *testing.T) {
 		t.Parallel()
 
-		mdf := newForger(ptr.To(int32(2)))
+		mdf := newForger(ptr.To(int32(1)))
 		rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "server"}
 
-		for i := range 40 {
+		// Trip 33 distinct keys (threshold=1, all CircuitBroken) with strictly increasing timestamps.
+		for i := range modelforger.MaxConsecutiveOpFailuresEntries + 1 {
 			key := fmt.Sprintf("vllm/0.36/amd/gfx942/rmsnorm/%016x", i)
 			msg := fmt.Sprintf(
 				`forge-verifier FAILED: {"error":"failed","failed":[{"key":%q,"passed":false,"reason":"speedup_factor 0.90 below minSpeedupRatio 1.05"}]}`,
 				key,
 			)
-			recordVerificationFailedCircuitBreaker(mdf, rs, int64(i+1), msg, opDigestV1, fgDigestV1, now)
+			// Deliberately make key index 5 the oldest LastFailureAt to verify eviction orders by
+			// LastFailureAt rather than slice index 0.
+			ts := now.Add(time.Duration(i+10) * time.Minute)
+			if i == 5 {
+				ts = now.Add(-time.Hour)
+			}
+			recordVerificationFailedCircuitBreaker(mdf, rs, int64(i+1), msg, opDigestV1, fgDigestV1, ts)
 		}
 		assert.Len(t, rs.ConsecutiveOpFailures, modelforger.MaxConsecutiveOpFailuresEntries)
+		evictedKey := fmt.Sprintf("vllm/0.36/amd/gfx942/rmsnorm/%016x", 5)
+		broken := circuitBrokenKernelKeys(mdf, rs, opDigestV1, fgDigestV1)
+		assert.NotContains(t, broken, evictedKey, "oldest LastFailureAt entry must be evicted deterministically")
+		assert.Contains(t, broken, fmt.Sprintf("vllm/0.36/amd/gfx942/rmsnorm/%016x", 0))
 	})
 
-	t.Run("resolveForgerCircuitBreakerDigests prefers Pod container status ImageID digests", func(t *testing.T) {
+	t.Run("resolveForgerCircuitBreakerDigests preserves tag+digest so tag-only callers do not spuriously clear", func(t *testing.T) {
 		t.Parallel()
 
-		mdf := newForger(nil)
-		pod := &core.Pod{
+		mdf := newForger(ptr.To(int32(2)))
+		mdf.Spec.Sandbox.Runner.Image = "gpustack/forgevo:v0.5.0"
+		rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "server"}
+		podV1 := &core.Pod{
 			Status: core.PodStatus{
 				InitContainerStatuses: []core.ContainerStatus{
 					{
 						Name:    modelforger.RunnerContainerName,
-						ImageID: "docker-pullable://gpustack/forgevo@" + fgDigestV2,
+						ImageID: "docker-pullable://gpustack/forgevo@" + fgDigestV1,
 					},
 				},
 				ContainerStatuses: []core.ContainerStatus{
 					{
 						Name:    modelforger.HoldContainerName,
-						ImageID: "docker-pullable://gpustack/operator@" + opDigestV2,
+						ImageID: "docker-pullable://gpustack/operator@" + opDigestV1,
 					},
 				},
 			},
 		}
-		opD, fgD := resolveForgerCircuitBreakerDigests("gpustack/operator:v0.14.0", mdf, pod)
-		assert.Equal(t, opDigestV2, opD)
-		assert.Equal(t, fgDigestV2, fgD)
+		opD1, fgD1 := resolveForgerCircuitBreakerDigests("gpustack/operator:v0.14.0", mdf, podV1)
+		assert.Equal(t, "gpustack/operator:v0.14.0@"+opDigestV1, opD1)
+		assert.Equal(t, "gpustack/forgevo:v0.5.0@"+fgDigestV1, fgD1)
+
+		msg := fmt.Sprintf(
+			`forge-verifier FAILED: {"error":"failed","failed":[{"key":%q,"passed":false,"reason":"speedup_factor 0.90 below minSpeedupRatio 1.05"}]}`,
+			rmsNormKey,
+		)
+		recordVerificationFailedCircuitBreaker(mdf, rs, 1, msg, opD1, fgD1, now)
+		recordVerificationFailedCircuitBreaker(mdf, rs, 2, msg, opD1, fgD1, now.Add(time.Minute))
+
+		// Probe/launch call site has pod==nil (tag-only spec references): must preserve tripped breaker.
+		opTagOnly, fgTagOnly := resolveForgerCircuitBreakerDigests("gpustack/operator:v0.14.0", mdf, nil)
+		assert.Equal(t, []string{rmsNormKey}, circuitBrokenKernelKeys(mdf, rs, opTagOnly, fgTagOnly))
+
+		// Upgrading the tag-only runner spec to v0.6.0 immediately clears the breaker even before a pod runs.
+		mdf.Spec.Sandbox.Runner.Image = "gpustack/forgevo:v0.6.0"
+		opTagOnly, fgUpgraded := resolveForgerCircuitBreakerDigests("gpustack/operator:v0.14.0", mdf, nil)
+		assert.Empty(t, circuitBrokenKernelKeys(mdf, rs, opTagOnly, fgUpgraded))
+		assert.Empty(t, rs.ConsecutiveOpFailures)
+
+		// Re-trip on mutable tag v0.6.0@fgDigestV1, then re-push same tag with fgDigestV2 -> clears on new pod ImageID.
+		recordVerificationFailedCircuitBreaker(mdf, rs, 3, msg, "gpustack/operator:v0.14.0@"+opDigestV1, "gpustack/forgevo:v0.6.0@"+fgDigestV1, now)
+		recordVerificationFailedCircuitBreaker(mdf, rs, 4, msg, "gpustack/operator:v0.14.0@"+opDigestV1, "gpustack/forgevo:v0.6.0@"+fgDigestV1, now.Add(time.Minute))
+		assert.Equal(t, []string{rmsNormKey}, circuitBrokenKernelKeys(mdf, rs, "gpustack/operator:v0.14.0", "gpustack/forgevo:v0.6.0"))
+		assert.Empty(t, circuitBrokenKernelKeys(mdf, rs, "gpustack/operator:v0.14.0@"+opDigestV1, "gpustack/forgevo:v0.6.0@"+fgDigestV2))
+		assert.Empty(t, rs.ConsecutiveOpFailures)
 	})
 }

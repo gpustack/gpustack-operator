@@ -3506,25 +3506,84 @@ func extractVerificationFailedOps(rawMsg string) ([]workercore.ModelDeploymentFo
 	return sanitized, true
 }
 
-// normalizeImageDigestIdentity extracts a canonical sha256:<64 hex> digest from a runtime imageID
-// or image spec when present, falling back to the trimmed image reference for tag-only images.
-func normalizeImageDigestIdentity(imageID, imageSpec string) string {
-	for _, raw := range []string{imageID, imageSpec} {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		if idx := strings.LastIndex(trimmed, "@"); idx >= 0 {
-			digest := strings.TrimSpace(trimmed[idx+1:])
-			if modelforger.ValidateSHA256Digest(digest) == nil {
-				return digest
-			}
-		}
-		if modelforger.ValidateSHA256Digest(trimmed) == nil {
-			return trimmed
+// extractCanonicalSHA256Digest extracts a canonical sha256:<64 hex> digest from an imageID,
+// image@sha256:... reference, or bare sha256:... string, returning "" if none is present.
+func extractCanonicalSHA256Digest(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(trimmed, "@"); idx >= 0 {
+		digest := strings.TrimSpace(trimmed[idx+1:])
+		if modelforger.ValidateSHA256Digest(digest) == nil {
+			return digest
 		}
 	}
-	return modelforger.SanitizePostDeployText(imageSpec, 256, false)
+	if modelforger.ValidateSHA256Digest(trimmed) == nil {
+		return trimmed
+	}
+	return ""
+}
+
+// extractImageSpecPrefix returns the image reference portion before "@sha256:...", or "" when the
+// input is a bare digest or empty.
+func extractImageSpecPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || modelforger.ValidateSHA256Digest(trimmed) == nil {
+		return ""
+	}
+	if idx := strings.LastIndex(trimmed, "@"); idx >= 0 {
+		if modelforger.ValidateSHA256Digest(strings.TrimSpace(trimmed[idx+1:])) == nil {
+			return strings.TrimSpace(trimmed[:idx])
+		}
+	}
+	return trimmed
+}
+
+// normalizeImageDigestIdentity builds a comparable image identity from a runtime imageID and spec
+// image reference. When spec is already digest-pinned, it returns the canonical sha256:<hex>. When
+// spec is tag-only and imageID supplies a runtime digest, it preserves "<specRef>@sha256:<hex>" so
+// callers without a live pod can still match the same tag and immediately detect tag upgrades.
+func normalizeImageDigestIdentity(imageID, imageSpec string) string {
+	specTrimmed := modelforger.SanitizePostDeployText(imageSpec, 256, false)
+	if specDigest := extractCanonicalSHA256Digest(specTrimmed); specDigest != "" {
+		return specDigest
+	}
+	if runtimeDigest := extractCanonicalSHA256Digest(imageID); runtimeDigest != "" {
+		if specTrimmed != "" {
+			combined := specTrimmed + "@" + runtimeDigest
+			if len(combined) <= 256 {
+				return combined
+			}
+		}
+		return runtimeDigest
+	}
+	return specTrimmed
+}
+
+// imageDigestIdentityMatches returns true when two image identities are consistent (either equal,
+// matching canonical sha256 digests, matching tag prefix when one side lacks a runtime pod digest,
+// or one side is empty/unresolvable).
+func imageDigestIdentityMatches(recorded, current string) bool {
+	recorded = strings.TrimSpace(recorded)
+	current = strings.TrimSpace(current)
+	if recorded == "" || current == "" || recorded == current {
+		return true
+	}
+	recDigest := extractCanonicalSHA256Digest(recorded)
+	curDigest := extractCanonicalSHA256Digest(current)
+	if recDigest != "" && curDigest != "" {
+		return recDigest == curDigest
+	}
+	recPrefix := extractImageSpecPrefix(recorded)
+	curPrefix := extractImageSpecPrefix(current)
+	if recPrefix != "" && curPrefix != "" {
+		return recPrefix == curPrefix
+	}
+	// If one side is a bare sha256 digest and the other is a tag-only reference with no runtime
+	// digest (e.g. a probe/launch call before a pod reports ImageID), preserve the entry rather
+	// than spuriously clearing counters on missing runtime digest information.
+	return (recDigest != "" && curDigest == "") || (curDigest != "" && recDigest == "")
 }
 
 // resolveForgerCircuitBreakerDigests returns the active (operatorImageDigest, forgevoImageDigest)
@@ -3588,8 +3647,8 @@ func syncConsecutiveOpFailuresForDigests(
 	changed := false
 	for i := range rs.ConsecutiveOpFailures {
 		entry := rs.ConsecutiveOpFailures[i]
-		opMatch := operatorDigest == "" || entry.OperatorImageDigest == "" || entry.OperatorImageDigest == operatorDigest
-		fgMatch := forgevoDigest == "" || entry.ForgevoImageDigest == "" || entry.ForgevoImageDigest == forgevoDigest
+		opMatch := imageDigestIdentityMatches(entry.OperatorImageDigest, operatorDigest)
+		fgMatch := imageDigestIdentityMatches(entry.ForgevoImageDigest, forgevoDigest)
 		if opMatch && fgMatch {
 			kept = append(kept, entry)
 		} else {
@@ -3685,16 +3744,45 @@ func recordVerificationFailedCircuitBreaker(
 	}
 
 	for len(rs.ConsecutiveOpFailures) > modelforger.MaxConsecutiveOpFailuresEntries {
-		evictIdx := 0
-		for idx := range rs.ConsecutiveOpFailures {
-			if !rs.ConsecutiveOpFailures[idx].CircuitBroken {
-				evictIdx = idx
-				break
-			}
-		}
+		evictIdx := selectConsecutiveOpFailureEvictionIdx(rs.ConsecutiveOpFailures)
 		rs.ConsecutiveOpFailures = slices.Delete(rs.ConsecutiveOpFailures, evictIdx, evictIdx+1)
 	}
 	return tripped
+}
+
+// selectConsecutiveOpFailureEvictionIdx deterministically selects which entry to evict when
+// status.roles[].consecutiveOpFailures exceeds MaxConsecutiveOpFailuresEntries: it prefers
+// non-broken entries over CircuitBroken entries, and breaks ties by oldest LastFailureAt (nil
+// treated as oldest) then lexicographically smallest LocalKernelKey.
+func selectConsecutiveOpFailureEvictionIdx(entries []workercore.ModelDeploymentForgerConsecutiveOpFailure) int {
+	bestIdx := 0
+	for idx := 1; idx < len(entries); idx++ {
+		cand := &entries[idx]
+		best := &entries[bestIdx]
+		if cand.CircuitBroken != best.CircuitBroken {
+			if !cand.CircuitBroken {
+				bestIdx = idx
+			}
+			continue
+		}
+		var candTime, bestTime time.Time
+		if cand.LastFailureAt != nil {
+			candTime = cand.LastFailureAt.Time
+		}
+		if best.LastFailureAt != nil {
+			bestTime = best.LastFailureAt.Time
+		}
+		if !candTime.Equal(bestTime) {
+			if candTime.Before(bestTime) {
+				bestIdx = idx
+			}
+			continue
+		}
+		if cand.LocalKernelKey < best.LocalKernelKey {
+			bestIdx = idx
+		}
+	}
+	return bestIdx
 }
 
 // circuitBrokenKernelKeys auto-clears stale digest entries and returns the sorted unique
