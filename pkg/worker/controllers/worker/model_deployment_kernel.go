@@ -1179,15 +1179,60 @@ const (
 	canaryMetricAxisGenTPS               = "gen_tps"
 	canaryMetricAxisRPS                  = "rps"
 
-	waveformReasonSystematicRegression = "WaveformSystematicRegression"
-	waveformReasonRegimeCliff          = "WaveformRegimeCliff"
-	waveformMinRegimeSamples           = int64(4)
-	waveformMinRegimeActiveSeconds     = 5.0
-	waveformMinNoiseFloor              = 0.005
-	waveformOneSidedZ90                = 1.645
+	waveformReasonSystematicRegression     = "WaveformSystematicRegression"
+	waveformReasonRegimeCliff              = "WaveformRegimeCliff"
+	waveformReasonZeroHitsCompilerFusion   = "ZeroHitsCompilerFusionPreserved"
+	waveformReasonZeroHitsGuardMiss        = "ZeroHitsGuardMiss"
+	waveformReasonZeroHitsNonGraphPassthru = "ZeroHitsNonGraphPassthrough"
+	waveformReasonZeroHitsTokenRangeMiss   = "ZeroHitsTokenRangeMiss"
+	waveformMinRegimeSamples               = int64(4)
+	waveformMinRegimeActiveSeconds         = 5.0
+	waveformMinNoiseFloor                  = 0.005
+	waveformOneSidedZ90                    = 1.645
 )
 
 var canonicalConcurrencyRegimes = []string{"low", "medium", "high", "saturated"}
+
+func isZeroHitWaveformReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case waveformReasonZeroHitsCompilerFusion,
+		waveformReasonZeroHitsGuardMiss,
+		waveformReasonZeroHitsNonGraphPassthru,
+		waveformReasonZeroHitsTokenRangeMiss:
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyZeroHitInconclusive(
+	pluginDiag *modelforger.ForgePostDeployPluginDiagnostics,
+) (waveformReason string, fastRevert bool) {
+	if pluginDiag != nil {
+		if pluginDiag.CompilerFusionsPreservedCount > 0 || pluginDiag.ARFusionPreservedCount > 0 {
+			return waveformReasonZeroHitsCompilerFusion, true
+		}
+		hasGuardMissWarn := false
+		for _, w := range pluginDiag.Warnings {
+			upper := strings.ToUpper(w)
+			if strings.Contains(upper, "COMPILER_FUSION_PRESERVED") ||
+				strings.Contains(upper, "ALLREDUCE_FUSION_PRESERVED") {
+				return waveformReasonZeroHitsCompilerFusion, true
+			}
+			if strings.Contains(upper, "SHAPE_MISMATCH_ZERO_HITS") ||
+				strings.Contains(strings.ToLower(w), "guard_miss:") {
+				hasGuardMissWarn = true
+			}
+		}
+		if hasGuardMissWarn {
+			return waveformReasonZeroHitsGuardMiss, true
+		}
+		if pluginDiag.NonGraphPassthroughs > 0 {
+			return waveformReasonZeroHitsNonGraphPassthru, false
+		}
+	}
+	return waveformReasonZeroHitsTokenRangeMiss, false
+}
 
 func cloneRuntimePluginDiagnostics(
 	in *runtimecontrol.PluginPostDeployDiagnostics,
@@ -2778,15 +2823,26 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		}
 	}
 
-	markInconclusive := func(detail string) string {
+	markInconclusive := func(detail, waveformReason string, fastRevert bool) string {
 		hold.InconclusiveWindows++
+		if pluginDiag != nil {
+			hold.PluginDiagnostics = pluginDiag
+		}
 		maxInc := effectiveSLOGateMaxInconclusiveWindows(gate)
 		expired := hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time)
-		if hold.InconclusiveWindows >= maxInc || expired {
+		if fastRevert || hold.InconclusiveWindows >= maxInc || expired {
 			hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
 			hold.Reason = "CanarySLOInconclusive"
-			hold.Message = fmt.Sprintf("canary SLO observation remained inconclusive (%d/%d windows): %s",
-				hold.InconclusiveWindows, maxInc, detail)
+			hold.WaveformReason = waveformReason
+			if fastRevert {
+				hold.Message = fmt.Sprintf(
+					"canary SLO observation fast-reverted (%s, %d/%d windows): %s",
+					waveformReason, hold.InconclusiveWindows, maxInc, detail,
+				)
+			} else {
+				hold.Message = fmt.Sprintf("canary SLO observation remained inconclusive (%d/%d windows): %s",
+					hold.InconclusiveWindows, maxInc, detail)
+			}
 			slot.CanaryHold = hold
 			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -2795,6 +2851,7 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
 		}
 		nowMeta := meta.NewTime(now)
+		hold.WaveformReason = ""
 		hold.WarmupEndsAt = nil
 		hold.WindowStartedAt = &nowMeta
 		hold.InitialReplicas = role.Replicas
@@ -2813,7 +2870,11 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time) {
 			hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
 			hold.Reason = "CanarySLOInconclusive"
+			hold.WaveformReason = ""
 			hold.Message = "canary observation deadline expired before warmup completed"
+			if pluginDiag != nil {
+				hold.PluginDiagnostics = pluginDiag
+			}
 			slot.CanaryHold = hold
 			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -2826,11 +2887,11 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		}
 		if role.Replicas != hold.InitialReplicas {
 			hold.WarmupEndsAt = nil
-			return markInconclusive(fmt.Sprintf("role replicas shifted from %d to %d", hold.InitialReplicas, role.Replicas))
+			return markInconclusive(fmt.Sprintf("role replicas shifted from %d to %d", hold.InitialReplicas, role.Replicas), "", false)
 		}
 		if workerBootsChanged(hold.BaselineWorkerBoots, curBoots) {
 			hold.WarmupEndsAt = nil
-			return markInconclusive("worker_boot_id changed during warmup")
+			return markInconclusive("worker_boot_id changed during warmup", "", false)
 		}
 		nowMeta := meta.NewTime(now)
 		hold.WarmupEndsAt = nil
@@ -2859,7 +2920,11 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time) {
 			hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
 			hold.Reason = "CanarySLOInconclusive"
+			hold.WaveformReason = ""
 			hold.Message = "canary observation deadline expired before a comparable window settled"
+			if pluginDiag != nil {
+				hold.PluginDiagnostics = pluginDiag
+			}
 			slot.CanaryHold = hold
 			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -2871,10 +2936,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	}
 
 	if role.Replicas != hold.InitialReplicas {
-		return markInconclusive(fmt.Sprintf("role replicas shifted from %d to %d", hold.InitialReplicas, role.Replicas))
+		return markInconclusive(fmt.Sprintf("role replicas shifted from %d to %d", hold.InitialReplicas, role.Replicas), "", false)
 	}
 	if workerBootsChanged(hold.BaselineWorkerBoots, curBoots) {
-		return markInconclusive("worker_boot_id changed mid-window")
+		return markInconclusive("worker_boot_id changed mid-window", "", false)
 	}
 
 	startEpoch := float64(startedAt.UnixNano()) / 1e9
@@ -2893,15 +2958,15 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		}
 		readGW, gwErr := r.readPodCanaryGoodputWindow(ctx, md, role, ans, cached, query)
 		if gwErr != nil || readGW == nil {
-			return markInconclusive(fmt.Sprintf("goodput_window unavailable on %s", ans.Name))
+			return markInconclusive(fmt.Sprintf("goodput_window unavailable on %s", ans.Name), "", false)
 		}
 		gw = readGW
 	}
 	if gw == nil {
-		return markInconclusive("no answering canary member returned goodput_window")
+		return markInconclusive("no answering canary member returned goodput_window", "", false)
 	}
 	if strings.TrimSpace(gw.InconclusiveReason) != "" {
-		return markInconclusive(gw.InconclusiveReason)
+		return markInconclusive(gw.InconclusiveReason, "", false)
 	}
 	expired := hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time)
 	explicitWarmupDisabledInitialWindow := gate != nil && gate.WarmupSeconds != nil && *gate.WarmupSeconds == 0 &&
@@ -2925,11 +2990,11 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		return "canary replacement slot 1 completed cold-start warmup window; starting steady-state Goodput observation"
 	} else if gw.CompletedBeforeWindow != nil && !goodputWindowPipelinePrimed(gw) && gw.TotalCompleted > 0 &&
 		(*gw.CompletedBeforeWindow > 0 || !explicitWarmupDisabledInitialWindow) {
-		return markInconclusive("canary_pipeline_unprimed")
+		return markInconclusive("canary_pipeline_unprimed", "", false)
 	}
 	minSamples := int64(effectiveSLOGateMinSamples(gate))
 	if gw.TotalCompleted < minSamples {
-		return markInconclusive(fmt.Sprintf("completed requests %d < minSamples %d", gw.TotalCompleted, minSamples))
+		return markInconclusive(fmt.Sprintf("completed requests %d < minSamples %d", gw.TotalCompleted, minSamples), "", false)
 	}
 
 	baseSnap := hold.BaselineSnapshot
@@ -2945,7 +3010,7 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	bothHaveRegimes := baseSnap != nil && len(baseSnap.ConcurrencyRegimes) > 0 && len(gw.ConcurrencyRegimes) > 0
 	if !bothHaveRegimes {
 		if cohortComparable, why := canaryCohortComparable(baseSnap, gw); !cohortComparable {
-			return markInconclusive(why)
+			return markInconclusive(why, "", false)
 		}
 	}
 
@@ -2968,10 +3033,15 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 
 	if effectiveSLOGateRequireDispatchHits(gate) {
 		if len(curDispatch) == 0 && len(curBoots) == 0 {
-			return markInconclusive("missing worker-rank kernel dispatch telemetry")
+			return markInconclusive("missing worker-rank kernel dispatch telemetry", "", false)
 		}
 		if deltaApplicable <= 0 {
-			return markInconclusive("applicable_invocations delta was 0 during canary window")
+			effectiveDiag := pluginDiag
+			if effectiveDiag == nil {
+				effectiveDiag = hold.PluginDiagnostics
+			}
+			zeroHitReason, fastRevert := classifyZeroHitInconclusive(effectiveDiag)
+			return markInconclusive("applicable_invocations delta was 0 during canary window", zeroHitReason, fastRevert)
 		}
 		if deltaForgedHits <= 0 {
 			hold.Verdict = modelDeploymentCanaryVerdictFail
@@ -2993,7 +3063,7 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	}
 
 	if waveformEval.Inconclusive {
-		return markInconclusive(waveformEval.InconclusiveReason)
+		return markInconclusive(waveformEval.InconclusiveReason, "", false)
 	}
 
 	if query.MaxErrorRate != nil && goodputErrorRateExceeds(gw, *query.MaxErrorRate) {

@@ -2642,4 +2642,264 @@ func TestCanaryWaveformSLOGate_ConcurrencyNormalizedAndAmdahlAdvisory(t *testing
 		assert.Equal(t, []string{"high"}, resCliff.SkippedDriftRegimes)
 		assert.Contains(t, resCliff.Message, "high=skipped(concurrency_drift)")
 	})
+
+	t.Run("revertInconclusivePromotion persists CanarySLOInconclusive feedback strictly for zero-hit reasons without quarantining or mutating sloFingerprint", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			targetKey  = "vllm/0.36/amd/gfx942/fused_add_rmsnorm/819503c9ba2de5d4"
+			digest1    = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+			sourceHash = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+		)
+
+		cases := []struct {
+			name            string
+			canaryHold      *modelDeploymentCanaryHold
+			wantFeedbackLen int
+			wantReason      string
+		}{
+			{
+				name: "ZeroHitsCompilerFusionPreserved emits CanarySLOInconclusive with PluginDiagnostics",
+				canaryHold: &modelDeploymentCanaryHold{
+					ArtifactName:     "inc-forger-decode-gen-1",
+					TargetKernelKeys: []string{targetKey},
+					Verdict:          modelDeploymentCanaryVerdictInconclusiveRevert,
+					Reason:           "CanarySLOInconclusive",
+					WaveformReason:   waveformReasonZeroHitsCompilerFusion,
+					PluginDiagnostics: &modelforger.ForgePostDeployPluginDiagnostics{
+						DispatchMode:                  "torch_compile_graph",
+						CompilerFusionsPreservedCount: 4,
+						CompileRangeEndpoints:         []int{16, 64},
+						Warnings:                      []string{"COMPILER_FUSION_PRESERVED_ZERO_HITS"},
+					},
+				},
+				wantFeedbackLen: 1,
+				wantReason:      waveformReasonZeroHitsCompilerFusion,
+			},
+			{
+				name: "ZeroHitsGuardMiss emits CanarySLOInconclusive",
+				canaryHold: &modelDeploymentCanaryHold{
+					ArtifactName:     "inc-forger-decode-gen-1",
+					TargetKernelKeys: []string{targetKey},
+					Verdict:          modelDeploymentCanaryVerdictInconclusiveRevert,
+					Reason:           "CanarySLOInconclusive",
+					WaveformReason:   waveformReasonZeroHitsGuardMiss,
+					PluginDiagnostics: &modelforger.ForgePostDeployPluginDiagnostics{
+						DispatchMode: "runtime_hook",
+						Warnings:     []string{"guard_miss:moe_grouped_gemm:stage_unmatched"},
+					},
+				},
+				wantFeedbackLen: 1,
+				wantReason:      waveformReasonZeroHitsGuardMiss,
+			},
+			{
+				name: "ZeroHitsNonGraphPassthrough emits CanarySLOInconclusive",
+				canaryHold: &modelDeploymentCanaryHold{
+					ArtifactName:     "inc-forger-decode-gen-1",
+					TargetKernelKeys: []string{targetKey},
+					Verdict:          modelDeploymentCanaryVerdictInconclusiveRevert,
+					Reason:           "CanarySLOInconclusive",
+					WaveformReason:   waveformReasonZeroHitsNonGraphPassthru,
+					PluginDiagnostics: &modelforger.ForgePostDeployPluginDiagnostics{
+						NonGraphPassthroughs: 19,
+					},
+				},
+				wantFeedbackLen: 1,
+				wantReason:      waveformReasonZeroHitsNonGraphPassthru,
+			},
+			{
+				name: "ZeroHitsTokenRangeMiss emits CanarySLOInconclusive",
+				canaryHold: &modelDeploymentCanaryHold{
+					ArtifactName:     "inc-forger-decode-gen-1",
+					TargetKernelKeys: []string{targetKey},
+					Verdict:          modelDeploymentCanaryVerdictInconclusiveRevert,
+					Reason:           "CanarySLOInconclusive",
+					WaveformReason:   waveformReasonZeroHitsTokenRangeMiss,
+				},
+				wantFeedbackLen: 1,
+				wantReason:      waveformReasonZeroHitsTokenRangeMiss,
+			},
+			{
+				name: "Transient empty WaveformReason emits zero feedback",
+				canaryHold: &modelDeploymentCanaryHold{
+					ArtifactName:     "inc-forger-decode-gen-1",
+					TargetKernelKeys: []string{targetKey},
+					Verdict:          modelDeploymentCanaryVerdictInconclusiveRevert,
+					Reason:           "CanarySLOInconclusive",
+					WaveformReason:   "",
+					PluginDiagnostics: &modelforger.ForgePostDeployPluginDiagnostics{
+						DispatchMode: "torch_compile_graph",
+					},
+				},
+				wantFeedbackLen: 0,
+			},
+			{
+				name: "Mismatched ArtifactName hold emits zero feedback",
+				canaryHold: &modelDeploymentCanaryHold{
+					ArtifactName:     "inc-forger-decode-gen-99",
+					TargetKernelKeys: []string{targetKey},
+					Verdict:          modelDeploymentCanaryVerdictInconclusiveRevert,
+					Reason:           "CanarySLOInconclusive",
+					WaveformReason:   waveformReasonZeroHitsTokenRangeMiss,
+				},
+				wantFeedbackLen: 0,
+			},
+			{
+				name:            "Nil CanaryHold emits zero feedback",
+				canaryHold:      nil,
+				wantFeedbackLen: 0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				now := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+
+				mka := newNodeStoreKernelArtifact("inc-forger-decode-gen-1", "team-a", "1", "2", func(a *workercore.ModelKernelArtifact) {
+					a.Spec.Compatibility.KernelKeys = []string{targetKey}
+					a.Annotations = map[string]string{
+						ForgerSourceSHA256ByKeyAnnotationKey: encodeSourceSHA256ByKeyAnnotation(map[string]string{targetKey: sourceHash}),
+					}
+					a.Status.Resolved = &workercore.ModelKernelArtifactResolved{ManifestDigest: digest1}
+				})
+				bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+					ForgerName: "inc-forger",
+					ForgerUID:  "uid-inc",
+					Term:       1,
+				})
+				require.NoError(t, err)
+
+				ann := map[string]string{
+					workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON),
+				}
+				if tc.canaryHold != nil {
+					slotsJSON, sErr := json.Marshal(modelDeploymentReplacementSlots{
+						"decode": {
+							Role:       "decode",
+							Ordinal:    0,
+							CanaryHold: tc.canaryHold,
+						},
+					})
+					require.NoError(t, sErr)
+					ann[modelDeploymentReplacementSlotsAnnotation] = string(slotsJSON)
+				}
+
+				md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+					d.UID = "md-inc-uid"
+					d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+					d.Annotations = ann
+				})
+				targetTPSQty := resource.MustParse("400")
+				mdf := &workercore.ModelDeploymentForger{
+					ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "inc-forger", UID: "uid-inc"},
+					Spec: workercore.ModelDeploymentForgerSpec{
+						TargetRef: core.LocalObjectReference{Name: md.Name},
+						Mode:      workercore.ModelDeploymentForgerModeActive,
+						Roles: []workercore.ModelDeploymentForgerRoleSpec{{
+							Name: "decode",
+							SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+								TargetGenerationTokensPerSecond: &targetTPSQty,
+							},
+						}},
+					},
+					Status: workercore.ModelDeploymentForgerStatus{
+						Binding: &workercore.ModelDeploymentForgerBindingStatus{TargetUID: string(md.UID), TargetName: md.Name, Term: 1},
+						Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+							Name:                 "decode",
+							Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+							ActiveGeneration:     1,
+							ActiveKernelArtifact: mka.Name,
+						}},
+					},
+				}
+
+				cli := newForgerTestFakeClient(md, mka, mdf)
+				rec := &ModelDeploymentForgerReconciler{
+					Client:    cli,
+					APIReader: cli,
+					Recorder:  ctrlrecord.NewFakeRecorder(16),
+				}
+
+				before := mdf.DeepCopy()
+				rs := forgerRoleStatusPtr(mdf, "decode")
+				_, err = rec.revertInconclusivePromotion(
+					context.Background(), before, mdf, md, "decode", rs, mka,
+					"CanarySLOInconclusive", "applicable_invocations delta was 0 during canary window", now,
+				)
+				require.NoError(t, err)
+
+				// Artifact must NEVER be quarantined on CanarySLOInconclusive.
+				var liveMKA workercore.ModelKernelArtifact
+				require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(mka), &liveMKA))
+				assert.False(t, liveMKA.Status.Quarantined, "revertInconclusivePromotion must never quarantine MKA")
+
+				if tc.wantFeedbackLen == 0 {
+					if rs.SLOState != nil {
+						assert.Empty(t, rs.SLOState.LastPostDeployFeedback)
+					}
+					return
+				}
+
+				require.NotNil(t, rs.SLOState)
+				require.Len(t, rs.SLOState.LastPostDeployFeedback, tc.wantFeedbackLen)
+				fb := rs.SLOState.LastPostDeployFeedback[0]
+				assert.Equal(t, int64(1), fb.Generation)
+				assert.Equal(t, mka.Name, fb.ArtifactName)
+				assert.Equal(t, digest1, fb.ManifestDigest)
+				assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive, fb.Verdict)
+				assert.Equal(t, tc.wantReason, fb.Reason)
+				assert.Equal(t, []string{targetKey}, fb.AffectedKernelKeys)
+				assert.Equal(t, map[string]string{targetKey: sourceHash}, fb.SourceSHA256ByKey)
+				if tc.canaryHold.PluginDiagnostics != nil {
+					require.NotNil(t, fb.PluginDiagnostics)
+					assert.Equal(t, int32(tc.canaryHold.PluginDiagnostics.CompilerFusionsPreservedCount), fb.PluginDiagnostics.CompilerFusionsPreservedCount)
+					assert.Equal(t, tc.canaryHold.PluginDiagnostics.NonGraphPassthroughs, fb.PluginDiagnostics.NonGraphPassthroughs)
+					assert.Equal(t, tc.canaryHold.PluginDiagnostics.Warnings, fb.PluginDiagnostics.Warnings)
+				}
+
+				// Round-trip into ForgeRequest ConfigMap and verify sloFingerprint invariance.
+				topo, _ := buildForgeTopologyContext(md, &md.Spec.Roles[0])
+				sloCtx := resolveForgeSLOContextForRole(
+					context.Background(), cli, mdf, md, &mdf.Spec.Roles[0], &md.Spec.Roles[0], rs, topo, nil,
+				)
+				require.NotNil(t, sloCtx)
+				fpBefore := sloCtx.SLOFingerprint
+
+				fbWire := forgePostDeployFeedbackFromStatus(rs.SLOState)
+				require.Len(t, fbWire, 1)
+				require.NoError(t, modelforger.ValidatePostDeployFeedback(fbWire))
+				cm, _, cmErr := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
+					Forger:     mdf,
+					Name:       "inc-forger-decode-gen-2-input",
+					RoleName:   "decode",
+					Generation: 2,
+					Request: modelforger.ForgeRequest{
+						SchemaVersion:      modelforger.ForgeRequestSchemaVersion,
+						Engine:             "vLLM",
+						EngineVersion:      "0.36",
+						Manufacturer:       "amd",
+						Architecture:       "gfx942",
+						TargetKernelKeys:   []string{targetKey},
+						MinSpeedupRatio:    modelforger.DefaultMinSpeedupRatio,
+						Atol:               modelforger.DefaultAtol,
+						Rtol:               modelforger.DefaultRtol,
+						Topology:           topo,
+						SLO:                sloCtx,
+						PostDeployFeedback: fbWire,
+					},
+				})
+				require.NoError(t, cmErr)
+
+				var decodedReq modelforger.ForgeRequest
+				require.NoError(t, json.Unmarshal([]byte(cm.Data[modelforger.ForgeRequestFileName]), &decodedReq))
+				require.Len(t, decodedReq.PostDeployFeedback, 1)
+				assert.Equal(t, "CanarySLOInconclusive", decodedReq.PostDeployFeedback[0].Verdict)
+				assert.Equal(t, tc.wantReason, decodedReq.PostDeployFeedback[0].Reason)
+				fpAfter, fpErr := modelforger.ComputeStableSLOFingerprint(decodedReq.SLO, decodedReq.Topology)
+				require.NoError(t, fpErr)
+				assert.Equal(t, fpBefore, fpAfter)
+			})
+		}
+	})
 }

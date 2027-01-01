@@ -4254,11 +4254,11 @@ message ModelDeploymentForgerPostDeployFeedback {
   // +k8s:validation:maxLength=128
   optional string manifestDigest = 3;
 
-  // Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard", or
-  // "ReopenedPostPromotionSLO").
+  // Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard",
+  // "ReopenedPostPromotionSLO", or "CanarySLOInconclusive").
   //
   // +required
-  // +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO"]
+  // +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO","CanarySLOInconclusive"]
   optional string verdict = 4;
 
   // Reason is a machine-readable classification for Verdict.

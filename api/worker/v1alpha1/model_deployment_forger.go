@@ -1358,6 +1358,11 @@ const (
 	// ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO indicates a promoted artifact
 	// suffered a sustained steady-state serving SLO deficit and reopened covered kernel keys.
 	ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO ModelDeploymentForgerPostDeployVerdict = "ReopenedPostPromotionSLO" // nolint: lll
+
+	// ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive indicates canary SLO
+	// verification reverted without quarantining because active traffic produced zero applicable
+	// invocations on the candidate artifact.
+	ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive ModelDeploymentForgerPostDeployVerdict = "CanarySLOInconclusive" // nolint: lll
 )
 
 // ModelDeploymentForgerPostDeployRegimeDelta records per-concurrency-regime Goodput and latency
@@ -1481,11 +1486,11 @@ type ModelDeploymentForgerPostDeployFeedback struct {
 	// +k8s:validation:maxLength=128
 	ManifestDigest string `json:"manifestDigest,omitempty" protobuf:"bytes,3,opt,name=manifestDigest"`
 
-	// Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard", or
-	// "ReopenedPostPromotionSLO").
+	// Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard",
+	// "ReopenedPostPromotionSLO", or "CanarySLOInconclusive").
 	//
 	// +required
-	// +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO"]
+	// +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO","CanarySLOInconclusive"]
 	Verdict ModelDeploymentForgerPostDeployVerdict `json:"verdict" protobuf:"bytes,4,name=verdict,casttype=ModelDeploymentForgerPostDeployVerdict"` // nolint: lll
 
 	// Reason is a machine-readable classification for Verdict.

@@ -2479,3 +2479,69 @@ func TestDispatchManifestEntryTokenCoverageValidationAndPruning(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(rawNullRanges), &nullDecoded))
 	require.NoError(t, ValidateDispatchManifest(&nullDecoded, 1.05))
 }
+
+func TestValidatePostDeployFeedbackCanarySLOInconclusive(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rmsKey      = "vllm/0.36/amd/gfx942/fused_add_rmsnorm/819503c9ba2de5d4"
+		validDigest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	cases := []struct {
+		name    string
+		entry   ForgePostDeployFeedbackEntry
+		wantErr string
+	}{
+		{
+			name: "admits CanarySLOInconclusive with compiler fusion diagnostics",
+			entry: ForgePostDeployFeedbackEntry{
+				Generation:         8,
+				ArtifactName:       "forger-server-gen-8",
+				ManifestDigest:     validDigest,
+				Verdict:            string(workercore.ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive),
+				Reason:             "ZeroHitsCompilerFusionPreserved",
+				Message:            "applicable_invocations delta was 0 during canary window",
+				AffectedKernelKeys: []string{rmsKey},
+				SourceSHA256ByKey:  map[string]string{rmsKey: validDigest},
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					DispatchMode:                  "torch_compile_graph",
+					CompilerFusionsPreservedCount: 4,
+					Warnings:                      []string{"COMPILER_FUSION_PRESERVED_ZERO_HITS"},
+				},
+			},
+		},
+		{
+			name: "admits CanarySLOInconclusive with token range miss",
+			entry: ForgePostDeployFeedbackEntry{
+				Generation:         3,
+				ArtifactName:       "forger-server-gen-3",
+				ManifestDigest:     validDigest,
+				Verdict:            "CanarySLOInconclusive",
+				Reason:             "ZeroHitsTokenRangeMiss",
+				Message:            "applicable_invocations delta was 0 during canary window",
+				AffectedKernelKeys: []string{rmsKey},
+			},
+		},
+		{
+			name: "rejects unknown verdict",
+			entry: ForgePostDeployFeedbackEntry{
+				Generation: 1,
+				Verdict:    "CanarySLOUnknown",
+			},
+			wantErr: "verdict",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidatePostDeployFeedback([]ForgePostDeployFeedbackEntry{tc.entry})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
