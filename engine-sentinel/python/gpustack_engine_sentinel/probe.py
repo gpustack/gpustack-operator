@@ -82,6 +82,7 @@ _MAX_HOTSPOT_KERNEL_NAME_LEN = 160
 _RAW_EVENT_DEFAULT_CAP = 512
 _RAW_META_MAX_MODULES = 256
 _RAW_META_MAX_CONFIG_KEYS = 256
+MAX_COMPILATION_CONFIG_BYTES = 1024
 MAX_MODEL_PROFILE_BYTES = 4096
 MAX_MODEL_PROFILE_PLUGIN_EXTENSIONS_BYTES = 2048
 _MAX_PLUGIN_EXTENSIONS_DEPTH = 16
@@ -1524,6 +1525,184 @@ def sanitize_model_profile(raw: Any) -> dict[str, Any] | None:
     return out
 
 
+def _extract_enum_or_str(val: Any, *, max_len: int = 64) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    enum_name = getattr(val, "name", None)
+    if (
+        isinstance(enum_name, str)
+        and enum_name.strip()
+        and hasattr(val, "value")
+        and not isinstance(val, type)
+    ):
+        return enum_name.strip()[:max_len]
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return cleaned[:max_len] if cleaned else None
+    return None
+
+
+def _extract_sorted_pos_ints(val: Any, *, max_len: int) -> list[int]:
+    if not isinstance(val, (list, tuple, set)):
+        return []
+    seen = sorted(
+        {
+            int(item)
+            for item in val
+            if isinstance(item, int) and not isinstance(item, bool) and item > 0
+        }
+    )
+    return seen[:max_len]
+
+
+def _extract_bounded_str_list(
+    val: Any, *, max_len: int, max_item_len: int = 96
+) -> list[str]:
+    if not isinstance(val, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in val:
+        if len(out) >= max_len:
+            break
+        if isinstance(item, str):
+            cleaned = item.strip()[:max_item_len]
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+    return out
+
+
+def sanitize_compilation_config(
+    raw: Mapping[str, Any] | None,
+    *,
+    max_bytes: int = MAX_COMPILATION_CONFIG_BYTES,
+) -> dict[str, Any]:
+    """Normalize and bound compiler/graph config metadata to <= max_bytes JSON."""
+    if not isinstance(raw, Mapping) or max_bytes <= 2:
+        return {}
+
+    out: dict[str, Any] = {}
+
+    raw_level = raw.get("level")
+    if isinstance(raw_level, int) and not isinstance(raw_level, bool):
+        out["level"] = int(raw_level)
+    else:
+        lvl_str = _extract_enum_or_str(raw_level)
+        if lvl_str is not None:
+            out["level"] = lvl_str
+
+    raw_mode = raw.get("mode")
+    mode_enum = _extract_enum_or_str(raw_mode)
+    if mode_enum is not None:
+        out["mode"] = mode_enum
+    elif isinstance(raw_mode, int) and not isinstance(raw_mode, bool):
+        out["mode"] = int(raw_mode)
+
+    backend = _extract_enum_or_str(raw.get("backend"))
+    if backend is not None:
+        out["backend"] = backend
+
+    use_inductor = raw.get("use_inductor")
+    if isinstance(use_inductor, bool):
+        out["use_inductor"] = use_inductor
+
+    cg_mode = _extract_enum_or_str(raw.get("cudagraph_mode"))
+    if cg_mode is not None:
+        out["cudagraph_mode"] = cg_mode
+
+    max_cg = raw.get("max_cudagraph_capture_size")
+    if isinstance(max_cg, int) and not isinstance(max_cg, bool) and max_cg >= 0:
+        out["max_cudagraph_capture_size"] = int(max_cg)
+
+    cg_sizes = _extract_sorted_pos_ints(raw.get("cudagraph_capture_sizes"), max_len=64)
+    if cg_sizes:
+        out["cudagraph_capture_sizes"] = cg_sizes
+
+    compile_sizes = _extract_sorted_pos_ints(raw.get("compile_sizes"), max_len=32)
+    if compile_sizes:
+        out["compile_sizes"] = compile_sizes
+
+    compile_endpoints = _extract_sorted_pos_ints(
+        raw.get("compile_ranges_endpoints"), max_len=32
+    )
+    if compile_endpoints:
+        out["compile_ranges_endpoints"] = compile_endpoints
+
+    splitting_ops = _extract_bounded_str_list(raw.get("splitting_ops"), max_len=32)
+    if splitting_ops:
+        out["splitting_ops"] = splitting_ops
+
+    custom_ops = _extract_bounded_str_list(raw.get("custom_ops"), max_len=64)
+    if custom_ops:
+        out["custom_ops"] = custom_ops
+
+    raw_pass_cfg = raw.get("pass_config")
+    if raw_pass_cfg is not None:
+        pass_out: dict[str, bool] = {}
+        for pkey in ("enable_fusion", "enable_noop", "enable_fi_allreduce_fusion"):
+            pval = (
+                raw_pass_cfg.get(pkey)
+                if isinstance(raw_pass_cfg, Mapping)
+                else getattr(raw_pass_cfg, pkey, None)
+            )
+            if isinstance(pval, bool):
+                pass_out[pkey] = pval
+        if pass_out:
+            out["pass_config"] = pass_out
+
+    moe_bsm = _extract_sorted_pos_ints(raw.get("moe_block_size_m"), max_len=16)
+    if moe_bsm:
+        out["moe_block_size_m"] = moe_bsm
+
+    rocm_aiter = raw.get("rocm_aiter_moe_enabled")
+    if isinstance(rocm_aiter, bool):
+        out["rocm_aiter_moe_enabled"] = rocm_aiter
+
+    if not out:
+        return {}
+
+    def _encoded_len() -> int:
+        return len(
+            json.dumps(out, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        )
+
+    if _encoded_len() <= max_bytes:
+        return out
+
+    # Trim lower-priority list fields from the tail first, preserving core scalar flags.
+    for list_key in (
+        "custom_ops",
+        "splitting_ops",
+        "cudagraph_capture_sizes",
+        "compile_sizes",
+        "compile_ranges_endpoints",
+        "moe_block_size_m",
+    ):
+        while list_key in out and _encoded_len() > max_bytes:
+            items = out[list_key]
+            if isinstance(items, list) and len(items) > 1:
+                items.pop()
+            else:
+                out.pop(list_key, None)
+
+    for fallback_key in (
+        "pass_config",
+        "rocm_aiter_moe_enabled",
+        "max_cudagraph_capture_size",
+        "cudagraph_mode",
+        "backend",
+        "mode",
+        "level",
+        "use_inductor",
+    ):
+        if _encoded_len() <= max_bytes:
+            break
+        out.pop(fallback_key, None)
+
+    return out if _encoded_len() <= max_bytes else {}
+
+
 def _enforce_payload_budget(
     payload: dict[str, Any], max_bytes: int = PROBE_MAX_PAYLOAD_BYTES
 ) -> dict[str, Any]:
@@ -1560,8 +1739,7 @@ def _enforce_payload_budget(
     payload["diagnostics"] = diagnostics
 
     # Evict raw in-process probe inputs FIRST before touching any distilled definitions/workloads.
-    if _size() > max_bytes and "fx_graphs" in payload:
-        payload.pop("fx_graphs", None)
+    # Trim raw_events tail and raw_model_metadata["live_modules"] BEFORE evicting fx_graphs.
     if isinstance(payload.get("raw_events"), list) and _size() > max_bytes:
         raw_events = list(payload["raw_events"])
         while raw_events and _size() > max_bytes:
@@ -1581,6 +1759,19 @@ def _enforce_payload_budget(
                     payload["raw_model_metadata"] = raw_meta
                 else:
                     payload.pop("raw_model_metadata", None)
+    if _size() > max_bytes and "fx_graphs" in payload:
+        if isinstance(payload.get("fx_graphs"), list):
+            fx_list = list(payload["fx_graphs"])
+            while fx_list and _size() > max_bytes:
+                fx_list.pop()
+                if fx_list:
+                    payload["fx_graphs"] = fx_list
+                else:
+                    payload.pop("fx_graphs", None)
+        else:
+            payload.pop("fx_graphs", None)
+    if isinstance(payload.get("raw_model_metadata"), dict) and _size() > max_bytes:
+        raw_meta = dict(payload["raw_model_metadata"])
         for cfg_key in ("hf_config", "model_config"):
             if _size() > max_bytes and cfg_key in raw_meta:
                 raw_meta.pop(cfg_key, None)

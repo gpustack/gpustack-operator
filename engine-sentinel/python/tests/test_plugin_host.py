@@ -588,3 +588,46 @@ def test_load_optional_topology_and_dispatch_policy_hooks(tmp_path: Path) -> Non
     with pytest.raises(EnginePluginLoadError) as exc_miss:
         load_engine_plugin(missing_root)
     assert exc_miss.value.code == "missing_methods"
+
+
+def test_load_optional_verify_dispatch_admissibility_hook(tmp_path: Path) -> None:
+    from gpustack_engine_sentinel.protocol import OPTIONAL_ENGINE_PLUGIN_METHODS
+
+    assert "verify_dispatch_admissibility" in OPTIONAL_ENGINE_PLUGIN_METHODS
+
+    # Legacy plugin omitting verify_dispatch_admissibility loads cleanly with None attribute.
+    legacy_root = _stage_plugin_bundle(
+        tmp_path / "legacy_no_admiss", pkg_name="legacy_no_admiss_plugin"
+    )
+    legacy = load_engine_plugin(legacy_root)
+    assert legacy is not None
+    assert legacy.verify_dispatch_admissibility is None
+
+    # Plugin exporting verify_dispatch_admissibility binds cleanly.
+    full_code = (
+        _SAMPLE_PLUGIN_CODE
+        + "\ndef verify_dispatch_admissibility(manifest, **kwargs):\n"
+        + "    return {'admissible': True, 'applicable_invocations': 2, 'traffic_mass_ok': True}\n"
+    )
+    full_root = _stage_plugin_bundle(
+        tmp_path / "with_admiss",
+        pkg_name="with_admiss_plugin",
+        module_code=full_code,
+        optional_methods=["verify_dispatch_admissibility"],
+    )
+    loaded = load_engine_plugin(full_root)
+    assert loaded is not None
+    assert callable(loaded.verify_dispatch_admissibility)
+    res = loaded.verify_dispatch_admissibility({})
+    assert res["admissible"] is True
+    assert res["applicable_invocations"] == 2
+
+    # Declaring verify_dispatch_admissibility in optionalMethods when missing fails closed.
+    missing_root = _stage_plugin_bundle(
+        tmp_path / "missing_admiss_hook",
+        pkg_name="missing_admiss_hook_plugin",
+        optional_methods=["verify_dispatch_admissibility"],
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_miss:
+        load_engine_plugin(missing_root)
+    assert exc_miss.value.code == "missing_methods"

@@ -27,16 +27,35 @@ MAX_FX_STR_LEN = 128
 MAX_FX_GRAPHS_BYTES = 128 * 1024
 
 FX_SOURCE_INDUCTOR_COMPILE_FX = "inductor_compile_fx"
+FX_SOURCE_INDUCTOR_COMPILE_FX_INNER = "inductor_compile_fx_inner"
 FX_SOURCE_TORCH_COMPILE_BACKEND = "torch_compile_backend"
 FX_SOURCE_LIVE_GRAPH_MODULE = "live_graph_module"
+
+FX_STAGE_POST_GRAD = "post_grad"
+FX_STAGE_PRE_GRAD = "pre_grad"
+FX_STAGE_LIVE_MODULE = "live_module"
 
 _VALID_FX_SOURCES: frozenset[str] = frozenset(
     {
         FX_SOURCE_INDUCTOR_COMPILE_FX,
+        FX_SOURCE_INDUCTOR_COMPILE_FX_INNER,
         FX_SOURCE_TORCH_COMPILE_BACKEND,
         FX_SOURCE_LIVE_GRAPH_MODULE,
     }
 )
+_VALID_FX_STAGES: frozenset[str] = frozenset(
+    {
+        FX_STAGE_POST_GRAD,
+        FX_STAGE_PRE_GRAD,
+        FX_STAGE_LIVE_MODULE,
+    }
+)
+_DEFAULT_STAGE_BY_SOURCE: dict[str, str] = {
+    FX_SOURCE_INDUCTOR_COMPILE_FX_INNER: FX_STAGE_POST_GRAD,
+    FX_SOURCE_INDUCTOR_COMPILE_FX: FX_STAGE_PRE_GRAD,
+    FX_SOURCE_TORCH_COMPILE_BACKEND: FX_STAGE_PRE_GRAD,
+    FX_SOURCE_LIVE_GRAPH_MODULE: FX_STAGE_LIVE_MODULE,
+}
 
 _LOCK = threading.Lock()
 _OBSERVED_BY_HASH: dict[str, dict[str, Any]] = {}
@@ -200,16 +219,26 @@ def _tensor_meta_sig(
     return "", 0
 
 
+def _resolve_fx_stage(source: str, stage: str | None) -> str:
+    if stage is None:
+        return _DEFAULT_STAGE_BY_SOURCE.get(source, FX_STAGE_PRE_GRAD)
+    if stage not in _VALID_FX_STAGES:
+        raise ValueError(f"Unsupported FX graph stage: {stage!r}")
+    return stage
+
+
 def serialize_fx_graph(
     gm: Any,
     *,
     source: str,
+    stage: str | None = None,
     graph_id: str | None = None,
     max_nodes: int = MAX_FX_NODES_PER_GRAPH,
 ) -> dict[str, Any] | None:
     """Serialize an fx.GraphModule into a bounded, privacy-stripped JSON dict without mutating gm."""
     if source not in _VALID_FX_SOURCES:
         raise ValueError(f"Unsupported FX graph source: {source!r}")
+    eff_stage = _resolve_fx_stage(source, stage)
     graph = getattr(gm, "graph", None)
     raw_nodes = getattr(graph, "nodes", None)
     if raw_nodes is None:
@@ -271,6 +300,7 @@ def serialize_fx_graph(
         "graph_id": _truncate_str(graph_id or f"fx_{graph_hash16[:8]}", 64),
         "graph_hash16": graph_hash16,
         "source": source,
+        "stage": eff_stage,
         "repeat_count": 1,
         "num_nodes": total_nodes,
         "truncated": truncated,
@@ -305,9 +335,10 @@ def _compute_graph_hash16(raw_nodes: Any) -> str | None:
     return hasher.hexdigest()[:16]
 
 
-def record_fx_graph(gm: Any, *, source: str) -> None:
+def record_fx_graph(gm: Any, *, source: str, stage: str | None = None) -> None:
     """Passively serialize and deduplicate gm into the bounded process-local ring buffer."""
     try:
+        eff_stage = _resolve_fx_stage(source, stage)
         graph = getattr(gm, "graph", None)
         raw_nodes = getattr(graph, "nodes", None) if graph is not None else None
         if raw_nodes is None:
@@ -319,8 +350,14 @@ def record_fx_graph(gm: Any, *, source: str) -> None:
             existing = _OBSERVED_BY_HASH.get(ghash)
             if existing is not None:
                 existing["repeat_count"] = int(existing.get("repeat_count", 1)) + 1
+                if (
+                    eff_stage == FX_STAGE_POST_GRAD
+                    and existing.get("stage") != FX_STAGE_POST_GRAD
+                ):
+                    existing["stage"] = FX_STAGE_POST_GRAD
+                    existing["source"] = source
                 return
-        serialized = serialize_fx_graph(gm, source=source)
+        serialized = serialize_fx_graph(gm, source=source, stage=eff_stage)
     except Exception:
         return
     if serialized is None:
@@ -331,12 +368,25 @@ def record_fx_graph(gm: Any, *, source: str) -> None:
         existing = _OBSERVED_BY_HASH.get(ghash)
         if existing is not None:
             existing["repeat_count"] = int(existing.get("repeat_count", 1)) + 1
+            if (
+                eff_stage == FX_STAGE_POST_GRAD
+                and existing.get("stage") != FX_STAGE_POST_GRAD
+            ):
+                existing["stage"] = FX_STAGE_POST_GRAD
+                existing["source"] = source
             return
         if len(_OBSERVED_BY_HASH) >= MAX_FX_GRAPHS:
-            # Evict lowest-repeat, smallest graph to keep hot multi-layer templates.
+            # Evict truncated pre-grad / lowest-repeat smallest graphs first so
+            # non-truncated post_grad piecewise subgraphs are preserved.
             victim_hash = min(
                 _OBSERVED_BY_HASH,
                 key=lambda h: (
+                    1
+                    if _OBSERVED_BY_HASH[h].get("stage") == FX_STAGE_POST_GRAD
+                    and not _OBSERVED_BY_HASH[h].get("truncated")
+                    else 0,
+                    1 if _OBSERVED_BY_HASH[h].get("stage") == FX_STAGE_POST_GRAD else 0,
+                    0 if _OBSERVED_BY_HASH[h].get("truncated") else 1,
                     int(_OBSERVED_BY_HASH[h].get("repeat_count", 1)),
                     int(_OBSERVED_BY_HASH[h].get("num_nodes", 0)),
                     h,
@@ -352,30 +402,70 @@ def _wrap_compile_backend(backend: Callable[..., Any]) -> Callable[..., Any]:
         return backend
 
     def _observed_backend(gm: Any, *args: Any, **kwargs: Any) -> Any:
-        record_fx_graph(gm, source=FX_SOURCE_TORCH_COMPILE_BACKEND)
+        record_fx_graph(
+            gm, source=FX_SOURCE_TORCH_COMPILE_BACKEND, stage=FX_STAGE_PRE_GRAD
+        )
         return backend(gm, *args, **kwargs)
 
     _observed_backend._gpustack_fx_observed = True  # type: ignore[attr-defined]
     return _observed_backend
 
 
+def _wrap_inner_compile(inner_fn: Callable[..., Any]) -> Callable[..., Any]:
+    if getattr(inner_fn, "_gpustack_fx_observed", False):
+        return inner_fn
+
+    def _observed_inner(gm: Any, *args: Any, **kwargs: Any) -> Any:
+        record_fx_graph(
+            gm,
+            source=FX_SOURCE_INDUCTOR_COMPILE_FX_INNER,
+            stage=FX_STAGE_POST_GRAD,
+        )
+        return inner_fn(gm, *args, **kwargs)
+
+    _observed_inner._gpustack_fx_observed = True  # type: ignore[attr-defined]
+    return _observed_inner
+
+
 _PATCHED_REFS: list[tuple[Any, str, Any]] = []
 
 
 def _patch_inductor_compile_fx(compile_fx_mod: Any) -> bool:
+    patched = False
+
+    orig_inner = getattr(compile_fx_mod, "compile_fx_inner", None)
+    if callable(orig_inner) and not getattr(orig_inner, "_gpustack_fx_observed", False):
+        observed_inner = _wrap_inner_compile(orig_inner)
+        compile_fx_mod.compile_fx_inner = observed_inner
+        with _LOCK:
+            _PATCHED_REFS.append((compile_fx_mod, "compile_fx_inner", orig_inner))
+        patched = True
+
     orig_fn = getattr(compile_fx_mod, "compile_fx", None)
-    if not callable(orig_fn) or getattr(orig_fn, "_gpustack_fx_observed", False):
-        return False
+    if callable(orig_fn) and not getattr(orig_fn, "_gpustack_fx_observed", False):
 
-    def _observed_compile_fx(model_: Any, *args: Any, **kwargs: Any) -> Any:
-        record_fx_graph(model_, source=FX_SOURCE_INDUCTOR_COMPILE_FX)
-        return orig_fn(model_, *args, **kwargs)
+        def _observed_compile_fx(model_: Any, *args: Any, **kwargs: Any) -> Any:
+            record_fx_graph(
+                model_,
+                source=FX_SOURCE_INDUCTOR_COMPILE_FX,
+                stage=FX_STAGE_PRE_GRAD,
+            )
+            inner_compile = kwargs.get("inner_compile")
+            if callable(inner_compile) and not getattr(
+                inner_compile, "_gpustack_fx_observed", False
+            ):
+                new_kwargs = dict(kwargs)
+                new_kwargs["inner_compile"] = _wrap_inner_compile(inner_compile)
+                return orig_fn(model_, *args, **new_kwargs)
+            return orig_fn(model_, *args, **kwargs)
 
-    _observed_compile_fx._gpustack_fx_observed = True  # type: ignore[attr-defined]
-    compile_fx_mod.compile_fx = _observed_compile_fx
-    with _LOCK:
-        _PATCHED_REFS.append((compile_fx_mod, "compile_fx", orig_fn))
-    return True
+        _observed_compile_fx._gpustack_fx_observed = True  # type: ignore[attr-defined]
+        compile_fx_mod.compile_fx = _observed_compile_fx
+        with _LOCK:
+            _PATCHED_REFS.append((compile_fx_mod, "compile_fx", orig_fn))
+        patched = True
+
+    return patched
 
 
 def _patch_torch_compile(torch_mod: Any) -> bool:
@@ -448,20 +538,196 @@ def _is_graph_module(mod: Any) -> bool:
     return graph is not None and hasattr(graph, "nodes")
 
 
+def _is_piecewise_or_backend_holder(obj: Any) -> bool:
+    cls_lower = type(obj).__name__.lower()
+    if any(
+        tok in cls_lower
+        for tok in ("piecewisebackend", "vllmbackend", "piecewise", "concretesizeentry")
+    ):
+        return True
+    return any(
+        getattr(obj, attr, None) is not None
+        for attr in (
+            "vllm_backend",
+            "split_gm",
+            "piecewise_backends",
+            "compiled_subgraphs",
+            "concrete_size_entries",
+        )
+    )
+
+
+_PIECEWISE_WALK_ATTRS: tuple[str, ...] = (
+    "vllm_backend",
+    "backend",
+    "split_gm",
+    "piecewise_backends",
+    "subgraphs",
+    "compiled_subgraphs",
+    "compiled_callable",
+    "compiled_model",
+    "concrete_size_entries",
+    "entries",
+    "runnable",
+    "compiled_graph_for_general_shape",
+    "graph",
+    "gm",
+    "graph_module",
+    "submodules",
+    "model",
+)
+
+
+def _walk_piecewise_subgraphs(
+    *,
+    model: Any = None,
+    runner: Any = None,
+    include_generic_live_modules: bool = False,
+    max_graphs: int = MAX_FX_GRAPHS,
+) -> list[dict[str, Any]]:
+    """Inspect PiecewiseBackend/VllmBackend sub-compiled callables (and optional live GraphModules)."""
+    discovered_by_hash: dict[str, dict[str, Any]] = {}
+    visited: set[int] = set()
+    # Queue tuples of (obj, from_piecewise_backend).
+    queue: list[tuple[Any, bool]] = []
+    for root in (model, runner):
+        if root is not None:
+            queue.append((root, _is_piecewise_or_backend_holder(root)))
+
+    def _record_live(gm: Any, *, is_piecewise: bool) -> None:
+        stage = FX_STAGE_POST_GRAD if is_piecewise else FX_STAGE_LIVE_MODULE
+        serialized = serialize_fx_graph(
+            gm, source=FX_SOURCE_LIVE_GRAPH_MODULE, stage=stage
+        )
+        if serialized is None:
+            return
+        ghash = serialized["graph_hash16"]
+        existing = discovered_by_hash.get(ghash)
+        if existing is not None:
+            existing["repeat_count"] = int(existing.get("repeat_count", 1)) + 1
+            if (
+                stage == FX_STAGE_POST_GRAD
+                and existing.get("stage") != FX_STAGE_POST_GRAD
+            ):
+                existing["stage"] = FX_STAGE_POST_GRAD
+        elif len(discovered_by_hash) < max_graphs * 2:
+            discovered_by_hash[ghash] = serialized
+
+    def _enqueue(val: Any, *, from_pw: bool) -> None:
+        if val is None or isinstance(val, (bool, int, float, str, bytes)):
+            return
+        oid = id(val)
+        if oid in visited or len(visited) >= 2048:
+            return
+        if isinstance(val, (list, tuple, set)):
+            visited.add(oid)
+            for item in list(val)[:64]:
+                _enqueue(item, from_pw=from_pw)
+            return
+        if isinstance(val, Mapping):
+            visited.add(oid)
+            for item in list(val.values())[:64]:
+                _enqueue(item, from_pw=from_pw)
+            return
+        queue.append((val, from_pw or _is_piecewise_or_backend_holder(val)))
+
+    while queue and len(visited) < 2048:
+        obj, from_pw = queue.pop(0)
+        oid = id(obj)
+        if oid in visited:
+            continue
+        visited.add(oid)
+
+        is_pw = from_pw or _is_piecewise_or_backend_holder(obj)
+
+        if _is_graph_module(obj):
+            if is_pw or include_generic_live_modules:
+                _record_live(obj, is_piecewise=is_pw)
+            # A split_gm GraphModule may itself own PiecewiseBackend / submod_* children.
+            named_mods = getattr(obj, "named_modules", None)
+            if callable(named_mods):
+                with contextlib.suppress(Exception):
+                    for idx, (_mname, submod) in enumerate(named_mods()):
+                        if idx >= 512:
+                            break
+                        if submod is obj:
+                            continue
+                        if _is_graph_module(submod) or _is_piecewise_or_backend_holder(
+                            submod
+                        ):
+                            _enqueue(submod, from_pw=is_pw)
+            continue
+
+        # Walk explicit PiecewiseBackend / VllmBackend / runner attributes.
+        for attr in _PIECEWISE_WALK_ATTRS:
+            val = getattr(obj, attr, None)
+            if val is None or val is obj:
+                continue
+            attr_is_pw = is_pw or attr in (
+                "vllm_backend",
+                "split_gm",
+                "piecewise_backends",
+                "subgraphs",
+                "compiled_subgraphs",
+                "concrete_size_entries",
+                "compiled_graph_for_general_shape",
+            )
+            _enqueue(val, from_pw=attr_is_pw)
+
+        named_mods = getattr(obj, "named_modules", None)
+        if callable(named_mods):
+            with contextlib.suppress(Exception):
+                for idx, (_mname, submod) in enumerate(named_mods()):
+                    if idx >= 512:
+                        break
+                    if submod is obj:
+                        continue
+                    sub_is_pw = is_pw or _is_piecewise_or_backend_holder(submod)
+                    if _is_graph_module(submod) and (
+                        sub_is_pw or include_generic_live_modules
+                    ):
+                        _record_live(submod, is_piecewise=sub_is_pw)
+                        if id(submod) not in visited:
+                            visited.add(id(submod))
+                            sub_named = getattr(submod, "named_modules", None)
+                            if callable(sub_named):
+                                with contextlib.suppress(Exception):
+                                    for cidx, (_cname, cmod) in enumerate(sub_named()):
+                                        if cidx >= 512:
+                                            break
+                                        if cmod is submod:
+                                            continue
+                                        if _is_piecewise_or_backend_holder(cmod):
+                                            _enqueue(cmod, from_pw=True)
+                    elif sub_is_pw:
+                        _enqueue(submod, from_pw=True)
+
+    return list(discovered_by_hash.values())
+
+
+def _graph_priority_key(g: dict[str, Any]) -> tuple[int, int, int, int, int, str]:
+    is_post_grad = (
+        g.get("stage") == FX_STAGE_POST_GRAD
+        or g.get("source") == FX_SOURCE_INDUCTOR_COMPILE_FX_INNER
+    )
+    is_truncated = bool(g.get("truncated", False))
+    return (
+        0 if (is_post_grad and not is_truncated) else 1,
+        0 if not is_truncated else 1,
+        0 if is_post_grad else 1,
+        -int(g.get("repeat_count", 1)),
+        -int(g.get("num_nodes", 0)),
+        str(g.get("graph_hash16", "")),
+    )
+
+
 def _bound_fx_graphs_by_bytes(
     graphs: list[dict[str, Any]],
     *,
     max_graphs: int = MAX_FX_GRAPHS,
     max_bytes: int = MAX_FX_GRAPHS_BYTES,
 ) -> list[dict[str, Any]]:
-    ordered = sorted(
-        graphs,
-        key=lambda g: (
-            -int(g.get("repeat_count", 1)),
-            -int(g.get("num_nodes", 0)),
-            str(g.get("graph_hash16", "")),
-        ),
-    )[:max_graphs]
+    ordered = sorted(graphs, key=_graph_priority_key)[:max_graphs]
 
     selected: list[dict[str, Any]] = []
     running_bytes = 2  # "[]"
@@ -484,44 +750,68 @@ def _bound_fx_graphs_by_bytes(
 def collect_fx_graph_snapshots(
     *,
     model: Any = None,
+    runner: Any = None,
     max_graphs: int = MAX_FX_GRAPHS,
     max_bytes: int = MAX_FX_GRAPHS_BYTES,
 ) -> list[dict[str, Any]]:
-    """Return bounded JSON-safe FX graph snapshots from compile buffer or fallback module walk."""
+    """Return bounded JSON-safe FX graph snapshots from compile buffer or piecewise/module walk."""
     with _LOCK:
         captured = [dict(g) for g in _OBSERVED_BY_HASH.values()]
 
-    if captured:
+    has_clean_post_grad = any(
+        (
+            g.get("stage") == FX_STAGE_POST_GRAD
+            or g.get("source") == FX_SOURCE_INDUCTOR_COMPILE_FX_INNER
+        )
+        and not bool(g.get("truncated", False))
+        for g in captured
+    )
+
+    if not captured:
+        if model is None and runner is None:
+            return []
+        fallback = _walk_piecewise_subgraphs(
+            model=model,
+            runner=runner,
+            include_generic_live_modules=True,
+            max_graphs=max_graphs,
+        )
         return _bound_fx_graphs_by_bytes(
-            captured, max_graphs=max_graphs, max_bytes=max_bytes
+            fallback,
+            max_graphs=max_graphs,
+            max_bytes=max_bytes,
         )
 
-    if model is None:
-        return []
-
-    named_modules = getattr(model, "named_modules", None)
-    if not callable(named_modules):
-        return []
-
-    fallback_by_hash: dict[str, dict[str, Any]] = {}
-    with contextlib.suppress(Exception):
-        for _mname, mod in named_modules():
-            if not _is_graph_module(mod):
-                continue
-            serialized = serialize_fx_graph(mod, source=FX_SOURCE_LIVE_GRAPH_MODULE)
-            if serialized is None:
-                continue
-            ghash = serialized["graph_hash16"]
-            existing = fallback_by_hash.get(ghash)
-            if existing is not None:
-                existing["repeat_count"] = int(existing.get("repeat_count", 1)) + 1
-            elif len(fallback_by_hash) < max_graphs:
-                fallback_by_hash[ghash] = serialized
+    if not has_clean_post_grad and (model is not None or runner is not None):
+        piecewise = _walk_piecewise_subgraphs(
+            model=model,
+            runner=runner,
+            include_generic_live_modules=False,
+            max_graphs=max_graphs,
+        )
+        if piecewise:
+            by_hash: dict[str, dict[str, Any]] = {
+                str(g.get("graph_hash16", "")): dict(g) for g in captured
+            }
+            for item in piecewise:
+                ghash = str(item.get("graph_hash16", ""))
+                existing = by_hash.get(ghash)
+                if existing is not None:
+                    if (
+                        item.get("stage") == FX_STAGE_POST_GRAD
+                        and existing.get("stage") != FX_STAGE_POST_GRAD
+                    ):
+                        existing["stage"] = FX_STAGE_POST_GRAD
+                    existing["repeat_count"] = max(
+                        int(existing.get("repeat_count", 1)),
+                        int(item.get("repeat_count", 1)),
+                    )
+                else:
+                    by_hash[ghash] = item
+            captured = list(by_hash.values())
 
     return _bound_fx_graphs_by_bytes(
-        list(fallback_by_hash.values()),
-        max_graphs=max_graphs,
-        max_bytes=max_bytes,
+        captured, max_graphs=max_graphs, max_bytes=max_bytes
     )
 
 
@@ -535,8 +825,12 @@ def reset_fx_observer_state() -> None:
 
 __all__ = [
     "FX_SOURCE_INDUCTOR_COMPILE_FX",
+    "FX_SOURCE_INDUCTOR_COMPILE_FX_INNER",
     "FX_SOURCE_LIVE_GRAPH_MODULE",
     "FX_SOURCE_TORCH_COMPILE_BACKEND",
+    "FX_STAGE_LIVE_MODULE",
+    "FX_STAGE_POST_GRAD",
+    "FX_STAGE_PRE_GRAD",
     "MAX_FX_ARGS_PER_NODE",
     "MAX_FX_GRAPHS",
     "MAX_FX_GRAPHS_BYTES",

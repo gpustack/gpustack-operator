@@ -7463,3 +7463,385 @@ def test_capture_cuda_graph_entry_explicit_stream_and_rocm_safe_fallback() -> No
         perf_counter=lambda: 0.0,
     )
     assert compat_calls == [{}]
+
+
+def test_probed_traffic_mass_coverage_blocks_round8a_gen3_blindspot(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+    from gpustack_engine_sentinel.device_launcher import LaunchBucket
+
+    # 1. Exact Round 8A Gen-3 reproduction: coveredTokenRanges [[8,16],[32,56]] covers 0%
+    # of live traffic at t=4 (call_count=384, observed_duration_us=36810.0).
+    r8a_workloads = [
+        {"axes": {"num_tokens": 4}, "call_count": 384, "observed_duration_us": 36810.0},
+        {"axes": {"num_tokens": 8}, "call_count": 0, "observed_duration_us": 0.0},
+        {"axes": {"num_tokens": 16}, "call_count": 0, "observed_duration_us": 0.0},
+        {"axes": {"num_tokens": 32}, "call_count": 0, "observed_duration_us": 0.0},
+        {"axes": {"num_tokens": 56}, "call_count": 0, "observed_duration_us": 0.0},
+    ]
+    with pytest.raises(RuntimeError, match="TRAFFIC_MASS_BLINDSPOT"):
+        fv._enforce_probed_traffic_mass_coverage(
+            r8a_workloads,
+            covered_token_ranges=[(8, 16), (32, 56)],
+            op_family="moe_grouped_gemm",
+        )
+
+    # LaunchTable alone (device_aot) covering [8,16],[32,56] also fails closed.
+    lt_r8a = SimpleNamespace(
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=8,
+                max_inclusive=16,
+                kernel_symbol="k_8_16",
+                grid_expr=("1", "1", "1"),
+                block_dims=(64, 1, 1),
+            ),
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=32,
+                max_inclusive=56,
+                kernel_symbol="k_32_56",
+                grid_expr=("1", "1", "1"),
+                block_dims=(64, 1, 1),
+            ),
+        ),
+        select_bucket_index=lambda v: (
+            0 if 8 <= v <= 16 else (1 if 32 <= v <= 56 else None)
+        ),
+    )
+    with pytest.raises(RuntimeError, match="TRAFFIC_MASS_BLINDSPOT"):
+        fv._enforce_probed_traffic_mass_coverage(
+            r8a_workloads,
+            launch_table=lt_r8a,
+            op_family="moe_grouped_gemm",
+        )
+
+    # 2. Observed-duration-only live bucket (call_count=0, observed_duration_us > 0) triggers gate.
+    dur_only_workloads = [
+        {"axes": {"num_tokens": 4}, "call_count": 0, "observed_duration_us": 12000.0},
+        {"axes": {"num_tokens": 16}, "call_count": 0, "observed_duration_us": 0.0},
+    ]
+    with pytest.raises(RuntimeError, match="TRAFFIC_MASS_BLINDSPOT"):
+        fv._enforce_probed_traffic_mass_coverage(
+            dur_only_workloads,
+            covered_token_ranges=[(8, 16)],
+        )
+
+    # 3. Exact 50/50 2-bucket tie passes Clauses C1 and C2 cleanly.
+    tie_res = fv._enforce_probed_traffic_mass_coverage(
+        [
+            {"axes": {"num_tokens": 1}, "call_count": 50},
+            {"axes": {"num_tokens": 64}, "call_count": 50},
+        ],
+        covered_token_ranges=[(1, 1)],
+    )
+    assert tie_res["passed"] is True
+    assert tie_res["covered_call_mass_ratio"] == pytest.approx(0.5)
+
+    # 4. dense_gemv scopes D_op to rooflineMaxSearchTokens so prefill M=1024 does not block [1, 16].
+    gemv_res = fv._enforce_probed_traffic_mass_coverage(
+        [
+            {"axes": {"num_tokens": 4}, "call_count": 100},
+            {"axes": {"num_tokens": 1024}, "call_count": 500},
+        ],
+        covered_token_ranges=[(1, 16)],
+        op_family="dense_gemv",
+        capture_unit={"executionRegime": {"rooflineMaxSearchTokens": 16}},
+    )
+    assert gemv_res["passed"] is True
+    assert gemv_res["covered_call_mass_ratio"] == pytest.approx(1.0)
+
+    # 5. Pure synthetic workloads fall back cleanly without false rejection.
+    synth_res = fv._enforce_probed_traffic_mass_coverage(
+        [
+            {"axes": {"num_tokens": 4}, "call_count": 0},
+            {"axes": {"num_tokens": 16}, "call_count": 0},
+        ],
+        covered_token_ranges=[(8, 16)],
+    )
+    assert synth_res["passed"] is True
+    assert synth_res["weight_basis"] == "uniform_fallback"
+
+    # 6. verify_forge_output rejects TRAFFIC_MASS_BLINDSPOT BEFORE invoking executor.
+    in_dir, out_dir, rep_path, _key = _build_forge_dirs(
+        tmp_path / "r8a_verify_entry", min_speedup_ratio=1.05
+    )
+    wl_files = list((in_dir / "workloads").glob("*.jsonl"))
+    assert len(wl_files) == 1
+    def_name = wl_files[0].stem
+    wl_files[0].write_text(
+        "\n".join(json.dumps({"definition": def_name, **row}) for row in r8a_workloads)
+        + "\n",
+        encoding="utf-8",
+    )
+    manifest_p = out_dir / "dispatch-manifest.json"
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    manifest["entries"][0]["coveredTokenRanges"] = [
+        {"minInclusive": 8, "maxInclusive": 16},
+        {"minInclusive": 32, "maxInclusive": 56},
+    ]
+    manifest["entries"][0]["maxApplicableTokens"] = 56
+    manifest_p.write_text(json.dumps(manifest), encoding="utf-8")
+
+    exec_called = False
+
+    def _should_not_run(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        nonlocal exec_called
+        exec_called = True
+        return {}
+
+    res = fv.verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_should_not_run,
+    )
+    assert res.overall_status == "FAILED"
+    assert exec_called is False
+    assert "TRAFFIC_MASS_BLINDSPOT" in (res.entries[0].get("reason") or "")
+    assert (
+        fv._is_security_or_confinement_failure(res.entries[0].get("reason") or "")
+        is False
+    )
+
+
+def test_verify_plugin_dispatch_dry_run_admissibility_and_legacy_fallback(
+    tmp_path: Path,
+) -> None:
+    from gpustack_engine_sentinel import forge_verifier as fv
+    from gpustack_engine_sentinel.plugin_host import LoadedEnginePlugin
+    from gpustack_engine_sentinel.protocol import FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION
+
+    in_dir, out_dir, rep_path, _key = _build_forge_dirs(
+        tmp_path / "admiss_dry_run", min_speedup_ratio=1.05
+    )
+    # Attach modelProfile to forge-request.json to verify full forwarding.
+    req_path = in_dir / "forge-request.json"
+    req_obj = json.loads(req_path.read_text(encoding="utf-8"))
+    req_obj["modelProfile"] = {
+        "modelClass": "Qwen3MoeForCausalLM",
+        "pluginExtensions": {
+            "compilerState": {
+                "torchCompileEnabled": True,
+                "inductorEnabled": True,
+                "graphCaptureMode": "FULL_AND_PIECEWISE",
+            }
+        },
+    }
+    req_path.write_text(json.dumps(req_obj), encoding="utf-8")
+
+    # Populate workloads with live call_count so unfiltered workloads are verified.
+    wl_files = list((in_dir / "workloads").glob("*.jsonl"))
+    def_name = wl_files[0].stem
+    wl_rows = [
+        {
+            "definition": def_name,
+            "axes": {"num_tokens": 4},
+            "call_count": 384,
+            "observed_duration_us": 36810.0,
+        },
+        {
+            "definition": def_name,
+            "axes": {"num_tokens": 16},
+            "call_count": 0,
+            "observed_duration_us": 0.0,
+        },
+    ]
+    wl_files[0].write_text(
+        "\n".join(json.dumps(r) for r in wl_rows) + "\n", encoding="utf-8"
+    )
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def _make_plugin(
+        *,
+        verify_fn: Any = None,
+        install_fn: Any = None,
+    ) -> LoadedEnginePlugin:
+        return LoadedEnginePlugin(
+            plugin_dir=tmp_path,
+            protocol_version=FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+            entrypoint="mock_plugin.entry",
+            manifest={},
+            discover_and_probe=lambda *_a, **_kw: {},
+            build_stock_callable=lambda *_a, **_kw: lambda *x: x,
+            generate_inputs=lambda *_a, **_kw: ((), {}),
+            install_dispatch=install_fn
+            or (lambda _ctx, _m, _a: {"applicable_invocations": 1}),
+            verify_dispatch_admissibility=verify_fn,
+        )
+
+    def _passing_executor(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "status": "PASSED",
+            "correctness": {
+                "allclose_passed": True,
+                "max_abs_error": 1e-4,
+                "max_relative_error": 1e-4,
+            },
+            "performance": {
+                "speedup_factor": 1.25,
+                "latency_ms": 0.080,
+                "reference_latency_ms": 0.100,
+                "engine_baseline_source": "engine_native",
+                "bucket_medians": [
+                    {"bucket": "num_tokens=4", "ref_us": 100.0, "cand_us": 80.0}
+                ],
+            },
+        }
+
+    # 1. Round 8A Gen-8: verify_dispatch_admissibility rejects compiler_fusion_preserved fail-closed.
+    def _reject_compiler_fusion(
+        manifest: Any,
+        *,
+        capture_units: Any = (),
+        workloads: Any = (),
+        definitions: Any = (),
+        model_profile: Any = None,
+        bundle_root: Any = None,
+        launcher_adapter: Any = None,
+    ) -> dict[str, Any]:
+        captured_calls.append(
+            {
+                "manifest": manifest,
+                "capture_units": list(capture_units),
+                "workloads": list(workloads),
+                "definitions": list(definitions),
+                "model_profile": model_profile,
+                "bundle_root": bundle_root,
+                "launcher_adapter": launcher_adapter,
+            }
+        )
+        return {
+            "admissible": False,
+            "blocking_reason_code": "ADMISSIBILITY_COMPILER_FUSION_PRESERVED",
+            "applicable_invocations": 0,
+            "runtime_fallbacks": 0,
+            "traffic_mass_ok": True,
+            "reason": "guard_miss:fused_add_rmsnorm:compiler_fusion_preserved",
+        }
+
+    exec_ran = False
+
+    def _exec_track(*a: Any, **kw: Any) -> dict[str, Any]:
+        nonlocal exec_ran
+        exec_ran = True
+        return _passing_executor(*a, **kw)
+
+    res_blocked = fv.verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_exec_track,
+        engine_plugin=_make_plugin(verify_fn=_reject_compiler_fusion),
+    )
+    assert res_blocked.overall_status == "FAILED"
+    assert exec_ran is False
+    reason = res_blocked.entries[0].get("reason") or ""
+    assert "ADMISSIBILITY_COMPILER_FUSION_PRESERVED" in reason
+    assert "compiler_fusion_preserved" in reason
+    assert fv._is_security_or_confinement_failure(reason) is False
+    assert len(captured_calls) == 1
+    assert len(captured_calls[0]["workloads"]) == 2
+    assert len(captured_calls[0]["definitions"]) >= 1
+    assert captured_calls[0]["model_profile"]["modelClass"] == "Qwen3MoeForCausalLM"
+    assert captured_calls[0]["bundle_root"] == out_dir
+    assert captured_calls[0]["launcher_adapter"] is not None
+
+    # 2. verify_dispatch_admissibility returning admissible=True passes cleanly.
+    res_ok = fv.verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_passing_executor,
+        engine_plugin=_make_plugin(
+            verify_fn=lambda _m, **_kw: {
+                "admissible": True,
+                "applicable_invocations": 2,
+                "shape_mismatches": 0,
+                "runtime_fallbacks": 0,
+                "traffic_mass_ok": True,
+            }
+        ),
+    )
+    assert res_ok.overall_status == "PASSED"
+
+    # 3. verify_dispatch_admissibility failing via traffic_mass_ok=False or applicable=0 fails closed.
+    res_zero = fv.verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_passing_executor,
+        engine_plugin=_make_plugin(
+            verify_fn=lambda _m, **_kw: {
+                "admissible": True,
+                "applicable_invocations": 0,
+                "traffic_mass_ok": False,
+            }
+        ),
+    )
+    assert res_zero.overall_status == "FAILED"
+    assert "TRAFFIC_MASS_BLINDSPOT" in (res_zero.entries[0].get("reason") or "")
+
+    # 4. run_preflight_seed_bundle also fails closed via verify_dispatch_admissibility.
+    preflight_rep = fv.run_preflight_seed_bundle(
+        seed_bundle_dir=out_dir,
+        input_dir=in_dir,
+        executor=_passing_executor,
+        engine_plugin=_make_plugin(verify_fn=_reject_compiler_fusion),
+    )
+    assert preflight_rep["status"] == "FAILED"
+    assert "ADMISSIBILITY_COMPILER_FUSION_PRESERVED" in (
+        preflight_rep.get("error") or ""
+    )
+
+    # 5. Legacy fallback when verify_dispatch_admissibility is None invokes install_dispatch
+    # AND enforces _enforce_probed_traffic_mass_coverage.
+    install_called = False
+
+    def _legacy_install(_ctx: Any, _manifest: Any, _adapter: Any) -> dict[str, int]:
+        nonlocal install_called
+        install_called = True
+        return {
+            "applicable_invocations": 2,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 0,
+        }
+
+    legacy_plugin = _make_plugin(verify_fn=None, install_fn=_legacy_install)
+    manifest = json.loads(
+        (out_dir / "dispatch-manifest.json").read_text(encoding="utf-8")
+    )
+    dry_legacy_ok = fv._verify_plugin_dispatch_dry_run(
+        out_dir,
+        manifest["entries"][0],
+        None,
+        wl_rows,
+        legacy_plugin,
+        manifest_compat=manifest["compatibility"],
+        max_workspace_bytes=64 * 1024 * 1024,
+    )
+    assert install_called is True
+    assert dry_legacy_ok["passed"] is True
+    assert dry_legacy_ok["applicable_invocations"] == 2
+
+    # Legacy fallback still catches Round 8A Gen-3 TRAFFIC_MASS_BLINDSPOT before install_dispatch!
+    blindspot_entry = dict(manifest["entries"][0])
+    blindspot_entry["coveredTokenRanges"] = [{"minInclusive": 8, "maxInclusive": 16}]
+    blindspot_entry["maxApplicableTokens"] = 16
+    dry_legacy_blocked = fv._verify_plugin_dispatch_dry_run(
+        out_dir,
+        blindspot_entry,
+        None,
+        wl_rows,
+        legacy_plugin,
+        manifest_compat=manifest["compatibility"],
+        max_workspace_bytes=64 * 1024 * 1024,
+    )
+    assert dry_legacy_blocked["passed"] is False
+    assert dry_legacy_blocked["traffic_mass_ok"] is False
+    assert "TRAFFIC_MASS_BLINDSPOT" in dry_legacy_blocked["reason"]

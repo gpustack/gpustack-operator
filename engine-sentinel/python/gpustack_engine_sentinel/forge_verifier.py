@@ -7453,6 +7453,190 @@ def _validate_covered_ranges_against_launch_table(
         )
 
 
+def _resolve_op_admissibility_upper_bound(
+    op_family: str,
+    capture_unit: Mapping[str, Any] | None,
+) -> int | None:
+    """Return physical upper token bound for op_family domain D_op (e.g. dense_gemv M_search_max)."""
+    if (op_family or "").strip().lower() != "dense_gemv":
+        return None
+    if not isinstance(capture_unit, Mapping):
+        return None
+    regime = capture_unit.get("executionRegime")
+    if not isinstance(regime, Mapping):
+        regime = capture_unit.get("execution_regime")
+    if not isinstance(regime, Mapping):
+        return None
+    for key in (
+        "rooflineMaxSearchTokens",
+        "roofline_max_search_tokens",
+        "analyticalRidgeM",
+        "analytical_ridge_m",
+    ):
+        val = regime.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            return val
+    return None
+
+
+def _parse_workload_observed_duration_us(wl: Mapping[str, Any] | Any) -> float | None:
+    """Return positive finite observed cumulative GPU duration in us, or None if synthetic/missing."""
+    if not isinstance(wl, Mapping):
+        return None
+    raw = wl.get("observed_duration_us")
+    if raw is None:
+        raw = wl.get("observedDurationUs")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
+def _parse_workload_ref_latency_us(wl: Mapping[str, Any] | Any) -> float:
+    """Return positive finite per-call reference latency in us when present, else 1.0."""
+    if not isinstance(wl, Mapping):
+        return 1.0
+    for key in ("stock_latency_us", "reference_latency_us", "ref_latency_us"):
+        raw = wl.get(key)
+        if not isinstance(raw, bool) and isinstance(raw, (int, float)):
+            val = float(raw)
+            if math.isfinite(val) and val > 0.0:
+                return val
+    return 1.0
+
+
+def _enforce_probed_traffic_mass_coverage(
+    all_entry_workloads: Sequence[Mapping[str, Any]],
+    launch_table: LaunchTable | None = None,
+    covered_token_ranges: Sequence[tuple[int, int | None]] | None = None,
+    *,
+    op_family: str = "",
+    capture_unit: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fail closed with TRAFFIC_MASS_BLINDSPOT if bounded coverage violates Clauses C1-C2.
+
+    Mirrors ``evaluate_traffic_mass_coverage`` Clauses C1 (dominant/modal probed bucket
+    inclusion) and C2 (>= 50% probed invocation mass, or 100% when only 1 probed bucket
+    exists) over dual ``(call_count, observed_duration_us)`` live weights BEFORE any
+    filtering drops uncovered live workloads.
+    """
+    if (launch_table is None or not launch_table.buckets) and not covered_token_ranges:
+        return {
+            "passed": True,
+            "weight_basis": "unbounded",
+            "covered_call_mass_ratio": 1.0,
+            "covered_time_mass_ratio": 1.0,
+        }
+
+    primary_axis = (
+        launch_table.buckets[0].axis
+        if (launch_table is not None and launch_table.buckets)
+        else "num_tokens"
+    )
+    domain_upper = _resolve_op_admissibility_upper_bound(op_family, capture_unit)
+
+    obs_rows: list[dict[str, Any]] = []
+    for wl in all_entry_workloads:
+        if not isinstance(wl, Mapping):
+            continue
+        raw_axes = wl.get("axes")
+        _key, axis_val = _resolve_workload_axis_entry(raw_axes, primary_axis)
+        if axis_val is None and primary_axis != "num_tokens":
+            _key, axis_val = _resolve_workload_axis_entry(raw_axes, "num_tokens")
+        if (
+            domain_upper is not None
+            and axis_val is not None
+            and axis_val > domain_upper
+        ):
+            continue
+
+        call_w = _parse_workload_call_weight(wl) or 0.0
+        dur_us = _parse_workload_observed_duration_us(wl) or 0.0
+        if call_w <= 0.0 and dur_us <= 0.0:
+            continue
+
+        ref_us = max(_parse_workload_ref_latency_us(wl), 1.0)
+        w_call = call_w if call_w > 0.0 else (dur_us / ref_us)
+        w_time = dur_us if dur_us > 0.0 else (call_w * ref_us)
+
+        if axis_val is None:
+            covered = True
+        else:
+            lt_ok = (
+                True
+                if (launch_table is None or not launch_table.buckets)
+                else (launch_table.select_bucket_index(axis_val) is not None)
+            )
+            cr_ok = (
+                True
+                if not covered_token_ranges
+                else any(
+                    lo <= axis_val and (hi is None or axis_val <= hi)
+                    for lo, hi in covered_token_ranges
+                )
+            )
+            covered = lt_ok and cr_ok
+
+        obs_rows.append(
+            {
+                "axis_val": axis_val,
+                "w_call": w_call,
+                "w_time": w_time,
+                "covered": covered,
+            }
+        )
+
+    if not obs_rows:
+        return {
+            "passed": True,
+            "weight_basis": "uniform_fallback",
+            "covered_call_mass_ratio": 1.0,
+            "covered_time_mass_ratio": 1.0,
+        }
+
+    total_call_w = sum(r["w_call"] for r in obs_rows)
+    total_time_w = sum(r["w_time"] for r in obs_rows)
+    covered_call_w = sum(r["w_call"] for r in obs_rows if r["covered"])
+    covered_time_w = sum(r["w_time"] for r in obs_rows if r["covered"])
+    rho_call = covered_call_w / total_call_w if total_call_w > 0.0 else 0.0
+    rho_time = covered_time_w / total_time_w if total_time_w > 0.0 else 0.0
+
+    max_cov_call_share = max(
+        (r["w_call"] / total_call_w for r in obs_rows if r["covered"]),
+        default=0.0,
+    )
+    max_uncov_call_share = max(
+        (r["w_call"] / total_call_w for r in obs_rows if not r["covered"]),
+        default=0.0,
+    )
+    has_uncovered_obs = any(not r["covered"] for r in obs_rows)
+
+    if max_uncov_call_share > max_cov_call_share + 1e-9:
+        raise RuntimeError(
+            "TRAFFIC_MASS_BLINDSPOT: DOMINANT_BUCKET_UNCOVERED "
+            f"(covered_call_mass={rho_call:.1%}, covered_time_mass={rho_time:.1%}, "
+            f"max_covered_share={max_cov_call_share:.1%} < max_uncovered_share={max_uncov_call_share:.1%})"
+        )
+
+    if has_uncovered_obs and (
+        rho_call < 0.5 - 1e-9 or (len(obs_rows) == 1 and rho_call < 1.0 - 1e-9)
+    ):
+        raise RuntimeError(
+            "TRAFFIC_MASS_BLINDSPOT: BELOW_TRAFFIC_MASS_FLOOR "
+            f"(covered_call_mass={rho_call:.1%}, covered_time_mass={rho_time:.1%}; "
+            "must cover >= 50.0% of probed invocation mass)"
+        )
+
+    return {
+        "passed": True,
+        "weight_basis": "probed_live",
+        "covered_call_mass_ratio": rho_call,
+        "covered_time_mass_ratio": rho_time,
+    }
+
+
 def _enforce_observed_traffic_coverage_gate(
     unfiltered_workloads: Sequence[Mapping[str, Any]],
     filtered_workloads: Sequence[Mapping[str, Any]],
@@ -8294,6 +8478,14 @@ def _evaluate_entry_with_isolated_candidate(
             max_workspace_cap=max_workspace_bytes,
         )
     unfiltered_workloads = list(workloads) if workloads else [{"axes": {}}]
+    if launch_table_obj is not None or covered_token_ranges:
+        _enforce_probed_traffic_mass_coverage(
+            unfiltered_workloads,
+            launch_table_obj,
+            covered_token_ranges,
+            op_family=op_family,
+            capture_unit=capture_unit,
+        )
     effective_workloads = list(unfiltered_workloads)
     if launch_table_obj is not None:
         effective_workloads = _filter_device_aot_workloads_for_launch_table(
@@ -9501,6 +9693,13 @@ _PHASE_C_MARGINAL_FAILURE_MARKERS: tuple[str, ...] = (
     "launch_no_bucket",
     "token_range_no_bucket",
     "token_range_insufficient_traffic_coverage",
+    "traffic_mass_blindspot",
+    "admissibility_compiler_fusion_preserved",
+    "admissibility_allreduce_fusion_preserved",
+    "admissibility_zero_fx_call_sites",
+    "admissibility_enforce_eager_blocks_graph_only",
+    "admissibility_hook_guard_mismatch",
+    "admissibility_rejected",
     "parity failed",
     "evaluation status is 'failed'",
     "evaluation status is 'incorrect'",
@@ -9844,6 +10043,59 @@ def _validate_device_aot_entry(
     return bin_file, lt_file, launch_table
 
 
+def _enforce_entry_pre_exec_admissibility(
+    *,
+    out_root: Path,
+    entry: Mapping[str, Any],
+    raw_key: str,
+    op_family: str,
+    held_out: Sequence[Mapping[str, Any]],
+    entry_capture_unit: Mapping[str, Any] | None,
+    entry_launch_table: LaunchTable | None,
+    entry_covered_ranges: Sequence[tuple[int, int | None]] | None,
+    active_plugin: LoadedEnginePlugin | None,
+    manifest_compat: Mapping[str, Any],
+    max_workspace_bytes: int,
+    enable_device_aot: bool,
+    all_capture_units: Sequence[Mapping[str, Any]],
+    unique_definitions: Sequence[Mapping[str, Any]],
+    request_model_profile: Mapping[str, Any] | None,
+) -> None:
+    """Enforce probed traffic-mass coverage and optional plugin admissibility dry-run before execution."""
+    if entry_launch_table is not None or entry_covered_ranges:
+        _enforce_probed_traffic_mass_coverage(
+            held_out,
+            entry_launch_table,
+            entry_covered_ranges,
+            op_family=op_family,
+            capture_unit=entry_capture_unit,
+        )
+    if (
+        active_plugin is not None
+        and active_plugin.verify_dispatch_admissibility is not None
+    ):
+        dry_res = _verify_plugin_dispatch_dry_run(
+            out_root,
+            entry,
+            entry_capture_unit,
+            held_out,
+            active_plugin,
+            manifest_compat=manifest_compat,
+            max_workspace_bytes=max_workspace_bytes,
+            enable_device_aot=enable_device_aot,
+            capture_units=all_capture_units,
+            definitions=unique_definitions,
+            model_profile=request_model_profile,
+        )
+        if not dry_res.get("passed"):
+            raise RuntimeError(
+                str(
+                    dry_res.get("reason")
+                    or f"ADMISSIBILITY_REJECTED: dispatch admissibility dry-run failed for {raw_key}"
+                )
+            )
+
+
 def verify_forge_output(
     *,
     input_dir: Path | str = DEFAULT_INPUT_DIR,
@@ -9862,6 +10114,7 @@ def verify_forge_output(
     tool_output_provider: Callable[[Path, str], str | None] | None = None,
     require_engine_native_baseline: bool | None = None,
     allowed_unlisted_files: frozenset[str] = frozenset(),
+    engine_plugin: LoadedEnginePlugin | None = None,
 ) -> VerificationResult:
     """Validate dispatch-manifest.json (v1/v2), audit device ELFs & tree, execute candidates, and write report."""
     in_root = Path(input_dir)
@@ -10095,7 +10348,9 @@ def verify_forge_output(
                 )
             )
         try:
-            active_plugin = load_engine_plugin()
+            active_plugin = (
+                engine_plugin if engine_plugin is not None else load_engine_plugin()
+            )
         except EnginePluginLoadError as exc:
             return _finalize(
                 VerificationResult(
@@ -10107,6 +10362,9 @@ def verify_forge_output(
                     error=f"Engine plugin load failed: {exc}",
                 )
             )
+        request_model_profile = _extract_request_model_profile(forge_request)
+        unique_definitions = _unique_definitions(definitions)
+        all_capture_units = list(capture_units.values())
 
         # Phase A: Static validation + device-ELF audit on every entry BEFORE any GPU load.
         entry_reports: list[dict[str, Any] | None] = [None] * len(raw_entries)
@@ -10121,6 +10379,8 @@ def verify_forge_output(
                 dict[str, Any],
                 list[dict[str, Any]],
                 dict[str, Any] | None,
+                LaunchTable | None,
+                list[tuple[int, int | None]] | None,
             ]
         ] = []
         passed_count = 0
@@ -10194,15 +10454,18 @@ def verify_forge_output(
                         "device_aot artifacts are disabled by GPUSTACK_KERNEL_ENABLE_DEVICE_AOT"
                     )
 
+                entry_launch_table: LaunchTable | None = None
                 if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT:
-                    _validate_device_aot_entry(
-                        entry=entry,
-                        out_root=out_root,
-                        manifest_compat=manifest_compat,
-                        manifest_checksums=manifest_checksums,
-                        max_file_bytes=max_file_bytes,
-                        max_workspace_bytes=eff_max_ws,
-                        tool_output_provider=tool_output_provider,
+                    _bin_file, _lt_file, entry_launch_table = (
+                        _validate_device_aot_entry(
+                            entry=entry,
+                            out_root=out_root,
+                            manifest_compat=manifest_compat,
+                            manifest_checksums=manifest_checksums,
+                            max_file_bytes=max_file_bytes,
+                            max_workspace_bytes=eff_max_ws,
+                            tool_output_provider=tool_output_provider,
+                        )
                     )
                 else:
                     if entry.get("deviceArtifact") is not None:
@@ -10243,7 +10506,7 @@ def verify_forge_output(
                 solution_obj = _load_json_file(sol_file)
                 dps_flag = _extract_destination_passing_style(entry, solution_obj)
                 _validate_destination_passing_style(dps_flag)
-                _extract_entry_covered_token_ranges(entry)
+                entry_covered_ranges = _extract_entry_covered_token_ranges(entry)
 
                 trace_rel = str(entry.get("tracePath") or "")
                 if trace_rel:
@@ -10295,6 +10558,8 @@ def verify_forge_output(
                         solution_obj,
                         held_out,
                         entry_capture_unit,
+                        entry_launch_table,
+                        entry_covered_ranges,
                     )
                 )
             except Exception as exc:
@@ -10343,8 +10608,27 @@ def verify_forge_output(
             solution_obj: dict[str, Any],
             held_out: list[dict[str, Any]],
             entry_capture_unit: dict[str, Any] | None,
+            entry_launch_table: LaunchTable | None,
+            entry_covered_ranges: list[tuple[int, int | None]] | None,
         ) -> tuple[bool, dict[str, Any]]:
             try:
+                _enforce_entry_pre_exec_admissibility(
+                    out_root=out_root,
+                    entry=entry,
+                    raw_key=raw_key,
+                    op_family=parsed_key["op_family"],
+                    held_out=held_out,
+                    entry_capture_unit=entry_capture_unit,
+                    entry_launch_table=entry_launch_table,
+                    entry_covered_ranges=entry_covered_ranges,
+                    active_plugin=active_plugin,
+                    manifest_compat=manifest_compat,
+                    max_workspace_bytes=eff_max_ws,
+                    enable_device_aot=eff_enable_device_aot,
+                    all_capture_units=all_capture_units,
+                    unique_definitions=unique_definitions,
+                    request_model_profile=request_model_profile,
+                )
                 if executor is not None:
                     evaluation = executor(
                         entry, definition_obj, held_out, solution_obj, out_root
@@ -11462,7 +11746,48 @@ def _parse_seed_eval_latencies(
     return out
 
 
-def _run_default_seed_dispatch_predicate_check(
+def _extract_request_model_profile(
+    forge_request: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(forge_request, Mapping):
+        return None
+    for key in ("modelProfile", "model_profile"):
+        raw = forge_request.get(key)
+        if isinstance(raw, Mapping):
+            return dict(raw)
+    return None
+
+
+def _unique_definitions(
+    definitions: Mapping[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    seen_ids: set[int] = set()
+    out: list[dict[str, Any]] = []
+    for obj in definitions.values():
+        oid = id(obj)
+        if oid not in seen_ids:
+            seen_ids.add(oid)
+            out.append(obj)
+    return out
+
+
+def _extract_admissibility_entry_payload(
+    raw_res: Mapping[str, Any], raw_key: str
+) -> Mapping[str, Any]:
+    entries = raw_res.get("entries")
+    if isinstance(entries, list):
+        for item in entries:
+            if not isinstance(item, Mapping):
+                continue
+            item_key = str(
+                item.get("localKernelKey") or item.get("local_kernel_key") or ""
+            ).strip()
+            if item_key == raw_key:
+                return item
+    return raw_res
+
+
+def _verify_plugin_dispatch_dry_run(
     bundle_root: Path,
     entry: Mapping[str, Any],
     capture_unit: Mapping[str, Any] | None,
@@ -11471,8 +11796,12 @@ def _run_default_seed_dispatch_predicate_check(
     *,
     manifest_compat: Mapping[str, Any],
     max_workspace_bytes: int,
-) -> dict[str, int]:
-    """Verify seed bundle dispatch predicates via KernelDispatchRegistry + OpDispatchAdapter."""
+    enable_device_aot: bool | None = None,
+    capture_units: Sequence[Mapping[str, Any]] = (),
+    definitions: Sequence[Mapping[str, Any]] = (),
+    model_profile: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify bundle dispatch admissibility via plugin dry-run with legacy fallback."""
     from gpustack_engine_sentinel.kernel_loader import (
         KernelDispatchRegistry,
         PluginDeviceLauncherAdapter,
@@ -11480,18 +11809,35 @@ def _run_default_seed_dispatch_predicate_check(
     )
 
     raw_key = str(entry.get("localKernelKey") or "").strip()
+    op_family = ""
+    with contextlib.suppress(ValueError):
+        op_family = parse_local_kernel_key(raw_key, allow_capture_units=True)[
+            "op_family"
+        ]
+
     loaded = load_kernel_dispatch_manifest(
         str(bundle_root),
         engine=str(manifest_compat.get("engine") or "") or None,
         engine_version=str(manifest_compat.get("engineVersion") or "") or None,
         manufacturer=str(manifest_compat.get("manufacturer") or "") or None,
         architecture=str(manifest_compat.get("architecture") or "") or None,
+        enable_device_aot=enable_device_aot,
+        max_workspace_bytes=max_workspace_bytes,
+        allow_capture_units=True,
+        engine_plugin=active_plugin,
     )
     if loaded.kernel_load_error or raw_key not in loaded.overrides:
         return {
             "applicable_invocations": 0,
             "shape_mismatches": 0,
             "runtime_fallbacks": 1,
+            "admissible": False,
+            "traffic_mass_ok": False,
+            "passed": False,
+            "reason": (
+                f"ADMISSIBILITY_REJECTED: kernel dispatch manifest failed to load {raw_key!r} "
+                f"(error={loaded.kernel_load_error!r})"
+            ),
         }
 
     registry = KernelDispatchRegistry()
@@ -11499,15 +11845,218 @@ def _run_default_seed_dispatch_predicate_check(
     for k in loaded.loaded_kernel_keys:
         registry._stats_for_unlocked(k)
 
+    adapter = PluginDeviceLauncherAdapter(registry, loaded)
+    manifest_copy = json.loads(
+        (bundle_root / "dispatch-manifest.json").read_text(encoding="utf-8")
+    )
+    single_entry_manifest = dict(manifest_copy)
+    single_entry_manifest["entries"] = [dict(entry)]
+
+    eff_capture_units = (
+        list(capture_units)
+        if capture_units
+        else ([dict(capture_unit)] if capture_unit is not None else [])
+    )
+    eff_workloads = [dict(wl) for wl in workloads]
+    eff_definitions = [dict(d) for d in definitions]
+
+    if (
+        active_plugin is not None
+        and active_plugin.verify_dispatch_admissibility is not None
+    ):
+        try:
+            raw_res = active_plugin.verify_dispatch_admissibility(
+                single_entry_manifest,
+                capture_units=eff_capture_units,
+                workloads=eff_workloads,
+                definitions=eff_definitions,
+                model_profile=model_profile,
+                bundle_root=bundle_root,
+                launcher_adapter=adapter,
+            )
+        except Exception as exc:
+            msg = (
+                str(exc).strip()
+                or f"verify_dispatch_admissibility raised {type(exc).__name__}"
+            )
+            if not msg.startswith(("ADMISSIBILITY_", "TRAFFIC_MASS_BLINDSPOT")):
+                msg = f"ADMISSIBILITY_REJECTED: {msg}"
+            return {
+                "applicable_invocations": 0,
+                "shape_mismatches": 0,
+                "runtime_fallbacks": 1,
+                "admissible": False,
+                "traffic_mass_ok": False,
+                "passed": False,
+                "reason": msg,
+            }
+
+        if not isinstance(raw_res, Mapping):
+            return {
+                "applicable_invocations": 0,
+                "shape_mismatches": 0,
+                "runtime_fallbacks": 1,
+                "admissible": False,
+                "traffic_mass_ok": False,
+                "passed": False,
+                "reason": "ADMISSIBILITY_REJECTED: verify_dispatch_admissibility returned non-mapping result",
+            }
+
+        entry_res = _extract_admissibility_entry_payload(raw_res, raw_key)
+        top_admissible = raw_res.get("admissible", raw_res.get("passed"))
+        entry_admissible = entry_res.get("admissible", entry_res.get("passed"))
+        admissible = (top_admissible is not False) and (entry_admissible is not False)
+
+        top_tm = raw_res.get("traffic_mass_ok", raw_res.get("trafficMassOk", True))
+        entry_tm = entry_res.get(
+            "traffic_mass_ok", entry_res.get("trafficMassOk", True)
+        )
+        traffic_mass_ok = (top_tm is not False) and (entry_tm is not False)
+
+        def _pick_int(*keys: str) -> int:
+            vals = []
+            for src in (entry_res, raw_res):
+                for k in keys:
+                    v = src.get(k)
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        vals.append(int(v))
+            return max(vals, default=0)
+
+        applicable = _pick_int("applicable_invocations", "applicableInvocations")
+        shape_mismatches = _pick_int("shape_mismatches", "shapeMismatches")
+        runtime_fallbacks = _pick_int("runtime_fallbacks", "runtimeFallbacks")
+        guard_misses = _pick_int(
+            "guard_misses_on_covered_buckets",
+            "guardMissesOnCoveredBuckets",
+            "guard_misses",
+            "guardMisses",
+        )
+
+        st = registry.status.dispatch_stats.get(raw_key)
+        if st is not None:
+            applicable = max(applicable, int(st.applicable_invocations))
+            shape_mismatches = max(shape_mismatches, int(st.shape_mismatches))
+            runtime_fallbacks = max(runtime_fallbacks, int(st.runtime_fallbacks))
+
+        reason_code = str(
+            entry_res.get("blocking_reason_code")
+            or entry_res.get("blockingReasonCode")
+            or entry_res.get("reason_code")
+            or entry_res.get("reasonCode")
+            or raw_res.get("blocking_reason_code")
+            or raw_res.get("blockingReasonCode")
+            or raw_res.get("reason_code")
+            or raw_res.get("reasonCode")
+            or ""
+        ).strip()
+        reason_detail = str(
+            entry_res.get("reason")
+            or entry_res.get("error")
+            or entry_res.get("message")
+            or raw_res.get("reason")
+            or raw_res.get("error")
+            or raw_res.get("message")
+            or ""
+        ).strip()
+
+        passed = (
+            admissible
+            and traffic_mass_ok
+            and applicable > 0
+            and runtime_fallbacks == 0
+            and shape_mismatches == 0
+            and guard_misses == 0
+        )
+
+        reason = "ok"
+        if not passed:
+            if reason_code:
+                reason = (
+                    reason_detail
+                    if reason_code in reason_detail
+                    else (
+                        f"{reason_code}: {reason_detail}"
+                        if reason_detail
+                        else reason_code
+                    )
+                )
+            elif not traffic_mass_ok:
+                reason = (
+                    f"TRAFFIC_MASS_BLINDSPOT: {reason_detail}"
+                    if reason_detail
+                    else "TRAFFIC_MASS_BLINDSPOT: verify_dispatch_admissibility reported traffic_mass_ok=False"
+                )
+            elif reason_detail:
+                reason = (
+                    reason_detail
+                    if reason_detail.startswith(
+                        ("ADMISSIBILITY_", "TRAFFIC_MASS_BLINDSPOT")
+                    )
+                    else f"ADMISSIBILITY_REJECTED: {reason_detail}"
+                )
+            else:
+                reason = (
+                    f"ADMISSIBILITY_REJECTED: verify_dispatch_admissibility failed for {raw_key} "
+                    f"(admissible={admissible}, traffic_mass_ok={traffic_mass_ok}, "
+                    f"applicable={applicable}, shape_mismatches={shape_mismatches}, "
+                    f"runtime_fallbacks={runtime_fallbacks}, guard_misses={guard_misses})"
+                )
+
+        return {
+            "applicable_invocations": applicable,
+            "shape_mismatches": shape_mismatches,
+            "runtime_fallbacks": runtime_fallbacks,
+            "guard_misses_on_covered_buckets": guard_misses,
+            "admissible": admissible and passed,
+            "traffic_mass_ok": traffic_mass_ok,
+            "passed": passed,
+            "reason": reason,
+            "blocking_reason_code": reason_code,
+        }
+
+    # Backward-compatible fallback when older plugins lack verify_dispatch_admissibility:
+    # enforce probed traffic-mass coverage first, then run install_dispatch + predicate dry-run.
+    raw_fmt = str(entry.get("artifactFormat") or ARTIFACT_FORMAT_PYTHON_SOURCE).strip()
+    covered_ranges = _extract_entry_covered_token_ranges(dict(entry))
+    lt_obj: LaunchTable | None = None
+    if raw_fmt == ARTIFACT_FORMAT_DEVICE_AOT:
+        dev_art = entry.get("deviceArtifact")
+        lt_rel = (
+            str(dev_art.get("launchTablePath") or "").strip()
+            if isinstance(dev_art, Mapping)
+            else ""
+        )
+        if lt_rel:
+            with contextlib.suppress(Exception):
+                lt_obj = LaunchTable.from_json(
+                    (bundle_root / lt_rel).read_text(encoding="utf-8"),
+                    max_workspace_cap=max_workspace_bytes,
+                )
+    try:
+        if lt_obj is not None or covered_ranges:
+            _enforce_probed_traffic_mass_coverage(
+                eff_workloads,
+                lt_obj,
+                covered_ranges,
+                op_family=op_family,
+                capture_unit=capture_unit,
+            )
+    except RuntimeError as exc:
+        return {
+            "applicable_invocations": 0,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 0,
+            "admissible": False,
+            "traffic_mass_ok": False,
+            "passed": False,
+            "reason": str(exc),
+        }
+
     applicable = 0
     shape_mismatches = 0
     runtime_fallbacks = 0
 
     if active_plugin is not None:
-        adapter = PluginDeviceLauncherAdapter(registry, loaded)
-        manifest_copy = json.loads(
-            (bundle_root / "dispatch-manifest.json").read_text(encoding="utf-8")
-        )
         try:
             handle = active_plugin.install_dispatch(None, manifest_copy, adapter)
             if isinstance(handle, Mapping):
@@ -11569,24 +12118,10 @@ def _run_default_seed_dispatch_predicate_check(
     # dry-run the entry's launch-table / covered-token-range predicates over all workloads.
     if applicable == 0 and shape_mismatches == 0 and runtime_fallbacks == 0:
         eff_wls = list(workloads) if workloads else [{"axes": {}}]
-        raw_fmt = str(
-            entry.get("artifactFormat") or ARTIFACT_FORMAT_PYTHON_SOURCE
-        ).strip()
-        covered_ranges = _extract_entry_covered_token_ranges(dict(entry))
         if raw_fmt == ARTIFACT_FORMAT_DEVICE_AOT:
-            dev_art = entry.get("deviceArtifact")
-            lt_rel = (
-                str(dev_art.get("launchTablePath") or "").strip()
-                if isinstance(dev_art, Mapping)
-                else ""
-            )
-            if not lt_rel:
+            if lt_obj is None:
                 shape_mismatches += len(eff_wls)
             else:
-                lt_obj = LaunchTable.from_json(
-                    (bundle_root / lt_rel).read_text(encoding="utf-8"),
-                    max_workspace_cap=max_workspace_bytes,
-                )
                 for wl in eff_wls:
                     axes = wl.get("axes") if isinstance(wl.get("axes"), Mapping) else {}
                     matched = False
@@ -11598,11 +12133,14 @@ def _run_default_seed_dispatch_predicate_check(
                         except Exception:
                             matched = False
                     else:
-                        matched = bool(
-                            _filter_device_aot_workloads_for_launch_table(
-                                [dict(wl)], lt_obj
+                        try:
+                            matched = bool(
+                                _filter_device_aot_workloads_for_launch_table(
+                                    [dict(wl)], lt_obj
+                                )
                             )
-                        )
+                        except Exception:
+                            matched = False
                     if matched:
                         applicable += 1
                     else:
@@ -11625,11 +12163,52 @@ def _run_default_seed_dispatch_predicate_check(
                 else:
                     shape_mismatches += 1
 
+    passed = applicable > 0 and shape_mismatches == 0 and runtime_fallbacks == 0
     return {
         "applicable_invocations": applicable,
         "shape_mismatches": shape_mismatches,
         "runtime_fallbacks": runtime_fallbacks,
+        "admissible": passed,
+        "traffic_mass_ok": True,
+        "passed": passed,
+        "reason": "ok"
+        if passed
+        else (
+            f"ADMISSIBILITY_REJECTED: fallback dispatch dry-run failed for {raw_key} "
+            f"(applicable={applicable}, shape_mismatches={shape_mismatches}, "
+            f"runtime_fallbacks={runtime_fallbacks})"
+        ),
     }
+
+
+def _run_default_seed_dispatch_predicate_check(
+    bundle_root: Path,
+    entry: Mapping[str, Any],
+    capture_unit: Mapping[str, Any] | None,
+    workloads: Sequence[Mapping[str, Any]],
+    active_plugin: LoadedEnginePlugin | None,
+    *,
+    manifest_compat: Mapping[str, Any],
+    max_workspace_bytes: int,
+    enable_device_aot: bool | None = None,
+    capture_units: Sequence[Mapping[str, Any]] = (),
+    definitions: Sequence[Mapping[str, Any]] = (),
+    model_profile: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify seed bundle dispatch predicates via plugin admissibility dry-run or legacy fallback."""
+    return _verify_plugin_dispatch_dry_run(
+        bundle_root,
+        entry,
+        capture_unit,
+        workloads,
+        active_plugin,
+        manifest_compat=manifest_compat,
+        max_workspace_bytes=max_workspace_bytes,
+        enable_device_aot=enable_device_aot,
+        capture_units=capture_units,
+        definitions=definitions,
+        model_profile=model_profile,
+    )
 
 
 def run_preflight_seed_bundle(
@@ -11715,8 +12294,12 @@ def run_preflight_seed_bundle(
         else {}
     )
     forge_request = _load_forge_request(in_root)
+    definitions = _load_definitions(in_root)
     workloads_by_def = _load_workloads(in_root)
     capture_units = _load_capture_units(in_root, forge_request)
+    request_model_profile = _extract_request_model_profile(forge_request)
+    unique_definitions = _unique_definitions(definitions)
+    all_capture_units = list(capture_units.values())
     active_plugin = engine_plugin
     if active_plugin is None:
         with contextlib.suppress(EnginePluginLoadError):
@@ -11733,7 +12316,7 @@ def run_preflight_seed_bundle(
             workloads_by_def.get(def_name) or workloads_by_def.get(raw_key) or []
         )
         if dispatch_predicate_checker is not None:
-            stats = dispatch_predicate_checker(
+            stats: Mapping[str, Any] = dispatch_predicate_checker(
                 bundle_root, entry, cu, entry_wls, active_plugin
             )
         else:
@@ -11745,22 +12328,42 @@ def run_preflight_seed_bundle(
                 active_plugin,
                 manifest_compat=manifest_compat,
                 max_workspace_bytes=eff_max_ws,
+                enable_device_aot=enable_device_aot,
+                capture_units=all_capture_units,
+                definitions=unique_definitions,
+                model_profile=request_model_profile,
             )
         applicable = int(stats.get("applicable_invocations", 0) or 0)
         mismatches = int(stats.get("shape_mismatches", 0) or 0)
         fallbacks = int(stats.get("runtime_fallbacks", 0) or 0)
-        pred_ok = applicable > 0 and mismatches == 0 and fallbacks == 0
-        check_rec = {
+        admissible_flag = stats.get("admissible", True) is not False
+        traffic_mass_ok = stats.get("traffic_mass_ok", True) is not False
+        pred_ok = (
+            admissible_flag
+            and traffic_mass_ok
+            and applicable > 0
+            and mismatches == 0
+            and fallbacks == 0
+        )
+        check_rec: dict[str, Any] = {
             "localKernelKey": raw_key,
             "applicable_invocations": applicable,
             "shape_mismatches": mismatches,
             "runtime_fallbacks": fallbacks,
             "passed": pred_ok,
         }
+        if not pred_ok and isinstance(stats.get("reason"), str) and stats["reason"]:
+            check_rec["reason"] = stats["reason"]
         report["dispatchChecks"].append(check_rec)
         if not pred_ok:
+            reason_suffix = (
+                f": {stats['reason']}"
+                if isinstance(stats.get("reason"), str) and stats["reason"]
+                else ""
+            )
             dispatch_failures.append(
-                f"{raw_key} (applicable={applicable}, shape_mismatches={mismatches}, runtime_fallbacks={fallbacks})"
+                f"{raw_key} (applicable={applicable}, shape_mismatches={mismatches}, "
+                f"runtime_fallbacks={fallbacks}){reason_suffix}"
             )
 
     if dispatch_failures:
