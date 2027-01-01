@@ -7876,3 +7876,512 @@ def test_verify_plugin_dispatch_dry_run_admissibility_and_legacy_fallback(
     assert dry_legacy_blocked["traffic_mass_ok"] is False
     assert dry_legacy_blocked["traffic_mass_blindspot"] is True
     assert "TRAFFIC_MASS_BLINDSPOT" in dry_legacy_blocked["reason"]
+
+
+def test_hot_l2_bench_excludes_timer_teardown_and_clear_timers_reclaims_graphs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import gc as gc_mod
+    import threading
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    live_graphs: set[int] = set()
+    max_live_graphs = [0]
+    next_gid = [1]
+    events: list[str] = []
+
+    class _TrackedGraph:
+        def __init__(self) -> None:
+            self._gid = next_gid[0]
+            next_gid[0] += 1
+            live_graphs.add(self._gid)
+            max_live_graphs[0] = max(max_live_graphs[0], len(live_graphs))
+
+        def __del__(self) -> None:
+            live_graphs.discard(self._gid)
+            events.append("graph_del")
+
+        def replay(self) -> None:
+            return None
+
+    @contextlib.contextmanager
+    def _graph_ctx(_g: Any, stream: Any = None) -> Any:
+        del stream
+        yield
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self, _stream: Any = None) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.06
+
+    class _MiniTensor:
+        def __init__(self, shape: tuple[int, ...], tag: str = "in") -> None:
+            self.shape = shape
+            self.dtype = "uint8" if tag != "in" else "float32"
+            self.tag = tag
+
+        def stride(self) -> tuple[int, ...]:
+            return (1,)
+
+        def clone(self) -> _MiniTensor:
+            return _MiniTensor(self.shape, self.tag)
+
+        def copy_(self, _src: Any) -> None:
+            return None
+
+        def detach(self) -> _MiniTensor:
+            return self
+
+        def cpu(self) -> _MiniTensor:
+            return self
+
+    sum_tags: list[str] = []
+
+    def _fake_ones(
+        shape: tuple[int, ...], dtype: Any = None, device: Any = None
+    ) -> Any:
+        del dtype, device
+        tag = "hot_lead" if shape == (fv.HOT_L2_STREAM_LEAD_BYTES,) else "l2_flush"
+        return _MiniTensor(shape, tag=tag)
+
+    def _fake_sum(buf: Any, dtype: Any = None) -> Any:
+        del dtype
+        sum_tags.append(getattr(buf, "tag", "unknown"))
+        return buf
+
+    sync_calls = [0]
+
+    def _fake_sync() -> None:
+        sync_calls[0] += 1
+        events.append("cuda_sync")
+
+    fake_torch = SimpleNamespace(
+        version=SimpleNamespace(hip="10.1.0", cuda=None),
+        uint8="uint8",
+        int32="int32",
+        int64="int64",
+        ones=_fake_ones,
+        sum=_fake_sum,
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: SimpleNamespace(
+                L2_cache_size=4 * 1024 * 1024, gcnArchName="gfx942"
+            ),
+            synchronize=_fake_sync,
+            Event=_FakeEvent,
+            CUDAGraph=_TrackedGraph,
+            graph=_graph_ctx,
+        ),
+    )
+
+    real_gc_collect = gc_mod.collect
+
+    def _spy_gc_collect(*args: Any, **kwargs: Any) -> int:
+        events.append("gc_collect")
+        return real_gc_collect(*args, **kwargs)
+
+    real_write_json_line = fv._write_json_line
+
+    def _spy_write_json_line(fd: int, payload: dict[str, Any], **kwargs: Any) -> None:
+        if "samples" in payload:
+            events.append(f"write_bench:{payload.get('mode')}")
+        elif payload.get("req_id", "").startswith("r-clear_timers"):
+            events.append("write_clear_timers")
+        real_write_json_line(fd, payload, **kwargs)
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(fv.gc, "collect", _spy_gc_collect)
+    monkeypatch.setattr(fv, "_write_json_line", _spy_write_json_line)
+    monkeypatch.setattr(
+        fv,
+        "_load_tensor_payload",
+        lambda _t, p, **_kw: [_MiniTensor((int(Path(p).stem.split("_")[1]) + 1,))],
+    )
+    monkeypatch.setattr(fv, "_save_tensor_payload", lambda *_a, **_kw: None)
+
+    cmd_r, cmd_w = os.pipe()
+    ack_r, ack_w = os.pipe()
+    exc_box: list[BaseException] = []
+
+    def _worker() -> None:
+        close_pipes = None
+        try:
+            _spec, _tmod, run_loop, close_pipes = fv._prepare_child_rpc_session(
+                (cmd_r, ack_w)
+            )
+            run_loop(lambda x: x)
+        except BaseException as exc:
+            exc_box.append(exc)
+        finally:
+            if close_pipes is not None:
+                close_pipes()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    reader = fv._PipeLineReader(ack_r)
+
+    def _rpc(msg: dict[str, Any]) -> dict[str, Any]:
+        req_id = f"r-{msg.get('op', 'init')}-{msg.get('workload', '')}"
+        real_write_json_line(cmd_w, dict(msg, req_id=req_id))
+        resp = json.loads(reader.read_line())
+        assert resp["ok"] is True and resp["req_id"] == req_id
+        return resp
+
+    try:
+        _rpc(
+            {
+                "artifact_format": "python_source",
+                "library_path": str(tmp_path / "c.py"),
+                "entrypoint": "run",
+                "op_family": "rmsnorm",
+                "timing_mode": fv.TIMING_MODE_COLD_L2_GRAPH,
+                "graph_reps": 1,
+                "mutable": False,
+            }
+        )
+        for wl_idx in range(2):
+            in_p = str(tmp_path / f"wl_{wl_idx}.bin")
+            out_p = str(tmp_path / f"out_{wl_idx}.bin")
+            _rpc({"op": "prepare_bench", "workload": wl_idx, "input_paths": [in_p]})
+            _rpc(
+                {
+                    "op": "calibrate_overhead",
+                    "workload": wl_idx,
+                    "iters": 1,
+                    "mode": fv.TIMING_MODE_COLD_L2_GRAPH,
+                    "mutable": False,
+                }
+            )
+            _rpc(
+                {
+                    "op": "bench",
+                    "workload": wl_idx,
+                    "iters": 1,
+                    "capture_iter": 0,
+                    "mode": fv.TIMING_MODE_COLD_L2_GRAPH,
+                    "graph_reps": 1,
+                    "mutable": False,
+                }
+            )
+            _rpc({"op": "save_captured", "workload": wl_idx, "output_path": out_p})
+            assert len(live_graphs) == 0
+
+            # Now run hot_l2_graph: bench must NOT tear down timers before responding.
+            _rpc(
+                {
+                    "op": "prepare_bench",
+                    "workload": wl_idx,
+                    "input_paths": [in_p],
+                    "capture_iter": 0,
+                    "mode": fv.TIMING_MODE_HOT_L2_GRAPH,
+                }
+            )
+            sum_tags.clear()
+            _rpc(
+                {
+                    "op": "calibrate_overhead",
+                    "workload": wl_idx,
+                    "iters": 1,
+                    "mode": fv.TIMING_MODE_HOT_L2_GRAPH,
+                    "mutable": False,
+                }
+            )
+            assert sum_tags == ["hot_lead"]
+
+            events.clear()
+            _rpc(
+                {
+                    "op": "bench",
+                    "workload": wl_idx,
+                    "iters": 1,
+                    "capture_iter": -1,
+                    "mode": fv.TIMING_MODE_HOT_L2_GRAPH,
+                    "graph_reps": fv.AMORTIZED_HOT_GRAPH_REPS,
+                    "mutable": False,
+                }
+            )
+            assert "write_bench:hot_l2_graph" in events
+            assert "gc_collect" not in events
+            assert "graph_del" not in events
+            assert len(live_graphs) == 1
+
+            # Explicit clear_timers RPC tears down the graph and runs gc.collect() + sync.
+            events.clear()
+            _rpc({"op": "clear_timers"})
+            assert len(live_graphs) == 0
+            assert "gc_collect" in events
+            assert "graph_del" in events
+            assert "cuda_sync" in events
+            assert events.index("gc_collect") < events.index("write_clear_timers")
+            assert events.index("cuda_sync") < events.index("write_clear_timers")
+
+        real_write_json_line(cmd_w, {"op": "quit", "req_id": "q"})
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(cmd_w)
+        with contextlib.suppress(OSError):
+            os.close(ack_r)
+        t.join(timeout=5.0)
+
+    assert not exc_box, f"child failed: {exc_box[0]!r}"
+    assert max_live_graphs[0] == 1
+
+
+def test_execute_child_calibrate_overhead_hot_l2_graph_lead_buf_and_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    reduced_bufs: list[str] = []
+    sync_count = [0]
+    reset_calls = [0]
+
+    monkeypatch.setattr(
+        fv,
+        "_reset_persisting_l2_cache",
+        lambda _t: reset_calls.__setitem__(0, reset_calls[0] + 1),
+    )
+
+    spy_torch = SimpleNamespace(
+        int64="int64",
+        sum=lambda buf, dtype=None: (reduced_bufs.append(buf), buf),
+    )
+    batches = [["batch_item"] for _ in range(5)]
+
+    fv._execute_child_calibrate_overhead(
+        spy_torch,
+        batches,
+        iters=5,
+        mode=fv.TIMING_MODE_HOT_L2_GRAPH,
+        mutable=False,
+        l2_flush_buf="cold_buf",
+        hot_lead_buf="hot_lead_buf",
+        cuda_sync=lambda: sync_count.__setitem__(0, sync_count[0] + 1),
+        is_rocm=True,
+    )
+    assert reduced_bufs == ["hot_lead_buf"] * 5
+    assert sync_count[0] == 5
+    assert reset_calls[0] == 0
+
+    # When hot_lead_buf is None, still runs per-iter cuda_sync without reducing cold_buf.
+    reduced_bufs.clear()
+    sync_count[0] = 0
+    fv._execute_child_calibrate_overhead(
+        spy_torch,
+        batches,
+        iters=3,
+        mode=fv.TIMING_MODE_HOT_L2_GRAPH,
+        mutable=False,
+        l2_flush_buf="cold_buf",
+        hot_lead_buf=None,
+        cuda_sync=lambda: sync_count.__setitem__(0, sync_count[0] + 1),
+        is_rocm=False,
+    )
+    assert reduced_bufs == []
+    assert sync_count[0] == 3
+    assert reset_calls[0] == 0
+
+
+@pytest.mark.parametrize("is_rocm", [False, True])
+def test_dual_hot_l2_bench_calibrates_overhead_and_preserves_cheating_guard(
+    tmp_path: Path, is_rocm: bool
+) -> None:
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    bench_iters = 10
+    in_paths = [tmp_path / f"in_{i}.bin" for i in range(bench_iters)]
+    # 3 us rmsnorm * 20 reps * 10 iters = 0.6 ms total GPU execution time.
+    fast_samples = [0.003] * bench_iters
+
+    # 1. Valid fast kernel with 25 ms calibrated hot_lead_buf + sync overhead passes.
+    now_s = [0.0]
+    seen_ops: list[dict[str, Any]] = []
+
+    def _valid_rpc(msg: dict[str, Any]) -> dict[str, Any]:
+        seen_ops.append(dict(msg))
+        op = msg["op"]
+        if op == "calibrate_overhead":
+            now_s[0] += 0.025  # 25.0 ms lead-buffer + sync overhead
+            return {"ok": True}
+        if op == "bench":
+            now_s[0] += 0.0256  # 25.0 ms overhead + 0.6 ms GPU execution
+            return {
+                "ok": True,
+                "samples": fast_samples,
+                "host_enqueue_ms": [0.001] * bench_iters,
+                "mode": fv.TIMING_MODE_HOT_L2_GRAPH,
+                "graph_reps": fv.AMORTIZED_HOT_GRAPH_REPS,
+            }
+        return {"ok": True}
+
+    ref_hot, cand_hot = fv._run_dual_hot_l2_bench_for_workload(
+        wl_idx=0,
+        bench_in_paths=in_paths,
+        bench_iters=bench_iters,
+        ping_ms=0.2,
+        is_rocm=is_rocm,
+        cuda_sync=lambda: None,
+        perf_counter=lambda: now_s[0],
+        rpc=_valid_rpc,
+        prepare_hot_ref_bench=lambda _wl: [0.004] * bench_iters,
+    )
+    assert ref_hot == [0.004] * bench_iters
+    assert cand_hot == fast_samples
+    assert [m["op"] for m in seen_ops] == [
+        "prepare_bench",
+        "calibrate_overhead",
+        "bench",
+        "clear_timers",
+    ]
+    cal_msg = seen_ops[1]
+    assert cal_msg["mode"] == fv.TIMING_MODE_HOT_L2_GRAPH
+    assert cal_msg["mutable"] is False
+    assert cal_msg["iters"] == bench_iters
+
+    # 2. Cheating child sleeping 60 ms outside 2 ms calibrated overhead is still rejected,
+    # and clear_timers still runs in finally:.
+    cheat_now_s = [0.0]
+    cheat_ops: list[str] = []
+
+    def _cheating_rpc(msg: dict[str, Any]) -> dict[str, Any]:
+        op = str(msg["op"])
+        cheat_ops.append(op)
+        if op == "calibrate_overhead":
+            cheat_now_s[0] += 0.002  # 2.0 ms calibrated overhead
+            return {"ok": True}
+        if op == "bench":
+            cheat_now_s[0] += 0.062  # 60.0 ms unaccounted wall-clock
+            return {
+                "ok": True,
+                "samples": fast_samples,
+                "host_enqueue_ms": [0.001] * bench_iters,
+                "mode": fv.TIMING_MODE_HOT_L2_GRAPH,
+                "graph_reps": fv.AMORTIZED_HOT_GRAPH_REPS,
+            }
+        return {"ok": True}
+
+    with pytest.raises(
+        RuntimeError,
+        match="RUNTIME_ERROR: candidate reported timing inconsistent with parent wall-clock",
+    ):
+        fv._run_dual_hot_l2_bench_for_workload(
+            wl_idx=0,
+            bench_in_paths=in_paths,
+            bench_iters=bench_iters,
+            ping_ms=0.2,
+            is_rocm=is_rocm,
+            cuda_sync=lambda: None,
+            perf_counter=lambda: cheat_now_s[0],
+            rpc=_cheating_rpc,
+            prepare_hot_ref_bench=lambda _wl: [0.004] * bench_iters,
+        )
+    assert cheat_ops == [
+        "prepare_bench",
+        "calibrate_overhead",
+        "bench",
+        "prepare_bench",
+        "calibrate_overhead",
+        "bench",
+        "clear_timers",
+    ]
+
+
+def test_dual_hot_l2_bench_retries_transient_jitter_and_preserves_crash_error(
+    tmp_path: Path,
+) -> None:
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    bench_iters = 10
+    in_paths = [tmp_path / f"in_{i}.bin" for i in range(bench_iters)]
+    fast_samples = [0.003] * bench_iters
+
+    # 1. Transient wall-clock jitter on attempt 0 retries cleanly and succeeds on attempt 1.
+    now_s = [0.0]
+    bench_calls = [0]
+    ref_calls = [0]
+    ops: list[str] = []
+
+    def _jitter_rpc(msg: dict[str, Any]) -> dict[str, Any]:
+        op = str(msg["op"])
+        ops.append(op)
+        if op == "calibrate_overhead":
+            now_s[0] += 0.002
+            return {"ok": True}
+        if op == "bench":
+            bench_calls[0] += 1
+            # Attempt 0 suffers a 55 ms transient host pause; attempt 1 is clean (2.7 ms).
+            now_s[0] += 0.055 if bench_calls[0] == 1 else 0.0027
+            return {
+                "ok": True,
+                "samples": fast_samples,
+                "host_enqueue_ms": [0.001] * bench_iters,
+                "mode": fv.TIMING_MODE_HOT_L2_GRAPH,
+                "graph_reps": fv.AMORTIZED_HOT_GRAPH_REPS,
+            }
+        return {"ok": True}
+
+    def _ref_bench(_wl: int) -> list[float]:
+        ref_calls[0] += 1
+        return [0.004] * bench_iters
+
+    ref_hot, cand_hot = fv._run_dual_hot_l2_bench_for_workload(
+        wl_idx=0,
+        bench_in_paths=in_paths,
+        bench_iters=bench_iters,
+        ping_ms=0.2,
+        is_rocm=True,
+        cuda_sync=lambda: None,
+        perf_counter=lambda: now_s[0],
+        rpc=_jitter_rpc,
+        prepare_hot_ref_bench=_ref_bench,
+    )
+    assert ref_calls[0] == 1
+    assert ref_hot == [0.004] * bench_iters
+    assert cand_hot == fast_samples
+    assert ops == [
+        "prepare_bench",
+        "calibrate_overhead",
+        "bench",
+        "prepare_bench",
+        "calibrate_overhead",
+        "bench",
+        "clear_timers",
+    ]
+
+    # 2. If child dies during bench and cleanup clear_timers fails, original error is preserved.
+    def _crashing_rpc(msg: dict[str, Any]) -> dict[str, Any]:
+        if msg["op"] == "bench":
+            raise RuntimeError("RUNTIME_ERROR: candidate subprocess exited prematurely")
+        if msg["op"] == "clear_timers":
+            raise BrokenPipeError("child pipe already closed")
+        return {"ok": True}
+
+    with pytest.raises(
+        RuntimeError,
+        match="RUNTIME_ERROR: candidate subprocess exited prematurely",
+    ):
+        fv._run_dual_hot_l2_bench_for_workload(
+            wl_idx=0,
+            bench_in_paths=in_paths,
+            bench_iters=bench_iters,
+            ping_ms=0.2,
+            is_rocm=False,
+            cuda_sync=lambda: None,
+            perf_counter=lambda: 0.0,
+            rpc=_crashing_rpc,
+            prepare_hot_ref_bench=lambda _wl: [0.004] * bench_iters,
+        )

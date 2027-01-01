@@ -6267,44 +6267,79 @@ def _run_dual_hot_l2_bench_for_workload(
 ) -> tuple[list[float], list[float]]:
     """Run paired Parent + Child hot_l2_graph timing on an eligible workload bucket."""
     wl_hot_ref = [float(x) for x in prepare_hot_ref_bench(wl_idx)]
-    rpc(
-        {
-            "op": "prepare_bench",
-            "workload": wl_idx,
-            "input_paths": [str(p) for p in bench_in_paths],
-            "capture_iter": 0,
-            "mode": TIMING_MODE_HOT_L2_GRAPH,
-        }
-    )
-    if callable(cuda_sync):
-        cuda_sync()
-    t_hot0 = perf_counter()
-    hot_resp = rpc(
-        {
-            "op": "bench",
-            "workload": wl_idx,
-            "iters": bench_iters,
-            "capture_iter": -1,
-            "mode": TIMING_MODE_HOT_L2_GRAPH,
-            "graph_reps": AMORTIZED_HOT_GRAPH_REPS,
-            "mutable": False,
-        }
-    )
-    if callable(cuda_sync):
-        cuda_sync()
-    hot_wall_ms = (perf_counter() - t_hot0) * 1000.0
-    parsed_hot_cand, _hot_host, _hot_retry = _validate_child_bench_response(
-        hot_resp,
-        bench_iters=bench_iters,
-        expected_mode=TIMING_MODE_HOT_L2_GRAPH,
-        expected_graph_reps=AMORTIZED_HOT_GRAPH_REPS,
-        parent_wall_ms=hot_wall_ms,
-        overhead_ms=0.0,
-        ping_ms=ping_ms,
-        attempt=1,
-        is_rocm=is_rocm,
-    )
-    return wl_hot_ref, parsed_hot_cand
+    parsed_hot_cand: list[float] | None = None
+    succeeded = False
+    try:
+        for attempt in range(2):
+            rpc(
+                {
+                    "op": "prepare_bench",
+                    "workload": wl_idx,
+                    "input_paths": [str(p) for p in bench_in_paths],
+                    "capture_iter": 0,
+                    "mode": TIMING_MODE_HOT_L2_GRAPH,
+                }
+            )
+            if callable(cuda_sync):
+                cuda_sync()
+            t_cal0 = perf_counter()
+            rpc(
+                {
+                    "op": "calibrate_overhead",
+                    "workload": wl_idx,
+                    "iters": bench_iters,
+                    "mode": TIMING_MODE_HOT_L2_GRAPH,
+                    "mutable": False,
+                }
+            )
+            if callable(cuda_sync):
+                cuda_sync()
+            hot_overhead_ms = max(0.0, (perf_counter() - t_cal0) * 1000.0)
+
+            if callable(cuda_sync):
+                cuda_sync()
+            t_hot0 = perf_counter()
+            hot_resp = rpc(
+                {
+                    "op": "bench",
+                    "workload": wl_idx,
+                    "iters": bench_iters,
+                    "capture_iter": -1,
+                    "mode": TIMING_MODE_HOT_L2_GRAPH,
+                    "graph_reps": AMORTIZED_HOT_GRAPH_REPS,
+                    "mutable": False,
+                }
+            )
+            if callable(cuda_sync):
+                cuda_sync()
+            hot_wall_ms = (perf_counter() - t_hot0) * 1000.0
+            parsed_samples, _hot_host, should_retry = _validate_child_bench_response(
+                hot_resp,
+                bench_iters=bench_iters,
+                expected_mode=TIMING_MODE_HOT_L2_GRAPH,
+                expected_graph_reps=AMORTIZED_HOT_GRAPH_REPS,
+                parent_wall_ms=hot_wall_ms,
+                overhead_ms=hot_overhead_ms,
+                ping_ms=ping_ms,
+                attempt=attempt,
+                is_rocm=is_rocm,
+            )
+            if should_retry:
+                continue
+            parsed_hot_cand = parsed_samples
+            break
+        if parsed_hot_cand is None:
+            raise RuntimeError(
+                "RUNTIME_ERROR: candidate hot_l2_graph benchmark failed without samples"
+            )
+        succeeded = True
+        return wl_hot_ref, parsed_hot_cand
+    finally:
+        if succeeded:
+            rpc({"op": "clear_timers"})
+        else:
+            with contextlib.suppress(Exception):
+                rpc({"op": "clear_timers"})
 
 
 def _run_child_warmup_and_clock_phase(
@@ -6574,7 +6609,10 @@ def _run_isolated_candidate_subprocess(
                 )
 
                 overhead_ms = 0.0
-                if eff_mode == TIMING_MODE_COLD_L2_GRAPH or is_mutable:
+                if (
+                    eff_mode in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_HOT_L2_GRAPH)
+                    or is_mutable
+                ):
                     if callable(cuda_sync):
                         cuda_sync()
                     t_cal0 = perf_counter()
@@ -11054,10 +11092,11 @@ def _execute_child_calibrate_overhead(
     mode: str,
     mutable: bool,
     l2_flush_buf: Any | None,
+    hot_lead_buf: Any | None = None,
     cuda_sync: Callable[[], Any] | None,
     is_rocm: bool = False,
 ) -> None:
-    """Measure pure L2-flush + mutable-input-restore overhead without calling candidate."""
+    """Measure pure L2-flush/stream-lead + mutable-input-restore overhead without calling candidate."""
     del is_rocm
     if not batches:
         return
@@ -11070,6 +11109,8 @@ def _execute_child_calibrate_overhead(
                     copy_fn(src)
         if mode == TIMING_MODE_COLD_L2_GRAPH:
             _flush_l2_cache(l2_flush_buf, torch_mod)
+        elif mode == TIMING_MODE_HOT_L2_GRAPH and hot_lead_buf is not None:
+            _flush_l2_cache_async(hot_lead_buf, torch_mod)
         if callable(cuda_sync):
             cuda_sync()
 
@@ -11313,6 +11354,14 @@ def _prepare_child_rpc_session(
                         write_fn=os_write,
                     )
                     continue
+                if op == "clear_timers":
+                    _clear_child_timers()
+                    if callable(cuda_sync):
+                        cuda_sync()
+                    _write_json_line(
+                        out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
+                    )
+                    continue
                 if op == "graph_gate":
                     _clear_child_timers()
                     if on_post_warmup is not None:
@@ -11441,6 +11490,7 @@ def _prepare_child_rpc_session(
                     cal_mode = str(cmd.get("mode") or default_mode).strip().lower()
                     cal_mutable = bool(cmd.get("mutable", default_mutable))
                     cal_flush_buf = _ensure_l2_flush_buf(cal_mode)
+                    cal_hot_lead_buf = _ensure_hot_lead_buf(cal_mode)
                     batches = precloned_by_wl.get(wl_idx) or []
                     _execute_child_calibrate_overhead(
                         torch,
@@ -11449,6 +11499,7 @@ def _prepare_child_rpc_session(
                         mode=cal_mode,
                         mutable=cal_mutable,
                         l2_flush_buf=cal_flush_buf,
+                        hot_lead_buf=cal_hot_lead_buf,
                         cuda_sync=cuda_sync,
                         is_rocm=is_rocm_child,
                     )
@@ -11484,8 +11535,6 @@ def _prepare_child_rpc_session(
                     del batches
                     if captured_out is not None:
                         stashed_bench[wl_idx] = captured_out
-                    if req_mode == TIMING_MODE_HOT_L2_GRAPH:
-                        _clear_child_timers()
                     _write_json_line(
                         out_fd,
                         {
