@@ -155,6 +155,16 @@ const (
 	MaxPostDeployKernelKeyBytes = 256
 	// MaxPostDeployWarningBytes caps each warning string in pluginDiagnostics.warnings.
 	MaxPostDeployWarningBytes = 1024
+	// MaxPostDeployFailedOps caps structured failedOps entries per VerificationFailed feedback record.
+	MaxPostDeployFailedOps = 32
+	// MaxPostDeployFailureClassBytes caps normalizedFailureClass byte length.
+	MaxPostDeployFailureClassBytes = 128
+	// MaxPostDeployFailedOpReasonBytes caps per-op failure reason byte length.
+	MaxPostDeployFailedOpReasonBytes = 512
+	// MaxConsecutiveOpFailuresEntries caps role status consecutiveOpFailures ring entries.
+	MaxConsecutiveOpFailuresEntries = 32
+	// MaxExcludedKernelKeys caps excludedKernelKeys forwarded in forge-request.json.
+	MaxExcludedKernelKeys = 32
 )
 
 var (
@@ -489,9 +499,18 @@ type ForgePostDeployPluginDiagnostics struct {
 	MeasuredHostDispatchUs        *float64 `json:"measuredHostDispatchUs,omitempty"`
 }
 
-// ForgePostDeployFeedbackEntry carries structured post-deploy rollback, hard-quarantine, or
-// post-promotion SLO reopen telemetry forwarded in forge-request.json without affecting
-// sloFingerprint.
+// ForgePostDeployFailedOp carries one structured per-kernel verification failure inside a
+// VerificationFailed post-deploy feedback entry.
+type ForgePostDeployFailedOp struct {
+	LocalKernelKey         string `json:"localKernelKey"`
+	OpFamily               string `json:"opFamily,omitempty"`
+	NormalizedFailureClass string `json:"normalizedFailureClass"`
+	Reason                 string `json:"reason,omitempty"`
+}
+
+// ForgePostDeployFeedbackEntry carries structured post-deploy rollback, hard-quarantine,
+// verification-failure, or post-promotion SLO reopen telemetry forwarded in forge-request.json
+// without affecting sloFingerprint.
 type ForgePostDeployFeedbackEntry struct {
 	Generation               int64                             `json:"generation"`
 	ArtifactName             string                            `json:"artifactName,omitempty"`
@@ -500,6 +519,7 @@ type ForgePostDeployFeedbackEntry struct {
 	Reason                   string                            `json:"reason,omitempty"`
 	Message                  string                            `json:"message,omitempty"`
 	AffectedKernelKeys       []string                          `json:"affectedKernelKeys,omitempty"`
+	FailedOps                []ForgePostDeployFailedOp         `json:"failedOps,omitempty"`
 	SourceSHA256ByKey        map[string]string                 `json:"sourceSha256ByKey,omitempty"`
 	AggregateGoodputDeltaPct *float64                          `json:"aggregateGoodputDeltaPct,omitempty"`
 	RegimeDeltas             []ForgePostDeployRegimeDelta      `json:"regimeDeltas,omitempty"`
@@ -514,6 +534,7 @@ type ForgeRequest struct {
 	Manufacturer              string                        `json:"manufacturer"`
 	Architecture              string                        `json:"architecture"`
 	TargetKernelKeys          []string                      `json:"targetKernelKeys"`
+	ExcludedKernelKeys        []string                      `json:"excludedKernelKeys,omitempty"`
 	MaxKernelsPerGeneration   int32                         `json:"maxKernelsPerGeneration,omitempty"`
 	BaselineLatenciesUs       map[string]float64            `json:"baselineLatenciesUs,omitempty"`
 	BucketBaselineLatenciesUs map[string]map[string]float64 `json:"bucketBaselineLatenciesUs,omitempty"`
@@ -1201,6 +1222,22 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 			return fmt.Errorf("postDeployFeedback: %w", err)
 		}
 	}
+	if len(req.ExcludedKernelKeys) > MaxExcludedKernelKeys {
+		return fmt.Errorf("excludedKernelKeys length %d exceeds max %d", len(req.ExcludedKernelKeys), MaxExcludedKernelKeys)
+	}
+	seenExcluded := make(map[string]struct{}, len(req.ExcludedKernelKeys))
+	for i, key := range req.ExcludedKernelKeys {
+		if strings.TrimSpace(key) == "" {
+			return fmt.Errorf("excludedKernelKeys[%d] must not be empty", i)
+		}
+		if err := validatePostDeployString(key, fmt.Sprintf("excludedKernelKeys[%d]", i), MaxPostDeployKernelKeyBytes); err != nil {
+			return err
+		}
+		if _, dup := seenExcluded[key]; dup {
+			return fmt.Errorf("duplicate excludedKernelKeys entry %q", key)
+		}
+		seenExcluded[key] = struct{}{}
+	}
 	return nil
 }
 
@@ -1307,7 +1344,8 @@ func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
 		case workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO,
 			workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard,
 			workercore.ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO,
-			workercore.ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive:
+			workercore.ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive,
+			workercore.ModelDeploymentForgerPostDeployVerdictVerificationFailed:
 		default:
 			return fmt.Errorf("[%d].verdict %q is invalid", i, e.Verdict)
 		}
@@ -1326,6 +1364,33 @@ func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
 				return fmt.Errorf("[%d].affectedKernelKeys[%d] must not be empty", i, j)
 			}
 			if err := validatePostDeployString(k, fmt.Sprintf("[%d].affectedKernelKeys[%d]", i, j), MaxPostDeployKernelKeyBytes); err != nil {
+				return err
+			}
+		}
+		if len(e.FailedOps) > MaxPostDeployFailedOps {
+			return fmt.Errorf("[%d].failedOps length %d exceeds max %d",
+				i, len(e.FailedOps), MaxPostDeployFailedOps)
+		}
+		for j := range e.FailedOps {
+			fo := &e.FailedOps[j]
+			if strings.TrimSpace(fo.LocalKernelKey) == "" {
+				return fmt.Errorf("[%d].failedOps[%d].localKernelKey must not be empty", i, j)
+			}
+			keyField := fmt.Sprintf("[%d].failedOps[%d].localKernelKey", i, j)
+			if err := validatePostDeployString(fo.LocalKernelKey, keyField, MaxPostDeployKernelKeyBytes); err != nil {
+				return err
+			}
+			if err := validatePostDeployString(fo.OpFamily, fmt.Sprintf("[%d].failedOps[%d].opFamily", i, j), 64); err != nil {
+				return err
+			}
+			if strings.TrimSpace(fo.NormalizedFailureClass) == "" {
+				return fmt.Errorf("[%d].failedOps[%d].normalizedFailureClass must not be empty", i, j)
+			}
+			classField := fmt.Sprintf("[%d].failedOps[%d].normalizedFailureClass", i, j)
+			if err := validatePostDeployString(fo.NormalizedFailureClass, classField, MaxPostDeployFailureClassBytes); err != nil {
+				return err
+			}
+			if err := validatePostDeployString(fo.Reason, fmt.Sprintf("[%d].failedOps[%d].reason", i, j), MaxPostDeployFailedOpReasonBytes); err != nil {
 				return err
 			}
 		}

@@ -1552,6 +1552,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerCalibratedSLOTargetApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerConcurrencyRegimeBaseline"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerConsecutiveOpFailure"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerConsecutiveOpFailureApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerGenerationStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerGenerationStatusApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerGenerationUsage"):
@@ -1566,6 +1568,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerKnowledgePackSourceApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerModelUsage"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerModelUsageApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerPostDeployFailedOp"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerPostDeployFailedOpApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerPostDeployFeedback"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerPostDeployFeedbackApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerPostDeployPluginDiagnostics"):

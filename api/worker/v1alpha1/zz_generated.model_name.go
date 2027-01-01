@@ -586,6 +586,11 @@ func (in ModelDeploymentForgerConcurrencyRegimeBaseline) OpenAPIModelName() stri
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerConsecutiveOpFailure) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerConsecutiveOpFailure"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerDecision) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerDecision"
 }
@@ -628,6 +633,11 @@ func (in ModelDeploymentForgerList) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerModelUsage) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerModelUsage"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerPostDeployFailedOp) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerPostDeployFailedOp"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.

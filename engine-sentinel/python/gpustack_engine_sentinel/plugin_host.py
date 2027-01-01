@@ -2,28 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import hmac
 import importlib
+import inspect
 import json
+import logging
 import os
 import re
 import stat
 import sys
 import threading
-from collections.abc import Callable, Mapping
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .protocol import (
     ENV_FORGE_ENGINE_PLUGIN_DIR,
+    ENV_KERNEL_ARTIFACT_DIR,
     FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
     OPTIONAL_ENGINE_PLUGIN_METHODS,
     REQUIRED_ENGINE_PLUGIN_METHODS,
     EnginePluginLoadError,
 )
+
+LOGGER = logging.getLogger(__name__)
+UNSUPPORTED_KERNEL_ARTIFACT_ERROR = "unsupported_kernel_artifact"
 
 PLUGIN_MANIFEST_FILENAME = "forge-engine-plugin.yaml"
 PLUGIN_CHECKSUMS_FILENAME = "checksums.sha256"
@@ -71,6 +80,8 @@ class LoadedEnginePlugin:
     build_stock_callable: Callable[..., Callable[..., Any]]
     generate_inputs: Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]
     install_dispatch: Callable[[Any, dict[str, Any], Any], dict[str, Any]]
+    apply_artifact: Callable[..., Any] | None = None
+    revert_artifact: Callable[..., Any] | None = None
     resolve_launch_contract: Callable[..., Mapping[str, Any]] | None = None
     collect_post_deploy_diagnostics: Callable[..., Mapping[str, Any]] | None = None
     introspect_execution_topology: Callable[..., Mapping[str, Any]] | None = None
@@ -1232,6 +1243,8 @@ def load_engine_plugin(
         build_stock_callable=callables["build_stock_callable"],
         generate_inputs=callables["generate_inputs"],
         install_dispatch=callables["install_dispatch"],
+        apply_artifact=optional_callables["apply_artifact"],
+        revert_artifact=optional_callables["revert_artifact"],
         resolve_launch_contract=optional_callables["resolve_launch_contract"],
         collect_post_deploy_diagnostics=optional_callables[
             "collect_post_deploy_diagnostics"
@@ -1243,4 +1256,786 @@ def load_engine_plugin(
         verify_dispatch_admissibility=optional_callables[
             "verify_dispatch_admissibility"
         ],
+    )
+
+
+_PROCESS_STATE_LOCK = threading.Lock()
+_PLUGIN_MUTATION_LOCK = threading.Lock()
+_PROCESS_WORKER_BOOT_ID = str(uuid.uuid4())
+_PROCESS_WORKER_RANK = 0
+_PROCESS_KERNEL_REPORT: dict[str, Any] = {}
+_PROCESS_ACTIVE_PLUGIN: LoadedEnginePlugin | None = None
+_DIAGNOSTICS_CACHE_TTL_SECONDS = 5.0
+_DIAGNOSTICS_CACHE_MONO: float = 0.0
+_DIAGNOSTICS_CACHE_VALUE: dict[str, Any] | None = None
+_PLUGIN_RPC_TIMEOUT_SECONDS = 30.0
+_PLUGIN_DIAGNOSTICS_TIMEOUT_SECONDS = 5.0
+_ASYNC_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    asyncio.TimeoutError,
+)
+
+
+def _clear_active_plugin() -> None:
+    """Clear the cached active plugin and diagnostics cache under lock."""
+    global _PROCESS_ACTIVE_PLUGIN, _DIAGNOSTICS_CACHE_MONO, _DIAGNOSTICS_CACHE_VALUE
+    with _PROCESS_STATE_LOCK:
+        _PROCESS_ACTIVE_PLUGIN = None
+        _DIAGNOSTICS_CACHE_MONO = 0.0
+        _DIAGNOSTICS_CACHE_VALUE = None
+
+
+def reset_process_plugin_state() -> None:
+    """Clear in-process plugin dispatch report cache (used by tests)."""
+    global _PROCESS_WORKER_RANK, _PROCESS_ACTIVE_PLUGIN
+    global _DIAGNOSTICS_CACHE_MONO, _DIAGNOSTICS_CACHE_VALUE
+    with _PROCESS_STATE_LOCK:
+        _PROCESS_WORKER_RANK = 0
+        _PROCESS_KERNEL_REPORT.clear()
+        _PROCESS_ACTIVE_PLUGIN = None
+        _DIAGNOSTICS_CACHE_MONO = 0.0
+        _DIAGNOSTICS_CACHE_VALUE = None
+
+
+def set_process_worker_identity(
+    *, rank: int | None = None, worker_boot_id: str | None = None
+) -> None:
+    """Record current worker rank and boot ID for plugin report enrichment."""
+    global _PROCESS_WORKER_RANK, _PROCESS_WORKER_BOOT_ID
+    with _PROCESS_STATE_LOCK:
+        if rank is not None:
+            _PROCESS_WORKER_RANK = int(rank)
+        if worker_boot_id:
+            _PROCESS_WORKER_BOOT_ID = str(worker_boot_id)
+
+
+def get_process_worker_boot_id() -> str:
+    """Return this process's stable worker_boot_id."""
+    with _PROCESS_STATE_LOCK:
+        return _PROCESS_WORKER_BOOT_ID
+
+
+def record_process_kernel_report(report: Mapping[str, Any] | None) -> None:
+    """Store the latest plugin-reported kernel status for /ready and /runtime_config."""
+    global _DIAGNOSTICS_CACHE_MONO, _DIAGNOSTICS_CACHE_VALUE
+    with _PROCESS_STATE_LOCK:
+        _PROCESS_KERNEL_REPORT.clear()
+        if isinstance(report, Mapping):
+            _PROCESS_KERNEL_REPORT.update(dict(report))
+        _DIAGNOSTICS_CACHE_MONO = 0.0
+        _DIAGNOSTICS_CACHE_VALUE = None
+
+
+def get_process_kernel_report(*, engine: str | None = None) -> dict[str, Any]:
+    """Return the latest plugin-reported kernel status for this process, or {} when inactive."""
+    global _DIAGNOSTICS_CACHE_MONO, _DIAGNOSTICS_CACHE_VALUE
+    del engine
+    now = time.monotonic()
+    with _PROCESS_STATE_LOCK:
+        report = dict(_PROCESS_KERNEL_REPORT)
+        plugin = _PROCESS_ACTIVE_PLUGIN
+        cached_diag = (
+            dict(_DIAGNOSTICS_CACHE_VALUE)
+            if _DIAGNOSTICS_CACHE_VALUE is not None
+            and (now - _DIAGNOSTICS_CACHE_MONO) < _DIAGNOSTICS_CACHE_TTL_SECONDS
+            else None
+        )
+    if not report:
+        raw_dir = os.environ.get(ENV_KERNEL_ARTIFACT_DIR, "").strip()
+        if raw_dir and _read_artifact_manifest_dict(raw_dir) is None:
+            report = {
+                "loaded_kernel_keys": [],
+                "kernel_load_error": UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
+            }
+    # Never mix stale healthy diagnostics into an error report.
+    if report.get("kernel_load_error"):
+        return report
+    if cached_diag is not None:
+        if cached_diag:
+            report["plugin_post_deploy_diagnostics"] = cached_diag
+        return report
+    if plugin is not None and callable(plugin.collect_post_deploy_diagnostics):
+        try:
+            diag = plugin.collect_post_deploy_diagnostics()
+            diag_dict = dict(diag) if isinstance(diag, Mapping) else {}
+            with _PROCESS_STATE_LOCK:
+                if _PROCESS_ACTIVE_PLUGIN is plugin:
+                    _DIAGNOSTICS_CACHE_VALUE = dict(diag_dict)
+                    _DIAGNOSTICS_CACHE_MONO = time.monotonic()
+            if diag_dict:
+                report["plugin_post_deploy_diagnostics"] = diag_dict
+        except Exception:
+            LOGGER.debug("Plugin collect_post_deploy_diagnostics failed", exc_info=True)
+    return report
+
+
+def _sum_int_counters(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict[str, int]:
+    keys = set(a.keys()) | set(b.keys())
+    out: dict[str, int] = {}
+    for k in sorted(keys):
+        av = a.get(k, 0)
+        bv = b.get(k, 0)
+        ai = int(av) if isinstance(av, int) and not isinstance(av, bool) else 0
+        bi = int(bv) if isinstance(bv, int) and not isinstance(bv, bool) else 0
+        out[str(k)] = max(0, ai) + max(0, bi)
+    return out
+
+
+def aggregate_kernel_reports(
+    rank_reports: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate per-rank plugin kernel reports into one summary for /ready and /runtime_config."""
+    present = [dict(r) for r in rank_reports if isinstance(r, Mapping) and r]
+    if not present:
+        return {}
+
+    key_sets: list[set[str]] = []
+    digests: list[str] = []
+    errors: list[str] = []
+    summed_stats: dict[str, dict[str, int]] = {}
+    summed_by_format: dict[str, dict[str, int]] = {}
+    worker_ranks: list[dict[str, Any]] = []
+    seen_boots: set[str] = set()
+    latest_diag: dict[str, Any] | None = None
+
+    for rep in present:
+        raw_keys = rep.get("loaded_kernel_keys")
+        if isinstance(raw_keys, list):
+            key_sets.append({str(k) for k in raw_keys if isinstance(k, str) and k})
+        raw_dig = rep.get("dispatch_manifest_digest")
+        if isinstance(raw_dig, str) and raw_dig.strip():
+            digests.append(raw_dig.strip())
+        raw_err = rep.get("kernel_load_error")
+        if isinstance(raw_err, str) and raw_err.strip():
+            errors.append(raw_err.strip())
+        raw_stats = rep.get("kernel_dispatch_stats")
+        if isinstance(raw_stats, Mapping):
+            for k, v in raw_stats.items():
+                if isinstance(v, Mapping):
+                    ks = str(k)
+                    summed_stats[ks] = (
+                        _sum_int_counters(summed_stats[ks], v)
+                        if ks in summed_stats
+                        else _sum_int_counters({}, v)
+                    )
+        raw_fmt = rep.get("kernel_dispatch_by_format")
+        if isinstance(raw_fmt, Mapping):
+            for fmt, v in raw_fmt.items():
+                if isinstance(v, Mapping):
+                    fs = str(fmt)
+                    summed_by_format[fs] = (
+                        _sum_int_counters(summed_by_format[fs], v)
+                        if fs in summed_by_format
+                        else _sum_int_counters({}, v)
+                    )
+        raw_diag = rep.get("plugin_post_deploy_diagnostics")
+        if isinstance(raw_diag, Mapping) and raw_diag:
+            latest_diag = dict(raw_diag)
+        raw_workers = rep.get("worker_ranks")
+        if isinstance(raw_workers, list):
+            for item in raw_workers:
+                if not isinstance(item, Mapping):
+                    continue
+                bid = str(item.get("worker_boot_id") or "")
+                if bid and bid in seen_boots:
+                    continue
+                if bid:
+                    seen_boots.add(bid)
+                worker_ranks.append(dict(item))
+                w_diag = item.get("plugin_post_deploy_diagnostics")
+                if isinstance(w_diag, Mapping) and w_diag and latest_diag is None:
+                    latest_diag = dict(w_diag)
+
+    common_keys = sorted(set.intersection(*key_sets)) if key_sets else []
+    out: dict[str, Any] = {"loaded_kernel_keys": common_keys}
+    if digests:
+        unique_digests = sorted(set(digests))
+        out["dispatch_manifest_digest"] = unique_digests[0]
+        if len(unique_digests) > 1 and not errors:
+            errors.append(UNSUPPORTED_KERNEL_ARTIFACT_ERROR)
+    if errors:
+        out["kernel_load_error"] = errors[0]
+    if summed_stats:
+        out["kernel_dispatch_stats"] = {
+            k: summed_stats[k] for k in sorted(summed_stats)
+        }
+    if summed_by_format:
+        out["kernel_dispatch_by_format"] = {
+            k: summed_by_format[k] for k in sorted(summed_by_format)
+        }
+    if worker_ranks:
+        out["worker_ranks"] = worker_ranks
+    if latest_diag:
+        out["plugin_post_deploy_diagnostics"] = latest_diag
+    return out
+
+
+def _read_artifact_manifest_dict(
+    artifact_dir: str | None = None,
+) -> dict[str, Any] | None:
+    raw_dir = (artifact_dir or os.environ.get(ENV_KERNEL_ARTIFACT_DIR, "")).strip()
+    if not raw_dir:
+        return None
+    manifest_path = Path(raw_dir) / "dispatch-manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def attach_plugin_model_runner_hook(
+    mod: Any,
+    *,
+    target_name: str,
+    engine: str,
+    class_names: tuple[str, ...],
+) -> None:
+    """Wrap model-runner load_model to delegate kernel dispatch to the :ro-mounted plugin."""
+    global _PROCESS_ACTIVE_PLUGIN
+    if mod is None:
+        return
+    try:
+        plugin = load_engine_plugin()
+    except EnginePluginLoadError as exc:
+        record_process_kernel_report(
+            {
+                "loaded_kernel_keys": [],
+                "kernel_load_error": f"engine_plugin_load_error:{exc.code}",
+            }
+        )
+        return
+    if plugin is None:
+        return
+
+    with _PROCESS_STATE_LOCK:
+        _PROCESS_ACTIVE_PLUGIN = plugin
+
+    for cls_name in class_names:
+        runner_cls = getattr(mod, cls_name, None)
+        if not isinstance(runner_cls, type):
+            continue
+        orig_load = getattr(runner_cls, "load_model", None)
+        if not callable(orig_load) or getattr(
+            orig_load, "_gpustack_plugin_wrapped", False
+        ):
+            continue
+
+        def _make_wrapped(
+            orig_fn: Callable[..., Any],
+            eng: str,
+            tgt: str,
+            active_plugin: LoadedEnginePlugin,
+        ) -> Callable[..., Any]:
+            def _wrapped_load_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+                manifest = _read_artifact_manifest_dict() or {}
+                try:
+                    active_plugin.install_dispatch(
+                        {
+                            "engine": eng,
+                            "target": tgt,
+                            "model_runner": self,
+                            "model": None,
+                            "phase": "pre_load",
+                            "artifact_dir": os.environ.get(
+                                ENV_KERNEL_ARTIFACT_DIR, ""
+                            ).strip(),
+                        },
+                        manifest,
+                        None,
+                    )
+                except Exception:
+                    LOGGER.warning(
+                        "ForgeEnginePlugin/v1 pre_load install_dispatch failed on %s",
+                        tgt,
+                        exc_info=True,
+                    )
+                result = orig_fn(self, *args, **kwargs)
+                try:
+                    post_res = active_plugin.install_dispatch(
+                        {
+                            "engine": eng,
+                            "target": tgt,
+                            "model_runner": self,
+                            "model": getattr(self, "model", None),
+                            "phase": "post_load",
+                            "artifact_dir": os.environ.get(
+                                ENV_KERNEL_ARTIFACT_DIR, ""
+                            ).strip(),
+                        },
+                        manifest,
+                        None,
+                    )
+                    if isinstance(post_res, Mapping):
+                        record_process_kernel_report(post_res)
+                except Exception:
+                    LOGGER.warning(
+                        "ForgeEnginePlugin/v1 post_load install_dispatch failed on %s",
+                        tgt,
+                        exc_info=True,
+                    )
+                return result
+
+            _wrapped_load_model._gpustack_plugin_wrapped = True  # type: ignore[attr-defined]
+            return _wrapped_load_model
+
+        try:
+            runner_cls.load_model = _make_wrapped(  # type: ignore[attr-defined]
+                orig_load, engine, target_name, plugin
+            )
+        except Exception:
+            LOGGER.debug(
+                "Could not wrap %s.load_model for plugin dispatch",
+                cls_name,
+                exc_info=True,
+            )
+
+
+async def _invoke_plugin_callable(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout: float,
+) -> Any:
+    """Execute a sync or async plugin callable without stalling the ASGI event loop."""
+    if inspect.iscoroutinefunction(fn):
+        return await asyncio.wait_for(fn(*args), timeout=timeout)
+    res = await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=timeout)
+    if inspect.isawaitable(res):
+        return await asyncio.wait_for(res, timeout=timeout)
+    return res
+
+
+def _has_report_fields(mapping: Mapping[str, Any]) -> bool:
+    return any(
+        k in mapping
+        for k in (
+            "loaded_kernel_keys",
+            "dispatch_manifest_digest",
+            "kernel_load_error",
+            "kernel_dispatch_stats",
+        )
+    )
+
+
+class _PluginMutationBusyError(RuntimeError):
+    """Raised when an earlier apply/revert plugin mutation is still in flight."""
+
+
+def _close_abandoned_awaitable(obj: Any) -> None:
+    """Close an abandoned awaitable/coroutine without raising or leaking exceptions."""
+    close_fn = getattr(obj, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        close_fn()
+    except Exception:
+        LOGGER.debug("Failed closing abandoned plugin awaitable", exc_info=True)
+
+
+async def _invoke_plugin_mutation(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout: float,
+) -> Any:
+    """Serialize sync/async plugin mutations with single-flight protection.
+
+    Acquires _PLUGIN_MUTATION_LOCK before invoking fn and keeps it held
+    continuously across any returned awaitable. If a previous timed-out sync
+    call is still running on a worker thread, non-blocking acquisition fails
+    fast with _PluginMutationBusyError so mutations never interleave.
+    """
+    if not _PLUGIN_MUTATION_LOCK.acquire(blocking=False):
+        raise _PluginMutationBusyError
+
+    if inspect.iscoroutinefunction(fn):
+        try:
+            return await asyncio.wait_for(fn(*args), timeout=timeout)
+        finally:
+            _PLUGIN_MUTATION_LOCK.release()
+
+    handoff_lock = threading.Lock()
+    timed_out = False
+    handed_off_awaitable = False
+    handed_off_obj: Any = None
+
+    def _run_sync() -> Any:
+        nonlocal handed_off_awaitable, handed_off_obj
+        release_in_thread = True
+        try:
+            res = fn(*args)
+            if inspect.isawaitable(res):
+                should_close = False
+                with handoff_lock:
+                    if timed_out:
+                        should_close = True
+                    else:
+                        handed_off_awaitable = True
+                        handed_off_obj = res
+                        release_in_thread = False
+                if should_close:
+                    _close_abandoned_awaitable(res)
+                    return None
+            return res
+        finally:
+            if release_in_thread:
+                _PLUGIN_MUTATION_LOCK.release()
+
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(_run_sync), timeout=timeout)
+    except BaseException:
+        with handoff_lock:
+            timed_out = True
+            must_release = handed_off_awaitable
+            abandoned = handed_off_obj
+            handed_off_awaitable = False
+            handed_off_obj = None
+        if must_release:
+            try:
+                _close_abandoned_awaitable(abandoned)
+            finally:
+                _PLUGIN_MUTATION_LOCK.release()
+        raise
+
+    if handed_off_awaitable:
+        try:
+            return await asyncio.wait_for(res, timeout=timeout)
+        finally:
+            _PLUGIN_MUTATION_LOCK.release()
+    return res
+
+
+async def delegate_apply_artifact(
+    body: Any,
+    *,
+    engine: str,
+    backend: Any,
+    plugin_dir: str | Path | None = None,
+    timeout_seconds: float = _PLUGIN_RPC_TIMEOUT_SECONDS,
+) -> tuple[int, dict[str, Any]]:
+    """Delegate POST /gpustack/v1/apply-artifact to the :ro-mounted ForgeEnginePlugin/v1."""
+    global _PROCESS_ACTIVE_PLUGIN
+    try:
+        plugin = await asyncio.to_thread(load_engine_plugin, plugin_dir)
+    except EnginePluginLoadError as exc:
+        return (
+            500,
+            {
+                "applied": False,
+                "supported": False,
+                "error": "engine_plugin_load_error",
+                "plugin_error_code": exc.code,
+                "message": str(exc),
+            },
+        )
+    if plugin is None:
+        return (
+            501,
+            {
+                "applied": False,
+                "supported": False,
+                "plugin_active": False,
+                "error": "engine_plugin_not_mounted",
+                "message": "No ForgeEnginePlugin/v1 bundle is mounted; apply-artifact is unsupported",
+            },
+        )
+
+    ctx = {"engine": engine, "backend": backend}
+    payload = body if isinstance(body, dict) else {}
+    handler = plugin.apply_artifact
+    try:
+        if handler is not None:
+            res = await _invoke_plugin_mutation(
+                handler, ctx, payload, timeout=timeout_seconds
+            )
+        else:
+            manifest = (
+                payload.get("manifest")
+                if isinstance(payload.get("manifest"), dict)
+                else payload
+            )
+            res = await _invoke_plugin_mutation(
+                plugin.install_dispatch, ctx, manifest, None, timeout=timeout_seconds
+            )
+    except _PluginMutationBusyError:
+        return (
+            409,
+            {
+                "applied": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_mutation_in_progress",
+                "message": "Another plugin apply/revert operation is still in flight",
+            },
+        )
+    except _ASYNC_TIMEOUT_ERRORS:
+        LOGGER.warning(
+            "ForgeEnginePlugin/v1 apply_artifact timed out after %.1fs", timeout_seconds
+        )
+        _clear_active_plugin()
+        record_process_kernel_report(
+            {"loaded_kernel_keys": [], "kernel_load_error": "plugin_apply_timeout"}
+        )
+        return (
+            504,
+            {
+                "applied": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_apply_timeout",
+                "message": f"Plugin apply_artifact exceeded {timeout_seconds}s timeout",
+            },
+        )
+    except Exception as exc:
+        LOGGER.warning("ForgeEnginePlugin/v1 apply_artifact failed", exc_info=True)
+        _clear_active_plugin()
+        record_process_kernel_report(
+            {"loaded_kernel_keys": [], "kernel_load_error": "plugin_apply_failed"}
+        )
+        return (
+            500,
+            {
+                "applied": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_apply_failed",
+                "message": str(exc),
+            },
+        )
+
+    out = dict(res) if isinstance(res, Mapping) else {"result": res}
+    out.setdefault("applied", True)
+    out.setdefault("supported", True)
+    out.setdefault("plugin_active", True)
+    if out.get("applied") is False:
+        _clear_active_plugin()
+        err_report = (
+            dict(out)
+            if _has_report_fields(out)
+            else {
+                "loaded_kernel_keys": [],
+                "kernel_load_error": str(out.get("error") or "plugin_apply_failed"),
+            }
+        )
+        record_process_kernel_report(err_report)
+        return 500, out
+
+    with _PROCESS_STATE_LOCK:
+        _PROCESS_ACTIVE_PLUGIN = plugin
+    if _has_report_fields(out):
+        record_process_kernel_report(out)
+    return 200, out
+
+
+async def delegate_revert_artifact(
+    body: Any,
+    *,
+    engine: str,
+    backend: Any,
+    plugin_dir: str | Path | None = None,
+    timeout_seconds: float = _PLUGIN_RPC_TIMEOUT_SECONDS,
+) -> tuple[int, dict[str, Any]]:
+    """Delegate POST /gpustack/v1/revert-artifact to the :ro-mounted ForgeEnginePlugin/v1."""
+    try:
+        plugin = await asyncio.to_thread(load_engine_plugin, plugin_dir)
+    except EnginePluginLoadError as exc:
+        return (
+            500,
+            {
+                "reverted": False,
+                "supported": False,
+                "error": "engine_plugin_load_error",
+                "plugin_error_code": exc.code,
+                "message": str(exc),
+            },
+        )
+    if plugin is None:
+        return (
+            501,
+            {
+                "reverted": False,
+                "supported": False,
+                "plugin_active": False,
+                "error": "engine_plugin_not_mounted",
+                "message": "No ForgeEnginePlugin/v1 bundle is mounted; revert-artifact is unsupported",
+            },
+        )
+    if plugin.revert_artifact is None:
+        return (
+            501,
+            {
+                "reverted": False,
+                "supported": False,
+                "plugin_active": True,
+                "error": "unsupported_plugin_operation",
+                "message": "Mounted ForgeEnginePlugin/v1 bundle does not implement revert_artifact",
+            },
+        )
+    ctx = {"engine": engine, "backend": backend}
+    payload = body if isinstance(body, dict) else {}
+    try:
+        res = await _invoke_plugin_mutation(
+            plugin.revert_artifact, ctx, payload, timeout=timeout_seconds
+        )
+    except _PluginMutationBusyError:
+        return (
+            409,
+            {
+                "reverted": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_mutation_in_progress",
+                "message": "Another plugin apply/revert operation is still in flight",
+            },
+        )
+    except _ASYNC_TIMEOUT_ERRORS:
+        LOGGER.warning(
+            "ForgeEnginePlugin/v1 revert_artifact timed out after %.1fs",
+            timeout_seconds,
+        )
+        _clear_active_plugin()
+        record_process_kernel_report(
+            {"loaded_kernel_keys": [], "kernel_load_error": "plugin_revert_timeout"}
+        )
+        return (
+            504,
+            {
+                "reverted": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_revert_timeout",
+                "message": f"Plugin revert_artifact exceeded {timeout_seconds}s timeout",
+            },
+        )
+    except Exception as exc:
+        LOGGER.warning("ForgeEnginePlugin/v1 revert_artifact failed", exc_info=True)
+        _clear_active_plugin()
+        record_process_kernel_report(
+            {"loaded_kernel_keys": [], "kernel_load_error": "plugin_revert_failed"}
+        )
+        return (
+            500,
+            {
+                "reverted": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_revert_failed",
+                "message": str(exc),
+            },
+        )
+
+    out = dict(res) if isinstance(res, Mapping) else {"result": res}
+    out.setdefault("reverted", True)
+    out.setdefault("supported", True)
+    out.setdefault("plugin_active", True)
+    if out.get("reverted") is True:
+        _clear_active_plugin()
+        record_process_kernel_report({})
+        return 200, out
+
+    _clear_active_plugin()
+    if _has_report_fields(out):
+        record_process_kernel_report(out)
+    else:
+        record_process_kernel_report(
+            {
+                "loaded_kernel_keys": [],
+                "kernel_load_error": str(out.get("error") or "plugin_revert_failed"),
+            }
+        )
+    return 500, out
+
+
+async def delegate_diagnostics(
+    *,
+    engine: str,
+    backend: Any,
+    plugin_dir: str | Path | None = None,
+    timeout_seconds: float = _PLUGIN_DIAGNOSTICS_TIMEOUT_SECONDS,
+) -> tuple[int, dict[str, Any]]:
+    """Delegate GET /gpustack/v1/diagnostics to the :ro-mounted ForgeEnginePlugin/v1."""
+    try:
+        plugin = await asyncio.to_thread(load_engine_plugin, plugin_dir)
+    except EnginePluginLoadError as exc:
+        return (
+            500,
+            {
+                "supported": False,
+                "plugin_active": False,
+                "error": "engine_plugin_load_error",
+                "plugin_error_code": exc.code,
+                "message": str(exc),
+                "diagnostics": {},
+            },
+        )
+    if plugin is None:
+        return (
+            200,
+            {
+                "supported": False,
+                "plugin_active": False,
+                "diagnostics": {},
+            },
+        )
+    if plugin.collect_post_deploy_diagnostics is None:
+        return (
+            200,
+            {
+                "supported": False,
+                "plugin_active": True,
+                "diagnostics": {},
+            },
+        )
+    fn = plugin.collect_post_deploy_diagnostics
+    pass_ctx = False
+    try:
+        sig = inspect.signature(fn)
+        pass_ctx = len(sig.parameters) > 0
+    except (TypeError, ValueError):
+        pass_ctx = False
+    try:
+        if pass_ctx:
+            res = await _invoke_plugin_callable(
+                fn, {"engine": engine, "backend": backend}, timeout=timeout_seconds
+            )
+        else:
+            res = await _invoke_plugin_callable(fn, timeout=timeout_seconds)
+    except _ASYNC_TIMEOUT_ERRORS:
+        LOGGER.warning(
+            "ForgeEnginePlugin/v1 collect_post_deploy_diagnostics timed out after %.1fs",
+            timeout_seconds,
+        )
+        return (
+            504,
+            {
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_diagnostics_timeout",
+                "message": f"Plugin diagnostics exceeded {timeout_seconds}s timeout",
+                "diagnostics": {},
+            },
+        )
+    except Exception as exc:
+        LOGGER.warning(
+            "ForgeEnginePlugin/v1 collect_post_deploy_diagnostics failed", exc_info=True
+        )
+        return (
+            500,
+            {
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_diagnostics_failed",
+                "message": str(exc),
+                "diagnostics": {},
+            },
+        )
+    diag = dict(res) if isinstance(res, Mapping) else {}
+    return (
+        200,
+        {
+            "supported": True,
+            "plugin_active": True,
+            "diagnostics": diag,
+        },
     )

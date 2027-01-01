@@ -273,6 +273,10 @@ func (m *ModelDeploymentForgerConcurrencyRegimeBaseline) Reset() {
 	*m = ModelDeploymentForgerConcurrencyRegimeBaseline{}
 }
 
+func (m *ModelDeploymentForgerConsecutiveOpFailure) Reset() {
+	*m = ModelDeploymentForgerConsecutiveOpFailure{}
+}
+
 func (m *ModelDeploymentForgerDecision) Reset() { *m = ModelDeploymentForgerDecision{} }
 
 func (m *ModelDeploymentForgerGenerationStatus) Reset() { *m = ModelDeploymentForgerGenerationStatus{} }
@@ -294,6 +298,10 @@ func (m *ModelDeploymentForgerKnowledgePackSource) Reset() {
 func (m *ModelDeploymentForgerList) Reset() { *m = ModelDeploymentForgerList{} }
 
 func (m *ModelDeploymentForgerModelUsage) Reset() { *m = ModelDeploymentForgerModelUsage{} }
+
+func (m *ModelDeploymentForgerPostDeployFailedOp) Reset() {
+	*m = ModelDeploymentForgerPostDeployFailedOp{}
+}
 
 func (m *ModelDeploymentForgerPostDeployFeedback) Reset() {
 	*m = ModelDeploymentForgerPostDeployFeedback{}
@@ -7252,6 +7260,85 @@ func (m *ModelDeploymentForgerConcurrencyRegimeBaseline) MarshalToSizedBuffer(dA
 	return len(dAtA) - i, nil
 }
 
+func (m *ModelDeploymentForgerConsecutiveOpFailure) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ModelDeploymentForgerConsecutiveOpFailure) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ModelDeploymentForgerConsecutiveOpFailure) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.LastFailureAt != nil {
+		{
+			size, err := m.LastFailureAt.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x52
+	}
+	i -= len(m.LastReason)
+	copy(dAtA[i:], m.LastReason)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.LastReason)))
+	i--
+	dAtA[i] = 0x4a
+	i = encodeVarintGenerated(dAtA, i, uint64(m.LastGeneration))
+	i--
+	dAtA[i] = 0x40
+	i -= len(m.ForgevoImageDigest)
+	copy(dAtA[i:], m.ForgevoImageDigest)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.ForgevoImageDigest)))
+	i--
+	dAtA[i] = 0x3a
+	i -= len(m.OperatorImageDigest)
+	copy(dAtA[i:], m.OperatorImageDigest)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.OperatorImageDigest)))
+	i--
+	dAtA[i] = 0x32
+	i--
+	if m.CircuitBroken {
+		dAtA[i] = 1
+	} else {
+		dAtA[i] = 0
+	}
+	i--
+	dAtA[i] = 0x28
+	i = encodeVarintGenerated(dAtA, i, uint64(m.Count))
+	i--
+	dAtA[i] = 0x20
+	i -= len(m.FailureClass)
+	copy(dAtA[i:], m.FailureClass)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.FailureClass)))
+	i--
+	dAtA[i] = 0x1a
+	i -= len(m.OpFamily)
+	copy(dAtA[i:], m.OpFamily)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.OpFamily)))
+	i--
+	dAtA[i] = 0x12
+	i -= len(m.LocalKernelKey)
+	copy(dAtA[i:], m.LocalKernelKey)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.LocalKernelKey)))
+	i--
+	dAtA[i] = 0xa
+	return len(dAtA) - i, nil
+}
+
 func (m *ModelDeploymentForgerDecision) Marshal() (dAtA []byte, err error) {
 	size := m.Size()
 	dAtA = make([]byte, size)
@@ -7829,6 +7916,49 @@ func (m *ModelDeploymentForgerModelUsage) MarshalToSizedBuffer(dAtA []byte) (int
 	return len(dAtA) - i, nil
 }
 
+func (m *ModelDeploymentForgerPostDeployFailedOp) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ModelDeploymentForgerPostDeployFailedOp) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ModelDeploymentForgerPostDeployFailedOp) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	i -= len(m.Reason)
+	copy(dAtA[i:], m.Reason)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.Reason)))
+	i--
+	dAtA[i] = 0x22
+	i -= len(m.NormalizedFailureClass)
+	copy(dAtA[i:], m.NormalizedFailureClass)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.NormalizedFailureClass)))
+	i--
+	dAtA[i] = 0x1a
+	i -= len(m.OpFamily)
+	copy(dAtA[i:], m.OpFamily)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.OpFamily)))
+	i--
+	dAtA[i] = 0x12
+	i -= len(m.LocalKernelKey)
+	copy(dAtA[i:], m.LocalKernelKey)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.LocalKernelKey)))
+	i--
+	dAtA[i] = 0xa
+	return len(dAtA) - i, nil
+}
+
 func (m *ModelDeploymentForgerPostDeployFeedback) Marshal() (dAtA []byte, err error) {
 	size := m.Size()
 	dAtA = make([]byte, size)
@@ -7849,6 +7979,20 @@ func (m *ModelDeploymentForgerPostDeployFeedback) MarshalToSizedBuffer(dAtA []by
 	_ = i
 	var l int
 	_ = l
+	if len(m.FailedOps) > 0 {
+		for iNdEx := len(m.FailedOps) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.FailedOps[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintGenerated(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0x6a
+		}
+	}
 	if m.ObservedAt != nil {
 		{
 			size, err := m.ObservedAt.MarshalToSizedBuffer(dAtA[:i])
@@ -8563,6 +8707,20 @@ func (m *ModelDeploymentForgerRoleStatus) MarshalToSizedBuffer(dAtA []byte) (int
 	_ = i
 	var l int
 	_ = l
+	if len(m.ConsecutiveOpFailures) > 0 {
+		for iNdEx := len(m.ConsecutiveOpFailures) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.ConsecutiveOpFailures[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintGenerated(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0x6a
+		}
+	}
 	if m.LastPromoteRequest != nil {
 		{
 			size, err := m.LastPromoteRequest.MarshalToSizedBuffer(dAtA[:i])
@@ -8699,6 +8857,11 @@ func (m *ModelDeploymentForgerRolloutSpec) MarshalToSizedBuffer(dAtA []byte) (in
 	_ = i
 	var l int
 	_ = l
+	if m.MaxConsecutiveOpFailures != nil {
+		i = encodeVarintGenerated(dAtA, i, uint64(*m.MaxConsecutiveOpFailures))
+		i--
+		dAtA[i] = 0x20
+	}
 	if m.SLOGate != nil {
 		{
 			size, err := m.SLOGate.MarshalToSizedBuffer(dAtA[:i])
@@ -19873,6 +20036,34 @@ func (m *ModelDeploymentForgerConcurrencyRegimeBaseline) Size() (n int) {
 	return n
 }
 
+func (m *ModelDeploymentForgerConsecutiveOpFailure) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.LocalKernelKey)
+	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.OpFamily)
+	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.FailureClass)
+	n += 1 + l + sovGenerated(uint64(l))
+	n += 1 + sovGenerated(uint64(m.Count))
+	n += 2
+	l = len(m.OperatorImageDigest)
+	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.ForgevoImageDigest)
+	n += 1 + l + sovGenerated(uint64(l))
+	n += 1 + sovGenerated(uint64(m.LastGeneration))
+	l = len(m.LastReason)
+	n += 1 + l + sovGenerated(uint64(l))
+	if m.LastFailureAt != nil {
+		l = m.LastFailureAt.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	return n
+}
+
 func (m *ModelDeploymentForgerDecision) Size() (n int) {
 	if m == nil {
 		return 0
@@ -20084,6 +20275,23 @@ func (m *ModelDeploymentForgerModelUsage) Size() (n int) {
 	return n
 }
 
+func (m *ModelDeploymentForgerPostDeployFailedOp) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.LocalKernelKey)
+	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.OpFamily)
+	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.NormalizedFailureClass)
+	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.Reason)
+	n += 1 + l + sovGenerated(uint64(l))
+	return n
+}
+
 func (m *ModelDeploymentForgerPostDeployFeedback) Size() (n int) {
 	if m == nil {
 		return 0
@@ -20132,6 +20340,12 @@ func (m *ModelDeploymentForgerPostDeployFeedback) Size() (n int) {
 	if m.ObservedAt != nil {
 		l = m.ObservedAt.Size()
 		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if len(m.FailedOps) > 0 {
+		for _, e := range m.FailedOps {
+			l = e.Size()
+			n += 1 + l + sovGenerated(uint64(l))
+		}
 	}
 	return n
 }
@@ -20402,6 +20616,12 @@ func (m *ModelDeploymentForgerRoleStatus) Size() (n int) {
 		l = m.LastPromoteRequest.Size()
 		n += 1 + l + sovGenerated(uint64(l))
 	}
+	if len(m.ConsecutiveOpFailures) > 0 {
+		for _, e := range m.ConsecutiveOpFailures {
+			l = e.Size()
+			n += 1 + l + sovGenerated(uint64(l))
+		}
+	}
 	return n
 }
 
@@ -20416,6 +20636,9 @@ func (m *ModelDeploymentForgerRolloutSpec) Size() (n int) {
 	if m.SLOGate != nil {
 		l = m.SLOGate.Size()
 		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if m.MaxConsecutiveOpFailures != nil {
+		n += 1 + sovGenerated(uint64(*m.MaxConsecutiveOpFailures))
 	}
 	return n
 }
@@ -25412,6 +25635,25 @@ func (this *ModelDeploymentForgerConcurrencyRegimeBaseline) String() string {
 	}, "")
 	return s
 }
+func (this *ModelDeploymentForgerConsecutiveOpFailure) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ModelDeploymentForgerConsecutiveOpFailure{`,
+		`LocalKernelKey:` + fmt.Sprintf("%v", this.LocalKernelKey) + `,`,
+		`OpFamily:` + fmt.Sprintf("%v", this.OpFamily) + `,`,
+		`FailureClass:` + fmt.Sprintf("%v", this.FailureClass) + `,`,
+		`Count:` + fmt.Sprintf("%v", this.Count) + `,`,
+		`CircuitBroken:` + fmt.Sprintf("%v", this.CircuitBroken) + `,`,
+		`OperatorImageDigest:` + fmt.Sprintf("%v", this.OperatorImageDigest) + `,`,
+		`ForgevoImageDigest:` + fmt.Sprintf("%v", this.ForgevoImageDigest) + `,`,
+		`LastGeneration:` + fmt.Sprintf("%v", this.LastGeneration) + `,`,
+		`LastReason:` + fmt.Sprintf("%v", this.LastReason) + `,`,
+		`LastFailureAt:` + strings.Replace(fmt.Sprintf("%v", this.LastFailureAt), "Time", "v1.Time", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
 func (this *ModelDeploymentForgerDecision) String() string {
 	if this == nil {
 		return "nil"
@@ -25574,6 +25816,19 @@ func (this *ModelDeploymentForgerModelUsage) String() string {
 	}, "")
 	return s
 }
+func (this *ModelDeploymentForgerPostDeployFailedOp) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ModelDeploymentForgerPostDeployFailedOp{`,
+		`LocalKernelKey:` + fmt.Sprintf("%v", this.LocalKernelKey) + `,`,
+		`OpFamily:` + fmt.Sprintf("%v", this.OpFamily) + `,`,
+		`NormalizedFailureClass:` + fmt.Sprintf("%v", this.NormalizedFailureClass) + `,`,
+		`Reason:` + fmt.Sprintf("%v", this.Reason) + `,`,
+		`}`,
+	}, "")
+	return s
+}
 func (this *ModelDeploymentForgerPostDeployFeedback) String() string {
 	if this == nil {
 		return "nil"
@@ -25583,6 +25838,11 @@ func (this *ModelDeploymentForgerPostDeployFeedback) String() string {
 		repeatedStringForRegimeDeltas += strings.Replace(strings.Replace(f.String(), "ModelDeploymentForgerPostDeployRegimeDelta", "ModelDeploymentForgerPostDeployRegimeDelta", 1), `&`, ``, 1) + ","
 	}
 	repeatedStringForRegimeDeltas += "}"
+	repeatedStringForFailedOps := "[]ModelDeploymentForgerPostDeployFailedOp{"
+	for _, f := range this.FailedOps {
+		repeatedStringForFailedOps += strings.Replace(strings.Replace(f.String(), "ModelDeploymentForgerPostDeployFailedOp", "ModelDeploymentForgerPostDeployFailedOp", 1), `&`, ``, 1) + ","
+	}
+	repeatedStringForFailedOps += "}"
 	keysForSourceSHA256ByKey := make([]string, 0, len(this.SourceSHA256ByKey))
 	for k := range this.SourceSHA256ByKey {
 		keysForSourceSHA256ByKey = append(keysForSourceSHA256ByKey, k)
@@ -25606,6 +25866,7 @@ func (this *ModelDeploymentForgerPostDeployFeedback) String() string {
 		`RegimeDeltas:` + repeatedStringForRegimeDeltas + `,`,
 		`PluginDiagnostics:` + strings.Replace(this.PluginDiagnostics.String(), "ModelDeploymentForgerPostDeployPluginDiagnostics", "ModelDeploymentForgerPostDeployPluginDiagnostics", 1) + `,`,
 		`ObservedAt:` + strings.Replace(fmt.Sprintf("%v", this.ObservedAt), "Time", "v1.Time", 1) + `,`,
+		`FailedOps:` + repeatedStringForFailedOps + `,`,
 		`}`,
 	}, "")
 	return s
@@ -25758,6 +26019,11 @@ func (this *ModelDeploymentForgerRoleStatus) String() string {
 		repeatedStringForKernelDispatchByFormat += strings.Replace(strings.Replace(f.String(), "ModelDeploymentForgerArtifactFormatDispatch", "ModelDeploymentForgerArtifactFormatDispatch", 1), `&`, ``, 1) + ","
 	}
 	repeatedStringForKernelDispatchByFormat += "}"
+	repeatedStringForConsecutiveOpFailures := "[]ModelDeploymentForgerConsecutiveOpFailure{"
+	for _, f := range this.ConsecutiveOpFailures {
+		repeatedStringForConsecutiveOpFailures += strings.Replace(strings.Replace(f.String(), "ModelDeploymentForgerConsecutiveOpFailure", "ModelDeploymentForgerConsecutiveOpFailure", 1), `&`, ``, 1) + ","
+	}
+	repeatedStringForConsecutiveOpFailures += "}"
 	s := strings.Join([]string{`&ModelDeploymentForgerRoleStatus{`,
 		`Name:` + fmt.Sprintf("%v", this.Name) + `,`,
 		`Phase:` + fmt.Sprintf("%v", this.Phase) + `,`,
@@ -25771,6 +26037,7 @@ func (this *ModelDeploymentForgerRoleStatus) String() string {
 		`SLOState:` + strings.Replace(this.SLOState.String(), "ModelDeploymentForgerRoleSLOStatus", "ModelDeploymentForgerRoleSLOStatus", 1) + `,`,
 		`KernelDispatchByFormat:` + repeatedStringForKernelDispatchByFormat + `,`,
 		`LastPromoteRequest:` + strings.Replace(this.LastPromoteRequest.String(), "ModelDeploymentForgerPromoteRequestStatus", "ModelDeploymentForgerPromoteRequestStatus", 1) + `,`,
+		`ConsecutiveOpFailures:` + repeatedStringForConsecutiveOpFailures + `,`,
 		`}`,
 	}, "")
 	return s
@@ -25783,6 +26050,7 @@ func (this *ModelDeploymentForgerRolloutSpec) String() string {
 		`MaxRetainedGenerations:` + fmt.Sprintf("%v", this.MaxRetainedGenerations) + `,`,
 		`FailureTimeoutSeconds:` + fmt.Sprintf("%v", this.FailureTimeoutSeconds) + `,`,
 		`SLOGate:` + strings.Replace(this.SLOGate.String(), "ModelDeploymentForgerSLOGateSpec", "ModelDeploymentForgerSLOGateSpec", 1) + `,`,
+		`MaxConsecutiveOpFailures:` + valueToStringGenerated(this.MaxConsecutiveOpFailures) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -49295,6 +49563,342 @@ func (m *ModelDeploymentForgerConcurrencyRegimeBaseline) Unmarshal(dAtA []byte) 
 	}
 	return nil
 }
+func (m *ModelDeploymentForgerConsecutiveOpFailure) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowGenerated
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ModelDeploymentForgerConsecutiveOpFailure: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ModelDeploymentForgerConsecutiveOpFailure: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LocalKernelKey", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.LocalKernelKey = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field OpFamily", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.OpFamily = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FailureClass", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.FailureClass = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Count", wireType)
+			}
+			m.Count = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.Count |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CircuitBroken", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.CircuitBroken = bool(v != 0)
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field OperatorImageDigest", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.OperatorImageDigest = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 7:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ForgevoImageDigest", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ForgevoImageDigest = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LastGeneration", wireType)
+			}
+			m.LastGeneration = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.LastGeneration |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 9:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LastReason", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.LastReason = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 10:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LastFailureAt", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.LastFailureAt == nil {
+				m.LastFailureAt = &v1.Time{}
+			}
+			if err := m.LastFailureAt.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipGenerated(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
 func (m *ModelDeploymentForgerDecision) Unmarshal(dAtA []byte) error {
 	l := len(dAtA)
 	iNdEx := 0
@@ -51349,6 +51953,184 @@ func (m *ModelDeploymentForgerModelUsage) Unmarshal(dAtA []byte) error {
 	}
 	return nil
 }
+func (m *ModelDeploymentForgerPostDeployFailedOp) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowGenerated
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ModelDeploymentForgerPostDeployFailedOp: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ModelDeploymentForgerPostDeployFailedOp: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LocalKernelKey", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.LocalKernelKey = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field OpFamily", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.OpFamily = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field NormalizedFailureClass", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.NormalizedFailureClass = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Reason", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Reason = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipGenerated(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
 func (m *ModelDeploymentForgerPostDeployFeedback) Unmarshal(dAtA []byte) error {
 	l := len(dAtA)
 	iNdEx := 0
@@ -51855,6 +52637,40 @@ func (m *ModelDeploymentForgerPostDeployFeedback) Unmarshal(dAtA []byte) error {
 				m.ObservedAt = &v1.Time{}
 			}
 			if err := m.ObservedAt.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 13:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FailedOps", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.FailedOps = append(m.FailedOps, ModelDeploymentForgerPostDeployFailedOp{})
+			if err := m.FailedOps[len(m.FailedOps)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
 			iNdEx = postIndex
@@ -54314,6 +55130,40 @@ func (m *ModelDeploymentForgerRoleStatus) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 13:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ConsecutiveOpFailures", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ConsecutiveOpFailures = append(m.ConsecutiveOpFailures, ModelDeploymentForgerConsecutiveOpFailure{})
+			if err := m.ConsecutiveOpFailures[len(m.ConsecutiveOpFailures)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])
@@ -54438,6 +55288,26 @@ func (m *ModelDeploymentForgerRolloutSpec) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MaxConsecutiveOpFailures", wireType)
+			}
+			var v int32
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.MaxConsecutiveOpFailures = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])

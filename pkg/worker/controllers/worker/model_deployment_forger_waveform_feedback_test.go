@@ -1808,11 +1808,15 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
 		fb := rs.SLOState.LastPostDeployFeedback[0]
 		assert.Equal(t, int64(5), fb.Generation)
-		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard, fb.Verdict)
+		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictVerificationFailed, fb.Verdict)
 		assert.Equal(t, "VerificationFailed", fb.Reason)
 		assert.Equal(t, []string{k1, k2}, fb.AffectedKernelKeys)
+		require.Len(t, fb.FailedOps, 2)
+		assert.Equal(t, "moe_grouped_gemm", fb.FailedOps[0].OpFamily)
+		assert.Equal(t, "SPEEDUP_BELOW_THRESHOLD", fb.FailedOps[0].NormalizedFailureClass)
 		wire := forgePostDeployFeedbackFromStatus(rs.SLOState)
 		require.Len(t, wire, 1)
+		require.Len(t, wire[0].FailedOps, 2)
 		require.NoError(t, modelforger.ValidatePostDeployFeedback(wire))
 
 		// 2. Truncated termination JSON (e.g. MI300X Gen-5 cut off at 4 KiB) falls back to
@@ -1826,9 +1830,10 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 		require.NotNil(t, rsTrunc.SLOState)
 		require.Len(t, rsTrunc.SLOState.LastPostDeployFeedback, 1)
 		fbTrunc := rsTrunc.SLOState.LastPostDeployFeedback[0]
-		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard, fbTrunc.Verdict)
+		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictVerificationFailed, fbTrunc.Verdict)
 		assert.Equal(t, "VerificationFailed", fbTrunc.Reason)
 		assert.Empty(t, fbTrunc.AffectedKernelKeys)
+		assert.Empty(t, fbTrunc.FailedOps)
 		require.NoError(t, modelforger.ValidatePostDeployFeedback(forgePostDeployFeedbackFromStatus(rsTrunc.SLOState)))
 
 		// 3. Signal/OOM/empty infra exits (not a recognizable forge-verifier rejection) must NOT

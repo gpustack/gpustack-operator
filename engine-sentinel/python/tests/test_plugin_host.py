@@ -631,3 +631,324 @@ def test_load_optional_verify_dispatch_admissibility_hook(tmp_path: Path) -> Non
     with pytest.raises(EnginePluginLoadError) as exc_miss:
         load_engine_plugin(missing_root)
     assert exc_miss.value.code == "missing_methods"
+
+
+def test_control_plane_delegates_forger_endpoints_to_plugin_and_noop_without_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asgi_harness import FakeFastAPIApp, run_sync, send_asgi_request
+
+    from gpustack_engine_sentinel.latch import BootLatch
+    from gpustack_engine_sentinel.plugin_host import reset_process_plugin_state
+    from gpustack_engine_sentinel.probe import ProbeManager
+    from gpustack_engine_sentinel.server import (
+        SentinelControlPlane,
+        ensure_outermost_sentinel_middleware,
+    )
+
+    class _DummyBackend:
+        engine = "vllm"
+
+        async def check_live(self) -> tuple[bool, bool, str | None]:
+            return True, False, None
+
+        async def check_ready(self) -> tuple[bool, str | None]:
+            return True, None
+
+        async def get_runtime_config(self) -> dict[str, object]:
+            return {
+                "membership_epoch": 1,
+                "supported_fields": [],
+                "unsupported_fields": [],
+                "boot_defaults": {},
+                "ranks": [],
+                "values": {},
+            }
+
+        async def apply_runtime_config(
+            self, request_data: dict[str, object]
+        ) -> dict[str, object]:
+            del request_data
+            return await self.get_runtime_config()
+
+    def _build_app() -> FakeFastAPIApp:
+        backend = _DummyBackend()
+        latch = BootLatch(require_ack=False)
+        app = FakeFastAPIApp()
+        plane = SentinelControlPlane(
+            backend=backend,
+            latch=latch,
+            probe_manager=ProbeManager(
+                backend=backend,
+                latch=latch,
+                staging_root=tmp_path / "probe_shm",
+                cooldown_seconds=0.0,
+                sweep_on_init=False,
+            ),
+        )
+        plane.install_routes(app)
+        ensure_outermost_sentinel_middleware(app, control_plane=plane)
+        return app
+
+    reset_process_plugin_state()
+    monkeypatch.delenv(ENV_FORGE_ENGINE_PLUGIN_DIR, raising=False)
+    try:
+        # 1. Without a mounted plugin: non-Forger controls stay healthy and Forger endpoints return clean unsupported/no-op.
+        app_no_plugin = _build_app()
+        r_live_none = run_sync(
+            send_asgi_request(app_no_plugin, "GET", "/gpustack/v1/live")
+        )
+        assert r_live_none.status_code == 200
+        boot_id_none = r_live_none.json()["boot_id"]
+        assert (
+            run_sync(
+                send_asgi_request(app_no_plugin, "GET", "/gpustack/v1/ready")
+            ).status_code
+            == 200
+        )
+        r_probe_none = run_sync(
+            send_asgi_request(
+                app_no_plugin,
+                "POST",
+                "/gpustack/v1/probe",
+                json_body={"expected_boot_id": boot_id_none, "steps": 3},
+            )
+        )
+        assert r_probe_none.status_code == 503
+        assert r_probe_none.json()["error"] == "engine_plugin_required"
+
+        r_apply_none = run_sync(
+            send_asgi_request(
+                app_no_plugin,
+                "POST",
+                "/gpustack/v1/apply-artifact",
+                json_body={"manifest": {}},
+            )
+        )
+        assert r_apply_none.status_code == 501
+        assert r_apply_none.json()["supported"] is False
+        assert r_apply_none.json()["plugin_active"] is False
+
+        r_revert_none = run_sync(
+            send_asgi_request(
+                app_no_plugin, "POST", "/gpustack/v1/revert-artifact", json_body={}
+            )
+        )
+        assert r_revert_none.status_code == 501
+        assert r_revert_none.json()["supported"] is False
+
+        r_diag_none = run_sync(
+            send_asgi_request(app_no_plugin, "GET", "/gpustack/v1/diagnostics")
+        )
+        assert r_diag_none.status_code == 200
+        assert r_diag_none.json() == {
+            "supported": False,
+            "plugin_active": False,
+            "diagnostics": {},
+        }
+
+        # 2. With a mounted plugin: all 4 endpoints delegate cleanly.
+        delegated_code = (
+            _SAMPLE_PLUGIN_CODE
+            + "\ndef apply_artifact(engine_ctx, payload):\n"
+            + "    return {'loaded_kernel_keys': ['vllm/0.11/nvidia/sm_90/rmsnorm/0123456789abcdef'], 'dispatch_manifest_digest': 'sha256:abc'}\n"
+            + "\ndef revert_artifact(engine_ctx, payload):\n"
+            + "    return {'reverted_keys': ['vllm/0.11/nvidia/sm_90/rmsnorm/0123456789abcdef']}\n"
+            + "\ndef collect_post_deploy_diagnostics(*args):\n"
+            + "    return {'dispatched_calls': 42, 'fallback_calls': 0}\n"
+        )
+        plugin_root = _stage_plugin_bundle(
+            tmp_path / "delegated_plugin_bundle",
+            pkg_name="delegated_plugin_pkg",
+            module_code=delegated_code,
+            optional_methods=[
+                "apply_artifact",
+                "revert_artifact",
+                "collect_post_deploy_diagnostics",
+            ],
+        )
+        monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_root))
+        app_with_plugin = _build_app()
+        boot_id_plugin = run_sync(
+            send_asgi_request(app_with_plugin, "GET", "/gpustack/v1/live")
+        ).json()["boot_id"]
+
+        r_probe = run_sync(
+            send_asgi_request(
+                app_with_plugin,
+                "POST",
+                "/gpustack/v1/probe",
+                json_body={"expected_boot_id": boot_id_plugin, "steps": 3},
+            )
+        )
+        assert r_probe.status_code == 200
+        assert r_probe.json()["state"] == "completed"
+        assert r_probe.json()["payload"]["diagnostics"]["source"] == "sample"
+
+        r_apply = run_sync(
+            send_asgi_request(
+                app_with_plugin,
+                "POST",
+                "/gpustack/v1/apply-artifact",
+                json_body={"manifest": {"schemaVersion": "gpustack-forge-dispatch/v2"}},
+            )
+        )
+        assert r_apply.status_code == 200
+        apply_body = r_apply.json()
+        assert apply_body["applied"] is True
+        assert apply_body["plugin_active"] is True
+        assert apply_body["dispatch_manifest_digest"] == "sha256:abc"
+
+        r_diag = run_sync(
+            send_asgi_request(app_with_plugin, "GET", "/gpustack/v1/diagnostics")
+        )
+        assert r_diag.status_code == 200
+        assert r_diag.json() == {
+            "supported": True,
+            "plugin_active": True,
+            "diagnostics": {"dispatched_calls": 42, "fallback_calls": 0},
+        }
+
+        r_revert = run_sync(
+            send_asgi_request(
+                app_with_plugin, "POST", "/gpustack/v1/revert-artifact", json_body={}
+            )
+        )
+        assert r_revert.status_code == 200
+        assert r_revert.json()["reverted"] is True
+        assert r_revert.json()["reverted_keys"] == [
+            "vllm/0.11/nvidia/sm_90/rmsnorm/0123456789abcdef"
+        ]
+    finally:
+        reset_process_plugin_state()
+
+
+def test_plugin_delegation_handles_exceptions_partial_revert_and_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from gpustack_engine_sentinel.plugin_host import (
+        delegate_apply_artifact,
+        delegate_diagnostics,
+        delegate_revert_artifact,
+        get_process_kernel_report,
+        record_process_kernel_report,
+        reset_process_plugin_state,
+    )
+
+    failing_code = (
+        _SAMPLE_PLUGIN_CODE
+        + "\nimport time\n"
+        + "\ndef apply_artifact(engine_ctx, payload):\n"
+        + "    if payload.get('slow'):\n"
+        + "        time.sleep(0.2)\n"
+        + "        return {'applied': True}\n"
+        + "    raise RuntimeError('checksum mismatch mid-apply')\n"
+        + "\ndef revert_artifact(engine_ctx, payload):\n"
+        + "    if payload.get('partial'):\n"
+        + "        return {'reverted': False, 'error': 'partial_revert_failed'}\n"
+        + "    raise RuntimeError('revert boom')\n"
+        + "\ndef collect_post_deploy_diagnostics(*args):\n"
+        + "    raise RuntimeError('diag boom')\n"
+    )
+    plugin_root = _stage_plugin_bundle(
+        tmp_path / "failing_plugin_bundle",
+        pkg_name="failing_plugin_pkg",
+        module_code=failing_code,
+        optional_methods=[
+            "apply_artifact",
+            "revert_artifact",
+            "collect_post_deploy_diagnostics",
+        ],
+    )
+    reset_process_plugin_state()
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_root))
+    try:
+        # 1. Plugin exception on apply_artifact returns structured 500 and records kernel_load_error.
+        code, body = asyncio.run(
+            delegate_apply_artifact({}, engine="vllm", backend=None)
+        )
+        assert code == 500
+        assert body["applied"] is False
+        assert body["error"] == "plugin_apply_failed"
+        assert get_process_kernel_report().get("kernel_load_error") == (
+            "plugin_apply_failed"
+        )
+
+        # 2. Timeout on apply_artifact returns structured 504, clears stale active plugin,
+        #    and rejects a concurrent retry on the same event loop with 409 while the
+        #    timed-out thread is still in flight.
+        async def _timeout_then_retry() -> tuple[
+            tuple[int, dict[str, object]], tuple[int, dict[str, object]]
+        ]:
+            first = await delegate_apply_artifact(
+                {"slow": True}, engine="vllm", backend=None, timeout_seconds=0.05
+            )
+            second = await delegate_apply_artifact({}, engine="vllm", backend=None)
+            return first, second
+
+        (code_t, body_t), (code_busy, body_busy) = asyncio.run(_timeout_then_retry())
+        assert code_t == 504
+        assert body_t["error"] == "plugin_apply_timeout"
+        report_after_timeout = get_process_kernel_report()
+        assert report_after_timeout.get("kernel_load_error") == "plugin_apply_timeout"
+        assert "plugin_post_deploy_diagnostics" not in report_after_timeout
+        assert code_busy == 409
+        assert body_busy["error"] == "plugin_mutation_in_progress"
+
+        # 3. Partial revert (reverted: False) returns 500 and does NOT clear kernel report to healthy.
+        record_process_kernel_report(
+            {"loaded_kernel_keys": ["vllm/0.11/nvidia/sm_90/rmsnorm/0123456789abcdef"]}
+        )
+        code_r, body_r = asyncio.run(
+            delegate_revert_artifact({"partial": True}, engine="vllm", backend=None)
+        )
+        assert code_r == 500
+        assert body_r["reverted"] is False
+        assert get_process_kernel_report().get("kernel_load_error") == (
+            "partial_revert_failed"
+        )
+
+        # 4. Plugin exception on diagnostics returns structured 500.
+        code_d, body_d = asyncio.run(delegate_diagnostics(engine="vllm", backend=None))
+        assert code_d == 500
+        assert body_d["error"] == "plugin_diagnostics_failed"
+
+        # 5. Sync callable returning a coroutine holds the single-flight lock across the await.
+        async_wrapper_code = (
+            _SAMPLE_PLUGIN_CODE
+            + "\nimport asyncio\n"
+            + "\ndef apply_artifact(engine_ctx, payload):\n"
+            + "    async def _coro():\n"
+            + "        await asyncio.sleep(0.1)\n"
+            + "        return {'applied': True}\n"
+            + "    return _coro()\n"
+        )
+        async_root = _stage_plugin_bundle(
+            tmp_path / "sync_returning_coro_bundle",
+            pkg_name="sync_returning_coro_pkg",
+            module_code=async_wrapper_code,
+            optional_methods=["apply_artifact"],
+        )
+
+        async def _concurrent_sync_coro() -> tuple[
+            tuple[int, dict[str, object]], tuple[int, dict[str, object]]
+        ]:
+            t1 = asyncio.create_task(
+                delegate_apply_artifact(
+                    {}, engine="vllm", backend=None, plugin_dir=async_root
+                )
+            )
+            await asyncio.sleep(0.02)
+            second = await delegate_apply_artifact(
+                {}, engine="vllm", backend=None, plugin_dir=async_root
+            )
+            first = await t1
+            return first, second
+
+        (c1, b1), (c2, b2) = asyncio.run(_concurrent_sync_coro())
+        assert c1 == 200 and b1["applied"] is True
+        assert c2 == 409 and b2["error"] == "plugin_mutation_in_progress"
+    finally:
+        reset_process_plugin_state()

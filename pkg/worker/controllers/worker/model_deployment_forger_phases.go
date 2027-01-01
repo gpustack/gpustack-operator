@@ -1357,6 +1357,17 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	baselineLatencies := map[string]float64{}
 	seenObserved := map[string]struct{}{}
 
+	var activeOpImg string
+	if resolvedImg, imgErr := r.resolveOperatorImage(ctx); imgErr == nil {
+		activeOpImg = resolvedImg
+	}
+	activeOpDigest, activeForgevoDigest := resolveForgerCircuitBreakerDigests(activeOpImg, mdf, nil)
+	circuitBrokenKeys := circuitBrokenKernelKeys(mdf, rs, activeOpDigest, activeForgevoDigest)
+	circuitBrokenSet := make(map[string]struct{}, len(circuitBrokenKeys))
+	for _, k := range circuitBrokenKeys {
+		circuitBrokenSet[k] = struct{}{}
+	}
+
 	for _, b := range sortedBottlenecks {
 		parsed, parseErr := modelkernelkey.ParseWithCapabilities(b.LocalKernelKey, probeCaps)
 		if parseErr != nil {
@@ -1399,6 +1410,9 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			continue
 		}
 		if _, quarantined := quarantinedKeys[b.LocalKernelKey]; quarantined {
+			continue
+		}
+		if _, broken := circuitBrokenSet[b.LocalKernelKey]; broken {
 			continue
 		}
 		selectedKeys = append(selectedKeys, b.LocalKernelKey)
@@ -1648,6 +1662,9 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		return ctrl.Result{}, err
 	}
 
+	activeOpDigest, activeForgevoDigest := resolveForgerCircuitBreakerDigests(operatorImg, mdf, nil)
+	excludedKernelKeys := circuitBrokenKernelKeys(mdf, rs, activeOpDigest, activeForgevoDigest)
+
 	cm, items, err := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
 		Forger:     mdf,
 		Name:       cmName,
@@ -1660,6 +1677,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			Manufacturer:              hw.Manufacturer,
 			Architecture:              hw.Arch,
 			TargetKernelKeys:          forgeKeys,
+			ExcludedKernelKeys:        excludedKernelKeys,
 			MaxKernelsPerGeneration:   effectiveMaxKernels,
 			BaselineLatenciesUs:       baselineLatencies,
 			BucketBaselineLatenciesUs: bucketBaselines,
@@ -2987,14 +3005,34 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		} else {
 			msg = fmt.Sprintf("forge-verifier exited with code %d: %s", verifierTerm.ExitCode, trimmed)
 		}
-		r.recordForgeStateSkipped(mdf, rs, "VerificationFailed", msg)
+		r.recordForgeStateSkipped(mdf, rs, workercore.ModelDeploymentForgerReasonVerificationFailed, msg)
 		if verifierTerm.ExitCode != 0 {
 			recordVerificationFailedFeedback(rs, rs.ActiveGeneration, verifierTerm.Message, trimmed, now)
+			var activeOpImg string
+			if resolvedImg, imgErr := r.resolveOperatorImage(ctx); imgErr == nil {
+				activeOpImg = resolvedImg
+			}
+			opDigest, fgDigest := resolveForgerCircuitBreakerDigests(activeOpImg, mdf, pod)
+			tripped := recordVerificationFailedCircuitBreaker(
+				mdf, rs, rs.ActiveGeneration, verifierTerm.Message, opDigest, fgDigest, now,
+			)
+			if r.Recorder != nil {
+				for i := range tripped {
+					t := &tripped[i]
+					r.Recorder.Eventf(
+						mdf,
+						core.EventTypeWarning,
+						workercore.ModelDeploymentForgerReasonKernelOpCircuitBroken,
+						"circuit-broke kernel %s (opFamily=%s, failureClass=%s) after %d consecutive VerificationFailed generations on role %s",
+						t.LocalKernelKey, t.OpFamily, t.FailureClass, t.Count, roleSpec.Name,
+					)
+				}
+			}
 		}
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultVerificationFailed)
-		r.recordFailedGeneration(mdf, rs, "VerificationFailed", msg, startedAt, now)
+		r.recordFailedGeneration(mdf, rs, workercore.ModelDeploymentForgerReasonVerificationFailed, msg, startedAt, now)
 		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
@@ -3891,6 +3929,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 	}
 
 	if effectiveForgerMode(mdf) == workercore.ModelDeploymentForgerModeShadow {
+		clearConsecutiveOpFailuresForKeys(rs, mka.Spec.Compatibility.KernelKeys)
 		startTime := mka.CreationTimestamp.Time
 		if startTime.IsZero() {
 			startTime = now
@@ -3984,6 +4023,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		return ctrl.Result{}, err
 	}
 
+	clearConsecutiveOpFailuresForKeys(rs, mka.Spec.Compatibility.KernelKeys)
 	rs.PreviousKernelArtifact = prevRef
 	rs.ActiveKernelArtifact = mka.Name
 	rs.Phase = workercore.ModelDeploymentForgerRolePhasePromoting

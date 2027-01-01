@@ -24,7 +24,7 @@ type ModelDeploymentForgerPostDeployFeedbackApplyConfiguration struct {
 	//
 	ManifestDigest *string `json:"manifestDigest,omitempty"`
 	// Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard",
-	// "ReopenedPostPromotionSLO", or "CanarySLOInconclusive").
+	// "ReopenedPostPromotionSLO", "CanarySLOInconclusive", or "VerificationFailed").
 	//
 	Verdict *workerv1alpha1.ModelDeploymentForgerPostDeployVerdict `json:"verdict,omitempty"`
 	// Reason is a machine-readable classification for Verdict.
@@ -51,6 +51,9 @@ type ModelDeploymentForgerPostDeployFeedbackApplyConfiguration struct {
 	// ObservedAt records when this post-deploy feedback entry was captured.
 	//
 	ObservedAt *v1.Time `json:"observedAt,omitempty"`
+	// FailedOps records structured per-kernel verification failures when Verdict is VerificationFailed.
+	//
+	FailedOps []ModelDeploymentForgerPostDeployFailedOpApplyConfiguration `json:"failedOps,omitempty"`
 }
 
 // ModelDeploymentForgerPostDeployFeedbackApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerPostDeployFeedback type for use with
@@ -165,5 +168,18 @@ func (b *ModelDeploymentForgerPostDeployFeedbackApplyConfiguration) WithPluginDi
 // If called multiple times, the ObservedAt field is set to the value of the last call.
 func (b *ModelDeploymentForgerPostDeployFeedbackApplyConfiguration) WithObservedAt(value v1.Time) *ModelDeploymentForgerPostDeployFeedbackApplyConfiguration {
 	b.ObservedAt = &value
+	return b
+}
+
+// WithFailedOps adds the given value to the FailedOps field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the FailedOps field.
+func (b *ModelDeploymentForgerPostDeployFeedbackApplyConfiguration) WithFailedOps(values ...*ModelDeploymentForgerPostDeployFailedOpApplyConfiguration) *ModelDeploymentForgerPostDeployFeedbackApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithFailedOps")
+		}
+		b.FailedOps = append(b.FailedOps, *values[i])
+	}
 	return b
 }
