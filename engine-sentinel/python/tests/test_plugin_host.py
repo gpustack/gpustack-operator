@@ -876,14 +876,26 @@ def test_plugin_delegation_handles_exceptions_partial_revert_and_timeouts(
             "plugin_apply_failed"
         )
 
-        # 2. Timeout on apply_artifact returns structured 504 without blocking indefinitely.
-        code_t, body_t = asyncio.run(
-            delegate_apply_artifact(
+        # 2. Timeout on apply_artifact returns structured 504, clears stale active plugin,
+        #    and rejects a concurrent retry on the same event loop with 409 while the
+        #    timed-out thread is still in flight.
+        async def _timeout_then_retry() -> tuple[
+            tuple[int, dict[str, object]], tuple[int, dict[str, object]]
+        ]:
+            first = await delegate_apply_artifact(
                 {"slow": True}, engine="vllm", backend=None, timeout_seconds=0.05
             )
-        )
+            second = await delegate_apply_artifact({}, engine="vllm", backend=None)
+            return first, second
+
+        (code_t, body_t), (code_busy, body_busy) = asyncio.run(_timeout_then_retry())
         assert code_t == 504
         assert body_t["error"] == "plugin_apply_timeout"
+        report_after_timeout = get_process_kernel_report()
+        assert report_after_timeout.get("kernel_load_error") == "plugin_apply_timeout"
+        assert "plugin_post_deploy_diagnostics" not in report_after_timeout
+        assert code_busy == 409
+        assert body_busy["error"] == "plugin_mutation_in_progress"
 
         # 3. Partial revert (reverted: False) returns 500 and does NOT clear kernel report to healthy.
         record_process_kernel_report(

@@ -1260,6 +1260,7 @@ def load_engine_plugin(
 
 
 _PROCESS_STATE_LOCK = threading.Lock()
+_PLUGIN_MUTATION_LOCK = threading.Lock()
 _PROCESS_WORKER_BOOT_ID = str(uuid.uuid4())
 _PROCESS_WORKER_RANK = 0
 _PROCESS_KERNEL_REPORT: dict[str, Any] = {}
@@ -1269,6 +1270,19 @@ _DIAGNOSTICS_CACHE_MONO: float = 0.0
 _DIAGNOSTICS_CACHE_VALUE: dict[str, Any] | None = None
 _PLUGIN_RPC_TIMEOUT_SECONDS = 30.0
 _PLUGIN_DIAGNOSTICS_TIMEOUT_SECONDS = 5.0
+_ASYNC_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    asyncio.TimeoutError,
+)
+
+
+def _clear_active_plugin() -> None:
+    """Clear the cached active plugin and diagnostics cache under lock."""
+    global _PROCESS_ACTIVE_PLUGIN, _DIAGNOSTICS_CACHE_MONO, _DIAGNOSTICS_CACHE_VALUE
+    with _PROCESS_STATE_LOCK:
+        _PROCESS_ACTIVE_PLUGIN = None
+        _DIAGNOSTICS_CACHE_MONO = 0.0
+        _DIAGNOSTICS_CACHE_VALUE = None
 
 
 def reset_process_plugin_state() -> None:
@@ -1333,6 +1347,9 @@ def get_process_kernel_report(*, engine: str | None = None) -> dict[str, Any]:
                 "loaded_kernel_keys": [],
                 "kernel_load_error": UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
             }
+    # Never mix stale healthy diagnostics into an error report.
+    if report.get("kernel_load_error"):
+        return report
     if cached_diag is not None:
         if cached_diag:
             report["plugin_post_deploy_diagnostics"] = cached_diag
@@ -1602,6 +1619,43 @@ def _has_report_fields(mapping: Mapping[str, Any]) -> bool:
     )
 
 
+class _PluginMutationBusyError(RuntimeError):
+    """Raised when an earlier apply/revert plugin mutation is still in flight."""
+
+
+async def _invoke_plugin_mutation(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout: float,
+) -> Any:
+    """Serialize sync/async plugin mutations with single-flight protection.
+
+    If a previous timed-out sync call is still running on a worker thread, the
+    non-blocking lock acquisition fails fast with _PluginMutationBusyError so two
+    mutations can never concurrently mutate engine dispatch state.
+    """
+    if inspect.iscoroutinefunction(fn):
+        if not _PLUGIN_MUTATION_LOCK.acquire(blocking=False):
+            raise _PluginMutationBusyError
+        try:
+            return await asyncio.wait_for(fn(*args), timeout=timeout)
+        finally:
+            _PLUGIN_MUTATION_LOCK.release()
+
+    def _guarded_sync() -> Any:
+        if not _PLUGIN_MUTATION_LOCK.acquire(blocking=False):
+            raise _PluginMutationBusyError
+        try:
+            return fn(*args)
+        finally:
+            _PLUGIN_MUTATION_LOCK.release()
+
+    res = await asyncio.wait_for(asyncio.to_thread(_guarded_sync), timeout=timeout)
+    if inspect.isawaitable(res):
+        return await asyncio.wait_for(res, timeout=timeout)
+    return res
+
+
 async def delegate_apply_artifact(
     body: Any,
     *,
@@ -1642,7 +1696,7 @@ async def delegate_apply_artifact(
     handler = plugin.apply_artifact
     try:
         if handler is not None:
-            res = await _invoke_plugin_callable(
+            res = await _invoke_plugin_mutation(
                 handler, ctx, payload, timeout=timeout_seconds
             )
         else:
@@ -1651,13 +1705,25 @@ async def delegate_apply_artifact(
                 if isinstance(payload.get("manifest"), dict)
                 else payload
             )
-            res = await _invoke_plugin_callable(
+            res = await _invoke_plugin_mutation(
                 plugin.install_dispatch, ctx, manifest, None, timeout=timeout_seconds
             )
-    except TimeoutError:
+    except _PluginMutationBusyError:
+        return (
+            409,
+            {
+                "applied": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_mutation_in_progress",
+                "message": "Another plugin apply/revert operation is still in flight",
+            },
+        )
+    except _ASYNC_TIMEOUT_ERRORS:
         LOGGER.warning(
             "ForgeEnginePlugin/v1 apply_artifact timed out after %.1fs", timeout_seconds
         )
+        _clear_active_plugin()
         record_process_kernel_report(
             {"loaded_kernel_keys": [], "kernel_load_error": "plugin_apply_timeout"}
         )
@@ -1673,6 +1739,7 @@ async def delegate_apply_artifact(
         )
     except Exception as exc:
         LOGGER.warning("ForgeEnginePlugin/v1 apply_artifact failed", exc_info=True)
+        _clear_active_plugin()
         record_process_kernel_report(
             {"loaded_kernel_keys": [], "kernel_load_error": "plugin_apply_failed"}
         )
@@ -1692,6 +1759,7 @@ async def delegate_apply_artifact(
     out.setdefault("supported", True)
     out.setdefault("plugin_active", True)
     if out.get("applied") is False:
+        _clear_active_plugin()
         err_report = (
             dict(out)
             if _has_report_fields(out)
@@ -1757,14 +1825,26 @@ async def delegate_revert_artifact(
     ctx = {"engine": engine, "backend": backend}
     payload = body if isinstance(body, dict) else {}
     try:
-        res = await _invoke_plugin_callable(
+        res = await _invoke_plugin_mutation(
             plugin.revert_artifact, ctx, payload, timeout=timeout_seconds
         )
-    except TimeoutError:
+    except _PluginMutationBusyError:
+        return (
+            409,
+            {
+                "reverted": False,
+                "supported": True,
+                "plugin_active": True,
+                "error": "plugin_mutation_in_progress",
+                "message": "Another plugin apply/revert operation is still in flight",
+            },
+        )
+    except _ASYNC_TIMEOUT_ERRORS:
         LOGGER.warning(
             "ForgeEnginePlugin/v1 revert_artifact timed out after %.1fs",
             timeout_seconds,
         )
+        _clear_active_plugin()
         record_process_kernel_report(
             {"loaded_kernel_keys": [], "kernel_load_error": "plugin_revert_timeout"}
         )
@@ -1780,6 +1860,7 @@ async def delegate_revert_artifact(
         )
     except Exception as exc:
         LOGGER.warning("ForgeEnginePlugin/v1 revert_artifact failed", exc_info=True)
+        _clear_active_plugin()
         record_process_kernel_report(
             {"loaded_kernel_keys": [], "kernel_load_error": "plugin_revert_failed"}
         )
@@ -1799,9 +1880,11 @@ async def delegate_revert_artifact(
     out.setdefault("supported", True)
     out.setdefault("plugin_active", True)
     if out.get("reverted") is True:
+        _clear_active_plugin()
         record_process_kernel_report({})
         return 200, out
 
+    _clear_active_plugin()
     if _has_report_fields(out):
         record_process_kernel_report(out)
     else:
@@ -1868,7 +1951,7 @@ async def delegate_diagnostics(
             )
         else:
             res = await _invoke_plugin_callable(fn, timeout=timeout_seconds)
-    except TimeoutError:
+    except _ASYNC_TIMEOUT_ERRORS:
         LOGGER.warning(
             "ForgeEnginePlugin/v1 collect_post_deploy_diagnostics timed out after %.1fs",
             timeout_seconds,

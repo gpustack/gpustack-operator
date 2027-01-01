@@ -1005,6 +1005,11 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 		verifierTools, ok := mountByName(pod.Spec.InitContainers[2])[ToolsVolumeName]
 		require.True(t, ok, "verifier must mount %s", ToolsVolumeName)
 		require.True(t, verifierTools.ReadOnly)
+		// With EnableEnginePlugin=false, forge-verifier must NOT pass --skip-if-runner-failed or
+		// --skip-if-missing so ENGINE_PLUGIN_REQUIRED is always surfaced in the termination log.
+		require.NotContains(t, pod.Spec.InitContainers[2].Command, "--skip-if-runner-failed")
+		require.NotContains(t, pod.Spec.InitContainers[2].Command, "--skip-if-missing")
+		require.Contains(t, strings.Join(pod.Spec.InitContainers[2].Args, " "), "ENGINE_PLUGIN_REQUIRED")
 	})
 
 	t.Run("enabled state output wraps Mock mode runner and verifier with built-in gpustack-forge-step", func(t *testing.T) {

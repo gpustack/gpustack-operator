@@ -1034,14 +1034,22 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			wrappedArgs := make([]string, 0, len(extVerifierCommand)+len(extVerifierArgs))
 			wrappedArgs = append(wrappedArgs, extVerifierCommand...)
 			wrappedArgs = append(wrappedArgs, extVerifierArgs...)
-			extVerifierCommand = []string{
+			stepCmd := []string{
 				forgeStepPath,
 				"--role", StepRoleVerifier,
 				"--step-dir", StepMountPath,
-				"--skip-if-runner-failed",
-				"--skip-if-missing", path.Join(OutputMountPath, DispatchManifestFileName),
-				"--",
 			}
+			// Only pass skip flags when the engine plugin is enabled; when disabled, always run the
+			// fail-closed ENGINE_PLUGIN_REQUIRED command so the verifier termination log surfaces
+			// the explicit error instead of being preempted as skipped.
+			if enableEnginePlugin {
+				stepCmd = append(stepCmd,
+					"--skip-if-runner-failed",
+					"--skip-if-missing", path.Join(OutputMountPath, DispatchManifestFileName),
+				)
+			}
+			stepCmd = append(stepCmd, "--")
+			extVerifierCommand = stepCmd
 			extVerifierArgs = wrappedArgs
 		}
 
