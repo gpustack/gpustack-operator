@@ -1306,7 +1306,8 @@ func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
 		switch workercore.ModelDeploymentForgerPostDeployVerdict(e.Verdict) {
 		case workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO,
 			workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard,
-			workercore.ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO:
+			workercore.ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO,
+			workercore.ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive:
 		default:
 			return fmt.Errorf("[%d].verdict %q is invalid", i, e.Verdict)
 		}

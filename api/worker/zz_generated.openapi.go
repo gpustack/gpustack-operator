@@ -13484,11 +13484,11 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFeedback
 					},
 					"verdict": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\", or \"ReopenedPostPromotionSLO\").\n\n\nPossible enum values:\n - `\"QuarantinedHard\"` indicates the candidate artifact hit a hard runtime, crash, load, dispatch, or source fault and was hard-quarantined.\n - `\"ReopenedPostPromotionSLO\"` indicates a promoted artifact suffered a sustained steady-state serving SLO deficit and reopened covered kernel keys.\n - `\"RolledBackCanarySLO\"` indicates canary SLO verification failed and rolled back the candidate artifact.",
+							Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\", \"ReopenedPostPromotionSLO\", or \"CanarySLOInconclusive\").\n\n\nPossible enum values:\n - `\"CanarySLOInconclusive\"` indicates canary SLO verification reverted without quarantining because active traffic produced zero applicable invocations on the candidate artifact.\n - `\"QuarantinedHard\"` indicates the candidate artifact hit a hard runtime, crash, load, dispatch, or source fault and was hard-quarantined.\n - `\"ReopenedPostPromotionSLO\"` indicates a promoted artifact suffered a sustained steady-state serving SLO deficit and reopened covered kernel keys.\n - `\"RolledBackCanarySLO\"` indicates canary SLO verification failed and rolled back the candidate artifact.",
 							Default:     "",
 							Type:        []string{"string"},
 							Format:      "",
-							Enum:        []interface{}{"QuarantinedHard", "ReopenedPostPromotionSLO", "RolledBackCanarySLO"},
+							Enum:        []interface{}{"CanarySLOInconclusive", "QuarantinedHard", "ReopenedPostPromotionSLO", "RolledBackCanarySLO"},
 						},
 					},
 					"reason": {

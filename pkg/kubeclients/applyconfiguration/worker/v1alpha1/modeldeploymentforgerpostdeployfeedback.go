@@ -23,8 +23,8 @@ type ModelDeploymentForgerPostDeployFeedbackApplyConfiguration struct {
 	// ManifestDigest is the content address of the evaluated kernel artifact, when known.
 	//
 	ManifestDigest *string `json:"manifestDigest,omitempty"`
-	// Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard", or
-	// "ReopenedPostPromotionSLO").
+	// Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard",
+	// "ReopenedPostPromotionSLO", or "CanarySLOInconclusive").
 	//
 	Verdict *workerv1alpha1.ModelDeploymentForgerPostDeployVerdict `json:"verdict,omitempty"`
 	// Reason is a machine-readable classification for Verdict.

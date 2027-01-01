@@ -3548,3 +3548,343 @@ func TestModelDeploymentKernel_WarmupExpiredAtHoldDeadlineRevertsImmediately(t *
 	assert.Equal(t, "CanarySLOInconclusive", slotOut.CanaryHold.Reason)
 	assert.False(t, slotOut.CanaryHold.WarmupCompleted)
 }
+
+func TestClassifyZeroHitInconclusive(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		diag           *modelforger.ForgePostDeployPluginDiagnostics
+		wantReason     string
+		wantFastRevert bool
+	}{
+		{
+			name:           "nil diagnostics defaults to token range miss",
+			diag:           nil,
+			wantReason:     waveformReasonZeroHitsTokenRangeMiss,
+			wantFastRevert: false,
+		},
+		{
+			name:           "compiler fusions preserved counter triggers fast revert",
+			diag:           &modelforger.ForgePostDeployPluginDiagnostics{CompilerFusionsPreservedCount: 4},
+			wantReason:     waveformReasonZeroHitsCompilerFusion,
+			wantFastRevert: true,
+		},
+		{
+			name:           "allreduce fusion preserved counter triggers fast revert",
+			diag:           &modelforger.ForgePostDeployPluginDiagnostics{ARFusionPreservedCount: 2},
+			wantReason:     waveformReasonZeroHitsCompilerFusion,
+			wantFastRevert: true,
+		},
+		{
+			name: "compiler fusion warning triggers fast revert",
+			diag: &modelforger.ForgePostDeployPluginDiagnostics{
+				Warnings: []string{"COMPILER_FUSION_PRESERVED_ZERO_HITS: 4 sites preserved"},
+			},
+			wantReason:     waveformReasonZeroHitsCompilerFusion,
+			wantFastRevert: true,
+		},
+		{
+			name: "allreduce fusion warning triggers fast revert",
+			diag: &modelforger.ForgePostDeployPluginDiagnostics{
+				Warnings: []string{"ALLREDUCE_FUSION_PRESERVED_ZERO_HITS"},
+			},
+			wantReason:     waveformReasonZeroHitsCompilerFusion,
+			wantFastRevert: true,
+		},
+		{
+			name: "fusion preserved warning takes precedence over guard_miss warning regardless of order",
+			diag: &modelforger.ForgePostDeployPluginDiagnostics{
+				Warnings: []string{
+					"guard_miss:moe_grouped_gemm:stage_unmatched",
+					"guard_miss:fused_add_rmsnorm:compiler_fusion_preserved",
+				},
+			},
+			wantReason:     waveformReasonZeroHitsCompilerFusion,
+			wantFastRevert: true,
+		},
+		{
+			name: "shape mismatch zero hits warning triggers guard miss fast revert",
+			diag: &modelforger.ForgePostDeployPluginDiagnostics{
+				Warnings: []string{"SHAPE_MISMATCH_ZERO_HITS"},
+			},
+			wantReason:     waveformReasonZeroHitsGuardMiss,
+			wantFastRevert: true,
+		},
+		{
+			name: "guard_miss warning triggers guard miss fast revert",
+			diag: &modelforger.ForgePostDeployPluginDiagnostics{
+				Warnings:             []string{"guard_miss:moe_grouped_gemm:stage_unmatched"},
+				NonGraphPassthroughs: 10,
+			},
+			wantReason:     waveformReasonZeroHitsGuardMiss,
+			wantFastRevert: true,
+		},
+		{
+			name: "non-graph passthroughs wait for maxInconclusiveWindows",
+			diag: &modelforger.ForgePostDeployPluginDiagnostics{
+				NonGraphPassthroughs: 18,
+			},
+			wantReason:     waveformReasonZeroHitsNonGraphPassthru,
+			wantFastRevert: false,
+		},
+		{
+			name: "active traffic with clean diagnostics defaults to token range miss",
+			diag: &modelforger.ForgePostDeployPluginDiagnostics{
+				DispatchMode: "torch_compile_graph",
+			},
+			wantReason:     waveformReasonZeroHitsTokenRangeMiss,
+			wantFastRevert: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotReason, gotFast := classifyZeroHitInconclusive(tc.diag)
+			assert.Equal(t, tc.wantReason, gotReason)
+			assert.Equal(t, tc.wantFastRevert, gotFast)
+			assert.True(t, isZeroHitWaveformReason(gotReason))
+		})
+	}
+	assert.False(t, isZeroHitWaveformReason(""))
+	assert.False(t, isZeroHitWaveformReason(waveformReasonSystematicRegression))
+	assert.False(t, isZeroHitWaveformReason(waveformReasonRegimeCliff))
+}
+
+func TestModelDeploymentKernel_CanaryZeroHitInconclusiveClassificationAndFastRevert(t *testing.T) {
+	t.Parallel()
+
+	const targetKey = "vllm/0.36/amd/gfx942/fused_add_rmsnorm/819503c9ba2de5d4"
+
+	cases := []struct {
+		name               string
+		totalCompleted     int64
+		maxInc             int32
+		pluginDiag         *runtimecontrol.PluginPostDeployDiagnostics
+		wantRevertOnWin1   bool
+		wantWaveformReason string
+		wantCompilerFusion int
+		wantNonGraphPass   int64
+		wantWarnings       []string
+	}{
+		{
+			name:           "Window-1 fast-revert on compiler fusion preserved with diagnostics retained",
+			totalCompleted: 45,
+			maxInc:         3,
+			pluginDiag: &runtimecontrol.PluginPostDeployDiagnostics{
+				DispatchMode:                  "torch_compile_graph",
+				CompilerFusionsPreservedCount: 4,
+				Warnings:                      []string{"COMPILER_FUSION_PRESERVED_ZERO_HITS"},
+			},
+			wantRevertOnWin1:   true,
+			wantWaveformReason: waveformReasonZeroHitsCompilerFusion,
+			wantCompilerFusion: 4,
+			wantWarnings:       []string{"COMPILER_FUSION_PRESERVED_ZERO_HITS"},
+		},
+		{
+			name:           "Window-1 fast-revert on deterministic guard_miss warning",
+			totalCompleted: 45,
+			maxInc:         3,
+			pluginDiag: &runtimecontrol.PluginPostDeployDiagnostics{
+				DispatchMode: "runtime_hook",
+				Warnings:     []string{"guard_miss:moe_grouped_gemm:stage_unmatched"},
+			},
+			wantRevertOnWin1:   true,
+			wantWaveformReason: waveformReasonZeroHitsGuardMiss,
+			wantWarnings:       []string{"guard_miss:moe_grouped_gemm:stage_unmatched"},
+		},
+		{
+			name:           "NonGraphPassthrough waits maxInconclusiveWindows then classifies",
+			totalCompleted: 45,
+			maxInc:         2,
+			pluginDiag: &runtimecontrol.PluginPostDeployDiagnostics{
+				DispatchMode:         "torch_compile_graph",
+				NonGraphPassthroughs: 24,
+			},
+			wantRevertOnWin1:   false,
+			wantWaveformReason: waveformReasonZeroHitsNonGraphPassthru,
+			wantNonGraphPass:   24,
+		},
+		{
+			name:           "Active traffic zero-hit without fusion or passthrough classifies as TokenRangeMiss after maxInc",
+			totalCompleted: 45,
+			maxInc:         2,
+			pluginDiag: &runtimecontrol.PluginPostDeployDiagnostics{
+				DispatchMode: "torch_compile_graph",
+			},
+			wantRevertOnWin1:   false,
+			wantWaveformReason: waveformReasonZeroHitsTokenRangeMiss,
+		},
+		{
+			name:           "Idle traffic TotalCompleted < minSamples leaves WaveformReason empty while preserving diagnostics",
+			totalCompleted: 0,
+			maxInc:         2,
+			pluginDiag: &runtimecontrol.PluginPostDeployDiagnostics{
+				DispatchMode:                  "torch_compile_graph",
+				CompilerFusionsPreservedCount: 4,
+			},
+			wantRevertOnWin1:   false,
+			wantWaveformReason: "",
+			wantCompilerFusion: 4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			t0 := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+			clockNow := t0.Add(65 * time.Second)
+
+			mka := newNodeStoreKernelArtifact("zh-forger-decode-gen-1", "team-a", "1", "2", func(a *workercore.ModelKernelArtifact) {
+				a.Spec.Compatibility.KernelKeys = []string{targetKey}
+				a.Status.Resolved = &workercore.ModelKernelArtifactResolved{
+					ManifestDigest:         "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+					DispatchManifestDigest: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+				}
+			})
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "zh-forger", UID: "mdf-zh-uid"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "qwen"},
+					Mode:      workercore.ModelDeploymentForgerModeActive,
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode"}},
+					Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+						FailureTimeoutSeconds: 600,
+						SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+							Enabled:                  true,
+							ObservationWindowSeconds: 60,
+							MinSamples:               30,
+							MaxInconclusiveWindows:   tc.maxInc,
+						},
+					},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Binding: &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-zh-uid", TargetName: "qwen", Term: 1},
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+						Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhasePromoting, ActiveKernelArtifact: mka.Name,
+					}},
+				},
+			}
+			bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+				ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1,
+			})
+			require.NoError(t, err)
+			md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+				d.UID = "md-zh-uid"
+				d.Spec.Roles[0].Replicas = 1
+				d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+				d.Annotations = map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON)}
+			})
+
+			startMeta := meta.NewTime(t0)
+			deadlineMeta := meta.NewTime(t0.Add(600 * time.Second))
+			slot := modelDeploymentReplacementSlot{
+				Role: "decode", Ordinal: 0, Phase: modelDeploymentReplacementWaitingForAdmission,
+				RequireReadiness: true, DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+				CanaryHold: &modelDeploymentCanaryHold{
+					CanaryPodUIDs:          []types.UID{"pod-zh-0"},
+					ArtifactName:           mka.Name,
+					ArtifactDigest:         mka.Status.Resolved.ManifestDigest,
+					DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+					TargetKernelKeys:       []string{targetKey},
+					Role:                   "decode",
+					BindingTerm:            1,
+					InitialReplicas:        1,
+					BaselineDispatch:       map[string]runtimecontrol.KernelDispatchStats{targetKey: {}},
+					BaselineWorkerBoots:    map[string]string{"canary-0/rank-0": "wb-zh"},
+					WindowStartedAt:        &startMeta,
+					HoldDeadline:           &deadlineMeta,
+					WarmupCompleted:        true,
+				},
+			}
+			rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+			require.NoError(t, err)
+			md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+
+			cli := newForgerTestFakeClient(md, mka, mdf)
+			rec := &ModelDeploymentReconciler{
+				Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(16),
+				clock: func() time.Time { return clockNow },
+			}
+			pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-zh-0"}}
+			makeState := func(winStart, winEnd time.Time) *ModelDeploymentKernelRuntimeState {
+				st := &ModelDeploymentKernelRuntimeState{
+					BootID: "boot-zh", Ready: true,
+					DispatchManifestDigest:      mka.Status.Resolved.DispatchManifestDigest,
+					LoadedKernelKeys:            []string{targetKey},
+					PluginPostDeployDiagnostics: cloneRuntimePluginDiagnostics(tc.pluginDiag),
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           "wb-zh",
+						Rank:                   0,
+						DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: {}},
+					}},
+					GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+						BootID:                           "boot-zh",
+						WindowSeconds:                    60,
+						WindowStartTS:                    float64(winStart.UnixNano()) / 1e9,
+						WindowEndTS:                      float64(winEnd.UnixNano()) / 1e9,
+						TotalCompleted:                   tc.totalCompleted,
+						NGood:                            tc.totalCompleted,
+						ArrivalRequestsPerSecond:         1.0,
+						GoodputRequestsPerSecond:         0.75,
+						GoodputGenerationTokensPerSecond: 120.0,
+					},
+				}
+				st.normalize()
+				return st
+			}
+
+			// Window 1 evaluation.
+			st1 := makeState(t0, clockNow)
+			_ = rec.evaluateReplacementSlotCanarySLOGate(
+				context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st1},
+			)
+			var liveMD workercore.ModelDeployment
+			require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+			slot1, held1 := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+			require.True(t, held1)
+			require.NotNil(t, slot1.CanaryHold)
+			require.NotNil(t, slot1.CanaryHold.PluginDiagnostics, "markInconclusive must always persist PluginDiagnostics")
+			assert.Equal(t, int32(1), slot1.CanaryHold.InconclusiveWindows)
+
+			if tc.wantRevertOnWin1 {
+				assert.Equal(t, modelDeploymentCanaryVerdictInconclusiveRevert, slot1.CanaryHold.Verdict)
+				assert.Equal(t, "CanarySLOInconclusive", slot1.CanaryHold.Reason)
+				assert.Equal(t, tc.wantWaveformReason, slot1.CanaryHold.WaveformReason)
+				assert.Equal(t, tc.wantCompilerFusion, slot1.CanaryHold.PluginDiagnostics.CompilerFusionsPreservedCount)
+				assert.Equal(t, tc.wantWarnings, slot1.CanaryHold.PluginDiagnostics.Warnings)
+				return
+			}
+
+			// Non-fast-revert must NOT revert on Window 1 and must not set stale WaveformReason yet.
+			assert.Empty(t, slot1.CanaryHold.Verdict)
+			assert.Empty(t, slot1.CanaryHold.WaveformReason)
+
+			// Advance through remaining windows up to maxInc.
+			curSlot := slot1
+			for w := int32(2); w <= tc.maxInc; w++ {
+				winStart := curSlot.CanaryHold.WindowStartedAt.Time
+				clockNow = winStart.Add(65 * time.Second)
+				stW := makeState(winStart, clockNow)
+				_ = rec.evaluateReplacementSlotCanarySLOGate(
+					context.Background(), &liveMD, &liveMD.Spec.Roles[0], curSlot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{stW},
+				)
+				require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+				var held bool
+				curSlot, held = modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+				require.True(t, held)
+			}
+
+			require.NotNil(t, curSlot.CanaryHold)
+			assert.Equal(t, modelDeploymentCanaryVerdictInconclusiveRevert, curSlot.CanaryHold.Verdict)
+			assert.Equal(t, "CanarySLOInconclusive", curSlot.CanaryHold.Reason)
+			assert.Equal(t, tc.wantWaveformReason, curSlot.CanaryHold.WaveformReason)
+			require.NotNil(t, curSlot.CanaryHold.PluginDiagnostics)
+			assert.Equal(t, tc.wantCompilerFusion, curSlot.CanaryHold.PluginDiagnostics.CompilerFusionsPreservedCount)
+			assert.Equal(t, tc.wantNonGraphPass, curSlot.CanaryHold.PluginDiagnostics.NonGraphPassthroughs)
+		})
+	}
+}

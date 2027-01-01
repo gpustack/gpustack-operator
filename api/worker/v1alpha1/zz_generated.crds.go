@@ -9386,7 +9386,7 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																					Nullable: true,
 																				},
 																				"verdict": {
-																					Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\", or\n\"ReopenedPostPromotionSLO\").",
+																					Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\",\n\"ReopenedPostPromotionSLO\", or \"CanarySLOInconclusive\").",
 																					Type:        "string",
 																					Enum: []v1.JSON{
 																						{
@@ -9397,6 +9397,9 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																						},
 																						{
 																							Raw: []byte(`"ReopenedPostPromotionSLO"`),
+																						},
+																						{
+																							Raw: []byte(`"CanarySLOInconclusive"`),
 																						},
 																					},
 																				},

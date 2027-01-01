@@ -2884,6 +2884,13 @@ func (r *ModelDeploymentForgerReconciler) revertInconclusivePromotion(
 		reason = "CanarySLOInconclusive"
 	}
 
+	var matchedCanaryHold *modelDeploymentCanaryHold
+	if slot, slotHeld := modelDeploymentReplacementSlotsOf(md).slotFor(roleName); slotHeld && slot.CanaryHold != nil {
+		if artifactName == "" || slot.CanaryHold.ArtifactName == artifactName {
+			matchedCanaryHold = slot.CanaryHold
+		}
+	}
+
 	revertTarget := strings.TrimSpace(rs.PreviousKernelArtifact)
 	if err := r.commitRoleKernelArtifact(ctx, mdf, md, roleName, revertTarget, now); err != nil {
 		return ctrl.Result{}, err
@@ -2915,6 +2922,27 @@ func (r *ModelDeploymentForgerReconciler) revertInconclusivePromotion(
 	rs.ActiveKernelArtifact = revertTarget
 	rs.PreviousKernelArtifact = ""
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+
+	if matchedCanaryHold != nil && isZeroHitWaveformReason(matchedCanaryHold.WaveformReason) {
+		affectedKeys := slices.Clone(matchedCanaryHold.TargetKernelKeys)
+		if len(affectedKeys) == 0 && mka != nil && len(mka.Spec.Compatibility.KernelKeys) > 0 {
+			affectedKeys = slices.Clone(mka.Spec.Compatibility.KernelKeys)
+			slices.Sort(affectedKeys)
+		}
+		appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
+			Generation:         gen,
+			ArtifactName:       artifactName,
+			ManifestDigest:     manifestDigest,
+			Verdict:            workercore.ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive,
+			Reason:             strings.TrimSpace(matchedCanaryHold.WaveformReason),
+			Message:            message,
+			AffectedKernelKeys: affectedKeys,
+			SourceSHA256ByKey:  extractArtifactSourceSHA256ByKey(mka),
+			PluginDiagnostics:  statusPluginDiagnosticsFromForge(matchedCanaryHold.PluginDiagnostics),
+			ObservedAt:         &finMeta,
+		})
+	}
+
 	recordForgerPromotionMetric(forgerPromotionOutcomeSkipped)
 	if isRepromotion {
 		rs.LastPromoteRequest.State = workercore.ModelDeploymentForgerPromoteRequestStateRolledBack
