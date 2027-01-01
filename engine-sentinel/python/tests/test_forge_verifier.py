@@ -7775,23 +7775,30 @@ def test_verify_plugin_dispatch_dry_run_admissibility_and_legacy_fallback(
     assert captured_calls[0]["bundle_root"] == out_dir
     assert captured_calls[0]["launcher_adapter"] is not None
 
-    # 2. verify_dispatch_admissibility returning admissible=True passes cleanly.
+    # 2. verify_dispatch_admissibility returning admissible=True passes cleanly AND
+    # nested manifest mutations inside the plugin do not leak into the caller's manifest.
+    def _mutating_admissible(manifest: Any, **kw: Any) -> dict[str, Any]:
+        manifest["compatibility"]["engine"] = "mutated_engine"
+        manifest["entries"][0]["localKernelKey"] = "mutated_key"
+        if kw.get("model_profile") is not None:
+            kw["model_profile"]["modelClass"] = "MutatedModel"
+        return {
+            "admissible": True,
+            "applicable_invocations": 2,
+            "shape_mismatches": 0,
+            "runtime_fallbacks": 0,
+            "traffic_mass_ok": True,
+        }
+
     res_ok = fv.verify_forge_output(
         input_dir=in_dir,
         output_dir=out_dir,
         report_path=rep_path,
         executor=_passing_executor,
-        engine_plugin=_make_plugin(
-            verify_fn=lambda _m, **_kw: {
-                "admissible": True,
-                "applicable_invocations": 2,
-                "shape_mismatches": 0,
-                "runtime_fallbacks": 0,
-                "traffic_mass_ok": True,
-            }
-        ),
+        engine_plugin=_make_plugin(verify_fn=_mutating_admissible),
     )
     assert res_ok.overall_status == "PASSED"
+    assert res_ok.entries[0]["localKernelKey"] != "mutated_key"
 
     # 3. verify_dispatch_admissibility failing via traffic_mass_ok=False or applicable=0 fails closed.
     res_zero = fv.verify_forge_output(

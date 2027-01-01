@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import ctypes
+import dataclasses
 import errno
 import gc
 import hashlib
@@ -11879,7 +11881,7 @@ def _verify_plugin_dispatch_dry_run(
             "op_family"
         ]
 
-    loaded = (
+    loaded_base = (
         preloaded_status
         if preloaded_status is not None
         else _preload_dispatch_status(
@@ -11890,7 +11892,7 @@ def _verify_plugin_dispatch_dry_run(
             active_plugin=active_plugin,
         )
     )
-    if loaded.kernel_load_error or raw_key not in loaded.overrides:
+    if loaded_base.kernel_load_error or raw_key not in loaded_base.overrides:
         return {
             "applicable_invocations": 0,
             "shape_mismatches": 0,
@@ -11900,9 +11902,22 @@ def _verify_plugin_dispatch_dry_run(
             "passed": False,
             "reason": (
                 f"ADMISSIBILITY_REJECTED: kernel dispatch manifest failed to load {raw_key!r} "
-                f"(error={loaded.kernel_load_error!r})"
+                f"(error={loaded_base.kernel_load_error!r})"
             ),
         }
+
+    # Isolate per-entry mutable stats/handles when reusing a preloaded KernelLoadStatus.
+    loaded = (
+        dataclasses.replace(
+            loaded_base,
+            dispatch_stats={},
+            path_counters={},
+            plugin_dispatch_handles=[],
+            plugin_diagnostic_bindings=[],
+        )
+        if dataclasses.is_dataclass(loaded_base)
+        else loaded_base
+    )
 
     registry = KernelDispatchRegistry()
     registry._status = loaded
@@ -11911,22 +11926,25 @@ def _verify_plugin_dispatch_dry_run(
 
     adapter = PluginDeviceLauncherAdapter(registry, loaded)
     manifest_copy = (
-        dict(preloaded_manifest)
+        copy.deepcopy(dict(preloaded_manifest))
         if preloaded_manifest is not None
         else json.loads(
             (bundle_root / "dispatch-manifest.json").read_text(encoding="utf-8")
         )
     )
-    single_entry_manifest = dict(manifest_copy)
-    single_entry_manifest["entries"] = [dict(entry)]
+    single_entry_manifest = copy.deepcopy(manifest_copy)
+    single_entry_manifest["entries"] = [copy.deepcopy(dict(entry))]
 
-    eff_capture_units = (
+    eff_capture_units = copy.deepcopy(
         list(capture_units)
         if capture_units
         else ([dict(capture_unit)] if capture_unit is not None else [])
     )
-    eff_workloads = [dict(wl) for wl in workloads]
-    eff_definitions = [dict(d) for d in definitions]
+    eff_workloads = [copy.deepcopy(dict(wl)) for wl in workloads]
+    eff_definitions = [copy.deepcopy(dict(d)) for d in definitions]
+    eff_model_profile = (
+        copy.deepcopy(dict(model_profile)) if model_profile is not None else None
+    )
 
     if (
         active_plugin is not None
@@ -11938,7 +11956,7 @@ def _verify_plugin_dispatch_dry_run(
                 capture_units=eff_capture_units,
                 workloads=eff_workloads,
                 definitions=eff_definitions,
-                model_profile=model_profile,
+                model_profile=eff_model_profile,
                 bundle_root=bundle_root,
                 launcher_adapter=adapter,
             )
