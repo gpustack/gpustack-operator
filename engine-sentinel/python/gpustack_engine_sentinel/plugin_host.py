@@ -1623,6 +1623,17 @@ class _PluginMutationBusyError(RuntimeError):
     """Raised when an earlier apply/revert plugin mutation is still in flight."""
 
 
+def _close_abandoned_awaitable(obj: Any) -> None:
+    """Close an abandoned awaitable/coroutine without raising or leaking exceptions."""
+    close_fn = getattr(obj, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        close_fn()
+    except Exception:
+        LOGGER.debug("Failed closing abandoned plugin awaitable", exc_info=True)
+
+
 async def _invoke_plugin_mutation(
     fn: Callable[..., Any],
     *args: Any,
@@ -1655,15 +1666,17 @@ async def _invoke_plugin_mutation(
         try:
             res = fn(*args)
             if inspect.isawaitable(res):
+                should_close = False
                 with handoff_lock:
                     if timed_out:
-                        close_fn = getattr(res, "close", None)
-                        if callable(close_fn):
-                            close_fn()
-                        return None
-                    handed_off_awaitable = True
-                    handed_off_obj = res
-                    release_in_thread = False
+                        should_close = True
+                    else:
+                        handed_off_awaitable = True
+                        handed_off_obj = res
+                        release_in_thread = False
+                if should_close:
+                    _close_abandoned_awaitable(res)
+                    return None
             return res
         finally:
             if release_in_thread:
@@ -1679,10 +1692,10 @@ async def _invoke_plugin_mutation(
             handed_off_awaitable = False
             handed_off_obj = None
         if must_release:
-            close_fn = getattr(abandoned, "close", None)
-            if callable(close_fn):
-                close_fn()
-            _PLUGIN_MUTATION_LOCK.release()
+            try:
+                _close_abandoned_awaitable(abandoned)
+            finally:
+                _PLUGIN_MUTATION_LOCK.release()
         raise
 
     if handed_off_awaitable:
