@@ -61,8 +61,11 @@ versions before reasoning about behavior; site docs or a merged PR may describe 
 - **Cross-boundary symmetry in one pass**: When updating a mirrored, producer/consumer, or
   multi-component contract (API ↔ controller, control plane ↔ node daemon, Go ↔ Python/C, vendor
   implementations, or chart ↔ docs), audit and align all affected sides in the same change.
-- **First-principles bounds over magic constants**: Tie limits, retries, timeouts, and thresholds
-  to real physical, API, hardware, or protocol boundaries rather than empirical one-case tweaks.
+- **First-principles root cause over symptom patches**: Fix failures at the structural invariant,
+  contract, or control-loop boundary that owns them — never pile up stage-by-stage workarounds or
+  empirical one-case tweaks. When a failure class recurs, stop patching symptoms and redesign the
+  underlying invariant so the whole class is eliminated; tie limits, retries, timeouts, and
+  thresholds strictly to real physical, API, hardware, or protocol boundaries.
 
 ## Development
 
