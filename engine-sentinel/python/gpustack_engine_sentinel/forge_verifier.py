@@ -11870,6 +11870,7 @@ def _verify_plugin_dispatch_dry_run(
 ) -> dict[str, Any]:
     """Verify bundle dispatch admissibility via plugin dry-run with legacy fallback."""
     from gpustack_engine_sentinel.kernel_loader import (
+        DispatchPathCounters,
         KernelDispatchRegistry,
         PluginDeviceLauncherAdapter,
     )
@@ -11906,10 +11907,20 @@ def _verify_plugin_dispatch_dry_run(
             ),
         }
 
-    # Isolate per-entry mutable stats/handles when reusing a preloaded KernelLoadStatus.
+    # Isolate per-entry mutable stats, handles, and override path counters when reusing
+    # a preloaded KernelLoadStatus so dry-run hits on one entry cannot leak into another.
+    base_ov = loaded_base.overrides[raw_key]
+    if dataclasses.is_dataclass(base_ov) and hasattr(base_ov, "_path_counters"):
+        isolated_ov = dataclasses.replace(
+            base_ov, _path_counters=DispatchPathCounters()
+        )
+    else:
+        isolated_ov = copy.copy(base_ov)
     loaded = (
         dataclasses.replace(
             loaded_base,
+            loaded_kernel_keys=[raw_key],
+            overrides={raw_key: isolated_ov},
             dispatch_stats={},
             path_counters={},
             plugin_dispatch_handles=[],
