@@ -140,6 +140,8 @@ class VLLMSentinelBackend:
             msg = str(chosen.get("message") or "vLLM worker probe failed")
             if err_code == "unsupported_engine_version":
                 raise UnsupportedEngineVersionError(msg)
+            if err_code == "engine_plugin_required":
+                raise SentinelError(503, err_code, msg)
             status_code = 409 if err_code == "probe_in_progress" else 500
             raise SentinelError(status_code, err_code, msg)
         return chosen

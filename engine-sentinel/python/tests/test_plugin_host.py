@@ -952,3 +952,325 @@ def test_plugin_delegation_handles_exceptions_partial_revert_and_timeouts(
         assert c2 == 409 and b2["error"] == "plugin_mutation_in_progress"
     finally:
         reset_process_plugin_state()
+
+
+def test_load_optional_worker_probe_rpc_and_on_model_loaded_hooks(
+    tmp_path: Path,
+) -> None:
+    from gpustack_engine_sentinel.protocol import OPTIONAL_ENGINE_PLUGIN_METHODS
+
+    assert "worker_probe_rpc" in OPTIONAL_ENGINE_PLUGIN_METHODS
+    assert "on_model_loaded" in OPTIONAL_ENGINE_PLUGIN_METHODS
+
+    # Legacy plugin omitting worker_probe_rpc and on_model_loaded loads cleanly with None.
+    legacy_root = _stage_plugin_bundle(
+        tmp_path / "legacy_no_worker_hooks", pkg_name="legacy_no_worker_hooks_plugin"
+    )
+    legacy = load_engine_plugin(legacy_root)
+    assert legacy is not None
+    assert legacy.worker_probe_rpc is None
+    assert legacy.on_model_loaded is None
+
+    # Plugin providing both optional hooks binds them cleanly.
+    full_code = (
+        _SAMPLE_PLUGIN_CODE
+        + "\ndef worker_probe_rpc(worker, engine, op, payload):\n"
+        + "    return {'ok': True, 'engine': engine, 'op': op, 'payload': payload}\n"
+        + "\ndef on_model_loaded(engine_ctx):\n"
+        + "    return {'hooked': True, 'engine': engine_ctx['engine']}\n"
+    )
+    full_root = _stage_plugin_bundle(
+        tmp_path / "with_worker_hooks",
+        pkg_name="with_worker_hooks_plugin",
+        module_code=full_code,
+        optional_methods=["worker_probe_rpc", "on_model_loaded"],
+    )
+    loaded = load_engine_plugin(full_root)
+    assert loaded is not None
+    assert callable(loaded.worker_probe_rpc)
+    assert callable(loaded.on_model_loaded)
+    assert loaded.worker_probe_rpc(object(), "vllm", "probe_start", {"steps": 4}) == {
+        "ok": True,
+        "engine": "vllm",
+        "op": "probe_start",
+        "payload": {"steps": 4},
+    }
+
+    # Declaring either hook in optionalMethods when missing fails closed.
+    for missing_name in ("worker_probe_rpc", "on_model_loaded"):
+        missing_root = _stage_plugin_bundle(
+            tmp_path / f"missing_{missing_name}",
+            pkg_name=f"missing_{missing_name}_plugin",
+            optional_methods=[missing_name],
+        )
+        with pytest.raises(EnginePluginLoadError) as exc_miss:
+            load_engine_plugin(missing_root)
+        assert exc_miss.value.code == "missing_methods"
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+@pytest.mark.parametrize("op", ["probe_start", "probe_collect", "probe_abort"])
+def test_delegate_worker_probe_rpc_invokes_plugin_and_handles_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    op: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.plugin_host import (
+        delegate_worker_probe_rpc,
+        reset_process_plugin_state,
+    )
+
+    reset_process_plugin_state()
+    worker = SimpleNamespace(rank=0, tag=f"{engine}-worker")
+
+    # 1. Explicit worker._gpustack_plugin_probe_rpc override takes precedence even without a staged plugin.
+    monkeypatch.delenv(ENV_FORGE_ENGINE_PLUGIN_DIR, raising=False)
+    override_calls: list[tuple[str, dict[str, object]]] = []
+    worker._gpustack_plugin_probe_rpc = lambda rpc_op, rpc_payload: (
+        override_calls.append((rpc_op, rpc_payload))
+        or {"ok": True, "source": "override", "op": rpc_op}
+    )
+    res_override = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"probe_id": "p-1"}
+    )
+    assert res_override == {"ok": True, "source": "override", "op": op}
+    assert override_calls == [(op, {"probe_id": "p-1"})]
+    delattr(worker, "_gpustack_plugin_probe_rpc")
+
+    # 2. Missing plugin returns engine_plugin_required.
+    res_missing = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"probe_id": "p-2"}
+    )
+    assert res_missing["ok"] is False
+    assert res_missing["error_code"] == "engine_plugin_required"
+
+    # 3. Staged plugin without worker_probe_rpc returns unsupported_engine_version.
+    no_rpc_root = _stage_plugin_bundle(
+        tmp_path / f"no_rpc_{engine}_{op}",
+        pkg_name=f"no_rpc_{engine}_{op}_plugin",
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(no_rpc_root))
+    res_unsupported = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"probe_id": "p-3"}
+    )
+    assert res_unsupported["ok"] is False
+    assert res_unsupported["error_code"] == "unsupported_engine_version"
+    assert engine in res_unsupported["message"]
+
+    # 4. Tampered plugin returns engine_plugin_load_error.
+    tampered_root = _stage_plugin_bundle(
+        tmp_path / f"tampered_rpc_{engine}_{op}",
+        pkg_name=f"tampered_rpc_{engine}_{op}_plugin",
+    )
+    (
+        tampered_root / "python" / f"tampered_rpc_{engine}_{op}_plugin" / "entry.py"
+    ).write_text(_SAMPLE_PLUGIN_CODE + "\n# tampered\n", encoding="utf-8")
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(tampered_root))
+    res_load_err = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"probe_id": "p-4"}
+    )
+    assert res_load_err["ok"] is False
+    assert res_load_err["error_code"] == "engine_plugin_load_error"
+
+    # 5. Staged plugin exposing worker_probe_rpc receives (worker, engine, op, payload).
+    rpc_code = (
+        _SAMPLE_PLUGIN_CODE
+        + "\ndef worker_probe_rpc(w, eng, rpc_op, rpc_payload):\n"
+        + "    if rpc_payload.get('boom'):\n"
+        + "        raise RuntimeError('worker rpc exploded')\n"
+        + "    if rpc_payload.get('scalar'):\n"
+        + "        return 42\n"
+        + "    return {'ok': True, 'worker_tag': w.tag, 'engine': eng, 'op': rpc_op, 'probe_id': rpc_payload.get('probe_id')}\n"
+    )
+    rpc_root = _stage_plugin_bundle(
+        tmp_path / f"with_rpc_{engine}_{op}",
+        pkg_name=f"with_rpc_{engine}_{op}_plugin",
+        module_code=rpc_code,
+        optional_methods=["worker_probe_rpc"],
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(rpc_root))
+    res_ok = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"probe_id": "p-5"}
+    )
+    assert res_ok == {
+        "ok": True,
+        "worker_tag": f"{engine}-worker",
+        "engine": engine,
+        "op": op,
+        "probe_id": "p-5",
+    }
+
+    res_scalar = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"scalar": True}
+    )
+    assert res_scalar == {"ok": True, "result": 42}
+
+    res_boom = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"boom": True}
+    )
+    assert res_boom["ok"] is False
+    assert res_boom["error_code"] == "probe_worker_error"
+    assert "worker rpc exploded" in res_boom["message"]
+
+    # 6. Repeated probe RPCs reuse cached _PROCESS_ACTIVE_PLUGIN without re-running load_engine_plugin.
+    load_calls = 0
+    orig_load = plugin_host.load_engine_plugin
+
+    def _counting_load(*args: object, **kwargs: object) -> object:
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(plugin_host, "load_engine_plugin", _counting_load)
+    res_cached = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"probe_id": "p-cached"}
+    )
+    assert res_cached["ok"] is True
+    assert res_cached["probe_id"] == "p-cached"
+    assert load_calls == 0
+    reset_process_plugin_state()
+
+
+def test_attach_plugin_model_runner_hook_guards_empty_manifest_and_calls_on_model_loaded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.plugin_host import (
+        attach_plugin_model_runner_hook,
+        get_process_kernel_report,
+        reset_process_plugin_state,
+    )
+    from gpustack_engine_sentinel.protocol import ENV_KERNEL_ARTIFACT_DIR
+
+    hook_code = _SAMPLE_PLUGIN_CODE.replace(
+        'def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):\n    return {"installed": True}',
+        """
+install_calls = []
+model_loaded_calls = []
+fail_on_model_loaded = False
+
+def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
+    if not dispatch_manifest or not dispatch_manifest.get("schemaVersion"):
+        raise RuntimeError("DISPATCH_UNSUPPORTED_SCHEMA: unsupported schemaVersion None")
+    install_calls.append((engine_ctx["phase"], dict(dispatch_manifest), engine_ctx.get("model")))
+    if engine_ctx["phase"] == "post_load":
+        return {
+            "loaded_kernel_keys": ["vllm/0.11/amd/gfx942/rmsnorm/0123456789abcdef"],
+            "dispatch_manifest_digest": "sha256:valid",
+        }
+    return {"installed": True}
+
+def on_model_loaded(engine_ctx):
+    model_loaded_calls.append(dict(engine_ctx))
+    if fail_on_model_loaded:
+        raise RuntimeError("non-fatal on_model_loaded failure")
+""",
+    )
+    plugin_root = _stage_plugin_bundle(
+        tmp_path / "runner_hook_plugin",
+        pkg_name="runner_hook_plugin_pkg",
+        module_code=hook_code,
+        optional_methods=["on_model_loaded"],
+    )
+
+    reset_process_plugin_state()
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_root))
+    monkeypatch.delenv(ENV_KERNEL_ARTIFACT_DIR, raising=False)
+    try:
+
+        class _FakeRunner:
+            def __init__(self) -> None:
+                self.model: object | None = None
+
+            def load_model(self) -> str:
+                self.model = "loaded-model"
+                return "model-ready"
+
+        fake_mod = SimpleNamespace(GPUModelRunner=_FakeRunner)
+        attach_plugin_model_runner_hook(
+            fake_mod,
+            target_name="vllm.v1.worker.gpu_model_runner",
+            engine="vLLM",
+            class_names=("GPUModelRunner",),
+        )
+        plugin_mod = sys.modules["runner_hook_plugin_pkg.entry"]
+
+        # 1. No artifact manifest mounted: install_dispatch NOT called, zero warnings, on_model_loaded called once.
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack_engine_sentinel.plugin_host"
+        ):
+            runner1 = _FakeRunner()
+            assert runner1.load_model() == "model-ready"
+        assert plugin_mod.install_calls == []
+        assert len(plugin_mod.model_loaded_calls) == 1
+        assert plugin_mod.model_loaded_calls[0] == {
+            "engine": "vLLM",
+            "target": "vllm.v1.worker.gpu_model_runner",
+            "model_runner": runner1,
+            "model": "loaded-model",
+            "phase": "post_load",
+        }
+        assert not caplog.records
+
+        # 2. Error inside on_model_loaded is logged at WARNING and never breaks load_model.
+        plugin_mod.fail_on_model_loaded = True
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack_engine_sentinel.plugin_host"
+        ):
+            runner2 = _FakeRunner()
+            assert runner2.load_model() == "model-ready"
+        assert len(plugin_mod.model_loaded_calls) == 2
+        assert plugin_mod.install_calls == []
+        assert any("on_model_loaded failed" in rec.message for rec in caplog.records)
+        plugin_mod.fail_on_model_loaded = False
+
+        # 3. Empty {} dispatch-manifest.json skips install_dispatch and still invokes on_model_loaded.
+        empty_art_dir = tmp_path / "empty_manifest_dir"
+        empty_art_dir.mkdir()
+        (empty_art_dir / "dispatch-manifest.json").write_text("{}", encoding="utf-8")
+        monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(empty_art_dir))
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack_engine_sentinel.plugin_host"
+        ):
+            runner3 = _FakeRunner()
+            assert runner3.load_model() == "model-ready"
+        assert plugin_mod.install_calls == []
+        assert len(plugin_mod.model_loaded_calls) == 3
+        assert not caplog.records
+
+        # 4. Valid dispatch-manifest.json mounted: install_dispatch called for pre_load and post_load,
+        #    kernel report recorded, and on_model_loaded NOT invoked.
+        valid_art_dir = tmp_path / "valid_manifest_dir"
+        valid_art_dir.mkdir()
+        manifest_obj = {
+            "schemaVersion": "gpustack-forge-dispatch/v2",
+            "kernels": [],
+        }
+        (valid_art_dir / "dispatch-manifest.json").write_text(
+            json.dumps(manifest_obj), encoding="utf-8"
+        )
+        monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(valid_art_dir))
+        runner4 = _FakeRunner()
+        assert runner4.load_model() == "model-ready"
+        assert plugin_mod.install_calls == [
+            ("pre_load", manifest_obj, None),
+            ("post_load", manifest_obj, "loaded-model"),
+        ]
+        assert len(plugin_mod.model_loaded_calls) == 3
+        report = get_process_kernel_report()
+        assert report["loaded_kernel_keys"] == [
+            "vllm/0.11/amd/gfx942/rmsnorm/0123456789abcdef"
+        ]
+        assert report["dispatch_manifest_digest"] == "sha256:valid"
+    finally:
+        reset_process_plugin_state()

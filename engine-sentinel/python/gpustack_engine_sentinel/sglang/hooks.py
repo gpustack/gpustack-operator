@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import math
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from gpustack_engine_sentinel.latch import BootLatch
 from gpustack_engine_sentinel.plugin_host import (
     aggregate_kernel_reports,
+    delegate_worker_probe_rpc,
     get_process_kernel_report,
     set_process_worker_identity,
 )
@@ -31,6 +33,7 @@ from gpustack_engine_sentinel.protocol import (
     InvalidRequestError,
     RankReceipt,
     SentinelError,
+    UnsupportedEngineVersionError,
     UnsupportedFieldsError,
     parse_decimal_float,
     parse_strict_int,
@@ -43,7 +46,9 @@ from gpustack_engine_sentinel.server import (
 LOGGER = logging.getLogger(__name__)
 APPLY_BUNDLE_KEY = "gpustack_engine_sentinel_apply"
 ROLLBACK_BUNDLE_KEY = "gpustack_engine_sentinel_rollback"
+PROBE_RPC_BUNDLE_KEY = "gpustack_engine_sentinel_probe_rpc"
 STATE_NAMESPACE_KEY = "gpustack_engine_sentinel"
+_PROBE_RPC_RESULT_TTL_SECONDS = 15.0
 _UNSET = object()
 
 
@@ -58,6 +63,9 @@ class _SGLangRankState:
     last_error_message: str = ""
     last_unsupported_fields: list[str] = field(default_factory=list)
     recorded_dspark_budget: float | object | None = _UNSET
+    last_probe_rpc_id: str = ""
+    last_probe_rpc_result: dict[str, Any] | None = None
+    last_probe_rpc_at: float = 0.0
 
 
 def _sglang_get_context() -> Any:
@@ -982,6 +990,88 @@ def patch_sglang_scheduler_module(mod: Any) -> None:
     scheduler_cls.get_num_allocatable_reqs = _wrapped_get_num_allocatable_reqs
 
 
+def _is_sglang_target_rank(scheduler: Any, target_rank: int) -> bool:
+    par_ctx = _sglang_get_parallel()
+    for attr in ("tp_rank", "pp_rank"):
+        val = getattr(scheduler, attr, None)
+        if not isinstance(val, int) or isinstance(val, bool):
+            val = getattr(par_ctx, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val != 0:
+            return False
+    dp_val = getattr(scheduler, "dp_rank", None)
+    if not isinstance(dp_val, int) or isinstance(dp_val, bool):
+        dp_val = getattr(par_ctx, "dp_rank", None)
+    if isinstance(dp_val, int) and not isinstance(dp_val, bool):
+        return dp_val == target_rank
+    return target_rank == 0
+
+
+def _resolve_sglang_probe_worker(scheduler: Any) -> Any:
+    tp_worker = getattr(scheduler, "tp_worker", None)
+    if tp_worker is not None:
+        if callable(getattr(tp_worker, "_gpustack_plugin_probe_rpc", None)):
+            return tp_worker
+        if callable(getattr(scheduler, "_gpustack_plugin_probe_rpc", None)):
+            return scheduler
+        return tp_worker
+    return scheduler
+
+
+def _handle_sglang_probe_rpc(
+    scheduler: Any,
+    val: Any,
+    *,
+    dry_run: bool,
+    rejection_cls: type[Exception],
+) -> dict[str, Any]:
+    if not isinstance(val, dict):
+        raise rejection_cls("probe_rpc expects dict")
+    op = val.get("op")
+    if op not in ("probe_start", "probe_collect", "probe_abort"):
+        raise rejection_cls(f"unsupported probe_rpc op: {op!r}")
+    rpc_id = val.get("rpc_id")
+    if not isinstance(rpc_id, str) or not rpc_id.strip():
+        raise rejection_cls("probe_rpc requires non-empty rpc_id")
+    raw_target = val.get("target_rank", 0)
+    if (
+        isinstance(raw_target, bool)
+        or not isinstance(raw_target, int)
+        or raw_target < 0
+    ):
+        raise rejection_cls(f"invalid target_rank: {raw_target!r}")
+    if dry_run:
+        return {}
+
+    st = _ensure_sglang_rank_state(scheduler)
+    rank_id = _sglang_rank_id(scheduler)
+    if not _is_sglang_target_rank(scheduler, raw_target):
+        st.last_probe_rpc_id = rpc_id
+        st.last_probe_rpc_result = {
+            "ok": True,
+            "skipped": True,
+            "rank_id": rank_id,
+            "boot_id": st.boot_id,
+        }
+        st.last_probe_rpc_at = time.monotonic()
+        return {}
+
+    rpc_payload = {k: v for k, v in val.items() if k != "rpc_id"}
+    worker = _resolve_sglang_probe_worker(scheduler)
+    worker_res = delegate_worker_probe_rpc(
+        worker,
+        engine=ENGINE_SGLANG,
+        op=op,
+        payload=rpc_payload,
+    )
+    merged = dict(worker_res)
+    merged["rank_id"] = rank_id
+    merged["boot_id"] = st.boot_id
+    st.last_probe_rpc_id = rpc_id
+    st.last_probe_rpc_result = merged
+    st.last_probe_rpc_at = time.monotonic()
+    return {}
+
+
 def patch_sglang_internal_state_module(mod: Any) -> None:
     """Extend SchedulerInternalStateController with live readback and atomic sentinel handlers."""
     ctrl_cls = getattr(mod, "SchedulerInternalStateController", None)
@@ -1037,6 +1127,16 @@ def patch_sglang_internal_state_module(mod: Any) -> None:
             kernel_report = get_process_kernel_report(engine="SGLang")
             if kernel_report:
                 sentinel_state.update(kernel_report)
+            if st.last_probe_rpc_result is not None:
+                if (
+                    time.monotonic() - st.last_probe_rpc_at
+                ) <= _PROBE_RPC_RESULT_TTL_SECONDS:
+                    sentinel_state["probe_rpc_id"] = st.last_probe_rpc_id
+                    sentinel_state["probe_rpc_result"] = dict(st.last_probe_rpc_result)
+                else:
+                    st.last_probe_rpc_id = ""
+                    st.last_probe_rpc_result = None
+                    st.last_probe_rpc_at = 0.0
             internal_dict[STATE_NAMESPACE_KEY] = sentinel_state
         return output
 
@@ -1066,6 +1166,14 @@ def patch_sglang_internal_state_module(mod: Any) -> None:
                     _ensure_sglang_rank_state(self.scheduler), val, rejection_cls
                 ),
                 rejection_cls=rejection_cls,
+            ),
+        )
+        handlers[PROBE_RPC_BUNDLE_KEY] = handler_cls(
+            lambda _k, val: _handle_sglang_probe_rpc(
+                self.scheduler, val, dry_run=True, rejection_cls=rejection_cls
+            ),
+            lambda _k, val: _handle_sglang_probe_rpc(
+                self.scheduler, val, dry_run=False, rejection_cls=rejection_cls
             ),
         )
         return handlers
@@ -1155,6 +1263,111 @@ class SGLangSentinelBackend:
         if local:
             self._last_kernel_summary = dict(local)
         return local
+
+    async def _call_probe_rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
+        tm = self._get_tokenizer_manager()
+        if tm is None:
+            raise UnsupportedEngineVersionError("TokenizerManager is not initialized")
+        set_state_fn = getattr(tm, "set_internal_state", None)
+        get_state_fn = getattr(tm, "get_internal_state", None)
+        if not callable(set_state_fn) or not callable(get_state_fn):
+            raise UnsupportedEngineVersionError(
+                "SGLang TokenizerManager lacks internal-state RPC required for /gpustack/v1/probe"
+            )
+
+        rpc_id = str(uuid.uuid4())
+        rpc_bundle = dict(payload)
+        rpc_bundle["rpc_id"] = rpc_id
+
+        try:
+            set_res = set_state_fn(
+                self._make_set_req({PROBE_RPC_BUNDLE_KEY: rpc_bundle})
+            )
+            if inspect.isawaitable(set_res):
+                set_res = await set_res
+        except SentinelError:
+            raise
+        except Exception as exc:
+            raise SentinelError(
+                500, "probe_worker_error", f"SGLang probe RPC dispatch failed: {exc}"
+            ) from exc
+
+        if set_res is False:
+            raise UnsupportedEngineVersionError(
+                "SGLang scheduler rejected probe RPC bundle"
+            )
+        if isinstance(set_res, (list, tuple)):
+            if not set_res:
+                raise UnsupportedEngineVersionError(
+                    "SGLang internal-state RPC returned no rank responses for probe"
+                )
+            if not any(res is True for res in set_res):
+                raise UnsupportedEngineVersionError(
+                    "SGLang scheduler rejected probe RPC bundle"
+                )
+
+        try:
+            raw_states = get_state_fn()
+            if inspect.isawaitable(raw_states):
+                raw_states = await raw_states
+        except SentinelError:
+            raise
+        except Exception as exc:
+            raise SentinelError(
+                500, "probe_worker_error", f"SGLang probe RPC readback failed: {exc}"
+            ) from exc
+
+        if not raw_states:
+            raise UnsupportedEngineVersionError(
+                "SGLang internal-state RPC returned no rank responses for probe"
+            )
+
+        chosen: dict[str, Any] | None = None
+        for st in raw_states:
+            if not isinstance(st, dict):
+                continue
+            rc = st.get(STATE_NAMESPACE_KEY)
+            if not isinstance(rc, dict):
+                continue
+            if rc.get("probe_rpc_id") != rpc_id:
+                continue
+            res = rc.get("probe_rpc_result")
+            if isinstance(res, dict) and not res.get("skipped"):
+                chosen = res
+                break
+
+        if chosen is None:
+            raise UnsupportedEngineVersionError(
+                "SGLang rank-0 scheduler did not answer probe RPC"
+            )
+        if not chosen.get("ok", True):
+            err_code = str(chosen.get("error_code") or "probe_worker_error")
+            msg = str(chosen.get("message") or "SGLang worker probe failed")
+            if err_code == "unsupported_engine_version":
+                raise UnsupportedEngineVersionError(msg)
+            if err_code == "engine_plugin_required":
+                raise SentinelError(503, err_code, msg)
+            status_code = 409 if err_code == "probe_in_progress" else 500
+            raise SentinelError(status_code, err_code, msg)
+        return chosen
+
+    async def start_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
+        rpc_payload = dict(spec)
+        rpc_payload["op"] = "probe_start"
+        rpc_payload.setdefault("target_rank", 0)
+        return await self._call_probe_rpc(rpc_payload)
+
+    async def collect_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
+        rpc_payload = dict(spec)
+        rpc_payload["op"] = "probe_collect"
+        rpc_payload.setdefault("target_rank", 0)
+        return await self._call_probe_rpc(rpc_payload)
+
+    async def abort_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
+        rpc_payload = dict(spec)
+        rpc_payload["op"] = "probe_abort"
+        rpc_payload.setdefault("target_rank", 0)
+        return await self._call_probe_rpc(rpc_payload)
 
     def _get_tokenizer_manager(self) -> Any:
         get_gs = getattr(self._http_server, "get_global_state", None)
