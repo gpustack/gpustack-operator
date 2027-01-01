@@ -1498,6 +1498,7 @@ def delegate_worker_probe_rpc(
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Delegate a rank-0 worker probe RPC to an override handler or the staged ForgeEnginePlugin/v1."""
+    global _PROCESS_ACTIVE_PLUGIN
     rpc_payload = dict(payload) if isinstance(payload, Mapping) else {}
     handler = getattr(worker, "_gpustack_plugin_probe_rpc", None)
     if callable(handler):
@@ -1517,14 +1518,34 @@ def delegate_worker_probe_rpc(
             }
         return dict(res) if isinstance(res, Mapping) else {"ok": True, "result": res}
 
-    try:
-        active_plugin = load_engine_plugin()
-    except EnginePluginLoadError as exc:
+    raw_dir = os.environ.get(ENV_FORGE_ENGINE_PLUGIN_DIR, "").strip()
+    if not raw_dir:
         return {
             "ok": False,
-            "error_code": "engine_plugin_load_error",
-            "message": str(exc),
+            "error_code": "engine_plugin_required",
+            "message": "ENGINE_PLUGIN_REQUIRED: ForgeEnginePlugin/v1 bundle not staged in worker",
         }
+
+    active_plugin: LoadedEnginePlugin | None = None
+    if not os.path.islink(raw_dir):
+        resolved_dir = Path(raw_dir).resolve()
+        with _PROCESS_STATE_LOCK:
+            cached = _PROCESS_ACTIVE_PLUGIN
+        if cached is not None and cached.plugin_dir == resolved_dir:
+            active_plugin = cached
+
+    if active_plugin is None:
+        try:
+            active_plugin = load_engine_plugin(raw_dir)
+        except EnginePluginLoadError as exc:
+            return {
+                "ok": False,
+                "error_code": "engine_plugin_load_error",
+                "message": str(exc),
+            }
+        if active_plugin is not None:
+            with _PROCESS_STATE_LOCK:
+                _PROCESS_ACTIVE_PLUGIN = active_plugin
 
     if active_plugin is None:
         return {
@@ -1646,7 +1667,7 @@ def attach_plugin_model_runner_hook(
                             tgt,
                             exc_info=True,
                         )
-                elif manifest is None and callable(active_plugin.on_model_loaded):
+                elif not manifest and callable(active_plugin.on_model_loaded):
                     try:
                         active_plugin.on_model_loaded(
                             {
@@ -1658,7 +1679,7 @@ def attach_plugin_model_runner_hook(
                             }
                         )
                     except Exception:
-                        LOGGER.debug(
+                        LOGGER.warning(
                             "ForgeEnginePlugin/v1 post_load on_model_loaded failed on %s",
                             tgt,
                             exc_info=True,

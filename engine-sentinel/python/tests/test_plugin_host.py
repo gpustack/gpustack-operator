@@ -1018,8 +1018,12 @@ def test_delegate_worker_probe_rpc_invokes_plugin_and_handles_errors(
 ) -> None:
     from types import SimpleNamespace
 
-    from gpustack_engine_sentinel.plugin_host import delegate_worker_probe_rpc
+    from gpustack_engine_sentinel.plugin_host import (
+        delegate_worker_probe_rpc,
+        reset_process_plugin_state,
+    )
 
+    reset_process_plugin_state()
     worker = SimpleNamespace(rank=0, tag=f"{engine}-worker")
 
     # 1. Explicit worker._gpustack_plugin_probe_rpc override takes precedence even without a staged plugin.
@@ -1111,6 +1115,24 @@ def test_delegate_worker_probe_rpc_invokes_plugin_and_handles_errors(
     assert res_boom["error_code"] == "probe_worker_error"
     assert "worker rpc exploded" in res_boom["message"]
 
+    # 6. Repeated probe RPCs reuse cached _PROCESS_ACTIVE_PLUGIN without re-running load_engine_plugin.
+    load_calls = 0
+    orig_load = plugin_host.load_engine_plugin
+
+    def _counting_load(*args: object, **kwargs: object) -> object:
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(plugin_host, "load_engine_plugin", _counting_load)
+    res_cached = delegate_worker_probe_rpc(
+        worker, engine=engine, op=op, payload={"probe_id": "p-cached"}
+    )
+    assert res_cached["ok"] is True
+    assert res_cached["probe_id"] == "p-cached"
+    assert load_calls == 0
+    reset_process_plugin_state()
+
 
 def test_attach_plugin_model_runner_hook_guards_empty_manifest_and_calls_on_model_loaded(
     tmp_path: Path,
@@ -1198,7 +1220,7 @@ def on_model_loaded(engine_ctx):
         }
         assert not caplog.records
 
-        # 2. Error inside on_model_loaded is swallowed and never breaks load_model.
+        # 2. Error inside on_model_loaded is logged at WARNING and never breaks load_model.
         plugin_mod.fail_on_model_loaded = True
         caplog.clear()
         with caplog.at_level(
@@ -1208,18 +1230,23 @@ def on_model_loaded(engine_ctx):
             assert runner2.load_model() == "model-ready"
         assert len(plugin_mod.model_loaded_calls) == 2
         assert plugin_mod.install_calls == []
-        assert not caplog.records
+        assert any("on_model_loaded failed" in rec.message for rec in caplog.records)
         plugin_mod.fail_on_model_loaded = False
 
-        # 3. Empty {} dispatch-manifest.json does NOT call install_dispatch or on_model_loaded.
+        # 3. Empty {} dispatch-manifest.json skips install_dispatch and still invokes on_model_loaded.
         empty_art_dir = tmp_path / "empty_manifest_dir"
         empty_art_dir.mkdir()
         (empty_art_dir / "dispatch-manifest.json").write_text("{}", encoding="utf-8")
         monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(empty_art_dir))
-        runner3 = _FakeRunner()
-        assert runner3.load_model() == "model-ready"
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack_engine_sentinel.plugin_host"
+        ):
+            runner3 = _FakeRunner()
+            assert runner3.load_model() == "model-ready"
         assert plugin_mod.install_calls == []
-        assert len(plugin_mod.model_loaded_calls) == 2
+        assert len(plugin_mod.model_loaded_calls) == 3
+        assert not caplog.records
 
         # 4. Valid dispatch-manifest.json mounted: install_dispatch called for pre_load and post_load,
         #    kernel report recorded, and on_model_loaded NOT invoked.
@@ -1239,7 +1266,7 @@ def on_model_loaded(engine_ctx):
             ("pre_load", manifest_obj, None),
             ("post_load", manifest_obj, "loaded-model"),
         ]
-        assert len(plugin_mod.model_loaded_calls) == 2
+        assert len(plugin_mod.model_loaded_calls) == 3
         report = get_process_kernel_report()
         assert report["loaded_kernel_keys"] == [
             "vllm/0.11/amd/gfx942/rmsnorm/0123456789abcdef"
