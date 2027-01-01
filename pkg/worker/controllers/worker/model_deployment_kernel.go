@@ -2825,7 +2825,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 
 	markInconclusive := func(detail, waveformReason string, fastRevert bool) string {
 		hold.InconclusiveWindows++
-		hold.PluginDiagnostics = pluginDiag
+		if pluginDiag != nil {
+			hold.PluginDiagnostics = pluginDiag
+		}
 		maxInc := effectiveSLOGateMaxInconclusiveWindows(gate)
 		expired := hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time)
 		if fastRevert || hold.InconclusiveWindows >= maxInc || expired {
@@ -2870,7 +2872,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			hold.Reason = "CanarySLOInconclusive"
 			hold.WaveformReason = ""
 			hold.Message = "canary observation deadline expired before warmup completed"
-			hold.PluginDiagnostics = pluginDiag
+			if pluginDiag != nil {
+				hold.PluginDiagnostics = pluginDiag
+			}
 			slot.CanaryHold = hold
 			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -2918,7 +2922,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			hold.Reason = "CanarySLOInconclusive"
 			hold.WaveformReason = ""
 			hold.Message = "canary observation deadline expired before a comparable window settled"
-			hold.PluginDiagnostics = pluginDiag
+			if pluginDiag != nil {
+				hold.PluginDiagnostics = pluginDiag
+			}
 			slot.CanaryHold = hold
 			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -3030,7 +3036,11 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			return markInconclusive("missing worker-rank kernel dispatch telemetry", "", false)
 		}
 		if deltaApplicable <= 0 {
-			zeroHitReason, fastRevert := classifyZeroHitInconclusive(pluginDiag)
+			effectiveDiag := pluginDiag
+			if effectiveDiag == nil {
+				effectiveDiag = hold.PluginDiagnostics
+			}
+			zeroHitReason, fastRevert := classifyZeroHitInconclusive(effectiveDiag)
 			return markInconclusive("applicable_invocations delta was 0 during canary window", zeroHitReason, fastRevert)
 		}
 		if deltaForgedHits <= 0 {

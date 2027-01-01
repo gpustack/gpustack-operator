@@ -3662,6 +3662,7 @@ func TestModelDeploymentKernel_CanaryZeroHitInconclusiveClassificationAndFastRev
 		totalCompleted     int64
 		maxInc             int32
 		pluginDiag         *runtimecontrol.PluginPostDeployDiagnostics
+		laterWindowNilDiag bool
 		wantRevertOnWin1   bool
 		wantWaveformReason string
 		wantCompilerFusion int
@@ -3702,6 +3703,19 @@ func TestModelDeploymentKernel_CanaryZeroHitInconclusiveClassificationAndFastRev
 				DispatchMode:         "torch_compile_graph",
 				NonGraphPassthroughs: 24,
 			},
+			wantRevertOnWin1:   false,
+			wantWaveformReason: waveformReasonZeroHitsNonGraphPassthru,
+			wantNonGraphPass:   24,
+		},
+		{
+			name:           "Window 2 nil plugin diagnostics does not overwrite Window 1 diagnostics",
+			totalCompleted: 45,
+			maxInc:         2,
+			pluginDiag: &runtimecontrol.PluginPostDeployDiagnostics{
+				DispatchMode:         "torch_compile_graph",
+				NonGraphPassthroughs: 24,
+			},
+			laterWindowNilDiag: true,
 			wantRevertOnWin1:   false,
 			wantWaveformReason: waveformReasonZeroHitsNonGraphPassthru,
 			wantNonGraphPass:   24,
@@ -3808,12 +3822,12 @@ func TestModelDeploymentKernel_CanaryZeroHitInconclusiveClassificationAndFastRev
 				clock: func() time.Time { return clockNow },
 			}
 			pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-zh-0"}}
-			makeState := func(winStart, winEnd time.Time) *ModelDeploymentKernelRuntimeState {
+			makeState := func(winStart, winEnd time.Time, diag *runtimecontrol.PluginPostDeployDiagnostics) *ModelDeploymentKernelRuntimeState {
 				st := &ModelDeploymentKernelRuntimeState{
 					BootID: "boot-zh", Ready: true,
 					DispatchManifestDigest:      mka.Status.Resolved.DispatchManifestDigest,
 					LoadedKernelKeys:            []string{targetKey},
-					PluginPostDeployDiagnostics: cloneRuntimePluginDiagnostics(tc.pluginDiag),
+					PluginPostDeployDiagnostics: cloneRuntimePluginDiagnostics(diag),
 					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
 						WorkerBootID:           "wb-zh",
 						Rank:                   0,
@@ -3838,7 +3852,7 @@ func TestModelDeploymentKernel_CanaryZeroHitInconclusiveClassificationAndFastRev
 			}
 
 			// Window 1 evaluation.
-			st1 := makeState(t0, clockNow)
+			st1 := makeState(t0, clockNow, tc.pluginDiag)
 			_ = rec.evaluateReplacementSlotCanarySLOGate(
 				context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st1},
 			)
@@ -3868,7 +3882,11 @@ func TestModelDeploymentKernel_CanaryZeroHitInconclusiveClassificationAndFastRev
 			for w := int32(2); w <= tc.maxInc; w++ {
 				winStart := curSlot.CanaryHold.WindowStartedAt.Time
 				clockNow = winStart.Add(65 * time.Second)
-				stW := makeState(winStart, clockNow)
+				winDiag := tc.pluginDiag
+				if tc.laterWindowNilDiag {
+					winDiag = nil
+				}
+				stW := makeState(winStart, clockNow, winDiag)
 				_ = rec.evaluateReplacementSlotCanarySLOGate(
 					context.Background(), &liveMD, &liveMD.Spec.Roles[0], curSlot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{stW},
 				)
