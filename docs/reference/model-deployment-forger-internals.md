@@ -132,9 +132,9 @@ perKernelTimeoutSeconds = runnerBudget / effectiveMaxKernels   (0 when effective
 }
 ```
 
-After `forge-runner` (and `forge-stage-sentinel` in `External` mode) exits `0`,
-`initContainer: forge-verifier` mounts `forge-output` read-only and writes
-`forge-verified/verification-report.json` (`gpustack-forge-verification/v1`, `16 MiB` `emptyDir`).
+After `forge-runner` exits `0`, `initContainer: forge-verifier` mounts `forge-output` and
+`forge-engine-plugin` read-only and writes `forge-verified/verification-report.json`
+(`gpustack-forge-verification/v1`, `16 MiB` `emptyDir`).
 
 The verifier asserts `overallStatus: "PASSED"` (`failedCount == 0` and `passedCount > 0`),
 `evaluation.status == "PASSED"`, element-wise `allclose` within `atol` and `rtol`
@@ -147,34 +147,34 @@ on `< 0.25 us` or a `"graph is empty"` warning.
 
 ### Sandbox container pipeline
 
-`ForgeSandbox` runs sequential init containers before `forge-hold` (six containers in `External`
-mode when `forger-enable-engine-plugin` is `true`, four when disabled, and three in `Mock` mode):
+`ForgeSandbox` runs sequential init containers before `forge-hold` (up to six containers in
+`External` mode when both `stateOutput.enabled` and `forger-enable-engine-plugin` are `true`, or
+three in `Mock` mode):
 
-1. **`initContainer: forge-stage-sentinel`** (`External` mode): Copies built-in
-   `gpustack-engine-sentinel` into a read-only `forge-sentinel` `emptyDir` for `forge-baseline` and
-   `forge-verifier`. When `stateOutput.enabled=true`, it always runs first and also installs the
-   static `/usr/bin/gpustack-forge-step` binary (`0755`) into a separate `16 MiB` `forge-tools`
-   `emptyDir` mounted read-only on `forge-runner` and `forge-verifier` (`forge-runner` never mounts
-   `forge-sentinel`).
+1. **`initContainer: forge-stage-tools`** (`External` mode when `stateOutput.enabled=true`):
+   Copies the static `/usr/bin/gpustack-forge-step` binary (`0755`) into a read-only `16 MiB`
+   `forge-tools` `emptyDir` mounted on `forge-runner` and `forge-verifier`.
 2. **`initContainer: stage-engine-plugin`** (`External` mode when `forger-enable-engine-plugin` is
    `true`): Zero-GPU PSA-`baseline` container running `sandbox.runner.image` that copies
    `GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE` (default `/opt/gpustack/engine-plugin`) into a `32 MiB`
    `forge-engine-plugin` `emptyDir` when `forge-engine-plugin.yaml` exists, or exits `0` cleanly.
-3. **`initContainer: forge-baseline`** (`External` mode when `forger-enable-engine-plugin` is
-   `true`): Runs `python3 -m gpustack_engine_sentinel.forge_baseline` inside `spec.EngineImage` on
-   the sandbox GPU, sharing `forge-verifier`'s `cold_l2_graph` timing driver to measure per-bucket
-   engine baselines into a `16 MiB` `forge-baseline` `emptyDir` (`engine-baselines.json`). Enforces
-   an internal wall-clock cap (`min(60, max(15, activeDeadlineSeconds/20))`), cleans
-   `/tmp/forge-baseline-*`, and exits `0` fail-open on partial or degraded calibration.
-4. **`initContainer: forge-runner`**: Reads `forge-request.json`, `definitions/*.json`,
-   `workloads/*.jsonl`, optional `capture-units/*.json`, and read-only
+   Mounted **`readOnly: true`** at `/var/run/gpustack/forge/plugin` in `forge-baseline`,
+   `forge-runner`, and `forge-verifier`.
+3. **`initContainer: forge-baseline`** (`External` mode, plugin enabled): Mounts
+   `forge-engine-plugin` read-only and runs `python3 -m forgevo_verifier baseline` inside
+   `spec.EngineImage` to write `engine-baselines.json` (`gpustack-forge-baseline/v1`, `16 MiB`
+   `emptyDir`). Caps runtime at `min(60, max(15, activeDeadlineSeconds/20))`, cleans
+   `/tmp/forge-baseline-*`, and exits `0` fail-open on partial calibration.
+4. **`initContainer: forge-runner`**: Mounts `forge-engine-plugin` read-only and reads
+   `forge-request.json`, `definitions/*.json`, `workloads/*.jsonl`, optional
+   `capture-units/*.json`, and read-only
    `GPUSTACK_FORGE_BASELINE_FILE=/var/run/gpustack/forge/baseline/engine-baselines.json`, writing
    outputs into `forge-output`.
 5. **`initContainer: forge-verifier`**: Mounts `forge-output` and `forge-engine-plugin` read-only
-   (never mounts `forge-baseline`), sets `GPUSTACK_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE=1`,
-   audits integrity and checksums, independently measures stock baselines and candidate kernels on
-   the sandbox GPU, rejects `pytorch_fallback` baselines (`PYTORCH_FALLBACK_BASELINE_REJECTED`),
-   enforces *`minSpeedupRatio`* and numerical tolerances, and writes `verification-report.json`.
+   (never `forge-baseline`), sets `GPUSTACK_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE=1`, and runs
+   `python3 -m forgevo_verifier verify` inside `spec.EngineImage`. Audits checksums, measures
+   baselines and candidates via `forgevo_measure`, rejects `pytorch_fallback` baselines, enforces
+   *`minSpeedupRatio`* and numerical tolerances, and writes `verification-report.json`.
 6. **`forge-hold` main container**: Runs `gpustack-operator model-forger hold` so the `Pod` stays
    `Running` after all init containers exit `0` while the seed `Node`'s `model-manager` ingests
    `forge-output` from kubelet's `emptyDir`.
@@ -188,7 +188,7 @@ mode when `forger-enable-engine-plugin` is `true`, four when disabled, and three
 |---|---|---|
 | Pod envelope | `priorityClassName`, `activeDeadlineSeconds` (`60..14400`, default `3600`), `outputSizeLimit` (`64Mi..16Gi`, default `2Gi`), `imagePullSecrets` (`<= 32` DNS-1123 subdomain names, unique) | PSA `baseline`-hardened (`Privileged: false`, `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`; `RunAsUser`/`RunAsNonRoot`/`FSGroup` intentionally unset so stock verifier and GPU/ROCm images use their default `USER`). Bounded writable `/tmp` `emptyDir` (`2Gi`), no Docker socket, and TCP `9095` `metrics` port on `forge-runner`. `imagePullSecrets` merges target `role.imagePullSecrets` before `sandbox.imagePullSecrets` (deduplicated in order). |
 | Network isolation | Opt-in `network-isolation-pod-cidrs` `Setting` (`worker.networkIsolationPodCIDRs`) | When set, `NetworkIsolationReconciler` renders `gpustack-forger-sandbox-isolation` in every non-reserved namespace: ingress TCP `9095` from operator namespace only; egress to operator-namespace broker ports (`8080`, `443`, `8443`), `0.0.0.0/0` excluding configured pod CIDRs, and port-scoped DNS (`53/UDP`, `53/TCP`). Pod CIDRs alone do not exclude node IPs, service CIDRs, or `169.254.169.254/32`. |
-| `runnerMode` & `runner` | `External` (default; requires `runner != nil` in `Shadow`/`Active`, optional in `ObserveOnly`; `runner.image` `<= 512` chars matching `forger-allowed-runner-image-prefixes`) or `Mock` (rejects non-nil `runner`, running `model-forger mock` and `model-forger verify`); `imagePullPolicy`; `command` & `args` (`<= 64` entries, `<= 4096` bytes each, no NUL `\x00`) | `runner.{imagePullPolicy,command,args,env,envFrom}` applies strictly to `initContainer: forge-runner` and is never exposed to `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`. `TerminationMessagePolicy: FallbackToLogsOnError` runs on `forge-runner` and `forge-verifier`, parsed via `LastNonEmptyLine`. |
+| `runnerMode` & `runner` | `External` (default; requires `runner != nil` in `Shadow`/`Active`, optional in `ObserveOnly`; `runner.image` `<= 512` chars matching `forger-allowed-runner-image-prefixes`) or `Mock` (rejects non-nil `runner`, running `model-forger mock` and `model-forger verify`); `imagePullPolicy`; `command` & `args` (`<= 64` entries, `<= 4096` bytes each, no NUL `\x00`) | `runner.{imagePullPolicy,command,args,env,envFrom}` applies strictly to `initContainer: forge-runner` and is never exposed to `forge-stage-tools`, `forge-verifier`, or `forge-hold`. `TerminationMessagePolicy: FallbackToLogsOnError` runs on `forge-runner` and `forge-verifier`, parsed via `LastNonEmptyLine`. |
 | `executionMode` | `BrokeredIsolatedWorker` (default), `BrokeredTemplateParameterized`, `DevOnly` | Operator derives promotion eligibility from admission policy and realized sandbox `Pod` spec, blocking `Active` promotion on `DevOnly` or `Unverified` sandboxes (`UnverifiedRunnerPromotionBlocked`) regardless of runner output claims. |
 | `runner.env` & `runner.envFrom` | `env` (`<= 64` unique valid names `<= 256` chars; mutually exclusive `value` vs `valueFrom.{configMapKeyRef,secretKeyRef}`, no downward API); `envFrom` (`<= 16` entries, one of `configMapRef`/`secretRef`, optional `prefix`) | Case-insensitive `GPUSTACK_FORGE_*` names and `envFrom[].prefix` values are rejected at admission and stripped defensively in `BuildSandboxPod`. Operator always sets `GPUSTACK_FORGE_INPUT_DIR`, `GPUSTACK_FORGE_OUTPUT_DIR`, `GPUSTACK_FORGE_STATE_DIR`, `GPUSTACK_FORGE_PREVIOUS_STATE_DIR`, `GPUSTACK_FORGE_ENGINE_IMAGE`, and `GPUSTACK_FORGE_KB_DIR` in `Env` (empty when unmounted/unset) so they override `EnvFrom`. |
 | `stateOutput` & step wrapper | `stateOutput.enabled` (default `false`), `stateOutput.sizeLimit` (`64Mi..1Gi`, default `256Mi`); requires non-empty `runner.command` when `enabled=true` in `External` mode | Mounts `forge-state` writable at `/var/run/gpustack/forge/state` on `forge-runner` only. Adds `forge-step` `emptyDir` (`1Mi`) plus (in `External` mode) a `16Mi` `forge-tools` `emptyDir` carrying the static `gpustack-forge-step` binary mounted read-only on `forge-runner` and `forge-verifier` (`Mock` mode invokes `/usr/bin/gpustack-forge-step` directly from the operator image). `gpustack-forge-step` (`pkg/modelforger/step`) forwards POSIX signals to the child process group (`-pgid`), reaps PID 1 orphans, bounds post-exit pipe draining, writes `0644` `runner-exit-code` and `gpustack-step-v1` `/dev/termination-log`, and exits `0` to kubelet so `forge-hold` stays alive across non-zero exits until state ingest finishes. Note: distroless runner images require `forger-enable-engine-plugin=false` because `stage-engine-plugin` still uses `/bin/sh`. |
@@ -199,7 +199,7 @@ mode when `forger-enable-engine-plugin` is `true`, four when disabled, and three
 
 `spec.sandbox.knowledgePacks[]` mounts up to `16` read-only packs into `initContainer: forge-runner`
 at `/var/run/gpustack/forge/kb/<name>` and sets `GPUSTACK_FORGE_KB_DIR=/var/run/gpustack/forge/kb`.
-Packs never mount on `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`.
+Packs never mount on `forge-stage-tools`, `forge-verifier`, or `forge-hold`.
 
 | Source field | Contract | Failure or hold |
 |---|---|---|
@@ -250,19 +250,18 @@ worker restarts without an extra CRD field. Unparseable messages release the hol
 - **`/dev/shm` budget**: Temporary traces stage under `/dev/shm/gpustack-probe/<probe_id>/` with a
   wall-clock cap of `15 s` and byte cap `min(64 MiB, 5% of shmSize)`. All ranks unlink raw traces
   in a `finally` block; only the API-server latch sweeps orphaned directories older than `60 s`.
-- **Engine dispatch**: vLLM dispatches step-counted `torch.profiler.profile` to rank 0 via
-  `collective_rpc(..., unique_reply_rank=0)` (returning `422 unsupported_engine_version` if absent)
-  with enriched `raw_model_metadata` (`weight_dtypes`, `_buffers`, depth-2 `quantization_config`,
-  `model_class`, PP-scaled `num_hidden_layers`) and `fx_graphs`.
-- **SGLang snapshot and FX observer**: SGLang calls `TokenizerManager.start_profile` and fetches
-  rank-0 `live_modules` and `fx_graphs` via an on-demand `/dev/shm` probe sidecar (zero bloat on
-  `get_internal_state`). `fx_observer.py` captures deduplicated, privacy-stripped FX graphs
-  (`<= 16` graphs, `<= 512` nodes, `<= 128 KiB`) without mutating graphs or retaining tensors.
-- **Startup kernel loader**: When `GPUSTACK_KERNEL_ARTIFACT_DIR=/var/lib/gpustack/kernels` is set,
-  sentinel lazily loads `dispatch-manifest.json` before CUDA/HIP Graph capture without mutating
-  `VLLM_PLUGINS` or `argv`. Each rank reports `loaded_kernel_keys`, `dispatch_manifest_digest`,
-  and optional `kernel_load_error` (`unsupported_kernel_artifact`) on
-  `/gpustack/v1/runtime_config` and `/gpustack/v1/ready`.
+- **Engine dispatch**: vLLM dispatches rank-0 plugin probe RPCs via
+  `collective_rpc(..., unique_reply_rank=0)` (returning `422 unsupported_engine_version` if absent).
+  All profiler trace capture, model-metadata extraction, and FX-graph observation run inside the
+  `:ro`-mounted `forgevo_plugin` bundle rather than `engine-sentinel`.
+- **SGLang runtime control**: SGLang hooks manage live runtime-config updates, readiness, and
+  per-rank kernel status reporting via `get_internal_state`, delegating probe and kernel dispatch
+  to the `:ro`-mounted plugin bundle.
+- **Startup kernel dispatch**: When `GPUSTACK_KERNEL_ARTIFACT_DIR=/var/lib/gpustack/kernels` and
+  `GPUSTACK_FORGE_ENGINE_PLUGIN_DIR` are set, `plugin_host.py` lazily delegates `load_model` hooks
+  to the verified plugin without mutating `VLLM_PLUGINS` or `argv`. Each rank reports
+  `loaded_kernel_keys`, `dispatch_manifest_digest`, and optional `kernel_load_error`
+  (`unsupported_kernel_artifact`) on `/gpustack/v1/runtime_config` and `/gpustack/v1/ready`.
 - **Compile-cache isolation**: `ModelDeployment` folds `KernelManifestDigest` into
   `ModelDeploymentCompileCacheInput` to isolate compiled-graph leaves (`VLLM_CACHE_ROOT`,
   `SGLANG_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`) while preserving weights and JIT caches under
@@ -280,24 +279,23 @@ synthetic input generators, and engine-specific layer hooks live inside the stag
   four methods (`discover_and_probe`, `build_stock_callable`, `generate_inputs`,
   `install_dispatch`), verifies SHA-256 digests (`spec.checksums` / `checksums.sha256`) under
   `python/`, and rejects symlinks, traversal, ELF magic, forbidden extensions, and unlisted files.
-- **Probe delegation**: `probe.py` fails closed (`503 engine_plugin_required`) without a staged
-  plugin, invokes `discover_and_probe(engine_ctx, budget)` with `raw_model_metadata` and in-process
-  `fx_graphs`, filters `CaptureUnit` records (`custom_op` and `fx_subgraph`) against 4-step
-  security exclusions and `2..12` node bounds, sanitizes optional `model_profile` (`<= 4 KiB`), and
-  sets `diagnostics.engine_plugin_active: true`.
-- **Verifier delegation**: `forge_verifier.py` requires a plugin and `CaptureUnit`
-  (`ENGINE_PLUGIN_REQUIRED` / `CAPTURE_UNIT_MISSING`), uses ~2 KB seeded GPU recipe IPC
-  (`>= 16 MiB`), compares outputs via `tensor_compare.py`, and keeps `verification-report.json`
-  authority.
-- **Baseline honesty gate**: `forge_verifier.py` and `model-manager` ingest reject
+- **Probe and control delegation**: `probe.py` and `server.py` delegate `/gpustack/v1/probe`,
+  `/gpustack/v1/apply-artifact`, `/gpustack/v1/revert-artifact`, and `/gpustack/v1/diagnostics`
+  through `plugin_host.py` to the `:ro`-mounted plugin, returning clean unsupported/no-op responses
+  when no plugin is mounted while keeping pause, readiness, drain, and Goodput endpoints active.
+- **Verifier delegation**: `forge-baseline` and `forge-verifier` execute `forgevo_verifier` and
+  `forgevo_measure` directly from the `:ro`-mounted `forge-engine-plugin` bundle, keeping
+  `verification-report.json` (`gpustack-forge-verification/v1`) and `engine-baselines.json`
+  (`gpustack-forge-baseline/v1`) schemas intact.
+- **Baseline honesty gate**: `forgevo_verifier` and `model-manager` ingest reject
   `pytorch_fallback` baselines (`PYTORCH_FALLBACK_BASELINE_REJECTED`). Production External
   sandboxes set `GPUSTACK_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE=1`, requiring explicit
   `__gpustack_baseline_source__ == "engine_native"`.
-- **Serving-Pod dispatch**: `kernel_loader.py` (installed lazily via `__init__.py` bootstrap)
-  wraps worker `load_model` to call `install_plugin_dispatch` with a verified
-  `PluginDeviceLauncherAdapter` (`.cubin`/`.hsaco` only) and merges `DispatchStatsHandle` counters
-  into `/gpustack/v1/runtime_config`. Bound non-`takeOver` serving `Pod`s stage the plugin via
-  `stage-engine-plugin` when `forger-binding` sets `enginePluginImage` and plugin staging is on.
+- **Serving-Pod dispatch**: `plugin_host.py` (installed lazily via `__init__.py` bootstrap) wraps
+  worker `load_model` to delegate `install_dispatch` to the verified plugin and aggregates per-rank
+  dispatch counters into `/gpustack/v1/runtime_config`. Bound non-`takeOver` serving `Pod`s stage
+  the plugin via `stage-engine-plugin` when `forger-binding` sets `enginePluginImage` and plugin
+  staging is on.
 
 ## Local emptyDir ingestion
 
@@ -597,6 +595,11 @@ Each role persists `status.roles[].sloState` (`sloFingerprint`, `promotedGoodput
   expiring `reopenWindowSeconds` resets `reopenAttempts` to `0`; sub-target promotions preserve
   `reopenAttempts` so repeated marginal rollouts terminate deterministically at
   `ReopenBudgetExhausted`.
+- **Verification circuit breaker**: On `VerificationFailed`, the controller parses failed
+  `(localKernelKey, failureClass)` entries into `LastPostDeployFeedback` (`failedOps`) and
+  increments `status.roles[].consecutiveOpFailures` (`maxItems: 32`), scoped to operator and
+  forgevo image digests. Reaching `spec.rollout.maxConsecutiveOpFailures` (default `2`, `1..16`)
+  emits `KernelOpCircuitBroken` and adds the key to `excludedKernelKeys` until a digest changes.
 - **Skip and deferral guards**: When total non-overlapped kernel share cannot close the Goodput
   gap, the pass records `Skipped` (`SLOGapUnreachableByKernel`). When total share can close the gap
   but unforged keys alone cannot during the first deficit window (`DeficitWindows == 1`), the pass
@@ -623,7 +626,7 @@ Each role persists `status.roles[].sloState` (`sloFingerprint`, `promotedGoodput
 
 - **Self-contained kernel trees**: `dispatch-manifest.json` entries optionally declare
   `sourcePath` (`^(?:inherited/[0-9a-f]{8}/)?sources/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:cu|hip|py)$`)
-  and `sourceSha256` covered by top-level `checksums`. `forge_verifier.py` partial-pass filtering
+  and `sourceSha256` covered by top-level `checksums`. `forgevo_verifier` partial-pass filtering
   and `ingest/merge.go` cumulative base-tree merging preserve `sourcePath`/`sourceSha256` 1:1,
   and `extractSourceSHA256ByKey` prefers `sourceSha256` over `solutionSha256` on `device_aot`.
 - **Fail-closed plugin boundary**: `POST /model/v1/kernel-sources` requires `gpustack-model-ingest`

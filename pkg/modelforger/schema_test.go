@@ -2,6 +2,7 @@ package modelforger
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -2524,6 +2525,37 @@ func TestValidatePostDeployFeedbackCanarySLOInconclusive(t *testing.T) {
 			},
 		},
 		{
+			name: "admits VerificationFailed with structured failedOps",
+			entry: ForgePostDeployFeedbackEntry{
+				Generation:         2,
+				Verdict:            string(workercore.ModelDeploymentForgerPostDeployVerdictVerificationFailed),
+				Reason:             "VerificationFailed",
+				Message:            "forge-verifier rejected rmsnorm candidate",
+				AffectedKernelKeys: []string{rmsKey},
+				FailedOps: []ForgePostDeployFailedOp{
+					{
+						LocalKernelKey:         rmsKey,
+						OpFamily:               "fused_add_rmsnorm",
+						NormalizedFailureClass: "HOT_L2_WALL_CLOCK_TIMEOUT",
+						Reason:                 "parent wall-clock exceeded budget",
+					},
+				},
+			},
+		},
+		{
+			name: "rejects failedOps entry with empty normalizedFailureClass",
+			entry: ForgePostDeployFeedbackEntry{
+				Generation: 2,
+				Verdict:    string(workercore.ModelDeploymentForgerPostDeployVerdictVerificationFailed),
+				FailedOps: []ForgePostDeployFailedOp{
+					{
+						LocalKernelKey: rmsKey,
+					},
+				},
+			},
+			wantErr: "normalizedFailureClass",
+		},
+		{
 			name: "rejects unknown verdict",
 			entry: ForgePostDeployFeedbackEntry{
 				Generation: 1,
@@ -2544,4 +2576,36 @@ func TestValidatePostDeployFeedbackCanarySLOInconclusive(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestValidateForgeRequestExcludedKernelKeys(t *testing.T) {
+	t.Parallel()
+
+	baseReq := func(excluded []string) *ForgeRequest {
+		return &ForgeRequest{
+			SchemaVersion:      ForgeRequestSchemaVersion,
+			Engine:             "vLLM",
+			EngineVersion:      "0.36",
+			Manufacturer:       "amd",
+			Architecture:       "gfx942",
+			TargetKernelKeys:   []string{"vllm/0.36/amd/gfx942/moe_grouped_gemm/2222222222222222"},
+			ExcludedKernelKeys: excluded,
+			MinSpeedupRatio:    1.05,
+			Atol:               1e-2,
+			Rtol:               1e-2,
+		}
+	}
+
+	require.NoError(t, ValidateForgeRequest(baseReq([]string{"vllm/0.36/amd/gfx942/rmsnorm/1111111111111111"})))
+	require.ErrorContains(t, ValidateForgeRequest(baseReq([]string{""})), "excludedKernelKeys[0]")
+	require.ErrorContains(t, ValidateForgeRequest(baseReq([]string{
+		"vllm/0.36/amd/gfx942/rmsnorm/1111111111111111",
+		"vllm/0.36/amd/gfx942/rmsnorm/1111111111111111",
+	})), "duplicate excludedKernelKeys")
+
+	tooMany := make([]string, MaxExcludedKernelKeys+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("vllm/0.36/amd/gfx942/rmsnorm/%016x", i)
+	}
+	require.ErrorContains(t, ValidateForgeRequest(baseReq(tooMany)), "exceeds max")
 }

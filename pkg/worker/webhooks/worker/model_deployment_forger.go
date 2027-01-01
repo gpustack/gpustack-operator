@@ -68,6 +68,9 @@ const (
 	modelDeploymentForgerDefaultMaxRetainedGenerations = 3
 	modelDeploymentForgerMinRetainedGenerations        = 1
 	modelDeploymentForgerMaxRetainedGenerations        = 16
+	modelDeploymentForgerDefaultMaxConsecutiveOpFail   = int32(2)
+	modelDeploymentForgerMinConsecutiveOpFail          = int32(1)
+	modelDeploymentForgerMaxConsecutiveOpFail          = int32(16)
 	modelDeploymentForgerDefaultFailureTimeoutSeconds  = 600
 	modelDeploymentForgerMinFailureTimeoutSeconds      = 1
 
@@ -306,6 +309,9 @@ func defaultModelDeploymentForger(mdf *workercore.ModelDeploymentForger) {
 	}
 	if mdf.Spec.Rollout.FailureTimeoutSeconds == 0 {
 		mdf.Spec.Rollout.FailureTimeoutSeconds = modelDeploymentForgerDefaultFailureTimeoutSeconds
+	}
+	if mdf.Spec.Rollout.MaxConsecutiveOpFailures == nil {
+		mdf.Spec.Rollout.MaxConsecutiveOpFailures = ptr.To(modelDeploymentForgerDefaultMaxConsecutiveOpFail)
 	}
 	if gate := mdf.Spec.Rollout.SLOGate; gate != nil {
 		if gate.ObservationWindowSeconds == 0 {
@@ -1480,6 +1486,15 @@ func validateModelDeploymentForgerRollout(rollout *workercore.ModelDeploymentFor
 		errs = append(errs, field.Invalid(
 			rolloutPath.Child("failureTimeoutSeconds"), rollout.FailureTimeoutSeconds,
 			fmt.Sprintf("must be at least %d second", modelDeploymentForgerMinFailureTimeoutSeconds),
+		))
+	}
+	if rollout.MaxConsecutiveOpFailures != nil &&
+		(*rollout.MaxConsecutiveOpFailures < modelDeploymentForgerMinConsecutiveOpFail ||
+			*rollout.MaxConsecutiveOpFailures > modelDeploymentForgerMaxConsecutiveOpFail) {
+		errs = append(errs, field.Invalid(
+			rolloutPath.Child("maxConsecutiveOpFailures"), *rollout.MaxConsecutiveOpFailures,
+			fmt.Sprintf("must be between %d and %d",
+				modelDeploymentForgerMinConsecutiveOpFail, modelDeploymentForgerMaxConsecutiveOpFail),
 		))
 	}
 	if rollout.SLOGate != nil {

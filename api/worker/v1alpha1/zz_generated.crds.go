@@ -7805,6 +7805,17 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 													},
 													Minimum: ptr.To[float64](1),
 												},
+												"maxConsecutiveOpFailures": {
+													Description: "MaxConsecutiveOpFailures caps how many consecutive identical (localKernelKey, failureClass)\nVerificationFailed outcomes are allowed per (operatorImageDigest, forgevoImageDigest) before\nthe controller circuit-breaks that localKernelKey and excludes it from subsequent\nForgeRequest generations (1 to 16, default 2).",
+													Type:        "integer",
+													Format:      "int32",
+													Default: &v1.JSON{
+														Raw: []byte(`2`),
+													},
+													Maximum:  ptr.To[float64](16),
+													Minimum:  ptr.To[float64](1),
+													Nullable: true,
+												},
 												"maxRetainedGenerations": {
 													Description: "MaxRetainedGenerations is the number of recent ModelKernelArtifact generations retained per\nrole before unreferenced older generations are pruned (1 to 16, default 3).",
 													Type:        "integer",
@@ -8578,6 +8589,78 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 															},
 															Nullable: true,
 														},
+														"consecutiveOpFailures": {
+															Description: "ConsecutiveOpFailures tracks consecutive identical (localKernelKey, failureClass)\nVerificationFailed outcomes scoped to (operatorImageDigest, forgevoImageDigest), bounded to\n32 entries. Once count reaches rollout.maxConsecutiveOpFailures (default 2), the key is\ncircuit-broken and excluded from subsequent ForgeRequest generations until either image\ndigest changes.",
+															Type:        "array",
+															MaxItems:    ptr.To[int64](32),
+															Items: &v1.JSONSchemaPropsOrArray{
+																Schema: &v1.JSONSchemaProps{
+																	Type: "object",
+																	Required: []string{
+																		"localKernelKey",
+																		"failureClass",
+																		"count",
+																	},
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"circuitBroken": {
+																			Description: "CircuitBroken is true once Count reached rollout.maxConsecutiveOpFailures.",
+																			Type:        "boolean",
+																		},
+																		"count": {
+																			Description: "Count is the number of consecutive generations that failed with this (localKernelKey, failureClass).",
+																			Type:        "integer",
+																			Format:      "int32",
+																			Minimum:     ptr.To[float64](1),
+																		},
+																		"failureClass": {
+																			Description: "FailureClass is the normalized machine-readable verifier failure class.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](128),
+																			MinLength:   ptr.To[int64](1),
+																		},
+																		"forgevoImageDigest": {
+																			Description: "ForgevoImageDigest records the forgevo runner image digest or reference active when Count was recorded.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](256),
+																		},
+																		"lastFailureAt": {
+																			Description: "LastFailureAt records when Count was last incremented.",
+																			Type:        "string",
+																			Format:      "date-time",
+																			Nullable:    true,
+																		},
+																		"lastGeneration": {
+																			Description: "LastGeneration is the most recent forge generation that incremented Count.",
+																			Type:        "integer",
+																			Format:      "int64",
+																		},
+																		"lastReason": {
+																			Description: "LastReason records the truncated diagnostic reason from the most recent verification failure.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](512),
+																		},
+																		"localKernelKey": {
+																			Description: "LocalKernelKey is the canonical single-GPU kernel key that failed verification.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](256),
+																			MinLength:   ptr.To[int64](1),
+																		},
+																		"opFamily": {
+																			Description: "OpFamily is the operator family segment extracted from LocalKernelKey.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](64),
+																		},
+																		"operatorImageDigest": {
+																			Description: "OperatorImageDigest records the operator image digest or reference active when Count was recorded.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](256),
+																		},
+																	},
+																},
+															},
+															Nullable:  true,
+															XListType: ptr.To[string]("atomic"),
+														},
 														"forgeStateRef": {
 															Description: "ForgeStateRef names the state artifact published for this role's most recent generation,\nrecorded when the state ingest completes, whatever the kernel verdict turns out to be.",
 															Type:        "object",
@@ -9157,6 +9240,46 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																					Type:        "string",
 																					MaxLength:   ptr.To[int64](253),
 																				},
+																				"failedOps": {
+																					Description: "FailedOps records structured per-kernel verification failures when Verdict is VerificationFailed.",
+																					Type:        "array",
+																					MaxItems:    ptr.To[int64](32),
+																					Items: &v1.JSONSchemaPropsOrArray{
+																						Schema: &v1.JSONSchemaProps{
+																							Type: "object",
+																							Required: []string{
+																								"localKernelKey",
+																								"normalizedFailureClass",
+																							},
+																							Properties: map[string]v1.JSONSchemaProps{
+																								"localKernelKey": {
+																									Description: "LocalKernelKey is the canonical LocalKernelKey that failed verification.",
+																									Type:        "string",
+																									MaxLength:   ptr.To[int64](256),
+																									MinLength:   ptr.To[int64](1),
+																								},
+																								"normalizedFailureClass": {
+																									Description: "NormalizedFailureClass is the normalized machine-readable verifier failure class.",
+																									Type:        "string",
+																									MaxLength:   ptr.To[int64](128),
+																									MinLength:   ptr.To[int64](1),
+																								},
+																								"opFamily": {
+																									Description: "OpFamily is the operator family segment extracted from LocalKernelKey.",
+																									Type:        "string",
+																									MaxLength:   ptr.To[int64](64),
+																								},
+																								"reason": {
+																									Description: "Reason is the truncated diagnostic reason from forge-verifier.",
+																									Type:        "string",
+																									MaxLength:   ptr.To[int64](512),
+																								},
+																							},
+																						},
+																					},
+																					Nullable:  true,
+																					XListType: ptr.To[string]("atomic"),
+																				},
 																				"generation": {
 																					Description: "Generation is the forge generation number associated with the evaluated artifact.",
 																					Type:        "integer",
@@ -9386,7 +9509,7 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																					Nullable: true,
 																				},
 																				"verdict": {
-																					Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\",\n\"ReopenedPostPromotionSLO\", or \"CanarySLOInconclusive\").",
+																					Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\",\n\"ReopenedPostPromotionSLO\", \"CanarySLOInconclusive\", or \"VerificationFailed\").",
 																					Type:        "string",
 																					Enum: []v1.JSON{
 																						{
@@ -9400,6 +9523,9 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																						},
 																						{
 																							Raw: []byte(`"CanarySLOInconclusive"`),
+																						},
+																						{
+																							Raw: []byte(`"VerificationFailed"`),
 																						},
 																					},
 																				},

@@ -3255,6 +3255,7 @@ func appendPostDeployFeedback(
 	entry.Reason = modelforger.SanitizePostDeployText(entry.Reason, modelforger.MaxPostDeployReasonBytes, true)
 	entry.Message = modelforger.SanitizePostDeployText(entry.Message, modelforger.MaxPostDeployMessageBytes, true)
 	entry.AffectedKernelKeys = sanitizeAffectedKernelKeys(entry.AffectedKernelKeys)
+	entry.FailedOps = sanitizePostDeployFailedOps(entry.FailedOps)
 	entry.SourceSHA256ByKey = sanitizeSourceSHA256ByKey(entry.SourceSHA256ByKey)
 	if len(entry.RegimeDeltas) > 0 {
 		limit := min(len(entry.RegimeDeltas), 4)
@@ -3324,13 +3325,153 @@ type verifierFailurePayload struct {
 	} `json:"failed"`
 }
 
-// extractVerificationFailedKernelKeys parses the structured JSON failure summary emitted by
-// forge-verifier (e.g. `forge-verifier FAILED: {"error": "...", "failed": [...]}`).
-// When the JSON is complete and lists failed keys, it returns those sanitized keys with
-// complete=true. When the termination message was truncated (for example at Kubernetes' 4 KiB
-// cap) or unparseable, it returns complete=false so callers can fall back to artifact-wide
-// demotion rather than missing truncated keys.
-func extractVerificationFailedKernelKeys(rawMsg string) ([]string, bool) {
+var (
+	verifierExplicitClassCodeRe = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,}(?:_[A-Z0-9]{1,}){1,7})\b`)
+	verifierFailureNormalizeRe  = regexp.MustCompile(`[^a-zA-Z]+`)
+)
+
+const (
+	defaultMaxConsecutiveOpFailures int32 = 2
+	maxConsecutiveOpFailuresLimit   int32 = 16
+)
+
+func effectiveMaxConsecutiveOpFailures(mdf *workercore.ModelDeploymentForger) int32 {
+	if mdf == nil || mdf.Spec.Rollout.MaxConsecutiveOpFailures == nil {
+		return defaultMaxConsecutiveOpFailures
+	}
+	v := *mdf.Spec.Rollout.MaxConsecutiveOpFailures
+	if v < 1 {
+		return defaultMaxConsecutiveOpFailures
+	}
+	if v > maxConsecutiveOpFailuresLimit {
+		return maxConsecutiveOpFailuresLimit
+	}
+	return v
+}
+
+func extractOpFamilyFromKernelKey(localKernelKey string) string {
+	parts := strings.Split(strings.TrimSpace(localKernelKey), "/")
+	if len(parts) == 6 && strings.TrimSpace(parts[4]) != "" {
+		return modelforger.SanitizePostDeployText(parts[4], 64, false)
+	}
+	return ""
+}
+
+// normalizeVerifierFailureClass collapses volatile numeric values, paths, and timing details from
+// a forge-verifier entry reason into a stable machine-readable failure class so consecutive
+// identical failures for the same (localKernelKey, failureClass) trip the circuit breaker.
+func normalizeVerifierFailureClass(reason, topErr string) string {
+	candidates := []string{strings.TrimSpace(reason), strings.TrimSpace(topErr)}
+	for _, raw := range candidates {
+		if raw == "" {
+			continue
+		}
+		if m := verifierExplicitClassCodeRe.FindStringSubmatch(raw); len(m) >= 2 {
+			return modelforger.SanitizePostDeployText(m[1], modelforger.MaxPostDeployFailureClassBytes, false)
+		}
+	}
+	combined := strings.ToLower(strings.TrimSpace(reason))
+	if combined == "" {
+		combined = strings.ToLower(strings.TrimSpace(topErr))
+	}
+	switch {
+	case strings.Contains(combined, "speedup_factor"),
+		strings.Contains(combined, "minspeedupratio"),
+		strings.Contains(combined, "speedup"):
+		return "SPEEDUP_BELOW_THRESHOLD"
+	case strings.Contains(combined, "allclose"),
+		strings.Contains(combined, "max_abs_error"),
+		strings.Contains(combined, "max_relative_error"),
+		strings.Contains(combined, "numerical"),
+		strings.Contains(combined, "mismatch"),
+		strings.Contains(combined, "nan"),
+		strings.Contains(combined, "inf"):
+		return "NUMERICAL_MISMATCH"
+	case strings.Contains(combined, "hot_l2"),
+		strings.Contains(combined, "wall_clock"),
+		strings.Contains(combined, "wall-clock"),
+		strings.Contains(combined, "timed out"),
+		strings.Contains(combined, "timeout"):
+		return "TIMING_TIMEOUT"
+	case strings.Contains(combined, "admissibility"),
+		strings.Contains(combined, "traffic mass"),
+		strings.Contains(combined, "coverage"):
+		return "DISPATCH_ADMISSIBILITY_FAILED"
+	case strings.Contains(combined, "compile"),
+		strings.Contains(combined, "triton"),
+		strings.Contains(combined, "ptxas"),
+		strings.Contains(combined, "hipcc"),
+		strings.Contains(combined, "syntaxerror"):
+		return "COMPILE_ERROR"
+	case strings.Contains(combined, "canary"),
+		strings.Contains(combined, "guard"),
+		strings.Contains(combined, "alias"),
+		strings.Contains(combined, "degenerate"),
+		strings.Contains(combined, "empty graph"):
+		return "INTEGRITY_CHECK_FAILED"
+	}
+	if combined != "" {
+		tokens := strings.Fields(strings.TrimSpace(verifierFailureNormalizeRe.ReplaceAllString(combined, " ")))
+		if len(tokens) > 4 {
+			tokens = tokens[:4]
+		}
+		if len(tokens) > 0 {
+			norm := strings.ToUpper(strings.Join(tokens, "_"))
+			if len(norm) > 64 {
+				norm = norm[:64]
+			}
+			return norm
+		}
+	}
+	return "VERIFICATION_FAILED"
+}
+
+func sanitizePostDeployFailedOps(
+	in []workercore.ModelDeploymentForgerPostDeployFailedOp,
+) []workercore.ModelDeploymentForgerPostDeployFailedOp {
+	if len(in) == 0 {
+		return nil
+	}
+	limit := min(len(in), modelforger.MaxPostDeployFailedOps)
+	out := make([]workercore.ModelDeploymentForgerPostDeployFailedOp, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	for i := range in {
+		key := modelforger.SanitizePostDeployText(in[i].LocalKernelKey, modelforger.MaxPostDeployKernelKeyBytes, false)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		opFam := modelforger.SanitizePostDeployText(in[i].OpFamily, 64, false)
+		if opFam == "" {
+			opFam = extractOpFamilyFromKernelKey(key)
+		}
+		cls := modelforger.SanitizePostDeployText(in[i].NormalizedFailureClass, modelforger.MaxPostDeployFailureClassBytes, false)
+		if cls == "" {
+			cls = "VERIFICATION_FAILED"
+		}
+		reason := modelforger.SanitizePostDeployText(in[i].Reason, modelforger.MaxPostDeployFailedOpReasonBytes, true)
+		out = append(out, workercore.ModelDeploymentForgerPostDeployFailedOp{
+			LocalKernelKey:         key,
+			OpFamily:               opFam,
+			NormalizedFailureClass: cls,
+			Reason:                 reason,
+		})
+		if len(out) >= modelforger.MaxPostDeployFailedOps {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// extractVerificationFailedOps parses the structured JSON failure summary emitted by
+// forge-verifier into normalized per-op failures.
+func extractVerificationFailedOps(rawMsg string) ([]workercore.ModelDeploymentForgerPostDeployFailedOp, bool) {
 	idx := strings.IndexByte(rawMsg, '{')
 	if idx < 0 {
 		return nil, false
@@ -3342,20 +3483,282 @@ func extractVerificationFailedKernelKeys(rawMsg string) ([]string, bool) {
 	if len(payload.Failed) == 0 {
 		return nil, false
 	}
-	keys := make([]string, 0, len(payload.Failed))
+	ops := make([]workercore.ModelDeploymentForgerPostDeployFailedOp, 0, len(payload.Failed))
 	for _, item := range payload.Failed {
 		if item.Passed {
 			continue
 		}
-		if k := strings.TrimSpace(item.Key); k != "" {
-			keys = append(keys, k)
+		k := strings.TrimSpace(item.Key)
+		if k == "" {
+			continue
 		}
+		ops = append(ops, workercore.ModelDeploymentForgerPostDeployFailedOp{
+			LocalKernelKey:         k,
+			OpFamily:               extractOpFamilyFromKernelKey(k),
+			NormalizedFailureClass: normalizeVerifierFailureClass(item.Reason, payload.Error),
+			Reason:                 modelforger.SanitizePostDeployText(item.Reason, modelforger.MaxPostDeployFailedOpReasonBytes, true),
+		})
 	}
-	sanitized := sanitizeAffectedKernelKeys(keys)
+	sanitized := sanitizePostDeployFailedOps(ops)
 	if len(sanitized) == 0 {
 		return nil, false
 	}
 	return sanitized, true
+}
+
+// normalizeImageDigestIdentity extracts a canonical sha256:<64 hex> digest from a runtime imageID
+// or image spec when present, falling back to the trimmed image reference for tag-only images.
+func normalizeImageDigestIdentity(imageID, imageSpec string) string {
+	for _, raw := range []string{imageID, imageSpec} {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if idx := strings.LastIndex(trimmed, "@"); idx >= 0 {
+			digest := strings.TrimSpace(trimmed[idx+1:])
+			if modelforger.ValidateSHA256Digest(digest) == nil {
+				return digest
+			}
+		}
+		if modelforger.ValidateSHA256Digest(trimmed) == nil {
+			return trimmed
+		}
+	}
+	return modelforger.SanitizePostDeployText(imageSpec, 256, false)
+}
+
+// resolveForgerCircuitBreakerDigests returns the active (operatorImageDigest, forgevoImageDigest)
+// identity pair scoping consecutive failure counters. When pod container statuses are provided,
+// container ImageID digests take precedence over spec image references.
+func resolveForgerCircuitBreakerDigests(
+	operatorImage string,
+	mdf *workercore.ModelDeploymentForger,
+	pod *core.Pod,
+) (operatorDigest, forgevoDigest string) {
+	var opImageID, runnerImageID string
+	if pod != nil {
+		for i := range pod.Status.ContainerStatuses {
+			if pod.Status.ContainerStatuses[i].Name == modelforger.HoldContainerName &&
+				strings.TrimSpace(pod.Status.ContainerStatuses[i].ImageID) != "" {
+				opImageID = pod.Status.ContainerStatuses[i].ImageID
+				break
+			}
+		}
+		for i := range pod.Status.InitContainerStatuses {
+			cs := &pod.Status.InitContainerStatuses[i]
+			if opImageID == "" && cs.Name == modelforger.StageToolsContainerName && strings.TrimSpace(cs.ImageID) != "" {
+				opImageID = cs.ImageID
+			}
+			if cs.Name == modelforger.RunnerContainerName && strings.TrimSpace(cs.ImageID) != "" {
+				runnerImageID = cs.ImageID
+			}
+			if runnerImageID == "" && cs.Name == modelforger.StageEnginePluginContainerName && strings.TrimSpace(cs.ImageID) != "" {
+				runnerImageID = cs.ImageID
+			}
+		}
+	}
+
+	runnerImage := ""
+	if mdf != nil {
+		if effectiveRunnerMode(mdf) == workercore.ModelDeploymentForgerRunnerModeMock {
+			runnerImage = "mock"
+		} else if mdf.Spec.Sandbox.Runner != nil {
+			runnerImage = strings.TrimSpace(mdf.Spec.Sandbox.Runner.Image)
+		}
+	}
+
+	operatorDigest = normalizeImageDigestIdentity(opImageID, operatorImage)
+	forgevoDigest = normalizeImageDigestIdentity(runnerImageID, runnerImage)
+	return operatorDigest, forgevoDigest
+}
+
+// syncConsecutiveOpFailuresForDigests auto-clears role consecutive failure entries whose recorded
+// (operatorImageDigest, forgevoImageDigest) no longer matches the currently active image digests.
+func syncConsecutiveOpFailuresForDigests(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	operatorDigest, forgevoDigest string,
+) {
+	if rs == nil || len(rs.ConsecutiveOpFailures) == 0 {
+		return
+	}
+	if operatorDigest == "" && forgevoDigest == "" {
+		return
+	}
+	kept := rs.ConsecutiveOpFailures[:0]
+	changed := false
+	for i := range rs.ConsecutiveOpFailures {
+		entry := rs.ConsecutiveOpFailures[i]
+		opMatch := operatorDigest == "" || entry.OperatorImageDigest == "" || entry.OperatorImageDigest == operatorDigest
+		fgMatch := forgevoDigest == "" || entry.ForgevoImageDigest == "" || entry.ForgevoImageDigest == forgevoDigest
+		if opMatch && fgMatch {
+			kept = append(kept, entry)
+		} else {
+			changed = true
+		}
+	}
+	if changed {
+		if len(kept) == 0 {
+			rs.ConsecutiveOpFailures = nil
+		} else {
+			rs.ConsecutiveOpFailures = slices.Clone(kept)
+		}
+	}
+}
+
+// recordVerificationFailedCircuitBreaker increments consecutive identical
+// (localKernelKey, failureClass) counters scoped to (operatorImageDigest, forgevoImageDigest) and
+// returns every entry that newly crossed rollout.maxConsecutiveOpFailures (default 2).
+func recordVerificationFailedCircuitBreaker(
+	mdf *workercore.ModelDeploymentForger,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	generation int64,
+	rawVerifierMsg string,
+	operatorDigest string,
+	forgevoDigest string,
+	now time.Time,
+) []workercore.ModelDeploymentForgerConsecutiveOpFailure {
+	if rs == nil {
+		return nil
+	}
+	syncConsecutiveOpFailuresForDigests(rs, operatorDigest, forgevoDigest)
+	failedOps, complete := extractVerificationFailedOps(rawVerifierMsg)
+	if !complete || len(failedOps) == 0 {
+		return nil
+	}
+	threshold := effectiveMaxConsecutiveOpFailures(mdf)
+	nowMeta := meta.NewTime(now)
+	var tripped []workercore.ModelDeploymentForgerConsecutiveOpFailure
+
+	for i := range failedOps {
+		op := &failedOps[i]
+		foundIdx := -1
+		for idx := range rs.ConsecutiveOpFailures {
+			if rs.ConsecutiveOpFailures[idx].LocalKernelKey == op.LocalKernelKey {
+				foundIdx = idx
+				break
+			}
+		}
+		if foundIdx >= 0 {
+			cur := &rs.ConsecutiveOpFailures[foundIdx]
+			if cur.LastGeneration == generation && cur.FailureClass == op.NormalizedFailureClass {
+				continue
+			}
+			wasBroken := cur.CircuitBroken
+			if cur.FailureClass == op.NormalizedFailureClass {
+				cur.Count++
+			} else {
+				cur.FailureClass = op.NormalizedFailureClass
+				cur.Count = 1
+				cur.CircuitBroken = false
+				wasBroken = false
+			}
+			cur.OpFamily = op.OpFamily
+			cur.OperatorImageDigest = operatorDigest
+			cur.ForgevoImageDigest = forgevoDigest
+			cur.LastGeneration = generation
+			cur.LastReason = op.Reason
+			cur.LastFailureAt = &nowMeta
+			if cur.Count >= threshold {
+				cur.CircuitBroken = true
+				if !wasBroken {
+					tripped = append(tripped, *cur.DeepCopy())
+				}
+			}
+			continue
+		}
+		entry := workercore.ModelDeploymentForgerConsecutiveOpFailure{
+			LocalKernelKey:      op.LocalKernelKey,
+			OpFamily:            op.OpFamily,
+			FailureClass:        op.NormalizedFailureClass,
+			Count:               1,
+			CircuitBroken:       1 >= threshold,
+			OperatorImageDigest: operatorDigest,
+			ForgevoImageDigest:  forgevoDigest,
+			LastGeneration:      generation,
+			LastReason:          op.Reason,
+			LastFailureAt:       &nowMeta,
+		}
+		rs.ConsecutiveOpFailures = append(rs.ConsecutiveOpFailures, entry)
+		if entry.CircuitBroken {
+			tripped = append(tripped, *entry.DeepCopy())
+		}
+	}
+
+	for len(rs.ConsecutiveOpFailures) > modelforger.MaxConsecutiveOpFailuresEntries {
+		evictIdx := 0
+		for idx := range rs.ConsecutiveOpFailures {
+			if !rs.ConsecutiveOpFailures[idx].CircuitBroken {
+				evictIdx = idx
+				break
+			}
+		}
+		rs.ConsecutiveOpFailures = slices.Delete(rs.ConsecutiveOpFailures, evictIdx, evictIdx+1)
+	}
+	return tripped
+}
+
+// circuitBrokenKernelKeys auto-clears stale digest entries and returns the sorted unique
+// LocalKernelKeys currently tripped by the consecutive-failure circuit breaker.
+func circuitBrokenKernelKeys(
+	mdf *workercore.ModelDeploymentForger,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	operatorDigest string,
+	forgevoDigest string,
+) []string {
+	if rs == nil || len(rs.ConsecutiveOpFailures) == 0 {
+		return nil
+	}
+	syncConsecutiveOpFailuresForDigests(rs, operatorDigest, forgevoDigest)
+	threshold := effectiveMaxConsecutiveOpFailures(mdf)
+	seen := make(map[string]struct{}, len(rs.ConsecutiveOpFailures))
+	var out []string
+	for i := range rs.ConsecutiveOpFailures {
+		e := &rs.ConsecutiveOpFailures[i]
+		if !e.CircuitBroken && e.Count < threshold {
+			continue
+		}
+		if _, dup := seen[e.LocalKernelKey]; dup {
+			continue
+		}
+		seen[e.LocalKernelKey] = struct{}{}
+		out = append(out, e.LocalKernelKey)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	if len(out) > modelforger.MaxExcludedKernelKeys {
+		out = out[:modelforger.MaxExcludedKernelKeys]
+	}
+	return out
+}
+
+// clearConsecutiveOpFailuresForKeys removes consecutive-failure records for keys that passed
+// verification and were published.
+func clearConsecutiveOpFailuresForKeys(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	passedKeys []string,
+) {
+	if rs == nil || len(rs.ConsecutiveOpFailures) == 0 || len(passedKeys) == 0 {
+		return
+	}
+	passedSet := make(map[string]struct{}, len(passedKeys))
+	for _, k := range passedKeys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			passedSet[trimmed] = struct{}{}
+		}
+	}
+	kept := rs.ConsecutiveOpFailures[:0]
+	for i := range rs.ConsecutiveOpFailures {
+		if _, ok := passedSet[rs.ConsecutiveOpFailures[i].LocalKernelKey]; !ok {
+			kept = append(kept, rs.ConsecutiveOpFailures[i])
+		}
+	}
+	if len(kept) == 0 {
+		rs.ConsecutiveOpFailures = nil
+		return
+	}
+	rs.ConsecutiveOpFailures = slices.Clone(kept)
 }
 
 const verifierFailedMessagePrefix = "forge-verifier FAILED:"
@@ -3437,9 +3840,10 @@ func isRecognizableVerifierRejection(rawVerifierMsg string) bool {
 		strings.Contains(rawVerifierMsg, "Zero candidate kernels passed verification")
 }
 
-// recordVerificationFailedFeedback appends a QuarantinedHard feedback entry when forge-verifier
-// rejects a sandbox generation so the next outer generation demotes the rejected incumbent(s)
-// from ForgeState instead of repeatedly re-shipping the same failing kernel(s).
+// recordVerificationFailedFeedback appends a VerificationFailed feedback entry when forge-verifier
+// rejects a sandbox generation so the next outer generation receives structured failed-op context
+// and demotes the rejected incumbent(s) from ForgeState instead of repeatedly re-shipping the same
+// failing kernel(s).
 //
 // It is idempotent per (generation, Reason="VerificationFailed") across reconcile retries and
 // skips unstructured infra/signal/OOM terminations so non-verdict exits do not falsely demote
@@ -3451,26 +3855,34 @@ func recordVerificationFailedFeedback(
 	trimmedMsg string,
 	now time.Time,
 ) {
-	if rs == nil || hasPostDeployFeedbackFor(rs, generation, "VerificationFailed") {
+	if rs == nil || hasPostDeployFeedbackFor(rs, generation, workercore.ModelDeploymentForgerReasonVerificationFailed) {
 		return
 	}
-	failedKeys, complete := extractVerificationFailedKernelKeys(rawVerifierMsg)
-	if !complete {
+	failedOps, complete := extractVerificationFailedOps(rawVerifierMsg)
+	var failedKeys []string
+	if complete {
+		failedKeys = make([]string, 0, len(failedOps))
+		for i := range failedOps {
+			failedKeys = append(failedKeys, failedOps[i].LocalKernelKey)
+		}
+	} else {
 		if !isRecognizableVerifierRejection(rawVerifierMsg) {
 			return
 		}
 		// Truncated verifier rejection (e.g. "forge-verifier FAILED: ..." cut off at Kubernetes'
-		// 4 KiB termination-message cap): omit AffectedKernelKeys so forge-runner applies
-		// artifact-wide demotion for this generation without missing truncated keys.
+		// 4 KiB termination-message cap): omit AffectedKernelKeys and FailedOps so forge-runner
+		// applies artifact-wide demotion for this generation without missing truncated keys.
 		failedKeys = nil
+		failedOps = nil
 	}
 	observedAt := meta.NewTime(now)
 	appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
 		Generation:         generation,
-		Verdict:            workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard,
-		Reason:             "VerificationFailed",
+		Verdict:            workercore.ModelDeploymentForgerPostDeployVerdictVerificationFailed,
+		Reason:             workercore.ModelDeploymentForgerReasonVerificationFailed,
 		Message:            trimmedMsg,
 		AffectedKernelKeys: failedKeys,
+		FailedOps:          failedOps,
 		ObservedAt:         &observedAt,
 	})
 }
@@ -3501,6 +3913,21 @@ func forgePostDeployFeedbackFromStatus(
 			Message:            modelforger.SanitizePostDeployText(fb.Message, modelforger.MaxPostDeployMessageBytes, true),
 			AffectedKernelKeys: sanitizeAffectedKernelKeys(fb.AffectedKernelKeys),
 			SourceSHA256ByKey:  sanitizeSourceSHA256ByKey(fb.SourceSHA256ByKey),
+		}
+		if len(fb.FailedOps) > 0 {
+			cleanOps := sanitizePostDeployFailedOps(fb.FailedOps)
+			if len(cleanOps) > 0 {
+				wireOps := make([]modelforger.ForgePostDeployFailedOp, 0, len(cleanOps))
+				for j := range cleanOps {
+					wireOps = append(wireOps, modelforger.ForgePostDeployFailedOp{
+						LocalKernelKey:         cleanOps[j].LocalKernelKey,
+						OpFamily:               cleanOps[j].OpFamily,
+						NormalizedFailureClass: cleanOps[j].NormalizedFailureClass,
+						Reason:                 cleanOps[j].Reason,
+					})
+				}
+				entry.FailedOps = wireOps
+			}
 		}
 		cleanDigest := modelforger.SanitizePostDeployText(fb.ManifestDigest, modelforger.MaxPostDeployManifestDigestBytes, false)
 		if cleanDigest != "" && modelforger.ValidateSHA256Digest(cleanDigest) == nil {

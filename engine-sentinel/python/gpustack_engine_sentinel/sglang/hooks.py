@@ -3,41 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import gzip
 import inspect
-import json
 import logging
 import math
-import os
-import stat
-import time
 import uuid
-import zlib
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
-from gpustack_engine_sentinel.fx_observer import collect_fx_graph_snapshots
-from gpustack_engine_sentinel.kernel_loader import (
-    aggregate_kernel_reports,
-    discover_runtime_hookable_op_families,
-    get_process_kernel_registry,
-    get_process_kernel_report,
-)
 from gpustack_engine_sentinel.latch import BootLatch
-from gpustack_engine_sentinel.probe import (
-    collect_raw_model_metadata,
-    directory_size_bytes,
-    purge_probe_dir,
-    sanitize_compilation_config,
-    select_rank0_trace_file,
-    summarize_raw_probe_directory,
+from gpustack_engine_sentinel.plugin_host import (
+    aggregate_kernel_reports,
+    get_process_kernel_report,
+    set_process_worker_identity,
 )
 from gpustack_engine_sentinel.protocol import (
-    DEFAULT_PROBE_SHM_DIR,
     ENGINE_SGLANG,
-    ENV_PROBE_SHM_DIR,
     FIELD_ACCEPT_THRESHOLD_ACC,
     FIELD_ACCEPT_THRESHOLD_SINGLE,
     FIELD_DRAFT_BUDGET_FRACTION,
@@ -47,13 +27,10 @@ from gpustack_engine_sentinel.protocol import (
     FIELD_PREFILL_DECODE_INTERVAL,
     FIELD_PREFILL_MAX_REQUESTS,
     FIELD_SCHEDULE_CONSERVATIVENESS,
-    PROBE_MAX_SHM_BYTES,
-    PROBE_WALL_CLOCK_CAP_SECONDS,
     SGLANG_ALL_FIELDS,
     InvalidRequestError,
     RankReceipt,
     SentinelError,
-    UnsupportedEngineVersionError,
     UnsupportedFieldsError,
     parse_decimal_float,
     parse_strict_int,
@@ -66,8 +43,6 @@ from gpustack_engine_sentinel.server import (
 LOGGER = logging.getLogger(__name__)
 APPLY_BUNDLE_KEY = "gpustack_engine_sentinel_apply"
 ROLLBACK_BUNDLE_KEY = "gpustack_engine_sentinel_rollback"
-PROBE_SNAPSHOT_BUNDLE_KEY = "gpustack_engine_sentinel_probe_snapshot"
-RANK0_WORKER_SNAPSHOT_FILE = "rank0_worker_snapshot.json"
 STATE_NAMESPACE_KEY = "gpustack_engine_sentinel"
 _UNSET = object()
 
@@ -1007,197 +982,6 @@ def patch_sglang_scheduler_module(mod: Any) -> None:
     scheduler_cls.get_num_allocatable_reqs = _wrapped_get_num_allocatable_reqs
 
 
-def _is_sglang_primary_rank0(scheduler: Any) -> bool:
-    par_ctx = _sglang_get_parallel()
-    for attr in ("tp_rank", "dp_rank", "pp_rank"):
-        val = getattr(scheduler, attr, None)
-        if not isinstance(val, int) or isinstance(val, bool):
-            val = getattr(par_ctx, attr, None)
-        if isinstance(val, int) and not isinstance(val, bool) and val != 0:
-            return False
-    return True
-
-
-def _resolve_validated_probe_dir(raw_probe_id: Any) -> Path:
-    if not isinstance(raw_probe_id, str) or not raw_probe_id.strip():
-        raise ValueError("probe_id must be a non-empty UUID string")
-    parsed_uuid = uuid.UUID(raw_probe_id.strip())
-    canonical_id = str(parsed_uuid)
-    if canonical_id != raw_probe_id.strip().lower():
-        raise ValueError("probe_id must be a canonical UUID")
-    staging_root_raw = (
-        os.environ.get(ENV_PROBE_SHM_DIR, DEFAULT_PROBE_SHM_DIR).strip()
-        or DEFAULT_PROBE_SHM_DIR
-    )
-    staging_root = Path(staging_root_raw).resolve()
-    target_dir = staging_root / canonical_id
-    st = os.lstat(target_dir)
-    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        raise ValueError("probe staging dir must be a real directory")
-    if st.st_uid != os.getuid():
-        raise ValueError("probe staging dir UID mismatch")
-    if (st.st_mode & 0o777) != 0o700:
-        raise ValueError("probe staging dir mode must be 0o700")
-    resolved_target = target_dir.resolve()
-    if resolved_target.parent != staging_root or resolved_target.name != canonical_id:
-        raise ValueError("probe staging dir resolved outside staging root")
-    return resolved_target
-
-
-def _extract_sglang_compilation_config(
-    server_args: Any,
-    runner: Any = None,
-) -> dict[str, Any]:
-    """Extract bounded JSON-safe compiler/graph config from SGLang server_args and runner."""
-    raw: dict[str, Any] = {}
-    if server_args is not None:
-
-        def _get(name: str) -> Any:
-            if isinstance(server_args, dict):
-                return server_args.get(name)
-            return getattr(server_args, name, None)
-
-        enable_tc = _get("enable_torch_compile")
-        if isinstance(enable_tc, bool):
-            raw["use_inductor"] = enable_tc
-            raw["backend"] = _get("torch_compile_backend") or (
-                "inductor" if enable_tc else "eager"
-            )
-        tc_max_bs = _get("torch_compile_max_bs")
-        if (
-            isinstance(tc_max_bs, int)
-            and not isinstance(tc_max_bs, bool)
-            and tc_max_bs > 0
-        ):
-            raw["compile_ranges_endpoints"] = [int(tc_max_bs)]
-
-        disable_cg = _get("disable_cuda_graph")
-        enable_piecewise = _get("enable_piecewise_cuda_graph")
-        if isinstance(disable_cg, bool):
-            if disable_cg:
-                raw["cudagraph_mode"] = "NONE"
-            elif enable_piecewise is True:
-                raw["cudagraph_mode"] = "FULL_AND_PIECEWISE"
-            else:
-                raw["cudagraph_mode"] = "FULL"
-        elif enable_piecewise is True:
-            raw["cudagraph_mode"] = "FULL_AND_PIECEWISE"
-
-        cg_max_bs = _get("cuda_graph_max_bs")
-        if (
-            isinstance(cg_max_bs, int)
-            and not isinstance(cg_max_bs, bool)
-            and cg_max_bs >= 0
-        ):
-            raw["max_cudagraph_capture_size"] = int(cg_max_bs)
-
-        cg_bs = _get("cuda_graph_bs")
-        if cg_bs is not None:
-            raw["cudagraph_capture_sizes"] = cg_bs
-
-        piecewise_tokens = _get("piecewise_cuda_graph_tokens")
-        if piecewise_tokens is not None:
-            raw["compile_sizes"] = piecewise_tokens
-
-    if runner is not None:
-        capture_bs = getattr(runner, "capture_bs", None)
-        if capture_bs is None:
-            cg_runner = getattr(runner, "cuda_graph_runner", None)
-            if cg_runner is not None:
-                capture_bs = getattr(cg_runner, "capture_bs", None)
-        if capture_bs is not None and "cudagraph_capture_sizes" not in raw:
-            raw["cudagraph_capture_sizes"] = capture_bs
-
-    return sanitize_compilation_config(raw)
-
-
-def _extract_sglang_scheduler_worker_snapshot(scheduler: Any) -> dict[str, Any]:
-    tp_worker = getattr(scheduler, "tp_worker", None)
-    runner = getattr(tp_worker, "model_runner", None) if tp_worker is not None else None
-    model = getattr(runner, "model", None) if runner is not None else None
-    model_cfg = getattr(runner, "model_config", None) or getattr(
-        scheduler, "model_config", None
-    )
-    server_args = getattr(runner, "server_args", None) or getattr(
-        scheduler, "server_args", None
-    )
-    raw_meta = collect_raw_model_metadata(
-        model_config=model_cfg,
-        server_args=server_args,
-        model=model,
-        observed_tokens=1,
-    )
-    comp_meta = _extract_sglang_compilation_config(server_args, runner=runner)
-    if comp_meta:
-        raw_meta["compilation_config"] = comp_meta
-    return {
-        "raw_model_metadata": raw_meta,
-        "fx_graphs": collect_fx_graph_snapshots(model=model, runner=runner),
-    }
-
-
-def _handle_sglang_probe_snapshot(
-    scheduler: Any,
-    val: Any,
-    *,
-    dry_run: bool,
-    rejection_cls: type[Exception],
-) -> dict[str, Any]:
-    if not isinstance(val, dict):
-        raise rejection_cls("probe_snapshot expects dict")
-    raw_probe_id = val.get("probe_id")
-    if not isinstance(raw_probe_id, str) or not raw_probe_id.strip():
-        raise rejection_cls("probe_snapshot requires probe_id")
-    try:
-        uuid.UUID(raw_probe_id.strip())
-    except ValueError as exc:
-        raise rejection_cls(f"invalid probe_id: {exc}") from exc
-
-    if dry_run or not _is_sglang_primary_rank0(scheduler):
-        return {}
-
-    try:
-        target_dir = _resolve_validated_probe_dir(raw_probe_id)
-    except (OSError, ValueError) as exc:
-        LOGGER.debug("SGLang rank-0 probe_snapshot validation skipped: %s", exc)
-        return {}
-
-    raw_max_shm = val.get("max_shm_bytes")
-    max_shm_bytes = (
-        int(raw_max_shm)
-        if isinstance(raw_max_shm, int)
-        and not isinstance(raw_max_shm, bool)
-        and raw_max_shm > 0
-        else PROBE_MAX_SHM_BYTES
-    )
-    snapshot = _extract_sglang_scheduler_worker_snapshot(scheduler)
-    encoded = json.dumps(snapshot, separators=(",", ":"), allow_nan=False).encode(
-        "utf-8"
-    )
-    if directory_size_bytes(target_dir) + len(encoded) > max_shm_bytes:
-        LOGGER.debug(
-            "SGLang rank-0 probe_snapshot skipped: exceeds max_shm_bytes=%d",
-            max_shm_bytes,
-        )
-        return {}
-
-    dest = target_dir / RANK0_WORKER_SNAPSHOT_FILE
-    tmp = target_dir / f".{RANK0_WORKER_SNAPSHOT_FILE}.tmp.{os.getpid()}"
-    try:
-        open_flags = (
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        )
-        fd = os.open(tmp, open_flags, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(encoded)
-        os.replace(tmp, dest)
-    except OSError as exc:
-        LOGGER.debug("SGLang rank-0 probe_snapshot write failed: %s", exc)
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-    return {}
-
-
 def patch_sglang_internal_state_module(mod: Any) -> None:
     """Extend SchedulerInternalStateController with live readback and atomic sentinel handlers."""
     ctrl_cls = getattr(mod, "SchedulerInternalStateController", None)
@@ -1249,15 +1033,10 @@ def patch_sglang_internal_state_module(mod: Any) -> None:
                 "last_error_message": st.last_error_message,
                 "last_unsupported_fields": list(st.last_unsupported_fields),
             }
-            get_process_kernel_registry().set_worker_identity(
-                rank=rank_id, worker_boot_id=st.boot_id
-            )
+            set_process_worker_identity(rank=rank_id, worker_boot_id=st.boot_id)
             kernel_report = get_process_kernel_report(engine="SGLang")
             if kernel_report:
                 sentinel_state.update(kernel_report)
-            runtime_hooked = discover_runtime_hookable_op_families("sglang")
-            if runtime_hooked is not None:
-                sentinel_state["runtime_hookable_op_families"] = sorted(runtime_hooked)
             internal_dict[STATE_NAMESPACE_KEY] = sentinel_state
         return output
 
@@ -1289,14 +1068,6 @@ def patch_sglang_internal_state_module(mod: Any) -> None:
                 rejection_cls=rejection_cls,
             ),
         )
-        handlers[PROBE_SNAPSHOT_BUNDLE_KEY] = handler_cls(
-            lambda _k, val: _handle_sglang_probe_snapshot(
-                self.scheduler, val, dry_run=True, rejection_cls=rejection_cls
-            ),
-            lambda _k, val: _handle_sglang_probe_snapshot(
-                self.scheduler, val, dry_run=False, rejection_cls=rejection_cls
-            ),
-        )
         return handlers
 
     ctrl_cls.get_internal_state = _wrapped_get_internal_state
@@ -1314,9 +1085,6 @@ class SGLangSentinelBackend:
         self._membership_epoch = 1
         self._last_rank_count: int | None = None
         self._last_kernel_summary: dict[str, Any] = {}
-        self._last_runtime_hooked_families: frozenset[str] | None = None
-        self._sync_hook_discovery_inflight = False
-        self._active_probe: dict[str, Any] | None = None
 
     @staticmethod
     def _extract_rank_kernel_fields(rc: dict[str, Any]) -> dict[str, Any]:
@@ -1387,367 +1155,6 @@ class SGLangSentinelBackend:
         if local:
             self._last_kernel_summary = dict(local)
         return local
-
-    async def _discover_worker_hooked_families(self, tm: Any) -> frozenset[str] | None:
-        """Query scheduler workers for live introspected SGLang hookable op families."""
-        get_state_fn = (
-            getattr(tm, "get_internal_state", None) if tm is not None else None
-        )
-        if callable(get_state_fn):
-            try:
-                if inspect.iscoroutinefunction(get_state_fn):
-                    raw_states = await asyncio.wait_for(get_state_fn(), timeout=2.0)
-                else:
-                    if self._sync_hook_discovery_inflight:
-                        return self._last_runtime_hooked_families
-                    self._sync_hook_discovery_inflight = True
-
-                    def _call_sync_state() -> Any:
-                        try:
-                            return get_state_fn()
-                        finally:
-                            self._sync_hook_discovery_inflight = False
-
-                    raw_res = await asyncio.wait_for(
-                        asyncio.to_thread(_call_sync_state), timeout=2.0
-                    )
-                    if inspect.isawaitable(raw_res):
-                        raw_states = await asyncio.wait_for(raw_res, timeout=2.0)
-                    else:
-                        raw_states = raw_res
-                collected: set[str] = set()
-                saw_report = False
-                for st in raw_states or ():
-                    if not isinstance(st, dict):
-                        continue
-                    rc = st.get(STATE_NAMESPACE_KEY)
-                    if not isinstance(rc, dict):
-                        continue
-                    raw_fams = rc.get("runtime_hookable_op_families")
-                    if isinstance(raw_fams, list):
-                        saw_report = True
-                        for fam in raw_fams:
-                            if isinstance(fam, str) and fam.strip():
-                                collected.add(fam.strip().lower())
-                if saw_report:
-                    self._last_runtime_hooked_families = frozenset(collected)
-                    return self._last_runtime_hooked_families
-            except Exception:
-                LOGGER.debug(
-                    "SGLang get_internal_state in _discover_worker_hooked_families failed",
-                    exc_info=True,
-                )
-        return self._last_runtime_hooked_families
-
-    async def _stop_sglang_profiler_best_effort(self, tm: Any) -> None:
-        stop_fn = getattr(tm, "stop_profile", None)
-        if callable(stop_fn):
-            try:
-                res = stop_fn()
-                if inspect.isawaitable(res):
-                    await res
-            except Exception:
-                LOGGER.debug(
-                    "SGLang stop_profile best-effort call failed", exc_info=True
-                )
-
-    async def start_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
-        tm = self._get_tokenizer_manager()
-        if tm is None:
-            raise UnsupportedEngineVersionError("TokenizerManager is not initialized")
-        start_profile_fn = getattr(tm, "start_profile", None)
-        if not callable(start_profile_fn):
-            raise UnsupportedEngineVersionError(
-                "SGLang TokenizerManager does not expose start_profile"
-            )
-
-        output_dir = Path(str(spec["output_dir"]))
-        output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(output_dir, 0o700)
-        steps = int(spec["steps"])
-        probe_id = str(spec["probe_id"])
-        desired_kwargs: dict[str, Any] = {
-            "output_dir": str(output_dir),
-            "num_steps": steps,
-            "activities": ["CPU", "GPU"],
-            "record_shapes": True,
-        }
-
-        use_profile_req = False
-        call_kwargs: dict[str, Any] = desired_kwargs
-        try:
-            sig = inspect.signature(start_profile_fn)
-            params = sig.parameters
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
-            if "req" in params and not has_var_kw and "output_dir" not in params:
-                use_profile_req = True
-            elif not has_var_kw:
-                call_kwargs = {k: v for k, v in desired_kwargs.items() if k in params}
-        except (TypeError, ValueError):
-            call_kwargs = desired_kwargs
-
-        started = time.monotonic()
-        try:
-            if use_profile_req:
-                req_obj: Any
-                try:
-                    from sglang.srt.managers.io_struct import ProfileReq
-
-                    req_obj = ProfileReq(
-                        output_dir=str(output_dir),
-                        num_steps=steps,
-                        activities=["CPU", "GPU"],
-                        record_shapes=True,
-                        with_stack=False,
-                        profile_id=probe_id,
-                    )
-                except Exception:
-                    from types import SimpleNamespace
-
-                    req_obj = SimpleNamespace(
-                        output_dir=str(output_dir),
-                        num_steps=steps,
-                        activities=["CPU", "GPU"],
-                        record_shapes=True,
-                        with_stack=False,
-                        profile_id=probe_id,
-                    )
-                res = start_profile_fn(req=req_obj)
-            else:
-                res = start_profile_fn(**call_kwargs)
-            if inspect.isawaitable(res):
-                await res
-        except Exception as exc:
-            purge_probe_dir(output_dir)
-            raise SentinelError(
-                500, "probe_start_failed", f"SGLang start_profile failed: {exc}"
-            ) from exc
-
-        self._active_probe = {
-            "probe_id": str(spec["probe_id"]),
-            "output_dir": output_dir,
-            "steps": steps,
-            "max_shm_bytes": int(spec.get("max_shm_bytes") or PROBE_MAX_SHM_BYTES),
-            "wall_clock_cap_seconds": float(
-                spec.get("wall_clock_cap_seconds") or PROBE_WALL_CLOCK_CAP_SECONDS
-            ),
-            "engine_version": str(spec.get("engine_version") or "0.0.0"),
-            "manufacturer": str(spec.get("manufacturer") or "nvidia"),
-            "architecture": str(spec.get("architecture") or "unknown"),
-            "started_monotonic": started,
-        }
-        return {
-            "ok": True,
-            "status": "running",
-            "probe_id": str(spec["probe_id"]),
-        }
-
-    @staticmethod
-    def _extract_sglang_raw_metadata(tm: Any) -> dict[str, Any]:
-        """Collect op-agnostic raw model metadata from SGLang TokenizerManager."""
-        model_cfg = getattr(tm, "model_config", None) if tm is not None else None
-        server_args = getattr(tm, "server_args", None) if tm is not None else None
-        raw_meta = collect_raw_model_metadata(
-            model_config=model_cfg,
-            server_args=server_args,
-            observed_tokens=1,
-        )
-        comp_meta = _extract_sglang_compilation_config(server_args)
-        if comp_meta:
-            raw_meta["compilation_config"] = comp_meta
-        return raw_meta
-
-    @staticmethod
-    def _merge_worker_metadata(
-        tm_meta: dict[str, Any], worker_meta: dict[str, Any]
-    ) -> dict[str, Any]:
-        merged = dict(tm_meta)
-        for key in ("model_class", "live_modules", "dtype", "tp_size", "pp_size"):
-            if worker_meta.get(key):
-                merged[key] = worker_meta[key]
-        for map_key in ("model_config", "hf_config", "compilation_config"):
-            w_sub = worker_meta.get(map_key)
-            if isinstance(w_sub, dict) and w_sub:
-                t_sub = merged.get(map_key)
-                if isinstance(t_sub, dict) and t_sub:
-                    combined = dict(t_sub)
-                    combined.update(w_sub)
-                    merged[map_key] = combined
-                else:
-                    merged[map_key] = dict(w_sub)
-        return merged
-
-    async def _collect_rank0_worker_snapshot(
-        self,
-        tm: Any,
-        *,
-        probe_id: str,
-        output_dir: Path,
-        max_shm_bytes: int,
-    ) -> dict[str, Any]:
-        set_state_fn = (
-            getattr(tm, "set_internal_state", None) if tm is not None else None
-        )
-        if not callable(set_state_fn):
-            return {}
-        try:
-            req = self._make_set_req(
-                {
-                    PROBE_SNAPSHOT_BUNDLE_KEY: {
-                        "probe_id": probe_id,
-                        "max_shm_bytes": max_shm_bytes,
-                    }
-                }
-            )
-            res = set_state_fn(req)
-            if inspect.isawaitable(res):
-                await asyncio.wait_for(res, timeout=2.0)
-        except Exception:
-            LOGGER.debug(
-                "SGLang set_internal_state probe_snapshot skipped", exc_info=True
-            )
-            return {}
-
-        snap_path = output_dir / RANK0_WORKER_SNAPSHOT_FILE
-
-        def _read_snapshot() -> dict[str, Any]:
-            try:
-                st = os.lstat(snap_path)
-                if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                    return {}
-                data = json.loads(snap_path.read_text(encoding="utf-8"))
-                return data if isinstance(data, dict) else {}
-            except (OSError, json.JSONDecodeError):
-                return {}
-
-        return await asyncio.to_thread(_read_snapshot)
-
-    async def collect_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
-        probe_id = str(spec.get("probe_id") or "")
-        active = self._active_probe
-        if active is None or (probe_id and active["probe_id"] != probe_id):
-            return {"ok": True, "status": "idle", "probe_id": probe_id}
-
-        tm = self._get_tokenizer_manager()
-        output_dir: Path = active["output_dir"]
-        max_shm_bytes: int = active["max_shm_bytes"]
-        wall_cap: float = active["wall_clock_cap_seconds"]
-        elapsed = time.monotonic() - float(active["started_monotonic"])
-
-        if elapsed > wall_cap:
-            try:
-                if tm is not None:
-                    await self._stop_sglang_profiler_best_effort(tm)
-            finally:
-                purge_probe_dir(output_dir)
-                self._active_probe = None
-            return {
-                "ok": True,
-                "status": "failed",
-                "probe_id": probe_id,
-                "error_code": "probe_timeout",
-                "message": f"SGLang probe exceeded {wall_cap}s wall-clock cap",
-            }
-
-        staged_bytes = await asyncio.to_thread(directory_size_bytes, output_dir)
-        if staged_bytes > max_shm_bytes:
-            try:
-                if tm is not None:
-                    await self._stop_sglang_profiler_best_effort(tm)
-            finally:
-                await asyncio.to_thread(purge_probe_dir, output_dir)
-                self._active_probe = None
-            return {
-                "ok": True,
-                "status": "failed",
-                "probe_id": probe_id,
-                "error_code": "probe_shm_budget_exceeded",
-                "message": (
-                    f"SGLang probe staging exceeded {max_shm_bytes} byte ceiling ({staged_bytes} bytes)"
-                ),
-            }
-
-        # Wait while TokenizerManager reports active profiling unless rank-0 trace is ready.
-        is_profiling = (
-            bool(getattr(tm, "is_profiling", False)) if tm is not None else False
-        )
-        trace_file = await asyncio.to_thread(select_rank0_trace_file, output_dir)
-        if is_profiling or trace_file is None:
-            return {"ok": True, "status": "running", "probe_id": probe_id}
-
-        try:
-            if trace_file.stat().st_size == 0:
-                return {"ok": True, "status": "running", "probe_id": probe_id}
-        except OSError:
-            return {"ok": True, "status": "running", "probe_id": probe_id}
-
-        try:
-            raw_meta = self._extract_sglang_raw_metadata(tm)
-            raw_summary = await asyncio.to_thread(
-                summarize_raw_probe_directory,
-                output_dir,
-            )
-            worker_snap = await self._collect_rank0_worker_snapshot(
-                tm,
-                probe_id=active["probe_id"],
-                output_dir=output_dir,
-                max_shm_bytes=max_shm_bytes,
-            )
-            worker_meta = worker_snap.get("raw_model_metadata")
-            if isinstance(worker_meta, dict) and worker_meta:
-                raw_meta = self._merge_worker_metadata(raw_meta, worker_meta)
-            fx_graphs = worker_snap.get("fx_graphs")
-            raw_probe = {
-                "raw_events": raw_summary["raw_events"],
-                "window_elapsed_us": raw_summary["window_elapsed_us"],
-                "raw_bytes_staged": raw_summary["raw_bytes_staged"],
-                "raw_model_metadata": raw_meta,
-                "fx_graphs": fx_graphs if isinstance(fx_graphs, list) else [],
-                "steps_captured": active["steps"],
-                "wall_clock_seconds": round(elapsed, 4),
-            }
-        except (json.JSONDecodeError, EOFError, gzip.BadGzipFile, zlib.error, OSError):
-            # SGLang 0.5.x may open and flush/gzip the rank-0 trace over several seconds without
-            # exposing TokenizerManager.is_profiling; keep polling without purging until complete
-            # or wall_cap expires.
-            return {"ok": True, "status": "running", "probe_id": probe_id}
-        except Exception:
-            await asyncio.to_thread(purge_probe_dir, output_dir)
-            self._active_probe = None
-            raise
-
-        # Always delete ALL TP ranks' trace files immediately after reading TP rank 0.
-        await asyncio.to_thread(purge_probe_dir, output_dir)
-        self._active_probe = None
-        return {
-            "ok": True,
-            "status": "completed",
-            "probe_id": probe_id,
-            "raw_probe": raw_probe,
-        }
-
-    async def abort_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
-        probe_id = str(spec.get("probe_id") or "")
-        tm = self._get_tokenizer_manager()
-        output_dir_str = str(spec.get("output_dir") or "")
-        active = self._active_probe
-        output_dir = (
-            active["output_dir"]
-            if active is not None
-            else (Path(output_dir_str) if output_dir_str else None)
-        )
-        try:
-            if tm is not None:
-                await self._stop_sglang_profiler_best_effort(tm)
-        finally:
-            if output_dir is not None:
-                purge_probe_dir(output_dir)
-            if active is not None and (not probe_id or active["probe_id"] == probe_id):
-                self._active_probe = None
-        return {"ok": True, "status": "aborted", "probe_id": probe_id}
 
     def _get_tokenizer_manager(self) -> Any:
         get_gs = getattr(self._http_server, "get_global_state", None)
@@ -1838,7 +1245,6 @@ class SGLangSentinelBackend:
         elif self._last_rank_count != len(raw_states):
             self._membership_epoch += 1
             self._last_rank_count = len(raw_states)
-            self._last_runtime_hooked_families = None
 
         supported_sets: list[set[str]] = []
         ranks: list[dict[str, Any]] = []

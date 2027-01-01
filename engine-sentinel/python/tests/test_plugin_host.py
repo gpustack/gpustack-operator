@@ -631,3 +631,193 @@ def test_load_optional_verify_dispatch_admissibility_hook(tmp_path: Path) -> Non
     with pytest.raises(EnginePluginLoadError) as exc_miss:
         load_engine_plugin(missing_root)
     assert exc_miss.value.code == "missing_methods"
+
+
+def test_control_plane_delegates_forger_endpoints_to_plugin_and_noop_without_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asgi_harness import FakeFastAPIApp, run_sync, send_asgi_request
+
+    from gpustack_engine_sentinel.latch import BootLatch
+    from gpustack_engine_sentinel.plugin_host import reset_process_plugin_state
+    from gpustack_engine_sentinel.probe import ProbeManager
+    from gpustack_engine_sentinel.server import (
+        SentinelControlPlane,
+        ensure_outermost_sentinel_middleware,
+    )
+
+    class _DummyBackend:
+        engine = "vllm"
+
+        async def check_live(self) -> tuple[bool, bool, str | None]:
+            return True, False, None
+
+        async def check_ready(self) -> tuple[bool, str | None]:
+            return True, None
+
+        async def get_runtime_config(self) -> dict[str, object]:
+            return {
+                "membership_epoch": 1,
+                "supported_fields": [],
+                "unsupported_fields": [],
+                "boot_defaults": {},
+                "ranks": [],
+                "values": {},
+            }
+
+        async def apply_runtime_config(
+            self, request_data: dict[str, object]
+        ) -> dict[str, object]:
+            del request_data
+            return await self.get_runtime_config()
+
+    def _build_app() -> FakeFastAPIApp:
+        backend = _DummyBackend()
+        latch = BootLatch(require_ack=False)
+        app = FakeFastAPIApp()
+        plane = SentinelControlPlane(
+            backend=backend,
+            latch=latch,
+            probe_manager=ProbeManager(
+                backend=backend,
+                latch=latch,
+                staging_root=tmp_path / "probe_shm",
+                cooldown_seconds=0.0,
+                sweep_on_init=False,
+            ),
+        )
+        plane.install_routes(app)
+        ensure_outermost_sentinel_middleware(app, control_plane=plane)
+        return app
+
+    reset_process_plugin_state()
+    monkeypatch.delenv(ENV_FORGE_ENGINE_PLUGIN_DIR, raising=False)
+    try:
+        # 1. Without a mounted plugin: non-Forger controls stay healthy and Forger endpoints return clean unsupported/no-op.
+        app_no_plugin = _build_app()
+        r_live_none = run_sync(
+            send_asgi_request(app_no_plugin, "GET", "/gpustack/v1/live")
+        )
+        assert r_live_none.status_code == 200
+        boot_id_none = r_live_none.json()["boot_id"]
+        assert (
+            run_sync(
+                send_asgi_request(app_no_plugin, "GET", "/gpustack/v1/ready")
+            ).status_code
+            == 200
+        )
+        r_probe_none = run_sync(
+            send_asgi_request(
+                app_no_plugin,
+                "POST",
+                "/gpustack/v1/probe",
+                json_body={"expected_boot_id": boot_id_none, "steps": 3},
+            )
+        )
+        assert r_probe_none.status_code == 503
+        assert r_probe_none.json()["error"] == "engine_plugin_required"
+
+        r_apply_none = run_sync(
+            send_asgi_request(
+                app_no_plugin,
+                "POST",
+                "/gpustack/v1/apply-artifact",
+                json_body={"manifest": {}},
+            )
+        )
+        assert r_apply_none.status_code == 501
+        assert r_apply_none.json()["supported"] is False
+        assert r_apply_none.json()["plugin_active"] is False
+
+        r_revert_none = run_sync(
+            send_asgi_request(
+                app_no_plugin, "POST", "/gpustack/v1/revert-artifact", json_body={}
+            )
+        )
+        assert r_revert_none.status_code == 501
+        assert r_revert_none.json()["supported"] is False
+
+        r_diag_none = run_sync(
+            send_asgi_request(app_no_plugin, "GET", "/gpustack/v1/diagnostics")
+        )
+        assert r_diag_none.status_code == 200
+        assert r_diag_none.json() == {
+            "supported": False,
+            "plugin_active": False,
+            "diagnostics": {},
+        }
+
+        # 2. With a mounted plugin: all 4 endpoints delegate cleanly.
+        delegated_code = (
+            _SAMPLE_PLUGIN_CODE
+            + "\ndef apply_artifact(engine_ctx, payload):\n"
+            + "    return {'loaded_kernel_keys': ['vllm/0.11/nvidia/sm_90/rmsnorm/0123456789abcdef'], 'dispatch_manifest_digest': 'sha256:abc'}\n"
+            + "\ndef revert_artifact(engine_ctx, payload):\n"
+            + "    return {'reverted_keys': ['vllm/0.11/nvidia/sm_90/rmsnorm/0123456789abcdef']}\n"
+            + "\ndef collect_post_deploy_diagnostics(*args):\n"
+            + "    return {'dispatched_calls': 42, 'fallback_calls': 0}\n"
+        )
+        plugin_root = _stage_plugin_bundle(
+            tmp_path / "delegated_plugin_bundle",
+            pkg_name="delegated_plugin_pkg",
+            module_code=delegated_code,
+            optional_methods=[
+                "apply_artifact",
+                "revert_artifact",
+                "collect_post_deploy_diagnostics",
+            ],
+        )
+        monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_root))
+        app_with_plugin = _build_app()
+        boot_id_plugin = run_sync(
+            send_asgi_request(app_with_plugin, "GET", "/gpustack/v1/live")
+        ).json()["boot_id"]
+
+        r_probe = run_sync(
+            send_asgi_request(
+                app_with_plugin,
+                "POST",
+                "/gpustack/v1/probe",
+                json_body={"expected_boot_id": boot_id_plugin, "steps": 3},
+            )
+        )
+        assert r_probe.status_code == 200
+        assert r_probe.json()["state"] == "completed"
+        assert r_probe.json()["payload"]["diagnostics"]["source"] == "sample"
+
+        r_apply = run_sync(
+            send_asgi_request(
+                app_with_plugin,
+                "POST",
+                "/gpustack/v1/apply-artifact",
+                json_body={"manifest": {"schemaVersion": "gpustack-forge-dispatch/v2"}},
+            )
+        )
+        assert r_apply.status_code == 200
+        apply_body = r_apply.json()
+        assert apply_body["applied"] is True
+        assert apply_body["plugin_active"] is True
+        assert apply_body["dispatch_manifest_digest"] == "sha256:abc"
+
+        r_diag = run_sync(
+            send_asgi_request(app_with_plugin, "GET", "/gpustack/v1/diagnostics")
+        )
+        assert r_diag.status_code == 200
+        assert r_diag.json() == {
+            "supported": True,
+            "plugin_active": True,
+            "diagnostics": {"dispatched_calls": 42, "fallback_calls": 0},
+        }
+
+        r_revert = run_sync(
+            send_asgi_request(
+                app_with_plugin, "POST", "/gpustack/v1/revert-artifact", json_body={}
+            )
+        )
+        assert r_revert.status_code == 200
+        assert r_revert.json()["reverted"] is True
+        assert r_revert.json()["reverted_keys"] == [
+            "vllm/0.11/nvidia/sm_90/rmsnorm/0123456789abcdef"
+        ]
+    finally:
+        reset_process_plugin_state()

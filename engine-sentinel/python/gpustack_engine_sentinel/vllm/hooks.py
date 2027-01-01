@@ -6,11 +6,11 @@ import inspect
 from functools import wraps
 from typing import Any
 
-from gpustack_engine_sentinel.kernel_loader import (
+from gpustack_engine_sentinel.latch import BootLatch
+from gpustack_engine_sentinel.plugin_host import (
     aggregate_kernel_reports,
     get_process_kernel_report,
 )
-from gpustack_engine_sentinel.latch import BootLatch
 from gpustack_engine_sentinel.protocol import (
     ENGINE_VLLM,
     VLLM_ALL_FIELDS,

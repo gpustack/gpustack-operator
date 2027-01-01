@@ -232,6 +232,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBottleneck(ref),
 		v1alpha1.ModelDeploymentForgerCalibratedSLOTarget{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerCalibratedSLOTarget(ref),
 		v1alpha1.ModelDeploymentForgerConcurrencyRegimeBaseline{}.OpenAPIModelName():    schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerConcurrencyRegimeBaseline(ref),
+		v1alpha1.ModelDeploymentForgerConsecutiveOpFailure{}.OpenAPIModelName():         schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerConsecutiveOpFailure(ref),
 		v1alpha1.ModelDeploymentForgerDecision{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerDecision(ref),
 		v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName():             schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationStatus(ref),
 		v1alpha1.ModelDeploymentForgerGenerationUsage{}.OpenAPIModelName():              schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationUsage(ref),
@@ -241,6 +242,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerKnowledgePackSource{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePackSource(ref),
 		v1alpha1.ModelDeploymentForgerList{}.OpenAPIModelName():                         schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerList(ref),
 		v1alpha1.ModelDeploymentForgerModelUsage{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerModelUsage(ref),
+		v1alpha1.ModelDeploymentForgerPostDeployFailedOp{}.OpenAPIModelName():           schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFailedOp(ref),
 		v1alpha1.ModelDeploymentForgerPostDeployFeedback{}.OpenAPIModelName():           schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFeedback(ref),
 		v1alpha1.ModelDeploymentForgerPostDeployPluginDiagnostics{}.OpenAPIModelName():  schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployPluginDiagnostics(ref),
 		v1alpha1.ModelDeploymentForgerPostDeployRegimeDelta{}.OpenAPIModelName():        schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployRegimeDelta(ref),
@@ -12864,6 +12866,103 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerConcurrencyRegimeB
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerConsecutiveOpFailure(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerConsecutiveOpFailure tracks consecutive VerificationFailed occurrences for one (localKernelKey, failureClass) pair scoped to (operatorImageDigest, forgevoImageDigest).",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"localKernelKey": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LocalKernelKey is the canonical single-GPU kernel key that failed verification.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](256),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"opFamily": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OpFamily is the operator family segment extracted from LocalKernelKey.",
+							MaxLength:   ptr.To[int64](64),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"failureClass": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FailureClass is the normalized machine-readable verifier failure class.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](128),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"count": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Count is the number of consecutive generations that failed with this (localKernelKey, failureClass).",
+							Default:     0,
+							Minimum:     ptr.To[float64](1),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"circuitBroken": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CircuitBroken is true once Count reached rollout.maxConsecutiveOpFailures.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"operatorImageDigest": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OperatorImageDigest records the operator image digest or reference active when Count was recorded.",
+							MaxLength:   ptr.To[int64](256),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"forgevoImageDigest": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ForgevoImageDigest records the forgevo runner image digest or reference active when Count was recorded.",
+							MaxLength:   ptr.To[int64](256),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"lastGeneration": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LastGeneration is the most recent forge generation that incremented Count.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"lastReason": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LastReason records the truncated diagnostic reason from the most recent verification failure.",
+							MaxLength:   ptr.To[int64](512),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"lastFailureAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LastFailureAt records when Count was last incremented.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"localKernelKey", "failureClass", "count"},
+			},
+		},
+		Dependencies: []string{
+			metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerDecision(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -13452,6 +13551,56 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerModelUsage(ref com
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFailedOp(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerPostDeployFailedOp records one structured verifier-rejected kernel op inside a VerificationFailed feedback entry.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"localKernelKey": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LocalKernelKey is the canonical LocalKernelKey that failed verification.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](256),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"opFamily": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OpFamily is the operator family segment extracted from LocalKernelKey.",
+							MaxLength:   ptr.To[int64](64),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"normalizedFailureClass": {
+						SchemaProps: spec.SchemaProps{
+							Description: "NormalizedFailureClass is the normalized machine-readable verifier failure class.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](128),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"reason": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Reason is the truncated diagnostic reason from forge-verifier.",
+							MaxLength:   ptr.To[int64](512),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"localKernelKey", "normalizedFailureClass"},
+			},
+		},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFeedback(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -13484,11 +13633,11 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFeedback
 					},
 					"verdict": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\", \"ReopenedPostPromotionSLO\", or \"CanarySLOInconclusive\").\n\n\nPossible enum values:\n - `\"CanarySLOInconclusive\"` indicates canary SLO verification reverted without quarantining because active traffic produced zero applicable invocations on the candidate artifact.\n - `\"QuarantinedHard\"` indicates the candidate artifact hit a hard runtime, crash, load, dispatch, or source fault and was hard-quarantined.\n - `\"ReopenedPostPromotionSLO\"` indicates a promoted artifact suffered a sustained steady-state serving SLO deficit and reopened covered kernel keys.\n - `\"RolledBackCanarySLO\"` indicates canary SLO verification failed and rolled back the candidate artifact.",
+							Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\", \"ReopenedPostPromotionSLO\", \"CanarySLOInconclusive\", or \"VerificationFailed\").\n\n\nPossible enum values:\n - `\"CanarySLOInconclusive\"` indicates canary SLO verification reverted without quarantining because active traffic produced zero applicable invocations on the candidate artifact.\n - `\"QuarantinedHard\"` indicates the candidate artifact hit a hard runtime, crash, load, dispatch, or source fault and was hard-quarantined.\n - `\"ReopenedPostPromotionSLO\"` indicates a promoted artifact suffered a sustained steady-state serving SLO deficit and reopened covered kernel keys.\n - `\"RolledBackCanarySLO\"` indicates canary SLO verification failed and rolled back the candidate artifact.\n - `\"VerificationFailed\"` indicates forge-verifier rejected one or more candidate kernels before publication.",
 							Default:     "",
 							Type:        []string{"string"},
 							Format:      "",
-							Enum:        []interface{}{"CanarySLOInconclusive", "QuarantinedHard", "ReopenedPostPromotionSLO", "RolledBackCanarySLO"},
+							Enum:        []interface{}{"CanarySLOInconclusive", "QuarantinedHard", "ReopenedPostPromotionSLO", "RolledBackCanarySLO", "VerificationFailed"},
 						},
 					},
 					"reason": {
@@ -13579,12 +13728,31 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFeedback
 							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
 						},
 					},
+					"failedOps": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "FailedOps records structured per-kernel verification failures when Verdict is VerificationFailed.",
+							MaxItems:    ptr.To[int64](32),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerPostDeployFailedOp{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 				Required: []string{"verdict"},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerPostDeployPluginDiagnostics{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerPostDeployRegimeDelta{}.OpenAPIModelName(), resource.Quantity{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerPostDeployFailedOp{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerPostDeployPluginDiagnostics{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerPostDeployRegimeDelta{}.OpenAPIModelName(), resource.Quantity{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
 	}
 }
 
@@ -14246,12 +14414,31 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleStatus(ref com
 							Ref:         ref(v1alpha1.ModelDeploymentForgerPromoteRequestStatus{}.OpenAPIModelName()),
 						},
 					},
+					"consecutiveOpFailures": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ConsecutiveOpFailures tracks consecutive identical (localKernelKey, failureClass) VerificationFailed outcomes scoped to (operatorImageDigest, forgevoImageDigest), bounded to 32 entries. Once count reaches rollout.maxConsecutiveOpFailures (default 2), the key is circuit-broken and excluded from subsequent ForgeRequest generations until either image digest changes.",
+							MaxItems:    ptr.To[int64](32),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerConsecutiveOpFailure{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 				Required: []string{"name"},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerArtifactFormatDispatch{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerPromoteRequestStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerArtifactFormatDispatch{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerConsecutiveOpFailure{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerPromoteRequestStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()},
 	}
 }
 
@@ -14283,6 +14470,15 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRolloutSpec(ref co
 						SchemaProps: spec.SchemaProps{
 							Description: "SLOGate optionally configures replacement-slot canary Goodput and kernel dispatch-hit verification plus covered-key reopen budgets.",
 							Ref:         ref(v1alpha1.ModelDeploymentForgerSLOGateSpec{}.OpenAPIModelName()),
+						},
+					},
+					"maxConsecutiveOpFailures": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxConsecutiveOpFailures caps how many consecutive identical (localKernelKey, failureClass) VerificationFailed outcomes are allowed per (operatorImageDigest, forgevoImageDigest) before the controller circuit-breaks that localKernelKey and excludes it from subsequent ForgeRequest generations (1 to 16, default 2).",
+							Minimum:     ptr.To[float64](1),
+							Maximum:     ptr.To[float64](16),
+							Type:        []string{"integer"},
+							Format:      "int32",
 						},
 					},
 				},

@@ -224,6 +224,15 @@ const (
 	// ModelDeploymentForgerReasonAlreadyActive says an explicit promoteArtifact request named the
 	// ModelKernelArtifact already active and converged on the target role.
 	ModelDeploymentForgerReasonAlreadyActive = "AlreadyActive"
+
+	// ModelDeploymentForgerReasonVerificationFailed says forge-verifier rejected one or more
+	// candidate kernels before publication.
+	ModelDeploymentForgerReasonVerificationFailed = "VerificationFailed"
+
+	// ModelDeploymentForgerReasonKernelOpCircuitBroken says a (localKernelKey, failureClass)
+	// pair hit rollout.maxConsecutiveOpFailures consecutive VerificationFailed outcomes and is
+	// excluded from subsequent ForgeRequest generations until image digests change.
+	ModelDeploymentForgerReasonKernelOpCircuitBroken = "KernelOpCircuitBroken"
 )
 
 // ModelDeploymentForgerBinding is the JSON payload stored in the forger-binding annotation on a
@@ -956,6 +965,17 @@ type ModelDeploymentForgerRolloutSpec struct {
 	//
 	// +optional
 	SLOGate *ModelDeploymentForgerSLOGateSpec `json:"sloGate,omitempty" protobuf:"bytes,3,opt,name=sloGate"`
+
+	// MaxConsecutiveOpFailures caps how many consecutive identical (localKernelKey, failureClass)
+	// VerificationFailed outcomes are allowed per (operatorImageDigest, forgevoImageDigest) before
+	// the controller circuit-breaks that localKernelKey and excludes it from subsequent
+	// ForgeRequest generations (1 to 16, default 2).
+	//
+	// +optional
+	// +k8s:validation:default=2
+	// +k8s:validation:minimum=1
+	// +k8s:validation:maximum=16
+	MaxConsecutiveOpFailures *int32 `json:"maxConsecutiveOpFailures,omitempty" protobuf:"varint,4,opt,name=maxConsecutiveOpFailures"` // nolint: lll
 }
 
 // ModelDeploymentForgerSLOGateSpec configures canary Goodput non-regression gating, worker-rank
@@ -1186,6 +1206,80 @@ type ModelDeploymentForgerRoleStatus struct {
 	//
 	// +optional
 	LastPromoteRequest *ModelDeploymentForgerPromoteRequestStatus `json:"lastPromoteRequest,omitempty" protobuf:"bytes,12,opt,name=lastPromoteRequest"` // nolint: lll
+
+	// ConsecutiveOpFailures tracks consecutive identical (localKernelKey, failureClass)
+	// VerificationFailed outcomes scoped to (operatorImageDigest, forgevoImageDigest), bounded to
+	// 32 entries. Once count reaches rollout.maxConsecutiveOpFailures (default 2), the key is
+	// circuit-broken and excluded from subsequent ForgeRequest generations until either image
+	// digest changes.
+	//
+	// +optional
+	// +listType=atomic
+	// +k8s:validation:maxItems=32
+	ConsecutiveOpFailures []ModelDeploymentForgerConsecutiveOpFailure `json:"consecutiveOpFailures,omitempty" protobuf:"bytes,13,rep,name=consecutiveOpFailures"` // nolint: lll
+}
+
+// ModelDeploymentForgerConsecutiveOpFailure tracks consecutive VerificationFailed occurrences for
+// one (localKernelKey, failureClass) pair scoped to (operatorImageDigest, forgevoImageDigest).
+type ModelDeploymentForgerConsecutiveOpFailure struct {
+	// LocalKernelKey is the canonical single-GPU kernel key that failed verification.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=256
+	LocalKernelKey string `json:"localKernelKey" protobuf:"bytes,1,name=localKernelKey"`
+
+	// OpFamily is the operator family segment extracted from LocalKernelKey.
+	//
+	// +optional
+	// +k8s:validation:maxLength=64
+	OpFamily string `json:"opFamily,omitempty" protobuf:"bytes,2,opt,name=opFamily"`
+
+	// FailureClass is the normalized machine-readable verifier failure class.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=128
+	FailureClass string `json:"failureClass" protobuf:"bytes,3,name=failureClass"`
+
+	// Count is the number of consecutive generations that failed with this (localKernelKey, failureClass).
+	//
+	// +required
+	// +k8s:validation:minimum=1
+	Count int32 `json:"count" protobuf:"varint,4,name=count"`
+
+	// CircuitBroken is true once Count reached rollout.maxConsecutiveOpFailures.
+	//
+	// +optional
+	CircuitBroken bool `json:"circuitBroken,omitempty" protobuf:"varint,5,opt,name=circuitBroken"`
+
+	// OperatorImageDigest records the operator image digest or reference active when Count was recorded.
+	//
+	// +optional
+	// +k8s:validation:maxLength=256
+	OperatorImageDigest string `json:"operatorImageDigest,omitempty" protobuf:"bytes,6,opt,name=operatorImageDigest"` // nolint: lll
+
+	// ForgevoImageDigest records the forgevo runner image digest or reference active when Count was recorded.
+	//
+	// +optional
+	// +k8s:validation:maxLength=256
+	ForgevoImageDigest string `json:"forgevoImageDigest,omitempty" protobuf:"bytes,7,opt,name=forgevoImageDigest"` // nolint: lll
+
+	// LastGeneration is the most recent forge generation that incremented Count.
+	//
+	// +optional
+	LastGeneration int64 `json:"lastGeneration,omitempty" protobuf:"varint,8,opt,name=lastGeneration"`
+
+	// LastReason records the truncated diagnostic reason from the most recent verification failure.
+	//
+	// +optional
+	// +k8s:validation:maxLength=512
+	LastReason string `json:"lastReason,omitempty" protobuf:"bytes,9,opt,name=lastReason"`
+
+	// LastFailureAt records when Count was last incremented.
+	//
+	// +optional
+	LastFailureAt *meta.Time `json:"lastFailureAt,omitempty" protobuf:"bytes,10,opt,name=lastFailureAt"`
 }
 
 // ModelDeploymentForgerPromoteRequestState names the lifecycle state of an explicit
@@ -1363,6 +1457,10 @@ const (
 	// verification reverted without quarantining because active traffic produced zero applicable
 	// invocations on the candidate artifact.
 	ModelDeploymentForgerPostDeployVerdictCanarySLOInconclusive ModelDeploymentForgerPostDeployVerdict = "CanarySLOInconclusive" // nolint: lll
+
+	// ModelDeploymentForgerPostDeployVerdictVerificationFailed indicates forge-verifier rejected
+	// one or more candidate kernels before publication.
+	ModelDeploymentForgerPostDeployVerdictVerificationFailed ModelDeploymentForgerPostDeployVerdict = "VerificationFailed" // nolint: lll
 )
 
 // ModelDeploymentForgerPostDeployRegimeDelta records per-concurrency-regime Goodput and latency
@@ -1487,10 +1585,10 @@ type ModelDeploymentForgerPostDeployFeedback struct {
 	ManifestDigest string `json:"manifestDigest,omitempty" protobuf:"bytes,3,opt,name=manifestDigest"`
 
 	// Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard",
-	// "ReopenedPostPromotionSLO", or "CanarySLOInconclusive").
+	// "ReopenedPostPromotionSLO", "CanarySLOInconclusive", or "VerificationFailed").
 	//
 	// +required
-	// +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO","CanarySLOInconclusive"]
+	// +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO","CanarySLOInconclusive","VerificationFailed"]
 	Verdict ModelDeploymentForgerPostDeployVerdict `json:"verdict" protobuf:"bytes,4,name=verdict,casttype=ModelDeploymentForgerPostDeployVerdict"` // nolint: lll
 
 	// Reason is a machine-readable classification for Verdict.
@@ -1538,6 +1636,43 @@ type ModelDeploymentForgerPostDeployFeedback struct {
 	//
 	// +optional
 	ObservedAt *meta.Time `json:"observedAt,omitempty" protobuf:"bytes,12,opt,name=observedAt"`
+
+	// FailedOps records structured per-kernel verification failures when Verdict is VerificationFailed.
+	//
+	// +optional
+	// +listType=atomic
+	// +k8s:validation:maxItems=32
+	FailedOps []ModelDeploymentForgerPostDeployFailedOp `json:"failedOps,omitempty" protobuf:"bytes,13,rep,name=failedOps"` // nolint: lll
+}
+
+// ModelDeploymentForgerPostDeployFailedOp records one structured verifier-rejected kernel op
+// inside a VerificationFailed feedback entry.
+type ModelDeploymentForgerPostDeployFailedOp struct {
+	// LocalKernelKey is the canonical LocalKernelKey that failed verification.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=256
+	LocalKernelKey string `json:"localKernelKey" protobuf:"bytes,1,name=localKernelKey"`
+
+	// OpFamily is the operator family segment extracted from LocalKernelKey.
+	//
+	// +optional
+	// +k8s:validation:maxLength=64
+	OpFamily string `json:"opFamily,omitempty" protobuf:"bytes,2,opt,name=opFamily"`
+
+	// NormalizedFailureClass is the normalized machine-readable verifier failure class.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=128
+	NormalizedFailureClass string `json:"normalizedFailureClass" protobuf:"bytes,3,name=normalizedFailureClass"`
+
+	// Reason is the truncated diagnostic reason from forge-verifier.
+	//
+	// +optional
+	// +k8s:validation:maxLength=512
+	Reason string `json:"reason,omitempty" protobuf:"bytes,4,opt,name=reason"`
 }
 
 // ModelDeploymentForgerCalibratedSLOTarget records a baseline-anchored, Amdahl-feasible throughput

@@ -56,6 +56,13 @@ type ModelDeploymentForgerRoleStatusApplyConfiguration struct {
 	// spec.roles[].promoteArtifact request for this role.
 	//
 	LastPromoteRequest *ModelDeploymentForgerPromoteRequestStatusApplyConfiguration `json:"lastPromoteRequest,omitempty"`
+	// ConsecutiveOpFailures tracks consecutive identical (localKernelKey, failureClass)
+	// VerificationFailed outcomes scoped to (operatorImageDigest, forgevoImageDigest), bounded to
+	// 32 entries. Once count reaches rollout.maxConsecutiveOpFailures (default 2), the key is
+	// circuit-broken and excluded from subsequent ForgeRequest generations until either image
+	// digest changes.
+	//
+	ConsecutiveOpFailures []ModelDeploymentForgerConsecutiveOpFailureApplyConfiguration `json:"consecutiveOpFailures,omitempty"`
 }
 
 // ModelDeploymentForgerRoleStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleStatus type for use with
@@ -172,5 +179,18 @@ func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithKernelDispatchBy
 // If called multiple times, the LastPromoteRequest field is set to the value of the last call.
 func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithLastPromoteRequest(value *ModelDeploymentForgerPromoteRequestStatusApplyConfiguration) *ModelDeploymentForgerRoleStatusApplyConfiguration {
 	b.LastPromoteRequest = value
+	return b
+}
+
+// WithConsecutiveOpFailures adds the given value to the ConsecutiveOpFailures field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ConsecutiveOpFailures field.
+func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithConsecutiveOpFailures(values ...*ModelDeploymentForgerConsecutiveOpFailureApplyConfiguration) *ModelDeploymentForgerRoleStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithConsecutiveOpFailures")
+		}
+		b.ConsecutiveOpFailures = append(b.ConsecutiveOpFailures, *values[i])
+	}
 	return b
 }

@@ -38,7 +38,7 @@ _VLLM_API_SERVER_TARGETS: frozenset[str] = frozenset(
 
 # Strictly engine control-plane and worker-lifecycle entrypoints.
 # Operator- and layer-specific kernel dispatch hooks are installed by the
-# verified ForgeEnginePlugin/v1 bundle via kernel_loader.install_plugin_dispatch().
+# verified ForgeEnginePlugin/v1 bundle via plugin_host.attach_plugin_model_runner_hook().
 _HOOK_TARGETS: frozenset[str] = _VLLM_API_SERVER_TARGETS | frozenset(
     {
         "vllm_omni.entrypoints.openai.api_server",
@@ -49,7 +49,6 @@ _HOOK_TARGETS: frozenset[str] = _VLLM_API_SERVER_TARGETS | frozenset(
         "sglang.srt.managers.scheduler_components.internal_state",
         "sglang.srt.entrypoints.http_server",
         "sglang.srt.model_executor.model_runner",
-        "torch.cuda.graphs",
         "uvicorn.config",
     }
 )
@@ -78,11 +77,16 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
         "vllm.v1.worker.gpu_model_runner",
         "vllm.v1.worker.gpu.model_runner",
     ):
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_vllm_gpu_model_runner_module,
+        from gpustack_engine_sentinel.plugin_host import (
+            attach_plugin_model_runner_hook,
         )
 
-        patch_vllm_gpu_model_runner_module(module)
+        attach_plugin_model_runner_hook(
+            module,
+            target_name=fullname,
+            engine="vLLM",
+            class_names=("GPUModelRunner",),
+        )
     elif fullname == "sglang.srt.managers.scheduler":
         from gpustack_engine_sentinel.sglang.hooks import (
             patch_sglang_scheduler_module,
@@ -102,15 +106,16 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
 
         patch_sglang_http_server_module(module)
     elif fullname == "sglang.srt.model_executor.model_runner":
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_sglang_model_runner_module,
+        from gpustack_engine_sentinel.plugin_host import (
+            attach_plugin_model_runner_hook,
         )
 
-        patch_sglang_model_runner_module(module)
-    elif fullname == "torch.cuda.graphs":
-        from gpustack_engine_sentinel.kernel_loader import patch_torch_cuda_graph
-
-        patch_torch_cuda_graph(sys.modules.get("torch"), graphs_mod=module)
+        attach_plugin_model_runner_hook(
+            module,
+            target_name=fullname,
+            engine="SGLang",
+            class_names=("ModelRunner",),
+        )
     elif fullname == "uvicorn.config":
         from gpustack_engine_sentinel.uvicorn_hook import patch_uvicorn_config_module
 

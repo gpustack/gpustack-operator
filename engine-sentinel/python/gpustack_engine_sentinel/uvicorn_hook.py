@@ -8,8 +8,8 @@ import sys
 from functools import wraps
 from typing import Any
 
-from gpustack_engine_sentinel.kernel_loader import get_process_kernel_report
 from gpustack_engine_sentinel.latch import BootLatch
+from gpustack_engine_sentinel.plugin_host import get_process_kernel_report
 from gpustack_engine_sentinel.protocol import (
     ALL_CANONICAL_FIELDS,
     ENGINE_SGLANG,

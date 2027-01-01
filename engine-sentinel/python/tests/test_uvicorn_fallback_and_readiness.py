@@ -388,11 +388,11 @@ def test_uvicorn_config_load_skips_wsgi_interface():
 def test_ready_returns_503_when_kernel_load_error_is_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from gpustack_engine_sentinel.kernel_loader import (
-        UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
-        reset_process_kernel_registry,
-    )
     from gpustack_engine_sentinel.latch import BootLatch
+    from gpustack_engine_sentinel.plugin_host import (
+        UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
+        reset_process_plugin_state,
+    )
     from gpustack_engine_sentinel.probe import ProbeManager
     from gpustack_engine_sentinel.protocol import ENV_KERNEL_ARTIFACT_DIR
     from gpustack_engine_sentinel.server import (
@@ -428,7 +428,7 @@ def test_ready_returns_503_when_kernel_load_error_is_set(
     # Point GPUSTACK_KERNEL_ARTIFACT_DIR to a broken/missing directory -> unsupported_kernel_artifact.
     missing_dir = tmp_path / "broken_kernel_artifact"
     monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(missing_dir))
-    reset_process_kernel_registry()
+    reset_process_plugin_state()
     try:
         backend = _HealthyBackend()
         latch = BootLatch(require_ack=False)
@@ -458,4 +458,4 @@ def test_ready_returns_503_when_kernel_load_error_is_set(
         assert rc_body["ready"] is False
         assert rc_body["kernel_load_error"] == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
     finally:
-        reset_process_kernel_registry()
+        reset_process_plugin_state()

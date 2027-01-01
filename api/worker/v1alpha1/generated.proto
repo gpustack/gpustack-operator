@@ -3899,6 +3899,69 @@ message ModelDeploymentForgerConcurrencyRegimeBaseline {
   optional .k8s.io.apimachinery.pkg.api.resource.Quantity meanRequestTokPerSec = 18;
 }
 
+// ModelDeploymentForgerConsecutiveOpFailure tracks consecutive VerificationFailed occurrences for
+// one (localKernelKey, failureClass) pair scoped to (operatorImageDigest, forgevoImageDigest).
+message ModelDeploymentForgerConsecutiveOpFailure {
+  // LocalKernelKey is the canonical single-GPU kernel key that failed verification.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=256
+  optional string localKernelKey = 1;
+
+  // OpFamily is the operator family segment extracted from LocalKernelKey.
+  //
+  // +optional
+  // +k8s:validation:maxLength=64
+  optional string opFamily = 2;
+
+  // FailureClass is the normalized machine-readable verifier failure class.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=128
+  optional string failureClass = 3;
+
+  // Count is the number of consecutive generations that failed with this (localKernelKey, failureClass).
+  //
+  // +required
+  // +k8s:validation:minimum=1
+  optional int32 count = 4;
+
+  // CircuitBroken is true once Count reached rollout.maxConsecutiveOpFailures.
+  //
+  // +optional
+  optional bool circuitBroken = 5;
+
+  // OperatorImageDigest records the operator image digest or reference active when Count was recorded.
+  //
+  // +optional
+  // +k8s:validation:maxLength=256
+  optional string operatorImageDigest = 6;
+
+  // ForgevoImageDigest records the forgevo runner image digest or reference active when Count was recorded.
+  //
+  // +optional
+  // +k8s:validation:maxLength=256
+  optional string forgevoImageDigest = 7;
+
+  // LastGeneration is the most recent forge generation that incremented Count.
+  //
+  // +optional
+  optional int64 lastGeneration = 8;
+
+  // LastReason records the truncated diagnostic reason from the most recent verification failure.
+  //
+  // +optional
+  // +k8s:validation:maxLength=512
+  optional string lastReason = 9;
+
+  // LastFailureAt records when Count was last incremented.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time lastFailureAt = 10;
+}
+
 // ModelDeploymentForgerDecision is the JSON payload stored in the forger-decision annotation on a
 // target ModelDeployment to allow controller restart recovery without duplicate promotions.
 message ModelDeploymentForgerDecision {
@@ -4234,6 +4297,36 @@ message ModelDeploymentForgerModelUsage {
   optional int64 cachedTokens = 9;
 }
 
+// ModelDeploymentForgerPostDeployFailedOp records one structured verifier-rejected kernel op
+// inside a VerificationFailed feedback entry.
+message ModelDeploymentForgerPostDeployFailedOp {
+  // LocalKernelKey is the canonical LocalKernelKey that failed verification.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=256
+  optional string localKernelKey = 1;
+
+  // OpFamily is the operator family segment extracted from LocalKernelKey.
+  //
+  // +optional
+  // +k8s:validation:maxLength=64
+  optional string opFamily = 2;
+
+  // NormalizedFailureClass is the normalized machine-readable verifier failure class.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=128
+  optional string normalizedFailureClass = 3;
+
+  // Reason is the truncated diagnostic reason from forge-verifier.
+  //
+  // +optional
+  // +k8s:validation:maxLength=512
+  optional string reason = 4;
+}
+
 // ModelDeploymentForgerPostDeployFeedback records structured post-deploy rollback, hard-quarantine,
 // or post-promotion SLO reopen telemetry persisted per role and injected into ForgeRequest.
 message ModelDeploymentForgerPostDeployFeedback {
@@ -4255,10 +4348,10 @@ message ModelDeploymentForgerPostDeployFeedback {
   optional string manifestDigest = 3;
 
   // Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard",
-  // "ReopenedPostPromotionSLO", or "CanarySLOInconclusive").
+  // "ReopenedPostPromotionSLO", "CanarySLOInconclusive", or "VerificationFailed").
   //
   // +required
-  // +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO","CanarySLOInconclusive"]
+  // +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO","CanarySLOInconclusive","VerificationFailed"]
   optional string verdict = 4;
 
   // Reason is a machine-readable classification for Verdict.
@@ -4306,6 +4399,13 @@ message ModelDeploymentForgerPostDeployFeedback {
   //
   // +optional
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time observedAt = 12;
+
+  // FailedOps records structured per-kernel verification failures when Verdict is VerificationFailed.
+  //
+  // +optional
+  // +listType=atomic
+  // +k8s:validation:maxItems=32
+  repeated ModelDeploymentForgerPostDeployFailedOp failedOps = 13;
 }
 
 // ModelDeploymentForgerPostDeployPluginDiagnostics records optional runtime plugin dispatch and
@@ -4751,6 +4851,17 @@ message ModelDeploymentForgerRoleStatus {
   //
   // +optional
   optional ModelDeploymentForgerPromoteRequestStatus lastPromoteRequest = 12;
+
+  // ConsecutiveOpFailures tracks consecutive identical (localKernelKey, failureClass)
+  // VerificationFailed outcomes scoped to (operatorImageDigest, forgevoImageDigest), bounded to
+  // 32 entries. Once count reaches rollout.maxConsecutiveOpFailures (default 2), the key is
+  // circuit-broken and excluded from subsequent ForgeRequest generations until either image
+  // digest changes.
+  //
+  // +optional
+  // +listType=atomic
+  // +k8s:validation:maxItems=32
+  repeated ModelDeploymentForgerConsecutiveOpFailure consecutiveOpFailures = 13;
 }
 
 // ModelDeploymentForgerRolloutSpec configures artifact retention and canary rollback timing.
@@ -4777,6 +4888,17 @@ message ModelDeploymentForgerRolloutSpec {
   //
   // +optional
   optional ModelDeploymentForgerSLOGateSpec sloGate = 3;
+
+  // MaxConsecutiveOpFailures caps how many consecutive identical (localKernelKey, failureClass)
+  // VerificationFailed outcomes are allowed per (operatorImageDigest, forgevoImageDigest) before
+  // the controller circuit-breaks that localKernelKey and excludes it from subsequent
+  // ForgeRequest generations (1 to 16, default 2).
+  //
+  // +optional
+  // +k8s:validation:default=2
+  // +k8s:validation:minimum=1
+  // +k8s:validation:maximum=16
+  optional int32 maxConsecutiveOpFailures = 4;
 }
 
 // ModelDeploymentForgerSLOGateSpec configures canary Goodput non-regression gating, worker-rank

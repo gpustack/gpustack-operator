@@ -52,10 +52,12 @@ const (
 	// ToolsMountPath is where the read-only forge-tools emptyDir carrying gpustack-forge-step is
 	// mounted on external forge-runner and forge-verifier containers when stateOutput is enabled.
 	ToolsMountPath = "/var/run/gpustack/forge/tools"
-	// SentinelMountPath is where the staged engine-sentinel Python package is mounted in External mode.
-	SentinelMountPath = "/var/run/gpustack/forge/sentinel"
-	// EnginePluginMountPath is where the staged ForgeEnginePlugin/v1 bundle is mounted read-only.
+	// EnginePluginMountPath is where the staged ForgeEnginePlugin/v1 + forgevo_verifier bundle is
+	// mounted read-only.
 	EnginePluginMountPath = "/var/run/gpustack/forge/plugin"
+	// EnginePluginPythonPath exposes both the plugin mount root and its python/ subdirectory on
+	// PYTHONPATH so forgevo_verifier, forgevo_measure, and forgevo_plugin resolve from the :ro mount.
+	EnginePluginPythonPath = EnginePluginMountPath + ":" + EnginePluginMountPath + "/python"
 	// BaselineMountPath is where the clean-engine forge-baseline emptyDir is mounted.
 	BaselineMountPath = "/var/run/gpustack/forge/baseline"
 	// BaselineFileName names the gpustack-forge-baseline/v1 JSON written by forge-baseline.
@@ -90,9 +92,7 @@ const (
 	StepVolumeName = "forge-step"
 	// ToolsVolumeName names the read-only emptyDir volume staging gpustack-forge-step in External mode.
 	ToolsVolumeName = "forge-tools"
-	// SentinelVolumeName names the emptyDir volume staging gpustack-engine-sentinel in External mode.
-	SentinelVolumeName = "forge-sentinel"
-	// EnginePluginVolumeName names the emptyDir volume staging an optional ForgeEnginePlugin/v1 bundle.
+	// EnginePluginVolumeName names the emptyDir volume staging the immutable forgevo runtime bundle.
 	EnginePluginVolumeName = "forge-engine-plugin"
 	// BaselineVolumeName names the emptyDir volume carrying clean-engine per-bucket baselines.
 	BaselineVolumeName = "forge-baseline"
@@ -122,9 +122,9 @@ const (
 
 	// RunnerContainerName names the synthesis initContainer inside ForgeSandbox.
 	RunnerContainerName = "forge-runner"
-	// StageSentinelContainerName names the sentinel-staging initContainer used in External mode.
-	StageSentinelContainerName = "forge-stage-sentinel"
-	// StageEnginePluginContainerName names the zero-GPU initContainer staging an optional engine plugin.
+	// StageToolsContainerName names the initContainer staging gpustack-forge-step when stateOutput is enabled.
+	StageToolsContainerName = "forge-stage-tools"
+	// StageEnginePluginContainerName names the zero-GPU initContainer staging the forgevo runtime bundle.
 	StageEnginePluginContainerName = "stage-engine-plugin"
 	// BaselineContainerName names the pre-runner clean-engine baseline initContainer inside ForgeSandbox.
 	BaselineContainerName = "forge-baseline"
@@ -218,6 +218,7 @@ const (
 	reservedForgeEnvPrefix     = "GPUSTACK_FORGE_"
 	envEngineSentinelEnable    = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
 	envPythonPath              = "PYTHONPATH"
+	envPythonDontWriteBytecode = "PYTHONDONTWRITEBYTECODE"
 	configMapDefinitionPrefix  = "def-"
 	configMapWorkloadPrefix    = "wl-"
 	configMapCaptureUnitPrefix = "cu-"
@@ -228,7 +229,6 @@ var (
 	defaultStateOutputSizeLimitQty = resource.MustParse("256Mi")
 	defaultTmpSizeLimitQty         = resource.MustParse("4Gi")
 	verifiedSizeLimitQty           = resource.MustParse("16Mi")
-	sentinelSizeLimitQty           = resource.MustParse("16Mi")
 	enginePluginSizeLimitQty       = resource.MustParse("32Mi")
 	baselineSizeLimitQty           = resource.MustParse("16Mi")
 	stepSizeLimitQty               = resource.MustParse("1Mi")
@@ -920,19 +920,11 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Resources:                *gpuResources.DeepCopy(),
 				SecurityContext:          sandboxContainerSecurityContext(),
 				// Mock mode runs the built-in Go verifier and intentionally omits
-				// forge-stage-sentinel and stage-engine-plugin regardless of EnableEnginePlugin.
-				VolumeMounts: verifierVolumeMounts(stateEnabled, false, false, false),
+				// stage-engine-plugin and forge-baseline regardless of EnableEnginePlugin.
+				VolumeMounts: verifierVolumeMounts(stateEnabled, false, false),
 			},
 		}
 	} else {
-		volumes = append(volumes, core.Volume{
-			Name: SentinelVolumeName,
-			VolumeSource: core.VolumeSource{
-				EmptyDir: &core.EmptyDirVolumeSource{
-					SizeLimit: ptr.To(sentinelSizeLimitQty.DeepCopy()),
-				},
-			},
-		})
 		if stateEnabled {
 			volumes = append(volumes, core.Volume{
 				Name: ToolsVolumeName,
@@ -968,11 +960,14 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		}
 		runnerMounts := runnerVolumeMounts(stateEnabled, stateEnabled, kbMounts)
 		if enableEnginePlugin {
-			runnerMounts = append(runnerMounts, core.VolumeMount{
-				Name:      BaselineVolumeName,
-				MountPath: BaselineMountPath,
-				ReadOnly:  true,
-			})
+			runnerMounts = append(runnerMounts,
+				EnginePluginVolumeMountReadOnly(),
+				core.VolumeMount{
+					Name:      BaselineVolumeName,
+					MountPath: BaselineMountPath,
+					ReadOnly:  true,
+				},
+			)
 		}
 		runnerContainer := core.Container{
 			Name: RunnerContainerName,
@@ -1021,7 +1016,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			}
 		}
 
-		extVerifierCommand := []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"}
+		extVerifierCommand := []string{"python3", "-m", "forgevo_verifier", "verify"}
 		extVerifierArgs := verifierArgs(reportPath, spec.Thresholds)
 		if stateEnabled {
 			extVerifierCommand = []string{
@@ -1033,7 +1028,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				"--",
 			}
 			extVerifierArgs = append([]string{
-				"python3", "-m", "gpustack_engine_sentinel.forge_verifier",
+				"python3", "-m", "forgevo_verifier", "verify",
 			}, extVerifierArgs...)
 		}
 
@@ -1042,7 +1037,8 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			enableDeviceAotEnv = "0"
 		}
 		verifierEnv := []core.EnvVar{
-			{Name: envPythonPath, Value: SentinelMountPath},
+			{Name: envPythonPath, Value: EnginePluginPythonPath},
+			{Name: envPythonDontWriteBytecode, Value: "1"},
 			{Name: envEngineSentinelEnable, Value: "0"},
 			{Name: EnvKernelMaxWorkspaceBytes, Value: strconv.FormatInt(maxWorkspaceBytes, 10)},
 			{Name: EnvKernelEnableDeviceAot, Value: enableDeviceAotEnv},
@@ -1073,32 +1069,17 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		if isAMD {
 			verifierEnv = append(verifierEnv, rocmBenchmarkNoInterceptEnvVars...)
 		}
-		stageSentinelCommand := []string{"cp", "-R", OperatorSentinelSourceDir + "/.", SentinelMountPath + "/"}
-		stageSentinelMounts := []core.VolumeMount{
-			{Name: SentinelVolumeName, MountPath: SentinelMountPath},
-		}
+		var stageToolsContainer *core.Container
 		if stateEnabled {
-			stageSentinelCommand = []string{
-				"/bin/sh", "-c",
-				fmt.Sprintf(
-					"set -e; cp -R %s/. %s/ && install -m 0755 %s %s",
-					OperatorSentinelSourceDir,
-					SentinelMountPath,
-					OperatorForgeStepSourcePath,
-					forgeStepPath,
-				),
+			stageToolsContainer = &core.Container{
+				Name:            StageToolsContainerName,
+				Image:           operatorImage,
+				Command:         []string{"install", "-m", "0755", OperatorForgeStepSourcePath, forgeStepPath},
+				SecurityContext: sandboxContainerSecurityContext(),
+				VolumeMounts: []core.VolumeMount{
+					{Name: ToolsVolumeName, MountPath: ToolsMountPath},
+				},
 			}
-			stageSentinelMounts = append(stageSentinelMounts, core.VolumeMount{
-				Name:      ToolsVolumeName,
-				MountPath: ToolsMountPath,
-			})
-		}
-		stageSentinelContainer := core.Container{
-			Name:            StageSentinelContainerName,
-			Image:           operatorImage,
-			Command:         stageSentinelCommand,
-			SecurityContext: sandboxContainerSecurityContext(),
-			VolumeMounts:    stageSentinelMounts,
 		}
 		verifierContainer := core.Container{
 			Name:                     VerifierContainerName,
@@ -1110,13 +1091,16 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			Resources:                *gpuResources.DeepCopy(),
 			SecurityContext:          sandboxContainerSecurityContext(),
 			// forge-verifier intentionally NEVER mounts forge-baseline; it always re-measures stock latency independently.
-			VolumeMounts: verifierVolumeMounts(stateEnabled, true, enableEnginePlugin, stateEnabled),
+			VolumeMounts: verifierVolumeMounts(stateEnabled, enableEnginePlugin, stateEnabled),
 		}
-		switch {
-		case enableEnginePlugin:
+		if stageToolsContainer != nil {
+			initContainers = append(initContainers, *stageToolsContainer)
+		}
+		if enableEnginePlugin {
 			baselineTimeoutSec := min(int64(180), max(int64(30), deadlineSeconds/10))
 			baselineEnv := []core.EnvVar{
-				{Name: envPythonPath, Value: SentinelMountPath},
+				{Name: envPythonPath, Value: EnginePluginPythonPath},
+				{Name: envPythonDontWriteBytecode, Value: "1"},
 				{Name: envEngineSentinelEnable, Value: "0"},
 				{Name: EnvForgeEnginePluginDir, Value: EnginePluginMountPath},
 				{Name: EnvForgeInputDir, Value: InputMountPath},
@@ -1136,7 +1120,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Name:                     BaselineContainerName,
 				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
 				Image:                    strings.TrimSpace(spec.EngineImage),
-				Command:                  []string{"python3", "-m", "gpustack_engine_sentinel.forge_baseline"},
+				Command:                  []string{"python3", "-m", "forgevo_verifier", "baseline"},
 				Args: []string{
 					"--input-dir", InputMountPath,
 					"--output-path", baselineFilePath,
@@ -1147,31 +1131,22 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				SecurityContext: sandboxContainerSecurityContext(),
 				VolumeMounts: []core.VolumeMount{
 					{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
-					{Name: SentinelVolumeName, MountPath: SentinelMountPath, ReadOnly: true},
 					EnginePluginVolumeMountReadOnly(),
 					{Name: BaselineVolumeName, MountPath: BaselineMountPath},
 					{Name: TmpVolumeName, MountPath: TmpMountPath},
 				},
 			}
-			initContainers = []core.Container{
-				stageSentinelContainer,
+			initContainers = append(initContainers,
 				BuildStageEnginePluginInitContainer(runner.Image, runner.ImagePullPolicy),
 				baselineContainer,
 				runnerContainer,
 				verifierContainer,
-			}
-		case stateEnabled:
-			initContainers = []core.Container{
-				stageSentinelContainer,
+			)
+		} else {
+			initContainers = append(initContainers,
 				runnerContainer,
 				verifierContainer,
-			}
-		default:
-			initContainers = []core.Container{
-				runnerContainer,
-				stageSentinelContainer,
-				verifierContainer,
-			}
+			)
 		}
 	}
 
@@ -1305,8 +1280,7 @@ var sandboxDefaultScratchEnvVars = []core.EnvVar{
 	{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
 }
 
-// Keep in sync with _ROCM_NO_INTERCEPT_DEFAULTS in
-// engine-sentinel/python/gpustack_engine_sentinel/forge_verifier.py.
+// Keep in sync with ROCm no-intercept defaults in forgevo-measure / forgevo-verifier.
 var rocmBenchmarkNoInterceptEnvVars = []core.EnvVar{
 	{Name: "HSA_TOOLS_DISABLE_REGISTER", Value: "1"},
 	{Name: "ROCPROFILER_REGISTER_ENABLED", Value: "0"},
@@ -1414,18 +1388,15 @@ func runnerVolumeMounts(stateEnabled, mountTools bool, kbMounts []SandboxKnowled
 	return mounts
 }
 
-// verifierVolumeMounts mounts input and output read-only, verified and /tmp writable, sentinel
-// and optional engine plugin read-only in External mode, and forge-step plus forge-tools read-only
+// verifierVolumeMounts mounts input and output read-only, verified and /tmp writable, the staged
+// forgevo runtime bundle read-only in External mode, and forge-step plus forge-tools read-only
 // when state-preserving step wrapping is enabled.
-func verifierVolumeMounts(stateEnabled, mountSentinel, mountPlugin, mountTools bool) []core.VolumeMount {
+func verifierVolumeMounts(stateEnabled, mountPlugin, mountTools bool) []core.VolumeMount {
 	mounts := []core.VolumeMount{
 		{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 		{Name: OutputVolumeName, MountPath: OutputMountPath, ReadOnly: true},
 		{Name: VerifiedVolumeName, MountPath: VerifiedMountPath},
 		{Name: TmpVolumeName, MountPath: TmpMountPath},
-	}
-	if mountSentinel {
-		mounts = append(mounts, core.VolumeMount{Name: SentinelVolumeName, MountPath: SentinelMountPath, ReadOnly: true})
 	}
 	if mountPlugin {
 		mounts = append(mounts, EnginePluginVolumeMountReadOnly())

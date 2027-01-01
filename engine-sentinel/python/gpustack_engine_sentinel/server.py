@@ -15,11 +15,14 @@ from gpustack_engine_sentinel.goodput_observer import (
     GoodputObserver,
     observe_inference_asgi_call,
 )
-from gpustack_engine_sentinel.kernel_loader import (
+from gpustack_engine_sentinel.latch import BootLatch
+from gpustack_engine_sentinel.plugin_host import (
     aggregate_kernel_reports,
+    delegate_apply_artifact,
+    delegate_diagnostics,
+    delegate_revert_artifact,
     get_process_kernel_report,
 )
-from gpustack_engine_sentinel.latch import BootLatch
 from gpustack_engine_sentinel.probe import (
     ProbeManager,
     get_cached_runtime_environment,
@@ -27,11 +30,14 @@ from gpustack_engine_sentinel.probe import (
 )
 from gpustack_engine_sentinel.protocol import (
     ACK_PATH,
+    APPLY_ARTIFACT_PATH,
+    DIAGNOSTICS_PATH,
     GOODPUT_WINDOW_PATH,
     LIVE_PATH,
     PAUSE_PATH,
     PROBE_PATH,
     READY_PATH,
+    REVERT_ARTIFACT_PATH,
     RUNTIME_CONFIG_PATH,
     AckRequest,
     InvalidRequestError,
@@ -588,6 +594,34 @@ class SentinelControlPlane:
         self.probe_manager.check_auth(headers)
         return await self.probe_manager.delete_probe()
 
+    async def handle_post_apply_artifact(
+        self,
+        body: Any,
+        headers: dict[str, str] | list[tuple[bytes, bytes]] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        self.probe_manager.check_auth(headers)
+        return await delegate_apply_artifact(
+            body, engine=self.backend.engine, backend=self.backend
+        )
+
+    async def handle_post_revert_artifact(
+        self,
+        body: Any,
+        headers: dict[str, str] | list[tuple[bytes, bytes]] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        self.probe_manager.check_auth(headers)
+        return await delegate_revert_artifact(
+            body, engine=self.backend.engine, backend=self.backend
+        )
+
+    async def handle_get_diagnostics(
+        self, headers: dict[str, str] | list[tuple[bytes, bytes]] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        self.probe_manager.check_auth(headers)
+        return await delegate_diagnostics(
+            engine=self.backend.engine, backend=self.backend
+        )
+
     async def handle_get_goodput_window(
         self, query_params: dict[str, str] | None = None
     ) -> tuple[int, dict[str, Any]]:
@@ -763,6 +797,41 @@ class SentinelControlPlane:
                     await send_json_response(send, status, payload)
                     return
                 await _method_not_allowed(b"GET, HEAD, POST, DELETE")
+                return
+
+            if path == APPLY_ARTIFACT_PATH:
+                raw_headers = scope.get("headers")
+                if method != "POST":
+                    await _method_not_allowed(b"POST")
+                    return
+                self.probe_manager.check_auth(raw_headers)
+                body = await _read_json_body(receive)
+                status, payload = await self.handle_post_apply_artifact(
+                    body, raw_headers
+                )
+                await send_json_response(send, status, payload)
+                return
+
+            if path == REVERT_ARTIFACT_PATH:
+                raw_headers = scope.get("headers")
+                if method != "POST":
+                    await _method_not_allowed(b"POST")
+                    return
+                self.probe_manager.check_auth(raw_headers)
+                body = await _read_json_body(receive)
+                status, payload = await self.handle_post_revert_artifact(
+                    body, raw_headers
+                )
+                await send_json_response(send, status, payload)
+                return
+
+            if path == DIAGNOSTICS_PATH:
+                raw_headers = scope.get("headers")
+                if method not in ("GET", "HEAD"):
+                    await _method_not_allowed(b"GET, HEAD")
+                    return
+                status, payload = await self.handle_get_diagnostics(raw_headers)
+                await send_json_response(send, status, payload, head_only=head_only)
                 return
 
             if path == GOODPUT_WINDOW_PATH:
@@ -970,6 +1039,43 @@ class SentinelControlPlane:
                     )
                 return JSONResponse(content=data, status_code=code)
 
+            async def _apply_artifact_ep(request: Request) -> JSONResponse:
+                try:
+                    hdrs = dict(request.headers)
+                    self.probe_manager.check_auth(hdrs)
+                    code, data = await self.handle_post_apply_artifact(
+                        await _read_bounded_json(request), hdrs
+                    )
+                except SentinelError as exc:
+                    return JSONResponse(
+                        content=exc.to_dict(), status_code=exc.status_code
+                    )
+                return JSONResponse(content=data, status_code=code)
+
+            async def _revert_artifact_ep(request: Request) -> JSONResponse:
+                try:
+                    hdrs = dict(request.headers)
+                    self.probe_manager.check_auth(hdrs)
+                    code, data = await self.handle_post_revert_artifact(
+                        await _read_bounded_json(request), hdrs
+                    )
+                except SentinelError as exc:
+                    return JSONResponse(
+                        content=exc.to_dict(), status_code=exc.status_code
+                    )
+                return JSONResponse(content=data, status_code=code)
+
+            async def _diagnostics_ep(request: Request) -> JSONResponse:
+                try:
+                    code, data = await self.handle_get_diagnostics(
+                        dict(request.headers)
+                    )
+                except SentinelError as exc:
+                    return JSONResponse(
+                        content=exc.to_dict(), status_code=exc.status_code
+                    )
+                return JSONResponse(content=data, status_code=code)
+
             async def _goodput_window_ep(request: Request) -> JSONResponse:
                 try:
                     code, data = await self.handle_get_goodput_window(
@@ -991,6 +1097,9 @@ class SentinelControlPlane:
             add_api_route(PROBE_PATH, _probe_get_ep, methods=["GET", "HEAD"])
             add_api_route(PROBE_PATH, _probe_post_ep, methods=["POST"])
             add_api_route(PROBE_PATH, _probe_delete_ep, methods=["DELETE"])
+            add_api_route(APPLY_ARTIFACT_PATH, _apply_artifact_ep, methods=["POST"])
+            add_api_route(REVERT_ARTIFACT_PATH, _revert_artifact_ep, methods=["POST"])
+            add_api_route(DIAGNOSTICS_PATH, _diagnostics_ep, methods=["GET", "HEAD"])
             add_api_route(
                 GOODPUT_WINDOW_PATH, _goodput_window_ep, methods=["GET", "HEAD"]
             )
