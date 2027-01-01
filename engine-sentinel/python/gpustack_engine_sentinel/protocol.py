@@ -144,6 +144,7 @@ OPTIONAL_ENGINE_PLUGIN_METHODS: tuple[str, ...] = (
     "collect_post_deploy_diagnostics",
     "introspect_execution_topology",
     "resolve_dispatch_policy",
+    "verify_dispatch_admissibility",
 )
 
 ENGINE_VLLM = "vllm"

@@ -75,6 +75,7 @@ class LoadedEnginePlugin:
     collect_post_deploy_diagnostics: Callable[..., Mapping[str, Any]] | None = None
     introspect_execution_topology: Callable[..., Mapping[str, Any]] | None = None
     resolve_dispatch_policy: Callable[..., Mapping[str, Any]] | None = None
+    verify_dispatch_admissibility: Callable[..., Mapping[str, Any]] | None = None
 
 
 def _fail(code: str, message: str, plugin_dir: Path | str | None = None) -> None:
@@ -1239,4 +1240,7 @@ def load_engine_plugin(
             "introspect_execution_topology"
         ],
         resolve_dispatch_policy=optional_callables["resolve_dispatch_policy"],
+        verify_dispatch_admissibility=optional_callables[
+            "verify_dispatch_admissibility"
+        ],
     )

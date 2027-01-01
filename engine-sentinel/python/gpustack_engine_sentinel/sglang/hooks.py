@@ -30,6 +30,7 @@ from gpustack_engine_sentinel.probe import (
     collect_raw_model_metadata,
     directory_size_bytes,
     purge_probe_dir,
+    sanitize_compilation_config,
     select_rank0_trace_file,
     summarize_raw_probe_directory,
 )
@@ -1043,6 +1044,73 @@ def _resolve_validated_probe_dir(raw_probe_id: Any) -> Path:
     return resolved_target
 
 
+def _extract_sglang_compilation_config(
+    server_args: Any,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Extract bounded JSON-safe compiler/graph config from SGLang server_args and runner."""
+    raw: dict[str, Any] = {}
+    if server_args is not None:
+
+        def _get(name: str) -> Any:
+            if isinstance(server_args, dict):
+                return server_args.get(name)
+            return getattr(server_args, name, None)
+
+        enable_tc = _get("enable_torch_compile")
+        if isinstance(enable_tc, bool):
+            raw["use_inductor"] = enable_tc
+            raw["backend"] = _get("torch_compile_backend") or (
+                "inductor" if enable_tc else "eager"
+            )
+        tc_max_bs = _get("torch_compile_max_bs")
+        if (
+            isinstance(tc_max_bs, int)
+            and not isinstance(tc_max_bs, bool)
+            and tc_max_bs > 0
+        ):
+            raw["compile_ranges_endpoints"] = [int(tc_max_bs)]
+
+        disable_cg = _get("disable_cuda_graph")
+        enable_piecewise = _get("enable_piecewise_cuda_graph")
+        if isinstance(disable_cg, bool):
+            if disable_cg:
+                raw["cudagraph_mode"] = "NONE"
+            elif enable_piecewise is True:
+                raw["cudagraph_mode"] = "FULL_AND_PIECEWISE"
+            else:
+                raw["cudagraph_mode"] = "FULL"
+        elif enable_piecewise is True:
+            raw["cudagraph_mode"] = "FULL_AND_PIECEWISE"
+
+        cg_max_bs = _get("cuda_graph_max_bs")
+        if (
+            isinstance(cg_max_bs, int)
+            and not isinstance(cg_max_bs, bool)
+            and cg_max_bs >= 0
+        ):
+            raw["max_cudagraph_capture_size"] = int(cg_max_bs)
+
+        cg_bs = _get("cuda_graph_bs")
+        if cg_bs is not None:
+            raw["cudagraph_capture_sizes"] = cg_bs
+
+        piecewise_tokens = _get("piecewise_cuda_graph_tokens")
+        if piecewise_tokens is not None:
+            raw["compile_sizes"] = piecewise_tokens
+
+    if runner is not None:
+        capture_bs = getattr(runner, "capture_bs", None)
+        if capture_bs is None:
+            cg_runner = getattr(runner, "cuda_graph_runner", None)
+            if cg_runner is not None:
+                capture_bs = getattr(cg_runner, "capture_bs", None)
+        if capture_bs is not None and "cudagraph_capture_sizes" not in raw:
+            raw["cudagraph_capture_sizes"] = capture_bs
+
+    return sanitize_compilation_config(raw)
+
+
 def _extract_sglang_scheduler_worker_snapshot(scheduler: Any) -> dict[str, Any]:
     tp_worker = getattr(scheduler, "tp_worker", None)
     runner = getattr(tp_worker, "model_runner", None) if tp_worker is not None else None
@@ -1059,9 +1127,12 @@ def _extract_sglang_scheduler_worker_snapshot(scheduler: Any) -> dict[str, Any]:
         model=model,
         observed_tokens=1,
     )
+    comp_meta = _extract_sglang_compilation_config(server_args, runner=runner)
+    if comp_meta:
+        raw_meta["compilation_config"] = comp_meta
     return {
         "raw_model_metadata": raw_meta,
-        "fx_graphs": collect_fx_graph_snapshots(model=model),
+        "fx_graphs": collect_fx_graph_snapshots(model=model, runner=runner),
     }
 
 
@@ -1479,11 +1550,15 @@ class SGLangSentinelBackend:
         """Collect op-agnostic raw model metadata from SGLang TokenizerManager."""
         model_cfg = getattr(tm, "model_config", None) if tm is not None else None
         server_args = getattr(tm, "server_args", None) if tm is not None else None
-        return collect_raw_model_metadata(
+        raw_meta = collect_raw_model_metadata(
             model_config=model_cfg,
             server_args=server_args,
             observed_tokens=1,
         )
+        comp_meta = _extract_sglang_compilation_config(server_args)
+        if comp_meta:
+            raw_meta["compilation_config"] = comp_meta
+        return raw_meta
 
     @staticmethod
     def _merge_worker_metadata(
@@ -1493,7 +1568,7 @@ class SGLangSentinelBackend:
         for key in ("model_class", "live_modules", "dtype", "tp_size", "pp_size"):
             if worker_meta.get(key):
                 merged[key] = worker_meta[key]
-        for map_key in ("model_config", "hf_config"):
+        for map_key in ("model_config", "hf_config", "compilation_config"):
             w_sub = worker_meta.get(map_key)
             if isinstance(w_sub, dict) and w_sub:
                 t_sub = merged.get(map_key)

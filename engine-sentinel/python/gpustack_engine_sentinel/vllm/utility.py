@@ -25,6 +25,7 @@ from gpustack_engine_sentinel.probe import (
     load_chrome_trace_events,
     normalize_engine_version,
     purge_probe_dir,
+    sanitize_compilation_config,
     select_rank0_trace_file,
     summarize_raw_trace_events,
 )
@@ -500,6 +501,124 @@ def _restore_worker_execute_model(worker: Any, session: _WorkerProbeSession) -> 
         worker.execute_model = session.orig_execute_model
 
 
+def _extract_moe_runtime_hints(
+    model: Any,
+    *configs: Any,
+) -> tuple[list[int], bool | None]:
+    """Collect observed runtime FusedMoE block_size_m values and rocm_aiter_moe flag."""
+    block_sizes: set[int] = set()
+    rocm_aiter: bool | None = None
+
+    def _inspect_obj(obj: Any) -> None:
+        nonlocal rocm_aiter
+        if obj is None:
+            return
+        bsm = (
+            obj.get("block_size_m")
+            if isinstance(obj, dict)
+            else getattr(obj, "block_size_m", None)
+        )
+        if isinstance(bsm, int) and not isinstance(bsm, bool) and bsm > 0:
+            block_sizes.add(int(bsm))
+        elif isinstance(bsm, (list, tuple, set)):
+            for item in bsm:
+                if isinstance(item, int) and not isinstance(item, bool) and item > 0:
+                    block_sizes.add(int(item))
+        if rocm_aiter is None:
+            aiter_val = (
+                obj.get("rocm_aiter_moe_enabled")
+                if isinstance(obj, dict)
+                else getattr(obj, "rocm_aiter_moe_enabled", None)
+            )
+            if isinstance(aiter_val, bool):
+                rocm_aiter = aiter_val
+
+    for cfg in configs:
+        _inspect_obj(cfg)
+        if cfg is not None:
+            _inspect_obj(getattr(cfg, "moe_config", None))
+
+    named_modules = getattr(model, "named_modules", None)
+    if callable(named_modules):
+        visited = 0
+        try:
+            mod_iter = iter(named_modules())
+        except Exception:
+            mod_iter = iter(())
+        while visited < 512:
+            try:
+                _mname, mod = next(mod_iter)
+            except StopIteration:
+                break
+            except Exception:
+                break
+            visited += 1
+            try:
+                cls_lower = type(mod).__name__.lower()
+                if "moe" not in cls_lower:
+                    continue
+                _inspect_obj(mod)
+                _inspect_obj(getattr(mod, "moe_config", None))
+                qm = getattr(mod, "quant_method", None)
+                if qm is not None:
+                    _inspect_obj(qm)
+                    _inspect_obj(getattr(qm, "moe_config", None))
+            except Exception:
+                continue
+
+    return sorted(block_sizes), rocm_aiter
+
+
+def _extract_vllm_compilation_config(
+    worker: Any,
+    vllm_cfg: Any,
+    model: Any,
+) -> dict[str, Any]:
+    """Extract bounded JSON-safe compiler/graph config from vLLM worker and model."""
+    comp_cfg = getattr(vllm_cfg, "compilation_config", None) or getattr(
+        worker, "compilation_config", None
+    )
+    raw: dict[str, Any] = {}
+    if comp_cfg is not None:
+
+        def _get(name: str) -> Any:
+            if isinstance(comp_cfg, dict):
+                return comp_cfg.get(name)
+            return getattr(comp_cfg, name, None)
+
+        raw["level"] = _get("level")
+        raw["mode"] = _get("mode")
+        raw["backend"] = _get("backend")
+        raw["use_inductor"] = _get("use_inductor")
+        raw["cudagraph_mode"] = _get("cudagraph_mode")
+        max_cg = _get("max_cudagraph_capture_size")
+        if max_cg is None:
+            max_cg = _get("max_capture_size")
+        raw["max_cudagraph_capture_size"] = max_cg
+        raw["cudagraph_capture_sizes"] = _get("cudagraph_capture_sizes")
+        raw["compile_sizes"] = _get("compile_sizes")
+        endpoints = _get("compile_ranges_endpoints")
+        if endpoints is None:
+            endpoints = _get("compile_ranges_split_points")
+        raw["compile_ranges_endpoints"] = endpoints
+        raw["splitting_ops"] = _get("splitting_ops")
+        raw["custom_ops"] = _get("custom_ops")
+        raw["pass_config"] = _get("pass_config")
+
+    model_cfg = getattr(worker, "model_config", None) or getattr(
+        vllm_cfg, "model_config", None
+    )
+    moe_bsm, rocm_aiter = _extract_moe_runtime_hints(
+        model, comp_cfg, vllm_cfg, model_cfg
+    )
+    if moe_bsm:
+        raw["moe_block_size_m"] = moe_bsm
+    if rocm_aiter is not None:
+        raw["rocm_aiter_moe_enabled"] = rocm_aiter
+
+    return sanitize_compilation_config(raw)
+
+
 def _extract_worker_raw_metadata(worker: Any, observed_tokens: int) -> dict[str, Any]:
     """Collect op-agnostic raw model metadata and loaded module weight shapes from a vLLM worker."""
     vllm_cfg = getattr(worker, "vllm_config", None)
@@ -515,12 +634,16 @@ def _extract_worker_raw_metadata(worker: Any, observed_tokens: int) -> dict[str,
         if runner is not None
         else getattr(worker, "model", None)
     )
-    return collect_raw_model_metadata(
+    raw_meta = collect_raw_model_metadata(
         model_config=model_cfg,
         parallel_config=parallel_cfg,
         model=model,
         observed_tokens=max(1, int(observed_tokens or 1)),
     )
+    comp_meta = _extract_vllm_compilation_config(worker, vllm_cfg, model)
+    if comp_meta:
+        raw_meta["compilation_config"] = comp_meta
+    return raw_meta
 
 
 def _extract_scheduled_tokens(args: tuple[Any, ...], kwargs: dict[str, Any]) -> int:
@@ -583,7 +706,7 @@ def _finalize_worker_probe(
                 if runner is not None
                 else getattr(worker, "model", None)
             )
-            fx_graphs = collect_fx_graph_snapshots(model=model)
+            fx_graphs = collect_fx_graph_snapshots(model=model, runner=runner)
             session.payload = {
                 "engine": "vllm",
                 "engine_version": norm_ver,
